@@ -1,0 +1,405 @@
+id: alg-dp-2
+track: algorithms
+title: "Harder DP: intervals, bitmasks and knapsack families"
+minutes: 50
+hook: |
+  A courier has 15 stops. There are 15! orders to visit them, about **1.3 trillion**. A program that tests ten million orders a second needs 36 hours, and the van leaves in five minutes.
+  A second program finds the best order in a fraction of a second, on the same laptop. It is not a cleverer guess. It gives the exact answer.
+  It wins because it noticed that most of what the courier remembers about the morning does not matter.
+predict:
+  q: |
+    The courier has visited stops A, B, C and D and is now standing at D. What must the program remember about the morning to plan the rest of the day as well as possible?
+  a: |
+    Only **which** stops are done and **where** the courier is now. The order A→B→C→D or B→A→C→D no longer matters, so keep only the cheaper one.
+    That leaves `15 × 2^15`, about 490,000 situations, in place of 1.3 trillion orders.
+layers:
+  child: |
+    You pack a bag for a trip. You do not need to remember in which order you put things in. You only need to know what is in the bag and how much space is left.
+    If you forget what does not matter, there is much less to think about.
+  client: |
+    Some planning problems have more combinations than anyone can test. Often, many different histories lead to the same situation, and we solve each situation once. For small groups of about twenty items this gives a proven best answer.
+    For larger ones we agree on an answer that is good enough.
+  engineer: |
+    Three state shapes cover most hard DP. An interval `[l, r]` fits when a decision splits the line into independent parts. A bitmask fits when only the *set* of used items matters. A resource amount fits when choices share a budget. The skill is to choose the decision, often the last one, that makes the parts independent.
+diagram:
+  caption: Best join order for three tables, built from smaller sets
+  nodes:
+    - { id: a, label: "{A}", sub: cost 0, x: 0, y: 0, kind: store }
+    - { id: b, label: "{B}", sub: cost 0, x: 0, y: 2, kind: store }
+    - { id: c, label: "{C}", sub: cost 0, x: 0, y: 4, kind: store }
+    - { id: ab, label: "{A, B}", sub: 1000 rows, x: 2, y: 1, kind: compute }
+    - { id: bc, label: "{B, C}", sub: 50 rows, x: 2, y: 3, kind: compute }
+    - { id: abc, label: "{A, B, C}", sub: 200 rows, x: 4, y: 2, kind: service }
+  edges:
+    - { from: a, to: ab }
+    - { from: b, to: ab }
+    - { from: b, to: bc }
+    - { from: c, to: bc }
+    - { from: ab, to: abc, label: 1000 + 200, dashed: true }
+    - { from: bc, to: abc, label: 50 + 200 }
+  steps:
+    - { focus: [a, b, c], say: "One table alone needs no join, so its cost is 0. In a bitmask these are `001`, `010` and `100`." }
+    - { focus: [a, b, ab], say: "The set {A, B} would produce 1,000 rows. We count produced rows as the cost." }
+    - { focus: [b, c, bc], say: "The set {B, C} produces only 50 rows, because its join condition removes most of them. {A, C} has no join condition, so we skip it." }
+    - { focus: [ab, bc, abc], say: "The full set has 200 rows whichever way you build it. Only the way to get there differs: 1,000 + 200 or 50 + 200." }
+    - { focus: [bc, abc], say: "Keep 250 and forget the rest. A larger query that contains {A, B, C} never asks how it was built." }
+sections:
+  - h: Three shapes of forgetting
+    md: |
+      The basic lesson on DP asked: what must the future know? Hard problems have the same question, and three answers come back again and again.
+
+      | Shape | State | Typical limits | Signal in the problem |
+      |---|---|---|---|
+      | **Interval** | `best[l][r]` | n ≤ 500 | Merge or remove neighbours, split a line, brackets |
+      | **Subset** | `best[mask]` or `best[mask][last]` | n ≤ 20 | "Visit all", "assign each", small n |
+      | **Budget** | `best[amount]` | items × amount ≤ 10^8 | Limits on money, memory, tokens or time |
+
+      Read the limits first. `n ≤ 16` in a problem statement is almost a confession that the answer is a bitmask.
+  - h: "Intervals: choose the decision that separates"
+    md: |
+      You split a 10 GB file at fixed positions. Each split reads the whole current piece, so it costs the size of that piece. Which split comes **first**? After it, the left and right pieces never affect each other:
+
+      `cost[l][r] = size(l, r) + min over k of (cost[l][k] + cost[k][r])`
+
+      Now change the problem. You remove balloons, and removing one pays `left neighbour × itself × right neighbour`. Choose the *first* one to remove, and the two sides become neighbours. They are not independent, and the plan fails.
+
+      Choose the **last** one to remove in the interval instead. Until then it stands as a wall, so the sides never touch. Its own neighbours are the fixed borders of the interval:
+
+      ```python
+      for length in range(2, n):                 # borders l and r stay
+          for l in range(n - length):
+              r = l + length
+              best[l][r] = max(best[l][k] + v[l] * v[k] * v[r] + best[k][r]
+                               for k in range(l + 1, r))
+      ```
+
+      Fill by **length**, because each interval needs shorter ones. The cost is `O(n³)`.
+    reveal:
+      q: "You remove a run of equal items and earn the square of its length. Runs can join when the middle disappears. Why is `best[l][r]` not enough?"
+      a: |
+        The value of the last item depends on how many equal items **outside** the interval will join it. The interval alone does not know that. Add it to the state: `best[l][r][extra]`. When an interval is not independent, ask what it needs to hear from outside.
+  - h: "Subsets: an integer is a set"
+    md: |
+      Bit `i` of `mask` says that item `i` is used. Then `mask | 1 << i` adds an item, and `mask & (mask − 1)` removes the lowest one. Adding an item always gives a larger number, so counting upwards is a valid order.
+
+      - **Path through all items** (Held and Karp, 1962): `best[mask][last]`. There are `n × 2^n` states with `n` steps each, so `O(n² × 2^n)`.
+      - **Assign item number `popcount(mask)` next:** `best[mask]` alone is enough, because the number of used bits tells you whose turn it is. That is a factor of `n` cheaper.
+      - **Split a set in two:** try every subset of every mask.
+
+      ```python
+      sub = mask
+      while sub:
+          ...                                    # use sub and mask ^ sub
+          sub = (sub - 1) & mask
+      ```
+
+      This visits only the subsets of `mask`. Over all masks the total is `3^n`, not `4^n`, because each item is in `sub`, in the rest, or in neither. For n = 16 that is 43 million steps against 4.3 billion.
+  - h: The knapsack family
+    md: |
+      | Variant | Loops, with one array indexed by capacity |
+      |---|---|
+      | Each item at most once | items, then capacity **downwards** |
+      | Unlimited copies | items, then capacity **upwards** |
+      | At most `c` copies | Split into packs of 1, 2, 4, ... and a rest, then treat as "at most once" |
+      | At most one option from each group | groups, then capacity downwards, then the **options of the group** inside |
+      | Two limits, such as CPU and memory | Two dimensions, both downwards |
+      | Huge capacity, small values | Swap: `cheapest[value]` = least weight that reaches this value |
+
+      The group row matters in practice: for each service, choose one of several machine types. If you put the options outside the capacity loop, they become separate items, and you can buy two machines for one service.
+
+      Say "**pseudo-polynomial**" and explain it. `O(n × W)` looks polynomial, but `W` is a number, and a number with 10 more bits is 1,000 times larger. Measured by input length, the time is exponential.
+      Knapsack is still NP-hard. The table works because real budgets are small numbers, or can be rounded to small numbers with a known error.
+
+      For yes-or-no questions ("can we hit exactly this sum?"), a big integer is the table: `bits |= bits << w`. One shift updates 64 sums per machine word.
+real:
+  name: How PostgreSQL chooses a join order
+  md: |
+    When a query joins several tables, PostgreSQL's planner builds the best plans for pairs of tables, then for sets of three, then four, until all tables are joined. This is subset DP, and its source README describes it level by level.
+    The interesting part is the state. The cheapest plan for a set is not always enough, because a slightly more expensive plan may deliver rows already **sorted**, which saves a sort later. So the planner keeps several plans for a set when they differ in
+    a property that the future can use. The number of sets grows exponentially. From 12 items in the FROM list by default (`geqo_threshold`), PostgreSQL gives up the full search and uses a genetic algorithm. That plan is usually reasonable but not guaranteed to be the best.
+numbers:
+  - { n: "n ≤ 20", what: "typical limit for bitmask DP; 2^20 is about a million" }
+  - { n: "3^n", what: "all pairs of a set and one of its subsets" }
+  - { n: "O(n² × 2^n)", what: "Held-Karp for the best tour through n stops" }
+  - { n: "12", what: "tables at which PostgreSQL stops the full join search by default (geqo_threshold)" }
+say: |
+  "The limit is 15 stops, so I think of a bitmask. Two morning routes that visited the same stops and end at the same place have the same future, so my state is the set of visited stops plus the last one. For each state I try every next stop. That is n squared times two to the n,
+  about 7 million steps, compared with 1.3 trillion orders. I fill masks in increasing order, because adding a stop always gives a larger number. Memory is n times two to the n, so this stops being practical in the middle twenties. Beyond that I would use a solver or local search,
+  and I would tell the client that the result is good, not proven to be the best."
+traps:
+  - "Choosing the first removal in an interval problem when removing it makes both sides neighbours. Choose the last one."
+  - "Filling an interval table with `l` increasing. The right part `best[k][r]` is then not ready."
+  - "Putting the options of a group outside the capacity loop, which allows two options from one group."
+  - "Calling knapsack polynomial because the code has two loops. The capacity is a value, not an input length."
+  - "Storing the last item in a bitmask state when only the set matters. It costs a factor of n."
+cards:
+  - { q: "When do you choose the last action in an interval DP, not the first?", a: "When the first action would make the two sides affect each other. The last one is a wall between them until the end." }
+  - { q: "Why does visiting all subsets of all masks cost 3^n?", a: "Each item has three possibilities: in the subset, in the mask but not the subset, or in neither." }
+  - { q: "What is the state in Held-Karp?", a: "The set of visited stops and the last stop. O(n × 2^n) states, n moves from each." }
+  - { q: "Capacity 10^9, 200 items, total value at most 10,000. What is the state?", a: "The total value. Store the least weight that reaches each value." }
+  - { q: "What does pseudo-polynomial mean?", a: "Polynomial in the numeric value of an input, but exponential in the number of bits needed to write it." }
+  - { q: "How do you treat an item with 1,000 copies in a knapsack?", a: "Split it into packs of 1, 2, 4, ..., 256 and a rest of 489. Ten packs replace 1,000 items." }
+  - { q: "Loop order for \"at most one option per group\"?", a: "Groups, then capacity downwards, then the options. All options read the table from before the group." }
+links:
+  - { t: "PostgreSQL optimizer README: how join orders are searched", u: "https://github.com/postgres/postgres/blob/master/src/backend/optimizer/README" }
+  - { t: "PostgreSQL documentation: genetic query optimizer", u: "https://www.postgresql.org/docs/current/geqo.html" }
+games:
+  - id: two-layers
+    type: estimate
+    title: Fit 24 stops into memory
+    level: 5
+    prompt: |
+      You run Held-Karp for 24 stops. A state is a set of visited stops and the last stop, which must be **in** the set. Each cost takes 4 bytes. A full table for all masks with 24 entries each needs `24 × 2^24 × 4` bytes, about 1.6 GB.
+
+      You need only the best cost, not the route. A set with `m` stops depends only on sets with `m − 1` stops, so you keep just two neighbouring layers, with no unused entries. How many **MB** (10^6 bytes) do the two largest neighbouring layers need?
+
+      `C(24, 12) = 2,704,156` and `C(24, 13) = 2,496,144`.
+    calc: "(2704156*12 + 2496144*13)*4/1e6"
+    answer: 259.6
+    unit: MB
+    within: 1.25
+    steps:
+      - "Layer 12 has `2,704,156` sets, each with 12 possible last stops: about 32.4 million states."
+      - "Layer 13 has `2,496,144` sets, each with 13 possible last stops: also about 32.4 million states."
+      - "Together about 64.9 million states of 4 bytes: about 260 MB."
+      - "The price is a formula that maps a set to its position in the layer, and the route itself is lost."
+    why: "Memory, not time, usually ends subset DP. Two more stops multiply the table by more than four, so this trick buys only two or three stops. An interviewer wants to hear both facts."
+    hint: "How many choices for the last stop does a set of 12 stops allow?"
+  - id: split-the-file
+    type: trace
+    title: Split the file in the cheapest order
+    level: 4
+    prompt: "Fill an interval table by hand. Greedy ideas look good here, so check the numbers."
+    setup: |
+      A 10 GB file must be split at positions **2, 5 and 6**. One split reads the whole piece it cuts, so it costs the size of that piece in GB.
+
+      `cost[l][r]` is the least total cost to make all splits strictly between positions `l` and `r`. An interval with no split inside costs 0.
+    steps:
+      - { q: "What is cost[2][6]?", a: ["4"], why: "Only position 5 is inside. One split of a 4 GB piece." }
+      - { q: "What is cost[0][6]?", a: ["10"], why: "The first split costs 6. Then split at 2 leaves cost[2][6] = 4, and split at 5 leaves cost[0][5] = 5. So 6 + 4 = 10." }
+      - { q: "What is cost[2][10]?", a: ["12"], why: "The first split costs 8. Split at 5 leaves cost[5][10] = 5. Split at 6 leaves cost[2][6] = 4. So 8 + 4 = 12." }
+      - { q: "What is cost[0][10], the answer?", a: ["20"], why: "The first split costs 10. At 2: 0 + 12. At 5: 5 + 5 = 10. At 6: 10 + 0 = 10. So 10 + 10 = 20." }
+      - { q: "You used `cost[2][6]` in two different intervals. What does that show?", a: ["The subproblems overlap, so a table saves work"], options: ["The subproblems overlap, so a table saves work", "The two intervals are independent", "A greedy choice would also work", "The table must be filled row by row from the top"], why: "Overlap is the reason to store results. It says nothing about greedy. The order must make shorter intervals ready first." }
+      - { q: "New rule: removing an item pays `left neighbour × item × right neighbour`, and all items must go. Which item should `k` in the interval now be?", a: ["The last one removed"], options: ["The last one removed", "The first one removed", "The largest one", "The one in the middle"], why: "After a first removal, the two sides become neighbours and influence each other. The last item keeps them apart, and its neighbours are the known borders." }
+      - { q: "Back to file splits. Another 10 GB file has splits at 4, 5 and 6. A colleague always splits a piece nearest to its middle, which costs 10 + 5 + 5 = 20. What is the least cost?", a: ["18"], why: "Split at 4 first: 10. The right piece is 6 GB with splits at 5 and 6. Split it at 6 for 6, and the last 2 GB piece for 2. Total 18. The middle looks balanced, but it leaves two large pieces that must both be read again." }
+    why: "Each interval asks one question: which split is first? The rest is shorter intervals. If the parts are not independent, change the question to which one is last."
+  - id: too-cheap
+    type: bug
+    title: The plan that costs too little
+    level: 4
+    lang: python
+    prompt: |
+      This function computes the split cost from the previous game. For a size of 10 with cuts at 2, 5 and 6 it returns 10, not 20. With one cut it is always right. Which line causes the error?
+    code: |
+      def min_split_cost(size, cuts):
+          p = [0] + sorted(cuts) + [size]
+          n = len(p)
+          cost = [[0] * n for _ in p]
+          for left in range(n):
+              for right in range(left + 2, n):
+                  first = min(cost[left][k] + cost[k][right]
+                              for k in range(left + 1, right))
+                  cost[left][right] = p[right] - p[left] + first
+          return cost[0][n - 1]
+    bug: "    for left in range(n):"
+    fix: |
+      Go from right to left, so that every `cost[k][right]` with `k > left` is ready:
+      ```python
+      for left in range(n - 1, -1, -1):
+      ```
+      A loop over the length of the interval works too.
+    why: |
+      `cost[left][right]` reads `cost[k][right]`, which is in a **lower row**. With `left` increasing, that row still holds zeros. The zeros look like "no splits needed", so nothing crashes and the answer is only too low.
+      With one cut, every interval inside is empty and zero is correct. That is why the small test passes. A safer start value is `None` or infinity, so that a wrong order fails loudly.
+    hint: "Which cells does the first pass of the outer loop read, and who has written them?"
+  - id: huge-budget
+    type: choice
+    title: A budget too large for the table
+    level: 5
+    prompt: |
+      A client has a budget of **€1,000,000,000**, in whole euros. There are 200 projects. Each has an exact cost in euros, up to €50 million, and a score from 1 to 50. Each project can be chosen once.
+      They want the set with the highest total score, and the budget is a legal limit. The answer must be **exact**. Which approach works within a few seconds?
+    options:
+      - { t: "Index the table by total score, and store the lowest cost that reaches each score", ok: true, why: "The total score is at most 200 × 50 = 10,000. That is 200 × 10,000 = 2 million steps. The answer is the highest score whose lowest cost is within the budget." }
+      - { t: "Index the table by euros spent, and store the highest score for each amount", why: "This is the standard table, but it needs 200 × 10^9 steps and a billion entries." }
+      - { t: "Sort the projects by score per euro, and take them while money is left", why: "That is optimal only if you may fund part of a project. One efficient small project can block a better combination of large ones." }
+      - { t: "Round every cost down to the nearest million, then use a table with 1,000 entries", why: "It is fast, but rounding down can approve a set that is really over the legal limit. Rounding up is legal but can miss the best set." }
+      - { t: "Split the projects into two halves, list all subsets of each, and combine them", why: "This works for about 40 items. Here each half has 2^100 subsets." }
+    why: "A knapsack table has one axis that you choose and one that you optimise. If the axis is huge, look at the other one. The same trick, with rounded scores, gives a proven approximation when the scores are large too."
+    hint: "Two numbers describe a set of projects. Which one has a small range?"
+  - id: join-order
+    type: code
+    title: Choose the join order like a database
+    level: 5
+    prompt: |
+      `rows[t]` is the number of rows in table `t`. Each `joins[i] = [a, b, keep]` is a condition between two tables that keeps the fraction `keep` of all row pairs. For a set of tables, the estimated size is the product of their rows and of every `keep` **inside** the set.
+
+      A plan joins two results at a time until all tables are together. Its cost is the sum of the sizes of all join results, including the final one. Reading a single table is free. Both sides of a join may be results of earlier joins. Every join must have
+      at least one condition that connects its two sides.
+
+      Return the lowest cost, or `-1` if the tables cannot all be joined this way. There are 1 to 12 tables. The test fractions are powers of two, so the sums are exact.
+    fn: bestJoinCost
+    starter: |
+      // rows: number[], joins: [a, b, keep][]
+      function bestJoinCost(rows, joins) {
+        return -1
+      }
+    tests:
+      - {"in": [[1024, 64, 16], [[0, 1, 0.015625], [1, 2, 0.125]]], "out": 2176.0}
+      - {"in": [[10], []], "out": 0}
+      - {"in": [[10, 20], []], "out": -1}
+      - {"in": [[8, 8], [[0, 1, 0.5]]], "out": 32.0}
+      - {"in": [[100, 400, 400, 100], [[0, 1, 0.03125], [1, 2, 0.5], [2, 3, 0.03125]]], "out": 783750.0}
+      - {"in": [[4096, 256, 64, 16], [[0, 1, 0.00390625], [0, 2, 0.015625], [0, 3, 0.0625]]], "out": 12288.0}
+      - {"in": [[60, 40, 80, 20], [[0, 1, 0.125], [1, 2, 0.0625], [2, 3, 0.25], [3, 0, 0.5]]], "out": 4450.0}
+      - {"in": [[8, 8, 8, 8], [[0, 1, 0.5], [2, 3, 0.5]]], "out": -1}
+      - {"in": [[164, 164, 152, 16, 148, 152, 104], [[0, 1, 0.0078125], [0, 2, 0.25], [0, 3, 0.0625], [3, 4, 0.0078125], [0, 5, 0.0078125], [4, 6, 0.25]]], "out": 293272.4514160156}
+    solution: |
+      function bestJoinCost(rows, joins) {
+        const n = rows.length, full = 2 ** n - 1
+        const near = new Array(n).fill(0)               // near[t]: bitmask of tables that share a join with t
+        for (const [a, b] of joins) {
+          near[a] |= 1 << b
+          near[b] |= 1 << a
+        }
+        const size = new Array(full + 1).fill(1)        // rows after joining every table in the set
+        const reach = new Array(full + 1).fill(0)       // all neighbours of the set
+        for (let set = 1; set <= full; set++) {
+          for (let t = 0; t < n; t++) {
+            if (set >> t & 1) {
+              size[set] *= rows[t]
+              reach[set] |= near[t]
+            }
+          }
+          for (const [a, b, keep] of joins) {
+            if (set >> a & 1 && set >> b & 1) size[set] *= keep
+          }
+        }
+
+        const cost = new Array(full + 1).fill(Infinity)
+        for (let t = 0; t < n; t++) cost[1 << t] = 0
+        for (let set = 1; set <= full; set++) {
+          for (let left = (set - 1) & set; left > 0; left = (left - 1) & set) {
+            const right = set ^ left
+            if (left < right) break                     // the remaining splits are mirror images
+            if (!(reach[left] & right)) continue        // this would be a cross product
+            cost[set] = Math.min(cost[set], cost[left] + cost[right] + size[set])
+          }
+        }
+        return cost[full] === Infinity ? -1 : cost[full]
+      }
+    python: |
+      def bestJoinCost(rows, joins):
+          n = len(rows)
+          full = (1 << n) - 1
+          near = [0] * n
+          for a, b, _ in joins:
+              near[a] |= 1 << b
+              near[b] |= 1 << a
+          size = [1] * (full + 1)
+          reach = [0] * (full + 1)
+          for s in range(1, full + 1):
+              for t in range(n):
+                  if s >> t & 1:
+                      size[s] *= rows[t]
+                      reach[s] |= near[t]
+              for a, b, keep in joins:
+                  if s >> a & 1 and s >> b & 1:
+                      size[s] *= keep
+
+          INF = float("inf")
+          cost = [INF] * (full + 1)
+          for t in range(n):
+              cost[1 << t] = 0
+          for s in range(1, full + 1):
+              left = (s - 1) & s
+              while left > s ^ left:                    # each pair once
+                  right = s ^ left
+                  if reach[left] & right:
+                      cost[s] = min(cost[s], cost[left] + cost[right] + size[s])
+                  left = (left - 1) & s
+          return -1 if cost[full] == INF else cost[full]
+    hints:
+      - "Does a later join care how {A, B, C} was built? Its size is the same in every order, so only the cheapest way matters."
+      - "`cost[set] = size[set] + min(cost[left] + cost[right])` over all ways to split the set in two connected parts."
+      - "Precompute `size` and the neighbours of each set as bitmasks. A split is allowed if `neighbours(left) & right` is not zero."
+      - "Loop over subsets with `left = (left − 1) & set`. Stop when `left < set ^ left`, because the rest repeats the same pairs."
+    complexity: "O(3^n) time, O(2^n) space"
+    say: |
+      "The size of a joined set does not depend on the order, so the state is just the set of tables. For each set I try every split into two connected parts and add the size of the set. All pairs of set and subset give three to the n, about half a million for 12 tables.
+      I allow both sides to be joins, because adding one table at a time can miss the best plan. A real planner also keeps sorted plans for the same set, because the order of rows can save work later."
+    why: "The fifth test needs a bushy plan: join the two outer pairs first, then combine them. Plans that add one table at a time cost 1,032,500 there, not 783,750. The smallest-join-first rule is also not safe in general, because a small first result can force a large second one."
+  - id: drain-runs
+    type: code
+    title: Clear the queue for the most points
+    level: 5
+    prompt: |
+      A machine is loaded with a row of jobs. `jobs[i]` is a type, given as an integer. In one step you remove a **run**: neighbouring jobs of the same type. Removing `L` jobs earns `L²` points, because one setup serves them all. The jobs that remain move together, so
+      new runs can form. Continue until the row is empty.
+
+      Return the highest possible total. The row has up to 100 jobs and may be empty.
+    fn: bestDrain
+    starter: |
+      // jobs: number[]
+      function bestDrain(jobs) {
+        return 0
+      }
+    tests:
+      - {"in": [[1, 2, 2, 1]], "out": 8}
+      - {"in": [[]], "out": 0}
+      - {"in": [[5]], "out": 1}
+      - {"in": [[3, 3, 3, 3]], "out": 16}
+      - {"in": [[1, 2, 3, 4]], "out": 4}
+      - {"in": [[1, 2, 1, 2, 1]], "out": 11}
+      - {"in": [[1, 3, 2, 2, 2, 3, 4, 3, 1]], "out": 23}
+      - {"in": [[1, 2, 2, 1, 1, 1, 2, 1, 1, 2, 1, 2, 1, 1, 2]], "out": 89}
+    solution: |
+      function bestDrain(jobs) {
+        const n = jobs.length, memo = new Map()
+        // Most points from jobs[l..r] when `extra` more jobs of type jobs[r] are glued to its right.
+        function best(l, r, extra) {
+          if (l > r) return 0
+          while (r > l && jobs[r - 1] === jobs[r]) {    // equal neighbours always leave together
+            r--
+            extra++
+          }
+          const key = (l * n + r) * n + extra
+          if (memo.has(key)) return memo.get(key)
+          let score = best(l, r - 1, 0) + (extra + 1) ** 2          // remove the right group now
+          for (let m = l; m < r; m++) {
+            if (jobs[m] === jobs[r]) {                  // or clear the middle and meet an earlier equal job
+              score = Math.max(score, best(m + 1, r - 1, 0) + best(l, m, extra + 1))
+            }
+          }
+          memo.set(key, score)
+          return score
+        }
+        return best(0, n - 1, 0)
+      }
+    python: |
+      from functools import cache
+
+      def bestDrain(jobs):
+          @cache
+          def best(l, r, extra):
+              if l > r:
+                  return 0
+              while r > l and jobs[r - 1] == jobs[r]:
+                  r -= 1
+                  extra += 1
+              score = best(l, r - 1, 0) + (extra + 1) ** 2
+              for m in range(l, r):
+                  if jobs[m] == jobs[r]:
+                      score = max(score, best(m + 1, r - 1, 0) + best(l, m, extra + 1))
+              return score
+          return best(0, len(jobs) - 1, 0)
+    hints:
+      - "In `[1, 2, 2, 1]`, remove the 2s first. Then the two 1s meet and earn 4, not 1 + 1."
+      - "Try `best(l, r)`. The value of job `r` depends on equal jobs to its right that are already waiting to join it. The interval does not know about them."
+      - "Use `best(l, r, extra)`: `extra` jobs of the same type as `jobs[r]` are attached to its right end."
+      - "Two choices: remove job `r` with its extras now, for `(extra + 1)²`. Or find an equal job `m` to the left, clear everything between them, and continue with `best(l, m, extra + 1)`."
+    complexity: "O(n⁴) time and O(n³) space in the worst case; far fewer states are reached in practice"
+    say: |
+      "A plain interval is not enough, because a run can grow with jobs from outside the interval. So I add one number: how many equal jobs are already attached to the right end. Then I either cash in that group now, or clear the gap to an earlier equal job and let the group grow.
+      That is n cubed states with n choices each. With 100 jobs, memoisation visits only a small part of them."
+    why: "This is the standard test of whether you can repair a state that is too small. Taking the longest run first seems natural, but it can destroy the separator that you needed to remove later."

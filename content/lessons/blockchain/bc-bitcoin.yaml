@@ -1,0 +1,357 @@
+id: bc-bitcoin
+track: blockchain
+title: "Bitcoin: hashes, blocks and proof of work"
+minutes: 35
+hook: |
+  An exchange credits a 400 BTC deposit after one confirmation. The customer swaps it for another coin and withdraws.
+  Twenty minutes later the block that held the deposit is gone. A longer branch replaced it, and in that branch the
+  same 400 BTC went back to the customer. **No key was stolen and no rule was broken.** The exchange misread what a
+  confirmation means.
+predict:
+  q: |
+    Bitcoin raises difficulty when miners get faster, so blocks stay about 10 minutes apart. Suppose half of all mining
+    power switches off just after a difficulty adjustment. The next one comes after 2,016 blocks. How long is the wait?
+  a: |
+    About **four weeks** instead of two. The adjustment counts blocks, not days. With half the power, blocks arrive every
+    20 minutes, and `2,016 × 20 minutes = 28 days`. The correction is slowest exactly when it is needed most.
+layers:
+  child: |
+    Many people keep the same notebook of who paid whom. To add a page, you must first win a very hard dice game. Changing
+    an old page means winning the game again for that page and every page after it, while everyone else keeps playing.
+  client: |
+    Bitcoin is a shared payment record that no company runs. Adding to it costs real electricity, so rewriting it costs
+    real electricity too. A payment gets safer with each new block on top. For a large sum you wait about an hour. For a
+    coffee you might not wait at all.
+  engineer: |
+    Bitcoin is a replicated log with open membership. Leader election is a hash lottery weighted by compute, and the fork
+    choice rule is the valid chain with the most accumulated work. Finality is probabilistic: the chance of a reorg falls
+    exponentially with depth while the attacker holds a minority of hash rate.
+diagram:
+  caption: From a signed payment to a buried block
+  nodes:
+    - { id: wallet, label: Wallet, sub: signs with private key, x: 0, y: 1, kind: actor }
+    - { id: node, label: Full node, sub: checks every rule, x: 1, y: 1, kind: service }
+    - { id: pool, label: Mempool, sub: unconfirmed payments, x: 2, y: 0, kind: queue }
+    - { id: miner, label: Miner, sub: tries header hashes, x: 3, y: 1, kind: compute }
+    - { id: block, label: New block, sub: links to its parent, x: 4, y: 1, kind: store }
+    - { id: utxo, label: UTXO set, sub: coins not yet spent, x: 1, y: 3, kind: store }
+    - { id: peers, label: Other full nodes, sub: verify again, x: 4, y: 3, kind: service }
+  edges:
+    - { from: wallet, to: node, label: transaction }
+    - { from: node, to: pool, label: if valid }
+    - { from: pool, to: miner, label: highest fees }
+    - { from: miner, to: block, label: hash below target }
+    - { from: node, to: utxo, label: is it unspent? }
+    - { from: block, to: peers, label: broadcast }
+  steps:
+    - { focus: [wallet, node], say: "The wallet names coins it can spend and signs. A **full node** checks the signature and every rule itself." }
+    - { focus: [node, utxo], say: "The node looks up each input in the **UTXO set**, the table of coins that exist and are not yet spent. That lookup stops a double spend." }
+    - { focus: [pool, miner], say: "Valid payments wait in the **mempool**. A miner usually picks the ones that pay the highest fee per unit of block space." }
+    - { focus: [miner, block], say: "The miner changes a number in the 80-byte header until its double SHA-256 hash is below the **target**. There is no shortcut, only guessing." }
+    - { focus: [block, peers], say: "Every other node checks the block again. Checking takes one hash. An invalid block is thrown away, however much work it holds." }
+sections:
+  - h: What the hash chain really protects
+    md: |
+      Each header holds six fields: version, previous block hash, Merkle root, time, target and nonce. Two of them do most
+      of the work.
+
+      - The **previous block hash** links the blocks. Change an old block and its hash changes, so every later link breaks.
+      - The **Merkle root** commits to all transactions in the block. A phone can check that one payment is in a block of
+        4,000 with about 12 hashes, because `log2(4,000) ≈ 12`. That is a simplified payment proof.
+
+      The hashes make tampering *visible*. They do not make it *expensive*. Anyone can recompute a chain of hashes in
+      seconds. **Proof of work** adds the cost: each header hash must fall below a target, which takes a huge number of
+      guesses. Interviewers listen for this split. "It is immutable because of hashing" is the weak answer.
+
+      Bitcoin has no account balances. It stores **unspent transaction outputs** (UTXOs). Paying means consuming whole
+      outputs and creating new ones, including change back to yourself. This makes parallel checks easy, because two
+      transactions conflict only if they name the same output.
+  - h: Difficulty is a feedback loop
+    md: |
+      Every 2,016 blocks each node computes a new target from block timestamps:
+
+      `new target = old target × actual time ÷ two weeks`
+
+      A **lower target is harder**. If blocks came too fast, actual time is short and the target shrinks. The code limits
+      `actual time` to between a quarter and four times two weeks, so one step can change difficulty by at most a factor of four.
+
+      `Difficulty` is the easiest target divided by the current one. It gives a handy conversion:
+
+      `hashes per block ≈ difficulty × 2^32`
+
+      The loop is live today. On 12 December 2026 difficulty fell 7.18 percent, to about 134.68 trillion, after miners
+      earned less per hash and some switched machines off.
+    reveal:
+      q: "Difficulty and block time: if miners double their machines, does Bitcoin process more payments?"
+      a: |
+        No. Blocks briefly arrive faster. Then the target drops and they return to ten minutes. Extra hash rate buys
+        **security**, not throughput. Capacity is set by the block weight limit of 4 million weight units.
+  - h: Confirmations are a probability, not a promise
+    md: |
+      Nodes follow the valid chain with the **most accumulated work**, not the one with the most blocks. Two miners can find
+      a block at almost the same time. The tie breaks when the next block lands, and the losing block's payments go back to
+      the mempool.
+
+      An attacker mines a private branch that omits a payment, then publishes it once it has more work. The Bitcoin paper
+      works out how deep a payment must be for the attacker's chance to fall below 0.1 percent:
+
+      | Attacker's share of hash rate | Blocks needed after the one with the payment |
+      |---|---|
+      | 10% | 5 |
+      | 20% | 11 |
+      | 30% | 24 |
+      | 45% | 340 |
+      | Over 50% | No depth is safe |
+
+      "Six confirmations" is a habit that suits a weak attacker. The right number depends on the value at risk. Some large
+      pools direct over 20 percent of hash rate, so a careful desk sizes the wait by amount.
+
+      Even a majority attacker has limits. They can reorder or censor recent payments and spend their own coins twice.
+      They cannot spend *your* coins, because they cannot forge your signature. They cannot print extra bitcoin either,
+      because every full node rejects the block.
+  - h: Who decides the rules
+    md: |
+      Three layers are often confused.
+
+      1. **Consensus rules** decide whether a block is valid. Example: a miner may claim at most 3.125 BTC plus fees. That
+         subsidy halves every 210,000 blocks, about four years. The last halving was in April 2024.
+      2. **Relay policy** decides what a node forwards. Each operator can change it without leaving the network.
+      3. **Economic choice** covers fees, waiting times and which payments a miner includes.
+
+      A **soft fork** makes rules stricter, so old nodes still accept new blocks. A **hard fork** allows something that was
+      invalid, so old nodes split away. In both cases miners propose, but nodes and the businesses behind them decide which
+      chain has value.
+real:
+  name: "BIP-110 and the chain split of August 2026"
+  md: |
+    Bitcoin Core 30, released in October 2025, raised its default limit for data carried in an `OP_RETURN` output from 83 to
+    100,000 bytes. That was **relay policy**. Opponents proposed BIP-110, a one-year **soft fork** that would make large
+    data fields invalid by consensus. It needed 55 percent of blocks to signal support. When mandatory signalling began at
+    block 961,632 on 8 August 2026, support was near 2.5 percent. Nodes that enforced the rule rejected the majority's
+    block and followed their own branch. The Block reported that it stalled after two blocks. The BIP is now marked Closed.
+    The lesson: a minority can always enforce stricter rules, but it leaves with only its own hash rate.
+numbers:
+  - { n: 10 minutes, what: "average time between blocks that the difficulty rule aims for" }
+  - { n: "2,016 blocks", what: "between difficulty adjustments, about two weeks" }
+  - { n: 3.125 BTC, what: "new coins per block since April 2024; halves every 210,000 blocks" }
+  - { n: "difficulty × 2^32", what: "expected hashes to find one block" }
+  - { n: "about 960 EH/s", what: "network hash rate reported in mid-December 2026" }
+say: |
+  "Bitcoin is a replicated log where anyone can join, so it cannot count votes by machine. It counts work instead. Miners
+  search for a block header whose hash is below a target, and nodes follow the valid chain with the most total work. The
+  hash links make tampering visible, and the work makes it expensive. Difficulty adjusts every 2,016 blocks to keep blocks
+  near ten minutes, so more miners means more security, not more speed. Finality is probabilistic. A payment six blocks
+  deep is very safe against a ten percent attacker and not safe against a forty percent one, so I would set the wait by
+  the value at risk. And even a majority miner cannot take my coins, because nodes still check signatures and supply."
+traps:
+  - "Saying \"longest chain\". The rule is the most accumulated work among **valid** chains. A long, easy chain loses."
+  - "Claiming a 51 percent attacker can steal any wallet or create coins. They can only rewrite recent history and censor."
+  - "Treating six confirmations as final for any amount. The safe depth depends on the attacker's share and the value."
+  - "Mixing up target and difficulty. A lower target means a higher difficulty."
+cards:
+  - { q: "What do hash links give you, and what does proof of work add?", a: "Links make tampering visible. Work makes it expensive to redo." }
+  - { q: "Which chain does a node follow?", a: "The valid chain with the most accumulated work. Not simply the one with the most blocks." }
+  - { q: "Hash rate halves right after an adjustment. How long until the next one?", a: "About four weeks, because it comes after 2,016 blocks, not after two weeks." }
+  - { q: "What can a majority miner not do?", a: "Forge signatures, spend other people's coins, or claim more than the allowed reward. Full nodes reject such blocks." }
+  - { q: "Relay policy or consensus: what is the difference?", a: "Policy decides what a node forwards and may differ per node. Consensus decides whether a block is valid and must match everywhere." }
+  - { q: "What is a UTXO?", a: "An output of an earlier transaction that has not been spent. Inputs consume whole UTXOs." }
+links:
+  - { t: "Bitcoin: A Peer-to-Peer Electronic Cash System", u: "https://bitcoin.org/bitcoin.pdf" }
+  - { t: "BIP-110 text and status", u: "https://github.com/bitcoin/bips/blob/master/bip-0110.mediawiki" }
+games:
+  - id: difficulty-to-hashrate
+    type: estimate
+    title: Read the hash rate from the difficulty
+    level: 4
+    prompt: |
+      Nobody can measure Bitcoin's hash rate directly. You infer it. Difficulty is **134.68 trillion** (12 December 2026)
+      and blocks arrive every 600 seconds on average. One block takes about `difficulty × 2^32` hashes.
+      What is the hash rate in **EH/s** (1 EH = 10^18 hashes)?
+    calc: "134.68e12*Math.pow(2,32)/600/1e18"
+    answer: 964
+    unit: EH/s
+    within: 1.25
+    steps:
+      - "`2^32 ≈ 4.29 × 10^9`."
+      - "Hashes per block: `1.3468 × 10^14 × 4.29 × 10^9 ≈ 5.78 × 10^23`."
+      - "Per second: `5.78 × 10^23 ÷ 600 ≈ 9.64 × 10^20`, which is about 964 EH/s."
+    why: "Public hash rate figures come from this formula and recent block times. That is why a daily chart is noisy: it measures luck as well as machines."
+  - id: best-tip
+    type: code
+    title: Choose the right chain
+    level: 4
+    prompt: |
+      Write `bestTip(blocks)`. Blocks are listed in the order your node received them. Each is
+      `{id, parent, work, valid}`. The genesis block has `parent: null`.
+
+      Return the `id` of the block that ends the **valid** chain with the most total work.
+      - A block is usable only if it is valid and all its ancestors are present and valid.
+      - A parent may arrive **after** its child.
+      - On equal total work, keep the block that was received first.
+
+      Return `null` if no block is usable.
+    fn: bestTip
+    starter: |
+      function bestTip(blocks) {
+        // The block with the most work of its own is not the answer.
+        return blocks.length ? blocks[blocks.length - 1].id : null
+      }
+    tests:
+      - { in: [[{ id: g, parent: null, work: 1, valid: true }, { id: a, parent: g, work: 5, valid: true }, { id: b, parent: g, work: 5, valid: true }]], out: a }
+      - { in: [[{ id: g, parent: null, work: 1, valid: true }, { id: a1, parent: g, work: 2, valid: true }, { id: a2, parent: a1, work: 2, valid: true }, { id: a3, parent: a2, work: 2, valid: true }, { id: b1, parent: g, work: 7, valid: true }]], out: b1 }
+      - { in: [[{ id: g, parent: null, work: 1, valid: true }, { id: a, parent: g, work: 9, valid: false }, { id: a2, parent: a, work: 9, valid: true }, { id: b, parent: g, work: 3, valid: true }]], out: b }
+      - { in: [[{ id: g, parent: null, work: 1, valid: true }, { id: c, parent: b, work: 4, valid: true }, { id: a, parent: g, work: 6, valid: true }, { id: b, parent: g, work: 4, valid: true }]], out: c }
+      - { in: [[{ id: g, parent: null, work: 1, valid: true }, { id: x, parent: missing, work: 100, valid: true }]], out: g }
+      - { in: [[]], out: null }
+      - { in: [[{ id: g, parent: null, work: 1, valid: false }, { id: a, parent: g, work: 2, valid: true }]], out: null }
+    solution: |
+      function bestTip(blocks) {
+        const byId = new Map(blocks.map(b => [b.id, b]))
+        const total = new Map()
+        const score = start => {
+          const path = []
+          let id = start
+          while (id !== null && !total.has(id)) {
+            const b = byId.get(id)
+            if (!b) { total.set(id, -Infinity); break }
+            path.push(b)
+            id = b.parent
+          }
+          let sum = id === null ? 0 : total.get(id)
+          while (path.length) {
+            const b = path.pop()
+            sum = b.valid ? sum + b.work : -Infinity
+            total.set(b.id, sum)
+          }
+          return total.get(start)
+        }
+        let best = null, bestWork = -Infinity
+        for (const b of blocks) {
+          const w = score(b.id)
+          if (w > bestWork) { best = b.id; bestWork = w }
+        }
+        return best
+      }
+    python: |
+      def bestTip(blocks):
+          by_id = {b["id"]: b for b in blocks}
+          bad = float("-inf")
+          total = {}
+
+          def score(start):
+              path, cur = [], start
+              while cur is not None and cur not in total:
+                  b = by_id.get(cur)
+                  if b is None:
+                      total[cur] = bad
+                      break
+                  path.append(b)
+                  cur = b["parent"]
+              s = 0 if cur is None else total[cur]
+              while path:
+                  b = path.pop()
+                  s = s + b["work"] if b["valid"] else bad
+                  total[b["id"]] = s
+              return total[start]
+
+          best, best_work = None, bad
+          for b in blocks:
+              w = score(b["id"])
+              if w > best_work:
+                  best, best_work = b["id"], w
+          return best
+    hints:
+      - "Store the total work from genesis for each block, so shared ancestors are added once."
+      - "Walk up to the first block whose total you know, then come back down and fill in the rest."
+      - "Give an invalid or missing ancestor a total of minus infinity. Every descendant inherits it."
+    complexity: O(n) time and space, because each block is scored once
+    say: |
+      "I memoise cumulative work per block. An invalid or missing ancestor poisons everything built on it. Then I scan in
+      arrival order and replace the best only when work is strictly greater, which gives Bitcoin's first-seen tie rule. I
+      walk with a loop rather than recursion, because a real chain is almost a million blocks deep."
+    why: "Three branches: one is longer, one has more work, one is invalid. Work beats length, and validity beats both."
+  - id: retarget-direction
+    type: bug
+    title: The retarget that runs away
+    level: 4
+    lang: python
+    prompt: "A test network uses this function. After miners join, blocks get faster and faster until the chain is unusable. Which line is wrong?"
+    code: |
+      TWO_WEEKS = 14 * 24 * 60 * 60
+
+      def next_target(old_target, first_time, last_time, easiest):
+          actual = last_time - first_time
+          actual = max(actual, TWO_WEEKS // 4)
+          actual = min(actual, TWO_WEEKS * 4)
+          new_target = old_target * TWO_WEEKS // actual
+          return min(new_target, easiest)
+    bug: "    new_target = old_target * TWO_WEEKS // actual"
+    fix: |
+      ```python
+      new_target = old_target * actual // TWO_WEEKS
+      ```
+    why: |
+      A valid hash must be **below** the target, so a lower target is harder. When blocks come fast, `actual` is small and the
+      target must shrink. The faulty line makes it grow, so blocks come even faster: positive feedback. The formula would be
+      right for *difficulty*, which moves the opposite way. That is how the mistake gets written.
+    hint: "Say it aloud: blocks came twice as fast. Should the target go up or down?"
+  - id: reorg-trace
+    type: trace
+    title: Follow a double spend through a reorg
+    level: 4
+    prompt: "Work out what an exchange's own full node sees."
+    setup: |
+      Every block here has equal work. The public chain is at block **100**. Mallory deposits coin `C` at an exchange. The
+      deposit confirms in block **101**. The exchange credits after 3 confirmations. The block that holds a payment counts as
+      its first confirmation. Meanwhile Mallory mines a secret branch from block 100. It contains a payment of `C` back to
+      Mallory.
+    steps:
+      - q: "Which public block height triggers the credit?"
+        a: ["103"]
+        why: "Blocks 101, 102 and 103 give one, two and three confirmations."
+      - q: "The public chain stays at 103. What is the lowest height at which Mallory's branch makes the exchange's node switch?"
+        a: ["104"]
+        why: "At 103 the work is equal and nodes keep the branch they saw first. The branch must have strictly more work."
+      - q: "The node switches. How many blocks does it disconnect?"
+        a: ["3"]
+        why: "It rolls back 101, 102 and 103 to the common ancestor, block 100, then connects Mallory's 101 to 104."
+      - q: "What happens to the exchange's deposit transaction now?"
+        a: ["It is invalid, because C is already spent"]
+        options: ["It is invalid, because C is already spent", "It returns to the mempool and confirms again later", "It stays confirmed in the disconnected block", "It is refunded to the exchange by the protocol"]
+        why: "Most transactions from a disconnected block return to the mempool. This one spends a coin that the new branch has already spent, so it can never confirm there."
+      - q: "Was any signature forged or consensus rule broken?"
+        a: ["No"]
+        options: ["Yes", "No"]
+        why: "Mallory signed both payments. Each chain is valid on its own. The mistake was the exchange's waiting policy."
+    why: "A confirmation says how much work covers a payment now. It does not promise that no other branch exists."
+  - id: rule-layers
+    type: sort
+    title: Rule, relay policy or free choice?
+    level: 5
+    prompt: "A client's compliance team asks what would happen in each case. Which layer decides?"
+    buckets: ["Consensus: the block is invalid", "Relay policy: nodes may refuse to forward it, but a block may hold it", "Economic choice: valid and relayed as normal"]
+    items:
+      - { t: "A miner pays itself 3.5 BTC in a block that contains 0.1 BTC in fees", b: 0, why: "The limit is 3.125 + 0.1 = 3.225 BTC. Every full node rejects the block." }
+      - { t: "A transaction creates an output of 100 satoshis, below the default dust limit", b: 1, why: "Default nodes do not relay dust, yet the output is valid if a miner includes it." }
+      - { t: "A newly mined reward is spent after 40 blocks", b: 0, why: "A coinbase output needs 100 confirmations before it can be spent. This is a consensus rule." }
+      - { t: "A miner publishes an empty block during heavy demand", b: 2, why: "It gives up fees but breaks no rule. Empty blocks still add work." }
+      - { t: "In 2024, a transaction carries 200 bytes of data in one OP_RETURN output", b: 1, why: "The old 83-byte default was policy. People who sent such transactions straight to a miner got them confirmed." }
+      - { t: "A block weighs 4.1 million weight units", b: 0, why: "The 4 million limit is consensus. This is why throughput cannot be raised by one miner." }
+      - { t: "An exchange waits for 30 confirmations on very large deposits", b: 2, why: "The receiver chooses how much risk to accept." }
+    why: "Ask: if a miner includes it anyway, do other nodes reject the block? If yes, it is consensus. If no, it is only policy."
+  - id: majority-powers
+    type: choice
+    title: What a majority attacker can really do
+    level: 5
+    prompt: |
+      A group secretly controls 60 percent of Bitcoin's hash rate for one week. Your client holds coins in cold storage and
+      runs its own full node. It also accepts deposits after 6 confirmations. Which outcomes are possible?
+      **Select all that apply.**
+    options:
+      - { t: "The group reverses its own deposit after 6 confirmations", ok: true, why: "With a majority, its private branch overtakes any depth in the end. Deposits are the client's real exposure." }
+      - { t: "The group keeps a chosen address out of blocks for the week", ok: true, why: "It can ignore those payments and build past any block that includes them." }
+      - { t: "The group moves the client's cold storage coins", why: "That needs a valid signature from the client's key. Hash rate does not help." }
+      - { t: "The client's node accepts blocks that pay the group 50 BTC each", why: "A full node checks the subsidy itself. Blocks that break the rule are invalid at any amount of work." }
+      - { t: "The group undoes a payment that was already 2,000 blocks deep when the week began", why: "At equal difficulty, 60 percent finds about 605 blocks in the week and the rest find 403. A lead of about 200 blocks cannot close a gap of 2,000." }
+    why: "Majority hash rate controls **order and inclusion of recent payments**. Signatures and supply are checked by every node, not decided by miners."
+    hint: "Sort each outcome: does it break a rule that the client's own node checks?"

@@ -1,0 +1,319 @@
+id: ml-neural-nets
+track: machine-learning
+title: Backpropagation by hand
+minutes: 45
+hook: |
+  A team trains a 30-layer network to sort images into 10 classes. It runs for nine hours. The loss is 2.303 at the start and 2.303 at the end. A colleague looks at the screen for three seconds and says: "That is the natural log of 10. **It is
+  still guessing.** Print the gradient of the first layer." It is 0.000000000001.
+predict:
+  q: |
+    The slope of the sigmoid function is never larger than 0.25. A network has 10 sigmoid layers with one unit each, and all weights are 1. At most, what part of the gradient at the output reaches the first layer?
+  a: |
+    Each layer multiplies the gradient by its slope and its weight, so by 0.25 at most. Ten layers give `0.25^10 ≈ 0.000001`, one millionth. The last layers learn, and the first ones stand still.
+    A gradient that travels through many layers is a **product**. Products of many small numbers vanish, and products of many large numbers explode.
+layers:
+  child: |
+    Five children pass a drawing down a line, and each one changes it. At the end it looks wrong. To fix it, you go back along the line and ask each child: "How much did your change matter?" The ones who mattered most change the most next time.
+  client: |
+    The network makes a guess and compares it with the right answer. Then it works backwards to find how much each of its millions of settings contributed to the error. It adjusts all of them slightly, and repeats this many times. The skill is
+    in keeping that signal clear as it travels back.
+  engineer: |
+    Backpropagation is reverse-mode automatic differentiation: one backward sweep applies the chain rule and gives the gradient of one scalar loss for all parameters, at a small constant multiple of the forward cost. The price is memory, because it needs the
+    forward activations.
+diagram:
+  caption: "Forward: compute and remember. Backward: multiply by the local slope"
+  nodes:
+    - { id: x, label: "Input x = 2", x: 0, y: 1, kind: actor }
+    - { id: z1, label: "z1 = 2", sub: "w1·x + b1", x: 1, y: 1, kind: compute }
+    - { id: a, label: "a = 2", sub: "relu(z1)", x: 2, y: 1, kind: compute }
+    - { id: z2, label: "z2 = 0", sub: "w2·a + b2", x: 3, y: 1, kind: compute }
+    - { id: loss, label: "Loss = 0.693", sub: "p = 0.5, target 1", x: 4, y: 1, kind: service }
+    - { id: w1, label: "w1 = 1.5, b1 = -1", sub: "slopes -0.5, -0.25", x: 1, y: 3, kind: store }
+    - { id: w2, label: "w2 = 0.5, b2 = -1", sub: "slopes -1, -0.5", x: 3, y: 3, kind: store }
+  edges:
+    - { from: x, to: z1 }
+    - { from: z1, to: a }
+    - { from: a, to: z2 }
+    - { from: z2, to: loss }
+    - { from: w1, to: z1 }
+    - { from: w2, to: z2 }
+  steps:
+    - { focus: [x, w1, z1], say: "Forward. `z1 = 1.5 × 2 − 1 = 2`. Remember `x`, because the backward pass will need it." }
+    - { focus: [z1, a, z2, w2], say: "ReLU keeps positive values, so `a = 2`. Then `z2 = 0.5 × 2 − 1 = 0`." }
+    - { focus: [z2, loss], say: "The sigmoid of 0 is 0.5. The target is 1, so the loss is `−ln(0.5) = 0.693`." }
+    - { focus: [loss, z2], say: "Backward. For sigmoid with log loss, the slope at `z2` is simply `p − y = −0.5`." }
+    - { focus: [z2, w2, a], say: "Slope for `w2` = signal × its input = `−0.5 × 2 = −1`. The signal passed on to `a` is `−0.5 × w2 = −0.25`." }
+    - { focus: [a, z1, w1], say: "ReLU is on, so it multiplies by 1. Slope for `w1` = `−0.25 × 2 = −0.5`. Every slope is negative, so all four parameters should grow." }
+sections:
+  - h: Why layers need a bend
+    md: |
+      A layer computes `z = w·x + b` and then applies a non-linear function, the **activation**. Without it, depth is an illusion: `W2(W1x)` equals `(W2W1)x`, which is one linear layer.
+
+      The usual activation is **ReLU**, `max(0, z)`. It passes positive values and blocks the rest. Its slope is 1 or 0. Modern language models use smooth relatives such as GELU and SwiGLU.
+  - h: The chain rule, one local job at a time
+    md: |
+      Each operation needs to know only its own slope. In the backward pass it receives a signal ("how much does the loss change if my *output* grows?") and multiplies.
+
+      | Operation | What it sends back to its inputs |
+      |---|---|
+      | `a + b` | The same signal to both |
+      | `a × b` | Signal × the *other* input |
+      | `relu(z)` | The signal if `z > 0`, else 0 |
+      | One value used in several places | **Add** all the signals that come back |
+
+      The last row is the one that people forget. It is the reason that shared weights work, and the reason that PyTorch *adds* into `.grad` and needs `zero_grad()`.
+
+      Check the diagram's numbers with one step at learning rate 0.1: `w1 = 1.55`, `b1 = −0.975`, `w2 = 0.6`, `b2 = −0.95`. The new probability is 0.58, and the loss falls from 0.693 to 0.544.
+
+      For a batch, the same rules become matrices. If `Z = H·W`, then `dW = Hᵀ·dZ` and `dH = dZ·Wᵀ`. You do not need to memorise the transposes: each gradient has the **same shape** as its variable, and usually only one order fits.
+    reveal:
+      q: "Why go backwards? You could also push slopes forward from the inputs."
+      a: |
+        Forward mode gives the effect of **one** input on all outputs in one sweep. With a million weights you need a million sweeps. Backward mode gives the effect of **all** inputs on one output in one sweep. Training has one output, the loss, so backward wins by a factor of about a million.
+  - h: What the backward pass costs
+    md: |
+      Time: roughly 2 to 3 times the forward pass, for all gradients together. Memory: `dW = Hᵀ·dZ` needs `H`, so the activations of every layer must stay in memory until the backward pass reaches them. Inference can discard them at once. This is why a model that
+      *runs* on your GPU may not *train* on it.
+
+      **Gradient checkpointing** keeps only some activations and recomputes the others. It trades about one extra forward pass for a large cut in memory. Smaller batches with **gradient accumulation** are the other common answer: run several small batches, let the gradients add up, then step once.
+  - h: Vanishing, exploding, and the cures
+    md: |
+      The signal is multiplied once per layer. Four tools keep that product near 1.
+
+      1. **Initialisation.** With ReLU, draw weights with variance `2 / inputs` (He initialisation). Then the signal neither grows nor shrinks on average. If all weights start equal, all units in a layer get the same gradient and stay copies for ever.
+      2. **Normalisation.** Batch norm or layer norm rescales activations between layers.
+      3. **Residual connections.** With `y = x + f(x)`, the slope is `1 + f'(x)`. The 1 is a path on which the gradient travels unchanged.
+      4. **Clipping.** If the total gradient norm is above a limit, scale it down. This stops explosions. It does nothing for vanishing.
+
+      The loss matters as well. Sigmoid with squared error multiplies the signal by `p(1 − p)`. If the model is confidently wrong, `p` is near 0 or 1, and the slope almost disappears just when it is needed. With log loss that factor cancels, and `p − y` stays large.
+  - h: Five checks before you blame the model
+    md: |
+      1. **First loss.** With `K` balanced classes, expect about `ln(K)`: 2.303 for 10. Much higher means that the initial outputs are too confident.
+      2. **Overfit ten examples.** If the loss does not go near zero, you have a bug and not a data problem.
+      3. **Gradient norm per layer.** Zeros show a cut connection. Tiny values in early layers show vanishing.
+      4. **Mode.** Use `model.eval()` for validation. It turns off dropout and fixes batch norm. It does *not* turn off gradient tracking: that is `torch.no_grad()`.
+      5. **Numerical check** for hand-written gradients: compare with `(L(w + ε) − L(w − ε)) / 2ε`.
+real:
+  name: ResNet, and an explanation that is half wrong
+  md: |
+    In 2015, Kaiming He and colleagues trained plain networks on ImageNet and saw something strange. The 34-layer network had a **higher training error** than the 18-layer one. That is not overfitting: it was worse on its own training data. In theory the deeper network can copy the smaller one and let the
+    extra layers do nothing.
+
+    With residual connections, the order turned round. Top-1 validation error for 34 layers fell from 28.54 percent (plain) to **25.03 percent**. Their networks of up to 152 layers won the ImageNet competition that year.
+
+    Most candidates say "ResNet solved vanishing gradients". The paper itself says that this is *unlikely* to be the cause: the plain networks used batch norm, and the authors checked that the gradients had healthy sizes. Their view was that it is hard for a stack of layers to **learn to do nothing**, and easy when "nothing" is the
+    starting point. A residual connection does help gradients flow. It just was not what stopped those plain networks.
+numbers:
+  - { n: "0.25", what: "largest possible slope of the sigmoid" }
+  - { n: "ln(10) = 2.303", what: "expected first loss with 10 balanced classes" }
+  - { n: "2 / inputs", what: "weight variance in He initialisation for ReLU" }
+  - { n: "2-3×", what: "rough time of the backward pass compared with the forward pass" }
+say: |
+  "Backpropagation is the chain rule, applied from the loss backwards. In the forward pass I save each activation. In the backward pass each operation multiplies the incoming signal by its local slope, and when a value was used twice I add the signals. One sweep gives the gradient for every weight, because there is a
+  single scalar loss. The price is memory for the activations. Deep networks are hard because the signal is a product over layers, so it can vanish or explode. Good initialisation, normalisation and residual connections keep it near one. When training is stuck, I check that the first loss is ln K, then I try to overfit ten examples."
+traps:
+  - "Saying that backpropagation updates the weights. It only computes gradients. The optimiser makes the step."
+  - "Overwriting a gradient instead of adding, when a weight is used in two places."
+  - "Claiming that residual connections were invented because gradients vanished. The ResNet authors argued against that for their networks."
+  - "Treating `model.eval()` and `torch.no_grad()` as the same thing."
+cards:
+  - { q: "What does a multiplication node send back to each input?", a: "The incoming signal times the other input." }
+  - { q: "A value is used in three places. What is its gradient?", a: "The sum of the three signals that come back." }
+  - { q: "Why is reverse mode right for training?", a: "There is one scalar loss and there are many parameters. One backward sweep gives all the gradients." }
+  - { q: "Why does training need far more memory than inference?", a: "The activations of every layer must be kept for the backward pass, and gradients and optimiser state need space too." }
+  - { q: "What is the slope of sigmoid with log loss, at the logit?", a: "`p − y`. The factor `p(1 − p)` cancels." }
+  - { q: "Why must weights not all start at the same value?", a: "Units in one layer would get equal gradients and remain identical." }
+  - { q: "What does the first loss tell you?", a: "It should be about ln(K) for K balanced classes. A very different value points to a bad start or a wrong loss." }
+links:
+  - { t: "He et al.: Deep Residual Learning for Image Recognition (2015)", u: "https://arxiv.org/abs/1512.03385" }
+  - { t: "PyTorch: Autograd mechanics", u: "https://docs.pytorch.org/docs/stable/notes/autograd.html" }
+games:
+  - id: shared-weight
+    type: trace
+    title: One weight, used twice, with a shortcut
+    level: 5
+    prompt: "A tiny network uses the same weight in two layers and has a residual connection. Go forward, then back."
+    setup: |
+      `h = relu(w × x)`, then `out = w × h + h`. The loss is `½ (out − t)²`.
+      Values: `x = 3`, `w = 2`, target `t = 16`.
+    steps:
+      - { q: "What is `out`?", a: ["18"], why: "`h = 6`, so `out = 12 + 6 = 18`. The loss is `½ × 2² = 2`." }
+      - { q: "What is the slope of the loss at `out`?", a: ["2"], why: "`out − t = 2`." }
+      - { q: "What is the slope of the loss at `h`?", a: ["6"], why: "`h` is used twice. The path through `w × h` gives `2 × w = 4`, and the shortcut gives 2. Add them." }
+      - { q: "What is the slope of the loss at `w`, over both uses?", a: ["30"], why: "Second use: `2 × h = 12`. First use: signal at `h` times `x`, `6 × 3 = 18`. The sum is 30." }
+      - { q: "Take one step with learning rate 0.01. What is the new `w`?", a: ["1.7"], why: "`2 − 0.01 × 30 = 1.7`." }
+      - { q: "Now `out` is about 13.8. What happened to the loss?", a: ["It rose, because the step jumped over the target"], options: ["It rose, because the step jumped over the target", "It fell, because the gradient always points downhill", "It fell, because the output is closer to 16", "It did not change, because the error only changed sign"], why: "The error went from +2 to about −2.2, so the loss went from 2 to about 2.5. The gradient was right. It is only a *local* promise, and the step was too long. With 0.005 the output is 15.8." }
+    why: "Two sums, one at `h` and one at `w`. If you forget either, the code runs and training is just mysteriously bad. That is why a numerical check is worth the time."
+    hint: "Count how many arrows leave each value in the forward pass. The same number of signals comes back."
+  - id: tiny-autograd
+    type: code
+    title: Write the engine under PyTorch
+    level: 5
+    prompt: |
+      Write reverse-mode automatic differentiation for whole numbers. `inputs` holds the starting values, as nodes `0, 1, 2 …`. Each entry of `ops` creates the next node:
+      `["add", i, j]`, `["mul", i, j]` or `["relu", i]`, where `i` and `j` are earlier nodes.
+
+      The **last** node is the output. Return the gradient of the output with respect to each *input*. Use slope 0 for `relu` at 0.
+
+      Example: inputs `[3, 0]` for `x, w` and `ops = [["mul", 0, 1]]` give `[0, 3]`.
+    fn: gradients
+    starter: |
+      function gradients(inputs, ops) {
+        const val = [...inputs]
+        // forward: fill val. backward: walk ops in reverse and pass the signal on
+        return inputs.map(() => 0)
+      }
+    tests:
+      - { in: [[3, 2], [["mul", 0, 1]]], out: [2, 3] }
+      - { in: [[3], [["mul", 0, 0]]], out: [6] }
+      - { in: [[3, 2], [["mul", 1, 0], ["relu", 2], ["mul", 1, 3], ["add", 4, 3]]], out: [6, 15] }
+      - { in: [[2, -3], [["mul", 0, 1], ["relu", 2]]], out: [0, 0] }
+      - { in: [[1, 5], [["relu", 0]]], out: [1, 0] }
+      - { in: [[0], [["relu", 0]]], out: [0] }
+      - { in: [[4, 7], [["mul", 0, 1], ["add", 0, 1]]], out: [1, 1] }
+      - { in: [[1], [["add", 0, 0], ["add", 1, 1], ["add", 2, 2], ["add", 3, 3], ["add", 4, 4], ["add", 5, 5], ["add", 6, 6], ["add", 7, 7], ["add", 8, 8], ["add", 9, 9], ["add", 10, 10], ["add", 11, 11], ["add", 12, 12], ["add", 13, 13], ["add", 14, 14], ["add", 15, 15], ["add", 16, 16], ["add", 17, 17], ["add", 18, 18], ["add", 19, 19]]], out: [1048576] }
+    solution: |
+      function gradients(inputs, ops) {
+        const val = [...inputs], n = inputs.length
+        for (const [op, i, j] of ops) {
+          val.push(op === 'add' ? val[i] + val[j] : op === 'mul' ? val[i] * val[j] : Math.max(0, val[i]))
+        }
+        const grad = val.map(() => 0)
+        grad[val.length - 1] = 1
+        for (let k = ops.length - 1; k >= 0; k--) {
+          const [op, i, j] = ops[k], g = grad[n + k]
+          if (op === 'add') { grad[i] += g; grad[j] += g }
+          else if (op === 'mul') { grad[i] += g * val[j]; grad[j] += g * val[i] }
+          else if (val[i] > 0) grad[i] += g
+        }
+        return grad.slice(0, n)
+      }
+    python: |
+      def gradients(inputs, ops):
+          val, n = list(inputs), len(inputs)
+          for op, i, *rest in ops:
+              if op == "add":
+                  val.append(val[i] + val[rest[0]])
+              elif op == "mul":
+                  val.append(val[i] * val[rest[0]])
+              else:
+                  val.append(max(0, val[i]))
+          grad = [0] * len(val)
+          grad[-1] = 1
+          for k in range(len(ops) - 1, -1, -1):
+              op, i, *rest = ops[k]
+              g = grad[n + k]
+              if op == "add":
+                  grad[i] += g
+                  grad[rest[0]] += g
+              elif op == "mul":
+                  grad[i] += g * val[rest[0]]
+                  grad[rest[0]] += g * val[i]
+              elif val[i] > 0:
+                  grad[i] += g
+          return grad[:n]
+    hints:
+      - "Compute and keep all values first. The multiplication rule needs them."
+      - "Set the output's gradient to 1 and walk through `ops` from the last to the first. When you reach a node, everyone who used it has already reported back."
+      - "Always use `+=`. In `[\"mul\", 0, 0]`, the same node must receive two signals."
+    complexity: "O(n) time and memory for n operations."
+    say: |
+      "The list of operations is already in topological order, so walking it in reverse means that a node's gradient is complete before I use it. Each operation adds its local slope times the incoming signal into its inputs. If I walked every path instead, the doubling example would have about a million paths for twenty operations. Adding up at the
+      nodes is what makes this linear."
+    why: "This is dynamic programming over a graph. PyTorch does the same with tensors, and records the list while your code runs."
+  - id: loss-floor
+    type: bug
+    title: The loss that stops at 1.46
+    level: 5
+    lang: python
+    prompt: |
+      A 10-class classifier trains slowly. Training accuracy finally reaches 100 percent, but the training loss will not go below **1.46**, however long it runs. Which line causes it?
+    code: |
+      class Net(nn.Module):
+          def __init__(self):
+              super().__init__()
+              self.hidden = nn.Linear(784, 256)
+              self.out = nn.Linear(256, 10)
+
+          def forward(self, x):
+              h = torch.relu(self.hidden(x))
+              return torch.softmax(self.out(h), dim=1)
+
+      net = Net()
+      opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+      for x, y in loader:
+          opt.zero_grad()
+          loss = nn.functional.cross_entropy(net(x), y)
+          loss.backward()
+          opt.step()
+    bug: "        return torch.softmax(self.out(h), dim=1)"
+    fix: |
+      Return the raw logits. Apply softmax only when you need to show a probability:
+      ```python
+      return self.out(h)
+      ```
+    why: |
+      `cross_entropy` expects raw scores and applies softmax itself. Here it runs twice. The first softmax limits the scores to between 0 and 1, so the best possible input to the second is one 1 and nine 0s. Even then the loss is `−ln(e / (e + 9)) = 1.46`. The order of the classes is still right, so accuracy hides the problem.
+      Gradients through the extra softmax are also weak, which explains the slow start.
+    hint: "What is the lowest loss that is possible if every score lies between 0 and 1?"
+  - id: activation-bill
+    type: estimate
+    title: How large a batch can you train?
+    level: 4
+    prompt: |
+      A transformer has 32 layers and works with 4,096 numbers per token. For the backward pass, assume that each layer keeps 10 tensors of size `batch × tokens × 4,096`, at 2 bytes per number.
+      The GPU has 80 GB (10^9 bytes each). Weights, trainable adapters and optimiser state take 24 GB. Each sequence has 2,048 tokens, and you do not use checkpointing.
+      What is the largest number of sequences in one forward and backward pass?
+    calc: "Math.floor(56e9/(2048*4096*32*10*2))"
+    answer: 10
+    unit: sequences
+    within: 1.2
+    steps:
+      - "One tensor for one sequence: `2,048 × 4,096 × 2 bytes = 16.8 MB`."
+      - "All kept tensors for one sequence: `16.8 MB × 10 × 32 = 5.37 GB`."
+      - "Free memory: `80 − 24 = 56 GB`."
+      - "`56 / 5.37 = 10.4`, so 10 sequences."
+    why: "Serving the same model does not have this cost, which is why \"it runs\" does not mean \"it trains\". If you want a batch of 32, use four passes of 8 and let the gradients add up. If you store only each layer's input and recompute the rest, a sequence needs about 0.54 GB plus one layer's working set, for about one extra forward pass."
+    hint: "Find the memory for one sequence first."
+  - id: vectorised-backward
+    type: fill
+    title: The backward pass that interviewers ask for
+    level: 4
+    prompt: |
+      Complete the backward pass of a two-layer network for a batch. Forward was `Z1 = X @ W1`, `H = relu(Z1)`, `P = softmax(H @ W2)`, with the **mean** log loss. `Y` is one-hot. Biases are left out.
+      Shapes: `X` is (n, d), `W1` is (d, m), `W2` is (m, k).
+    lang: python
+    text: |
+      def backward(X, Z1, H, W2, P, Y):
+          n = len(X)
+          dZ2 = (___1___) / n
+          dW2 = ___2___ @ dZ2
+          dH = dZ2 @ ___3___
+          dZ1 = dH * (___4___)
+          dW1 = ___5___ @ dZ1
+          return dW1, dW2
+    blanks: [["P - Y"], ["H.T"], ["W2.T"], ["Z1 > 0"], ["X.T"]]
+    bank: ["Y - P", "P * (1 - P)", "H", "W2", "Z1", "X"]
+    why: |
+      Check it with shapes. `dZ2` is (n, k), and `dW2` must be (m, k), so only `H.T @ dZ2` fits. `dH` must be (n, m), so you need `W2.T`. ReLU gives a mask of zeros and ones, not the values. `Y − P` would send the weights uphill.
+    hint: "Every gradient has the same shape as its variable."
+  - id: explain-resnet
+    type: explain
+    title: "\"So why does ResNet work?\""
+    level: 5
+    audience: A senior machine learning interviewer who has read the paper
+    seconds: 120
+    prompt: |
+      They ask: "Explain why very deep plain networks are hard to train, and what a residual connection changes." You know that the easy answer, "vanishing gradients", will get a follow-up question. Answer out loud.
+    rubric:
+      - Says that the gradient in early layers is a product of one factor per layer
+      - Names initialisation or normalisation as the first defence against vanishing
+      - Gives the key evidence that the deeper plain network had a higher training error, so it was not overfitting
+      - Writes or says y = x + f(x) and its slope, 1 + f'(x)
+      - Explains that doing nothing becomes easy, because f only has to be zero
+      - Separates what the paper showed from what is still an interpretation
+    model: |
+      "Going backwards, the gradient is multiplied by one factor per layer, so in a deep network it can vanish or explode. Careful initialisation and normalisation mostly handle that. But the ResNet paper showed a second problem. Their plain 34-layer network, with batch norm, had a higher *training* error than the 18-layer one. That is not
+      overfitting, and the authors checked that the gradients were healthy. The deeper network could have copied the shallow one, but the optimiser did not find that solution. A residual block computes x plus f of x. To do nothing, f only has to go to zero, which is easier to learn than an identity through several non-linear layers. The slope is one plus f prime, so there is
+      also a direct path for the gradient. The result is solid: about 25 percent error against 28.5 at 34 layers. *Why* it works is less settled. The authors offered the identity argument, and later work points to a smoother loss surface."
+    why: "You give the standard answer, then show that you know its limit. Separating evidence from interpretation is what senior interviewers listen for."

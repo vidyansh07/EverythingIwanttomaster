@@ -1,0 +1,319 @@
+id: story-unknown
+track: storytelling
+title: When you do not know the answer
+minutes: 30
+hook: |
+  "How does a database notice a deadlock?" You have used databases for years. You have never thought about this. One candidate
+  says, "It uses locks and timeouts, mostly," and hopes. Another says, "I don't know," and stops. A third says, "I have never looked at that part.
+  **Let me work it out from what I do know.**" Four minutes later, the third one has drawn the correct algorithm.
+predict:
+  q: |
+    Think before reading. Transaction A waits for a lock that B holds. B waits for a lock that A holds. If you were the database and could see
+    every lock and every waiting transaction, how would you notice that nobody can ever continue?
+  a: |
+    Draw an arrow from each waiting transaction to the one it waits for. If the arrows form a **circle**, nobody in the circle can move. Find a
+    circle and cancel one transaction in it. This is called a wait-for graph, and it is how real databases do it. You derived it without knowing it.
+layers:
+  child: |
+    If someone asks how many sweets are in the jar, do not shout a number and pretend. Say "I don't know, but I can count
+    one layer and see how many layers there are."
+  client: |
+    If I am not sure, I will tell you so. I will say which part I am certain of, who will confirm the rest, and when you will hear from me. You
+    should never have to find out later that I was guessing.
+  engineer: |
+    Separate recall from inference. State the boundary of what you know, derive forward from constraints that you are sure of, attach a confidence level to
+    each claim, and name the cheapest observation that would prove you wrong. Never let an inference sound like a memory.
+diagram:
+  caption: From "I don't know" to a useful answer
+  nodes:
+    - { id: gap, label: You do not know, x: 0, y: 2, kind: actor }
+    - { id: cost, label: Will they act on it?, sub: cost of a wrong answer, x: 1, y: 2, kind: service }
+    - { id: edge, label: Name the edge, sub: what I know for sure, x: 2, y: 1, kind: service }
+    - { id: derive, label: Reason forward, sub: marked as reasoning, x: 3, y: 1, kind: compute }
+    - { id: verify, label: How I would check, x: 4, y: 1, kind: store }
+    - { id: owner, label: Who and when, sub: "a name, a time", x: 2, y: 3, kind: external }
+    - { id: close, label: Written answer, sub: even if still open, x: 3, y: 3, kind: queue }
+  edges:
+    - { from: gap, to: cost }
+    - { from: cost, to: edge, label: no }
+    - { from: cost, to: owner, label: "yes" }
+    - { from: edge, to: derive }
+    - { from: derive, to: verify }
+    - { from: owner, to: close }
+  steps:
+    - { focus: [gap, cost], say: "Ask first what happens if you are wrong. An interview question is safe to reason about. A client who will sign, migrate or publish is not." }
+    - { focus: [edge], say: "Upper path. Say exactly where your knowledge stops: \"I know how locks work. I have not seen how the circle is detected.\"" }
+    - { focus: [derive], say: "Reason from what you are sure of, and label it: \"I am working this out, not remembering it.\"" }
+    - { focus: [verify], say: "Say what would confirm or kill your answer: a page in the docs, one query, a five-minute test." }
+    - { focus: [owner, close], say: "Lower path. Do not reason aloud to someone who will act on it. Give a name and a time, then answer in writing even if the news is \"not yet\"." }
+sections:
+  - h: Three different gaps
+    md: |
+      "I don't know" can mean three things, and each needs a different answer.
+
+      | Gap | Example | What to do |
+      |---|---|---|
+      | **A forgotten fact** | A default value, a flag, a method name | Say so in one sentence, say where you would look, move on |
+      | **A mechanism you never studied** | "How does the optimiser choose a join order?" | Derive it from the problem it has to solve |
+      | **A question with no known answer yet** | "Will your agent work on our data?" | Say what must be measured, and how |
+
+      Mixing them up is costly. Deriving a default port wastes time. Saying "I would look it up" about a mechanism wastes the
+      chance to show how you think. And promising an answer to the third kind is a lie, even if it turns out to be true.
+  - h: Deriving out loud
+    md: |
+      Four sentences carry you through most unknown mechanisms:
+
+      1. **The edge.** "I know that locks are held until commit. I do not know how a deadlock is found."
+      2. **The job.** "Whatever it does, it must tell 'waiting for a slow one' from 'waiting forever'."
+      3. **The derivation.** "Waiting forever means a circle of waits. So I would record who waits for whom and look for a circle."
+      4. **The check.** "I would confirm that in the docs. I would also expect a delay before the search, because most waits are short and searching costs time."
+
+      PostgreSQL does work this way. A blocked process waits for `deadlock_timeout`, which is 1 second by default, and only then looks for a circle.
+      The derivation reached not just the algorithm but also the reason for that setting.
+
+      If the interviewer stops you and gives the answer, connect it at once: "So the timeout is there to avoid the search, not to decide the deadlock."
+      One such sentence shows that you learn quickly, which is part of what this question tests.
+    reveal:
+      q: "Why is \"I'm working this out, not remembering it\" worth saying?"
+      a: |
+        It changes how a mistake is scored. A wrong step in labelled reasoning can be corrected together. The same wrong step stated as a fact makes
+        the interviewer doubt everything else that you said with the same confidence.
+  - h: Say how sure you are, and be right about it
+    md: |
+      Confidence is only useful if it is **calibrated**: of the things that you call "90 percent sure", about 90 in 100 should be true. Use a small, honest
+      scale and keep to it:
+
+      - "I am certain" means that you have done it or read it, and would bet on it.
+      - "I am fairly sure" means that you would check before you ship.
+      - "My guess is" means that you reasoned your way there.
+
+      Do not soften everything either. If you say "I think" before facts that you know well, nobody can find your real doubts. An answer with one marked
+      doubt is easier to trust than an answer with ten or with none.
+  - h: With a client, guessing has a different price
+    md: |
+      An interviewer hears your guess and tests it. A client hears your guess and **writes it down**. So when they will act on it, do not reason aloud
+      about security, law, price or production. Give four parts: *what I know, what I will confirm, with whom, by when*.
+
+      "Your documents stay in your own cloud account. I set that up myself. I am not certain how long the model provider keeps the requests. I will
+      get the written terms from our security lead, and send them to you by Thursday noon."
+
+      Then send something on Thursday at noon, even if it says, "Not answered yet. I expect it on Monday." A missed small promise does more harm than the original gap.
+      Write the open question where everyone can see it, so that nobody treats silence as a yes.
+  - h: Where this rule breaks
+    md: |
+      The method does not excuse missing basics. If you call yourself a backend engineer and must derive what an index is, the interviewer has learned something true.
+      It also fails for claims on your own CV. "I don't remember how that worked" about your headline project is worse than any gap elsewhere. Reread
+      your CV and make sure that you can go three questions deep on every line, or remove the line.
+real:
+  name: The lawyers who could have come clean
+  md: |
+    In 2023, in *Mata v. Avianca*, two New York lawyers filed a court paper citing cases that ChatGPT had invented. The airline's lawyers said that they
+    could not find them. The judge ordered copies, and the lawyers sent "opinions" that were also invented. On 22 June 2023, Judge
+    P. Kevin Castel ordered the lawyers and their firm to pay a penalty of 5,000 dollars. He wrote that there is "nothing inherently improper" about using a reliable AI
+    tool for assistance. He also wrote that the matter would look quite different if they had come clean after the first challenge, but instead they "doubled down".
+    The first mistake was not checking. The one that destroyed their credibility was **defending an answer that they could not support**.
+numbers:
+  - { n: 1 second, what: "PostgreSQL's default deadlock_timeout, the wait before it looks for a circle" }
+  - { n: 4 parts, what: "what I know, what I will confirm, with whom, by when" }
+  - { n: 3 questions deep, what: how far you should be able to go on every line of your CV }
+say: |
+  "I have not studied how that works inside, so let me say what I am sure of and reason from there. I know that a transaction holds its locks until it
+  commits, and that a blocked transaction simply waits. So the database must tell a long wait from a wait that can never end. A wait that never ends
+  is a circle: A waits for B, and B waits for A. I would record who waits for whom, look for a circle, and cancel one transaction in it. I would not search on each wait,
+  because most waits are short, so I would expect a small delay first. I am confident about the circle and less sure about the delay. In real work, I would
+  confirm it in the documentation and by causing a deadlock in two sessions, which takes two minutes. Is that close to how it works?"
+traps:
+  - "Stopping at \"I don't know\". It is honest, but it gives the interviewer nothing to score."
+  - "Mixing half-remembered terms and hoping. A follow-up question will find the gap, and then the rest of your answers are in doubt."
+  - "Reasoning aloud to a client about security, law or price. They will remember the sentence and forget your doubt."
+  - "Saying \"I will get back to you\" without a day. That is a way to end the topic, not a promise."
+  - "Putting \"I think\" in front of everything, so that real doubt cannot be heard."
+cards:
+  - { q: "What are the three kinds of \"I don't know\"?", a: "A forgotten fact (look it up), an unstudied mechanism (derive it) and a question with no answer yet (measure it)." }
+  - { q: "What four sentences help you derive a mechanism?", a: "The edge of what I know, the job it must do, the derivation, and how I would check it." }
+  - { q: "What does calibrated mean?", a: "Your stated confidence matches how often you are right. Of the claims you call 90 percent sure, about 90 in 100 are true." }
+  - { q: "When should you not reason aloud?", a: "When the listener will act on it and a mistake is costly: security, law, price or production." }
+  - { q: "What are the four parts of a client-safe \"I don't know\"?", a: "What I know, what I will confirm, with whom, and by when." }
+  - { q: "How does a database find a deadlock?", a: "It looks for a circle in the graph of who waits for whom, and cancels one transaction in the circle." }
+links:
+  - { t: "PostgreSQL documentation: lock management settings", u: "https://www.postgresql.org/docs/current/runtime-config-locks.html" }
+  - { t: "Mata v. Avianca, opinion and order on sanctions (2023)", u: "https://law.justia.com/cases/federal/district-courts/new-york/nysdce/1:2022cv01461/575368/54" }
+games:
+  - id: derive-or-check
+    type: sort
+    title: Reason, answer or wait?
+    level: 5
+    prompt: |
+      You are not certain in any of these cases. **Reason it out** if it follows from principles and nobody will act on it yet. **Answer and mark the doubt** if it is a small
+      fact that you half remember and a mistake is cheap. **Confirm first** if someone will act on it and a mistake is hard to undo.
+    buckets: [Reason it out aloud, Answer and mark the doubt, Confirm before answering]
+    items:
+      - { t: "Interviewer: \"What would happen if 5,000 clients connected directly to PostgreSQL?\"", b: 0, why: "You know that each connection is a process that uses memory. The rest follows." }
+      - { t: "Interviewer: \"Do you remember Kafka's default max.poll.interval.ms?\" You believe that it is five minutes.", b: 1, why: "It cannot be derived. Say \"five minutes, I believe, and I would check\". It is in fact 300,000 ms." }
+      - { t: "Security lead, about to sign: \"Does the model provider keep our prompts?\"", b: 2, why: "The signature depends on it. It is a matter of contract terms, not of reasoning." }
+      - { t: "Client's DBA, terminal open: \"Will this ALTER TABLE lock the orders table?\"", b: 2, why: "The answer depends on the version and the exact change. A wrong guess stops their orders." }
+      - { t: "Interviewer: \"Why can a normal B-tree index not help with LIKE '%berg'?\"", b: 0, why: "The index is sorted from the first letter, and you do not know the first letter." }
+      - { t: "Teammate setting up a laptop: \"Which port does Redis use, 6379?\" You think so.", b: 1, why: "A wrong port fails at once and harms nobody." }
+      - { t: "Finance director: \"Give me next year's model cost. It goes into tonight's board paper.\"", b: 2, why: "The number will be quoted for a year. Offer a checked figure with its assumptions, and a time." }
+      - { t: "Interviewer: \"How would you guess the size of a year of these logs?\"", b: 0, why: "The question tests the estimate. Show each assumption." }
+    why: "Your confidence is the same in all of them. What changes is **who acts on the answer and whether a mistake can be undone**."
+    hint: "Ignore the topic. Ask what happens in the ten minutes after you answer."
+  - id: calibration-check
+    type: code
+    title: Find where you are overconfident
+    level: 4
+    prompt: |
+      During practice you record each answer as `[confidence, correct]`, for example `[90, false]`. Confidence is a whole percentage.
+      Return the confidence levels at which you are **overconfident**, in ascending order. A level counts if it has at least `minCount` answers and your real
+      percentage of correct answers is **at least 10 points lower** than the level.
+
+      Avoid rounding errors: a rate that is exactly 10 points lower must count.
+    fn: overconfident
+    starter: |
+      function overconfident(answers, minCount) {
+        // answers: [[confidence, correct], ...]
+        return [];
+      }
+    tests:
+      - { in: [[[90, true], [90, false], [90, true], [60, true], [60, false]], 2], out: [60, 90] }
+      - { in: [[[90, true], [90, false], [90, true], [60, true], [60, false]], 3], out: [90] }
+      - { in: [[[60, true], [60, false]], 2], out: [60] }
+      - { in: [[[50, true], [50, false], [50, false], [50, true]], 1], out: [] }
+      - { in: [[], 1], out: [] }
+      - { in: [[[100, false], [70, true], [70, true]], 2], out: [] }
+      - { in: [[[80, true], [80, true], [80, true], [80, true], [80, true], [80, true], [80, true], [80, false], [80, false], [80, false], [100, true], [100, false], [100, true]], 3], out: [80, 100] }
+    solution: |
+      function overconfident(answers, minCount) {
+        const stats = new Map();
+        for (const [level, correct] of answers) {
+          const s = stats.get(level) ?? { n: 0, right: 0 };
+          s.n += 1;
+          if (correct) s.right += 1;
+          stats.set(level, s);
+        }
+        const out = [];
+        for (const [level, s] of stats) {
+          if (s.n >= minCount && 100 * s.right <= (level - 10) * s.n) out.push(level);
+        }
+        return out.sort((a, b) => a - b);
+      }
+    python: |
+      def overconfident(answers, minCount):
+          stats = {}
+          for level, correct in answers:
+              n, right = stats.get(level, (0, 0))
+              stats[level] = (n + 1, right + (1 if correct else 0))
+          return sorted(
+              level for level, (n, right) in stats.items()
+              if n >= minCount and 100 * right <= (level - 10) * n
+          )
+    hints:
+      - "Group by confidence level. For each level you need two counts."
+      - "`right / n * 100 <= level - 10` can go wrong at the boundary. Multiply both sides by `n`."
+      - "In JavaScript, `sort()` compares text by default, so 100 would come before 60."
+    complexity: O(n + k log k) time and O(k) space, for n answers and k distinct levels
+    say: |
+      "I group the answers by stated confidence, count total and correct, and compare whole numbers instead of dividing, so the boundary is exact. The minimum
+      count matters, because two answers tell you almost nothing about your calibration."
+    why: |
+      Use this on yourself. If your "90 percent" answers are right 65 percent of the time, say "fairly sure" in the interview instead of "certain". The
+      minimum count protects you from drawing a conclusion from two unlucky answers.
+  - id: derive-memory
+    type: estimate
+    title: "A number you have never seen"
+    level: 4
+    prompt: |
+      "How much memory does an HNSW vector index need for 50 million documents?" You have never sized one. You do know that it keeps each vector plus a list of its
+      neighbours. State your assumptions: 768 numbers per vector, 4 bytes per number, 32 neighbours per vector, 4 bytes per neighbour id. Ignore the small upper layers and other overhead.
+      How many **gigabytes** (1 GB = one billion bytes)?
+    calc: "50e6*(768*4 + 32*4)/1e9"
+    answer: 160
+    unit: GB
+    within: 1.15
+    steps:
+      - "One vector: `768 × 4 = 3,072` bytes."
+      - "Its neighbour list: `32 × 4 = 128` bytes."
+      - "Together: `3,200` bytes per document."
+      - "`50,000,000 × 3,200 = 160,000,000,000` bytes, so 160 GB."
+    why: |
+      You turned "I have never sized one" into a number with visible assumptions. It also shows the insight an interviewer hopes for: the **vectors**, not the graph, use 96 percent of the memory. So
+      you save memory with fewer dimensions or fewer bytes per number, not with fewer neighbours.
+  - id: right-kind-of-gap
+    type: match
+    title: Match the gap to the honest reply
+    level: 4
+    prompt: "Each question finds a gap of a different kind. Choose the reply that is honest **and** useful for that gap."
+    pairs:
+      - { l: "\"Which HTTP status means that the request body is too large?\" (You have used it but forgot the number.)", r: "\"I would look up the number. What matters is that the client must shrink the request, not retry it.\"" }
+      - { l: "\"How does Git know that two files are identical without comparing them?\" (Never studied.)", r: "\"I'd need a short name computed from the content. So, a hash. Same content, same name.\"" }
+      - { l: "\"What accuracy will your assistant reach on our contracts?\" (Nobody knows yet.)", r: "\"I can't say yet. Give me 200 of them with correct answers, and I will tell you in a week.\"" }
+      - { l: "\"Your CV says that you led the migration. Why did you choose Kafka?\" (Somebody else chose it.)", r: "\"I did not choose it. I ran the switch-over. I can explain why it suited us, and what I would question.\"" }
+      - { l: "\"Is your product certified for hospitals here?\" (Your company knows. You do not.)", r: "\"I don't know. Our compliance lead does, and you will have it in writing by tomorrow at five.\"" }
+    decoys: ["\"Absolutely, we can handle that. Let us cover the details in the next call.\""]
+    why: "Forgotten fact: give the part that matters. Mechanism: derive. Open question: measure. Ownership: correct the record. Company fact: name and time. The unused reply sounds helpful and will be quoted against you."
+    hint: "Ask for each: who has the answer? Me with effort, another person, or nobody yet?"
+  - id: security-call
+    type: sim
+    title: "Live: the question before the signature"
+    level: 5
+    role: Forward deployed engineer on a call with an insurer
+    prompt: "The insurer's head of security joins the last five minutes. The contract is ready to sign. Your account lead is on the call and wants it closed today."
+    meters:
+      - { id: trust, label: Security lead's trust, start: 50 }
+      - { id: deal, label: Deal momentum, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"One question. When your tool sends our claims to the AI model, does the model company keep them?\" You believe that nothing is kept. You read that months ago, about a different plan."
+        choices:
+          - { t: "\"No, nothing is kept. You are fully covered.\"", to: s1b, fx: { trust: 5, deal: 10 }, say: "She writes it down word for word. \"Good. Please confirm that in the contract.\"" }
+          - { t: "\"Storage is in your own cloud, and I can show you that. What the model company keeps depends on our plan, and I have not confirmed it for yours.\"", to: s2, fx: { trust: 20, deal: -5 }, say: "She stops typing and looks up. Few vendors have separated the two for her." }
+          - { t: "\"I'm not the right person for that. Our legal team handles it.\"", to: s1c, fx: { trust: -15, deal: -10 }, say: "\"So nobody on this call knows where our claims go,\" she says." }
+      s1b:
+        text: "After the call you check. On your current plan, requests are kept for up to 30 days for abuse checks. Your statement was wrong. Nobody else has noticed."
+        choices:
+          - { t: "Call her now, correct it, and bring the actual terms and an option", to: s3, fx: { trust: 5, deal: -15 }, say: "There is a pause. \"I do not like that it happened. I do like that I heard it from you within the hour.\"" }
+          - { t: "Ask your team to change the plan quietly before anyone checks", to: found, fx: { trust: -40 }, say: "The change takes three weeks. Her team reads the terms in one." }
+      s1c:
+        text: "Your account lead looks uncomfortable. The security lead is about to leave the call."
+        choices:
+          - { t: "\"Let me be more useful. I can show you which data leaves your cloud, and find out how long it is kept.\"", to: s2, fx: { trust: 20 }, say: "She stays. You replaced a department with a specific piece of work." }
+          - { t: "\"I will have someone reach out to you.\"", to: found, fx: { trust: -25, deal: -20 }, say: "\"Someone\" has no name and no date. She recommends a pause." }
+      s2:
+        text: "Your account lead says, \"I'm sure that it is fine. Can we sign, and confirm afterwards?\" Everyone looks at you."
+        choices:
+          - { t: "\"I would rather confirm first. You will have the written terms by noon tomorrow, and they become part of the contract.\"", to: s3, fx: { trust: 20, deal: -5 }, say: "\"Noon tomorrow works,\" she says. The signature moves by one day." }
+          - { t: "\"Yes, it is very unlikely to be a problem.\"", to: found, fx: { trust: -30, deal: 10 }, say: "You had been careful. Now your name supports the guess." }
+      s3:
+        text: "You now have the facts: 30 days by default, and a zero-retention plan that needs an approval of about five working days. You owe her an answer by noon."
+        choices:
+          - { t: "Send the terms, both options, the approval date and a recommendation to wait for zero retention", to: win, fx: { trust: 25, deal: 10 }, say: "She replies in ten minutes: \"Option two. Start us on test data until then.\"" }
+          - { t: "Wait until the approval is complete, so that you only bring good news", to: slow, fx: { trust: -20, deal: -15 }, say: "Noon passes. At four she writes, \"Any news?\"" }
+      win: { text: "The answer was not the one that everybody wanted. It was exact, on time and came with a choice. **She will ask for you by name next time.**", end: win }
+      slow: { text: "Your answer was right, and late. She now doubts your dates, so she asks for a longer review.", end: partial }
+      found: { text: "Her team finds the 30-day term in the public documentation. The problem is no longer data retention. It is that your word cannot be used as evidence.", end: fail }
+    why: "Split what you know from what you believe. Do not let a deadline turn a belief into a promise. If you already said something wrong, correct it before it is discovered."
+  - id: derive-aloud
+    type: explain
+    title: "Derive it: the call that survives leaving the house"
+    level: 5
+    audience: An interviewer who suspects that you do not know this
+    seconds: 120
+    prompt: |
+      "A TCP connection breaks when a phone moves from Wi-Fi to mobile data. HTTP/3 runs on QUIC, and there the connection can survive. How?" Assume that you have never read about QUIC. You know that TCP identifies
+      a connection by the two IP addresses and the two ports. Reason to an answer aloud.
+    rubric:
+      - "Says plainly that this is reasoning and not memory"
+      - "Starts from a fact that is certain: a new network gives the phone a new IP address"
+      - "Concludes that the connection needs a name that does not depend on the address"
+      - "Raises one danger, such as an attacker who pretends to be the phone that moved"
+      - "Marks which part is less certain"
+      - "Says how to check it"
+    model: |
+      "I have not read about QUIC's internals, so I am working this out. I am sure of one thing: TCP recognises a connection by both addresses and both ports. When the phone changes network, it gets a new
+      address, so to the server it looks like a stranger. For the connection to survive, the server must recognise it by something that does not change. So I would put an identifier in each packet, agreed when the
+      connection starts, and look up the connection by that. This creates a risk. Somebody could copy the identifier and send it from another address, to redirect the traffic. So the packets must be encrypted
+      and authenticated, and I would expect the server to send a challenge to the new address before it sends much data there. I am confident about the identifier. The challenge is my guess. I would check
+      the QUIC specification, or capture packets while I switch networks."
+    why: |
+      This is how it works. QUIC packets carry a **connection ID**, and RFC 9000 describes a check of the new path with a challenge and a response. A candidate who derives this has shown more than one who remembers the term.

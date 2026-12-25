@@ -1,0 +1,313 @@
+id: fde-prototype
+track: fde
+title: From prototype to production in a client's cloud
+minutes: 40
+hook: |
+  On Friday your assistant answers 47 of 50 test questions, and the client's director says "ship it". It runs on your laptop, with your
+  API key, on a spreadsheet that somebody emailed to you. On Monday their security lead asks four questions: whose account does it run in, who can read
+  the prompts, what happens when the model changes, and who gets the call at 03:00? **You have no answer to any of them.**
+predict:
+  q: |
+    A prototype and a production system can contain the same prompt and the same model. What does the production system have to prove that
+    the prototype does not?
+  a: |
+    The prototype proves that it **can** work, once, for a friendly user. Production must prove that it **keeps** working: with
+    strange input, for users who may see different data, when a dependency fails, inside the client's rules, and when you are not there. Most of the remaining work
+    is identity, network, data, evaluation, operations and handover, not the prompt.
+layers:
+  child: |
+    You can build a small bridge of blocks, and your toy car drives over it. For real cars the bridge must also hold in a storm, have a fence, and have someone
+    who checks it every week. It looks the same, but most of the work is what you cannot see.
+  client: |
+    The demo shows that the idea works. Before your staff depend on it, we run it in your own cloud account, under your logins and your
+    logging. We compare it with your experts on real cases, start with a person checking every answer, and show your team how to run it
+    without us.
+  engineer: |
+    Deploy as code into the client's account through a role that they can revoke. Use workload identity, private endpoints, their keys and their logs. Gate each release
+    on evals that count failures as failures. Roll out through shadow, approve-each and limited automation, with a kill switch.
+    Finish when their team has done a release and an incident without you.
+diagram:
+  caption: Your code, their account, their controls
+  nodes:
+    - { id: ci, label: Your pipeline, sub: vendor account, x: 0, y: 1, kind: service }
+    - { id: role, label: Deploy role, sub: client can revoke, x: 1, y: 1, kind: external }
+    - { id: app, label: Application, sub: private subnets, x: 2, y: 1, kind: compute }
+    - { id: users, label: Client's staff, sub: corporate login, x: 2, y: 0, kind: actor }
+    - { id: ep, label: Private endpoint, x: 3, y: 1, kind: service }
+    - { id: model, label: Model service, sub: pinned version, x: 4, y: 1, kind: external }
+    - { id: data, label: Client's data, sub: client's keys, x: 1, y: 3, kind: store }
+    - { id: logs, label: Client's logs, sub: "traces, alerts", x: 3, y: 3, kind: store }
+  edges:
+    - { from: ci, to: role, label: assume with id }
+    - { from: role, to: app, label: apply code }
+    - { from: users, to: app, label: SSO }
+    - { from: app, to: ep, label: "443" }
+    - { from: ep, to: model, label: no internet }
+    - { from: app, to: data, label: as the user }
+    - { from: app, to: logs, label: redacted }
+  steps:
+    - { focus: [ci, role], say: "Your pipeline holds no permanent password. It **assumes a role** that the client created, limited and can delete at any time." }
+    - { focus: [role, app], say: "Everything is created from code. The test and production accounts get the same templates, so nobody clicks in a console." }
+    - { focus: [users, app, data], say: "Staff sign in with the corporate login. The app reads data **with that user's rights**, so the assistant cannot show a file that the user could not open." }
+    - { focus: [app, ep, model], say: "Model calls go through a private endpoint. The model version is pinned, and changes go through the evals." }
+    - { focus: [app, logs], say: "Traces and alerts go to the client's logging. Personal data is removed first, because logs usually have more readers than databases." }
+sections:
+  - h: What the demo did not show
+    md: |
+      Do not call the prototype "80 percent done". List the gaps and give each one an owner:
+
+      | Area | In the prototype | Needed in production |
+      |---|---|---|
+      | Identity | Your key, one user | Corporate login, each user's own rights |
+      | Network | Open internet | Private subnets, private endpoints |
+      | Data | One cleaned file | Live, late, duplicated, with permissions |
+      | Quality | 50 friendly questions | An eval set from real cases, run for each release |
+      | Capacity | You | The peak hour, on **their** quota |
+      | Operation | You restart it | Alerts, runbook, on-call, rollback |
+      | Law | Nobody asked | Data location, retention, model provider terms |
+
+      The rows with the longest waiting time are not technical: security review, data protection review, and quota increases. Start them
+      in week 1, while the prototype is still ugly.
+  - h: Working inside somebody else's cloud
+    md: |
+      There are three common shapes. **Your cloud** is fastest to run and hardest to get approved. **Their cloud account** keeps data, keys and logs with them, but every
+      client's setup is a little different. **On their own hardware, or air-gapped**, gives most control and the slowest updates.
+
+      For their account, on AWS as an example:
+
+      - The client creates a role that trusts **your** account, and you call `sts:AssumeRole` for short-lived credentials. No access keys are
+        sent by email.
+      - The trust policy requires an **external ID** that is unique for this client. Without it, another customer could give your service the ARN of *this*
+        client's role, and your service would act on it. AWS calls this the **confused deputy** problem. The ID is not a password. It works
+        because you, not the customer, choose it and always attach the right one.
+      - The workload has its own role, separate from the deploy role, and a permission boundary.
+      - Private endpoints replace the internet route to the model and storage services. If private DNS is off, the normal host name still
+        points to the public address, and calls hang until they time out.
+      - Quotas belong to **their** account. A new account can have far less model throughput than yours.
+
+      Azure and Google Cloud have the same ideas under other names: managed identities and service account impersonation.
+  - h: Earn autonomy in steps
+    md: |
+      Do not go from demo to "live". Each stage gathers the evidence that the next one needs:
+
+      1. **Shadow.** It runs on real traffic and nobody sees the output. You compare it with what people did.
+      2. **Approve each.** Staff see a suggestion and accept or change it. Every change is a labelled example.
+      3. **Limited automation.** Only the classes with a high acceptance rate and a cheap mistake run alone. The rest go to a person.
+      4. **Wider automation**, with sampling, alerts and a switch that turns it off within minutes.
+
+      Write the gate for each step before you start it, for example: "400 graded cases, at least 95 percent accepted, no severe error,
+      and **missing answers count as wrong**". Otherwise excitement decides.
+    reveal:
+      q: "In the approve-each stage, staff accept 99 percent of suggestions. Is it ready to run alone?"
+      a: |
+        Not yet proven. People may be clicking "accept" without reading. Plant known-wrong suggestions, check the time that staff spend per decision, and have
+        an expert grade a random sample blind. If planted mistakes are accepted, 99 percent measures trust, not quality.
+  - h: Finished means that you are not needed
+    md: |
+      Handover is work that you schedule, not a document that you send on the last day. Their engineer does a release while you watch. Then
+      they handle a practice incident from the runbook, and you stay silent. Every question they ask is a gap in the runbook.
+
+      Agree three owners by name: the **system** (runs and pays for it), the **quality** (looks after the eval set and approves model
+      changes), and the **process** (decides what staff do with the output). Quality is the one that gets forgotten. Then a model version is
+      retired, and nobody can say whether the new one is safe.
+
+      Last, remove your own access.
+real:
+  name: MD Anderson and the Oncology Expert Advisor
+  md: |
+    The MD Anderson Cancer Center in Texas worked with IBM Watson and other contractors on a tool to advise doctors on treatment. A University of
+    Texas System audit, reported in February 2017, put the cost to outside firms at about **62 million dollars**. The tool was not in clinical use, and planned pilots at
+    other hospitals had not taken place.
+
+    The audit said clearly that it did **not** judge the science. It looked at management and technology. One finding was very concrete: during the project the hospital
+    moved to a new electronic health record system, and the tool had not been updated to integrate with it. It was built around
+    the previous one. Contract fees were also paid whether or not the agreed work had been completed.
+
+    According to IBM, the recommendations agreed with experts about 90 percent of the time. A tool can score well and still
+    never reach a patient. The environment is part of the product.
+numbers:
+  - { n: ~$62M, what: "cost of MD Anderson's advisor project, from the audit reported in 2017. It was not in clinical use" }
+  - { n: 3 owners, what: "to name at handover: system, quality, process" }
+  - { n: tokens per minute, what: "the unit of most model quotas. Size it at the peak minute, not at the daily average" }
+say: |
+  "The prototype shows that it can work. Then I list the gaps: identity, network, data, evals, capacity, operations and legal. I start the
+  slow approvals in week one. I deploy as code into the client's own account, through a role that they can revoke, with an external ID that is unique to them. The app reads data
+  with each user's own rights, and model calls use a private endpoint and a pinned version. I roll out in steps: shadow, then a person approves each
+  answer, then automation only for classes where the acceptance is high and a mistake is cheap. Each gate is written in advance, and a timeout counts
+  as a failure. I am finished when their engineer has done a release and a practice incident without me."
+traps:
+  - "Saying \"then we just deploy it\". Name identity, network, evals, quota and an owner."
+  - "Giving the assistant one powerful service account that can read everything. Users will find documents that they should not see."
+  - "Copying real client data into your own account \"only for testing\"."
+  - "Loading a test in your account and assuming the client's quota is the same."
+  - "Calling the external ID a secret. It prevents confusion between customers. It is not a password."
+cards:
+  - { q: "What does a prototype prove, and what does it not?", a: "It proves that the idea can work once. It does not prove that it keeps working with real data, permissions, load, failures and without you." }
+  - { q: "What does an external ID prevent?", a: "The confused deputy: another customer naming this client's role, so that your service acts on the wrong account." }
+  - { q: "How should an assistant read internal documents?", a: "With the rights of the user who asks, checked at retrieval time. Not with one powerful service account." }
+  - { q: "Name the stages of a careful rollout.", a: "Shadow, approve each, limited automation, wider automation with sampling and a kill switch." }
+  - { q: "Calls to a cloud service hang and time out from a private subnet, although a private endpoint exists. What do you check?", a: "Whether private DNS is on. If the name resolves to a public address, traffic goes to a route that does not exist." }
+  - { q: "How do you know that a handover is complete?", a: "Their team has done a release and a practice incident without your help, and your access is removed." }
+  - { q: "Why must an eval gate count timeouts as failures?", a: "Otherwise a system that answers only the easy cases looks more accurate than one that answers all." }
+links:
+  - { t: "AWS IAM: The confused deputy problem", u: "https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html" }
+  - { t: "Amazon Bedrock: interface VPC endpoints", u: "https://docs.aws.amazon.com/bedrock/latest/userguide/vpc-interface-endpoints.html" }
+  - { t: "The Register: MD Anderson's Watson project after the audit", u: "https://www.theregister.com/2017/02/20/watson_cancerbusting_trial_on_hold_after_damning_audit_report/" }
+games:
+  - id: trust-policy
+    type: fill
+    title: Let the vendor in, and only this vendor
+    level: 4
+    lang: json
+    prompt: |
+      The client (account `222222222222`) lets your pipeline (account `111111111111`) deploy into their account. This is the **trust policy** on the role that the client
+      creates. You serve 30 clients with the same pipeline.
+    text: |
+      {
+        "Version": "2012-10-17",
+        "Statement": [{
+          "Effect": "Allow",
+          "Principal": { "AWS": "arn:aws:iam::___1___:role/deployer" },
+          "Action": "___2___",
+          "Condition": {
+            "StringEquals": { "___3___": "___4___" }
+          }
+        }]
+      }
+    blanks: [["111111111111"], ["sts:AssumeRole"], ["sts:ExternalId"], [id-generated-for-this-client]]
+    bank: ["222222222222", "iam:PassRole", "aws:SourceIp", id-shared-by-all-clients, id-chosen-by-the-client]
+    why: |
+      The principal is who may enter, so it is your account. `iam:PassRole` hands a role to a service, which is a different thing. If all 30 clients share one external ID, or a
+      client can choose it, then client A can enter client B's role ARN and use your pipeline to reach B. You generate one per client and attach it on your side.
+    hint: "Read it as a sentence: who may do what, if which value is presented?"
+  - id: rollout-order
+    type: order
+    title: Put the rollout in a safe order
+    level: 4
+    prompt: "Each step uses the result of the one before. The client removes your standing access only when the automatic part is stable."
+    items:
+      - The client creates a deploy role for you in its test account
+      - Your pipeline assumes that role and creates the system in test
+      - The eval set runs inside the test system and passes the agreed gate
+      - The same code goes to production in shadow mode, with output that nobody sees
+      - The hidden output is compared with what staff decided, and passes the next gate
+      - Staff see each suggestion and accept or change it
+      - An expert grades a random sample of the accepted suggestions without seeing who accepted them
+      - Classes with proven acceptance and cheap mistakes run automatically
+      - "The client's team does a release alone, and your access is removed"
+    why: "Access, system, offline proof, hidden proof on real traffic, proof with people, limited autonomy, independence. The blind sample comes between acceptance and automation, because people may accept without reading. Shadow mode comes before staff see output, because old test questions never cover all real traffic."
+  - id: generous-gate
+    type: bug
+    title: The gate that said 96 percent
+    level: 5
+    lang: python
+    prompt: |
+      The release gate reported **96 percent** accuracy and let version 12 through. Staff then saw no answer at all for one question in five. A call that times out is
+      stored with `"correct": None`. Which line let this release pass?
+    code: |
+      MIN_CASES = 200
+      MIN_ACCURACY = 0.95
+
+      def may_release(results):
+          graded = [r for r in results if r["correct"] is not None]
+          if len(graded) < MIN_CASES:
+              return False, "not enough cases"
+          if any(r["severity"] == "severe" for r in graded if not r["correct"]):
+              return False, "severe error"
+          accuracy = sum(r["correct"] for r in graded) / len(graded)
+          return accuracy >= MIN_ACCURACY, f"accuracy {accuracy:.0%}"
+    bug: "    graded = [r for r in results if r[\"correct\"] is not None]"
+    fix: |
+      A case without an answer is a failed case:
+      ```python
+      graded = [{**r, "correct": bool(r["correct"])} for r in results]
+      ```
+      Report the timeout rate as well, because its fix is different from the fix for a wrong answer.
+    why: |
+      With 500 cases and 100 timeouts, 384 correct out of 400 graded is 96 percent. Out of all 500 it is 77 percent. The filter removed the evidence, and the later lines
+      did correct arithmetic on the survivors. Slow cases are often the long and difficult ones, so the filter also makes the set easier.
+    hint: "Work with real numbers: 500 cases, 100 timeouts, 384 correct. What does each line see?"
+  - id: quota-math
+    type: estimate
+    title: Will it survive Monday at 09:00?
+    level: 4
+    prompt: |
+      **900** staff will use the assistant. In the busiest hour each sends **6** questions. The busiest minute has **twice** the average of that hour. A question uses **7,000**
+      input tokens and **500** output tokens, and both count towards the quota. How many tokens per minute must the client's account allow?
+    calc: "900*6/60*2*(7000+500)"
+    answer: 1350000
+    unit: tokens per minute
+    within: 1.2
+    steps:
+      - "Average in that hour: `900 × 6 ÷ 60 = 90` questions a minute."
+      - "Busiest minute: `90 × 2 = 180`."
+      - "Tokens per question: `7,000 + 500 = 7,500`."
+      - "`180 × 7,500 = 1.35 million` tokens a minute."
+    why: "If the new account allows 400,000, two of every three requests are refused at the busiest moment. Ask for the increase in week 1. Meanwhile cut the 7,000: send fewer retrieved passages, because input is 93 percent of the total here. A user who retries adds even more load, so queue with a visible wait instead of failing."
+  - id: hanging-calls
+    type: choice
+    title: It worked in your account
+    level: 5
+    prompt: |
+      The same code runs in the client's private subnets on AWS. Database calls work. Each call to the model service hangs, then fails after 60 seconds. What is the correct fix?
+    code: |
+      $ aws ec2 describe-vpc-endpoints     bedrock-runtime  interface  available
+          PrivateDnsEnabled: false
+          security group: allows 443 from the app subnets
+      $ nslookup bedrock-runtime.eu-west-1.amazonaws.com
+          a public IP address
+      $ ip route get <that address>        goes to the VPC router
+      route table of the subnet:           10.0.0.0/16 local   (no other routes)
+      policy: no route from these subnets to the internet
+    lang: text
+    options:
+      - { t: "Turn on private DNS for the endpoint, so that the normal host name resolves to its private address", ok: true, why: "The endpoint is healthy, but nobody uses it. The name still leads to a public address that has no route. The private address is covered by the `local` route." }
+      - { t: "Add a NAT gateway and a default route, so that the subnets can reach the public address of the service", why: "The calls would succeed, and you would have broken the client's written policy to do it. The private endpoint would stay unused." }
+      - { t: "Give the application's role the missing permission to invoke the model, then deploy the service again", why: "A missing permission gives a quick `AccessDenied` answer. An answer needs a connection, and here there is none." }
+      - { t: "Raise the client timeout to 180 seconds and add retries, because large models answer slowly under load", why: "Packets to that address have nowhere to go. You would wait three times as long for the same failure." }
+    why: "A quick refusal means that something answered: check rights. Silence means that nothing answered: check name, route and firewall, in that order."
+    hint: "Did the service say no, or did it say nothing?"
+  - id: go-live-week
+    type: sim
+    title: "Go-live is Thursday. It is Monday"
+    level: 5
+    role: FDE at a private bank
+    prompt: "Your assistant answers relationship managers' questions from internal documents. The sponsor has announced Thursday to 200 people."
+    meters:
+      - { id: safety, label: Safety of the launch, start: 45 }
+      - { id: trust, label: Client trust, start: 65 }
+    start: mon
+    nodes:
+      mon:
+        text: "While you check the logs, you see an answer that quotes a **confidential restructuring memo**. The user who asked has no right to open that memo. Nobody else has noticed."
+        choices:
+          - { t: "Turn off document answers for all users now, and call the security lead and the sponsor today", to: tue, fx: { safety: 25, trust: 5 }, say: "The security lead says, \"Thank you for calling before you had an explanation.\"" }
+          - { t: "Remove the memo from the index and add it to the list of known issues", to: monb, fx: { safety: -10 }, say: "One document is gone. The cause can still show the other 80,000." }
+          - { t: "Add \"never reveal confidential documents\" to the system prompt", to: monb, fx: { safety: -5 }, say: "Your test question is refused. A rewritten question gets the memo again." }
+      monb:
+        text: "In the evening a second user receives a salary file. The index is read with one service account that can open everything."
+        choices:
+          - { t: "Turn off document answers, and report both cases with times and names tonight", to: tue, fx: { safety: 20, trust: -10 }, say: "\"When did you first see this?\" \"This morning.\" It costs you, but you are the one who said it." }
+          - { t: "Fix it quietly overnight, so that Thursday is not at risk", to: hidden, fx: { trust: -45 }, say: "On Wednesday, audit finds the two answers in the logs. They ask why nobody reported them." }
+      tue:
+        text: "Tuesday. You have the cause: retrieval uses a service account and ignores each user's rights. The sponsor asks, \"Can we still launch on Thursday?\""
+        choices:
+          - { t: "\"Not for 200 people with all documents. On Thursday, 20 people can use the public product manuals. The rest follows once access is tested.\"", to: wed, fx: { safety: 20, trust: 10 }, say: "He is not happy, but he has something true to announce." }
+          - { t: "\"Yes. I will filter the results by user before they are shown.\"", to: rush, fx: { safety: -15, trust: 5 }, say: "The filter works for folders. Rights that come through nested groups are missing, and you find that out late." }
+          - { t: "\"No. We need to stop the project and rebuild the platform.\"", to: stop, fx: { trust: -30 }, say: "The security lead looks surprised. The problem is one component." }
+      rush:
+        text: "Wednesday night. Your test shows that nested groups are not respected. 1 in 300 results is still wrong. The launch is at 09:00."
+        choices:
+          - { t: "Call the sponsor now, and reduce the launch to the public manuals for 20 people", to: wed, fx: { safety: 20, trust: -10 }, say: "A late call, but the right one. He changes the invitation at 22:00." }
+          - { t: "Launch, and correct the remaining cases during the first week", to: leak, fx: { safety: -40, trust: -40 }, say: "200 people times ten questions. By noon there are several leaks." }
+      wed:
+        text: "The small launch goes well. Now the real fix is ready: retrieval checks the user's rights in the bank's own system for each document. How do you prove that it works?"
+        choices:
+          - { t: "Take 30 users with different rights and 300 documents, compare every answer with the bank's own system, and let security add tricky cases", to: win, fx: { safety: 25, trust: 20 }, say: "Security adds a user who left a team yesterday. It fails, because rights were cached for a day. You fix it before anyone is hurt." }
+          - { t: "Ask the 20 users to report anything that looks wrong", to: slow, fx: { safety: -10 }, say: "Nobody reports anything. People rarely know that they should not have seen something." }
+      win: { text: "You reported early, launched something small and true, and proved the fix with the client's own rules. The 200 users follow two weeks later, with security's signature.", end: win }
+      slow: { text: "No complaints is not evidence. Security asks for the proof before the wider launch, and you lose three more weeks.", end: partial }
+      stop: { text: "Safe, but out of proportion. The sponsor puts the project on hold, and a contained problem becomes the story of the project.", end: partial }
+      hidden: { text: "The leak was fixable. Hiding it was not. A bank cannot work with a supplier who decides which incidents to mention.", end: fail }
+      leak: { text: "You knew about the problem and launched. This is now a reportable incident with your name in the timeline.", end: fail }
+    why: "Contain first, report the same day, shrink the launch instead of moving it blindly, and prove access control against the client's own system. A prompt is not an access control."

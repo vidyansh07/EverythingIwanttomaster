@@ -1,0 +1,366 @@
+id: os-reading-codebases
+track: open-source
+title: Reading a million-line codebase
+minutes: 35
+hook: |
+  Monday, 11:00. A client gives you access to a billing system with 1.1 million lines of code. The two people who wrote it
+  have left. The client says: "Some invoices are charged twice. We have a call at 16:00."
+  You cannot read the system in five hours. You can read **one path** through it, and prove what that path does.
+predict:
+  q: |
+    PostgreSQL's C source and header files hold about 1.8 million lines (counted in December 2026). You read carefully, at
+    200 lines an hour, for 8 hours a day. How long does it take? And what does that tell you about how experts work?
+  a: |
+    `1,800,000 / 200 = 9,000` hours, or `1,125` working days. That is more than four working years, and the code
+    changes every day while you read. So nobody reads it all. Experts are fast because they know **how to find** the 300 lines
+    that answer today's question, and how to check that they found the right ones.
+layers:
+  child: |
+    A city has a million doors. To deliver one letter you do not open them all. You read the address, find the street, and
+    ask a neighbour if you are at the right house. Code has addresses too.
+  client: |
+    We do not need to understand your whole system before we can help. We follow one real invoice from the button to the
+    database, confirm each step by watching it run, and write down what we learn. The next person starts from that map.
+  engineer: |
+    Reading is a search problem with a question as input. Start from an observable string or event, find where it is produced,
+    walk callers to an entry point, and use history to learn why. Treat every static conclusion as a hypothesis until a test,
+    debugger or trace confirms it, because dynamic dispatch, configuration and generated code hide edges.
+diagram:
+  caption: From one visible symptom to a proved path
+  nodes:
+    - { id: sym, label: Visible symptom, sub: exact text or event, x: 0, y: 1, kind: actor }
+    - { id: site, label: Producing line, sub: grep, x: 1, y: 1, kind: service }
+    - { id: call, label: Callers, sub: up to an entry point, x: 2, y: 1, kind: service }
+    - { id: hist, label: History, sub: "blame, log -S", x: 2, y: 3, kind: store }
+    - { id: hypo, label: Hypothesis, sub: one sentence, x: 3, y: 1, kind: queue }
+    - { id: run, label: Runtime proof, sub: "test, debugger, trace", x: 4, y: 1, kind: compute }
+    - { id: map, label: One-page map, sub: with file and line, x: 4, y: 3, kind: store }
+  edges:
+    - { from: sym, to: site }
+    - { from: site, to: call }
+    - { from: call, to: hypo }
+    - { from: call, to: hist, label: why is it so? }
+    - { from: hist, to: hypo, dashed: true }
+    - { from: hypo, to: run, label: try to break it }
+    - { from: run, to: map }
+  steps:
+    - { focus: [sym, site], say: "Start with something you can see: an error text, a log line, a column value, a URL. Search for its **fixed** part." }
+    - { focus: [site, call], say: "Walk up. Who calls this line? Stop at an entry point: a route, a queue consumer, a cron job, a command." }
+    - { focus: [call, hist], say: "The code tells you what. History tells you why. Find the commit that introduced the odd line, and read its discussion." }
+    - { focus: [hypo], say: "Write one sentence that could be wrong: \"The retry job sends the charge again because it does not reuse the key.\"" }
+    - { focus: [run], say: "Now try to break the sentence. Set a breakpoint, run one test, or change the line and see what fails." }
+    - { focus: [map], say: "Save a one-page map with file paths. It is the deliverable that the client keeps." }
+sections:
+  - h: Read a question, not a repository
+    md: |
+      "Understand the codebase" has no end. "Which line decides that this invoice is charged again?" has one. Write the
+      question first, then give yourself about 20 minutes to build a rough map:
+
+      1. **What runs?** Look at the build file, the Dockerfile, the CI workflow and the process list. They name the real entry points.
+      2. **What does it store?** Read the schema or the migrations. Tables change slowly and use the business's own words.
+      3. **What do the tests promise?** A test is a small, runnable example that somebody believed.
+      4. **Where does it hurt?** Files that are both large and often changed hold most of the risk:
+
+      ```bash
+      git log --since="1 year ago" --format= --name-only | sort | uniq -c | sort -rn | head -20
+      ```
+
+      Old projects often have maps inside. PostgreSQL has 29 `README` files under `src/backend`. The one in
+      `storage/lmgr` explains its four kinds of lock better than most books do.
+  - h: "Worked example: where does \"deadlock detected\" come from?"
+    md: |
+      Suppose a client sends you `ERROR: deadlock detected` and asks how PostgreSQL decides that. This is a real trace, from
+      the source in December 2026:
+
+      | Step | What you do | What you find |
+      |---|---|---|
+      | 1 | Search for the fixed text | `errmsg("deadlock detected")` in `storage/lmgr/deadlock.c`, inside `DeadLockReport` |
+      | 2 | Search for callers | `lock.c` calls it after a wait for a lock has failed |
+      | 3 | Read what failed | `WaitOnLock` calls `ProcSleep` in `proc.c` |
+      | 4 | Ask when the check runs | `ProcSleep` starts a timer with `DeadlockTimeout`, which is `1000` ms by default |
+      | 5 | Find a runnable example | `src/test/isolation/specs/deadlock-simple.spec` |
+
+      Five searches and perhaps 200 lines. Now you can explain something useful: PostgreSQL does **not** look for deadlocks when a
+      wait starts. It waits one second first, because the check is expensive and most waits end on their own.
+    reveal:
+      q: "You search for the full text \"Order 8841 is on hold for customer 17\" and find nothing. What do you search for instead?"
+      a: |
+        Search for a fixed fragment, such as `is on hold for`. The numbers are filled in when the code runs, so the full
+        sentence never appears in the source. If the fragment is missing too, look in translation files, database tables, and
+        dependencies. Then check that you have the version that is really deployed.
+  - h: History answers "why is this line here?"
+    md: |
+      Strange code is often a scar from an incident. Four commands do most of the work:
+
+      | Question | Command |
+      |---|---|
+      | Who last changed this line? | `git blame -w file` (`-w` ignores whitespace changes) |
+      | Which commit **added or removed** this text? | `git log -S'limit = 90'` |
+      | Which commits touched a line that matches? | `git log -G'limit = 90'` |
+      | How did one function evolve? | `git log -L :charge:pay.py` |
+
+      The difference between `-S` and `-G` is a good interview question. `-S` looks for commits that change the **number of times** the
+      text occurs. `-G` looks for commits whose changed lines match a pattern, so it also shows a commit that only indented the line.
+
+      `blame` names the last person who touched a line, and that is often a formatter. Follow the commit to its pull request
+      or mailing list thread. The review is where somebody asked your question before you.
+  - h: What the text of the code cannot show you
+    md: |
+      Search finds edges that are written down. Many are not:
+
+      - **Dispatch through data.** In PostgreSQL, `ExecProcNode(node)` calls `node->ExecProcNode(node)`, a function pointer. "Go to definition" cannot tell you which of the scan or join functions runs.
+      - **Registration.** Decorators, dependency injection and plugin folders call code that has no visible caller.
+      - **Configuration.** A feature flag may make the branch that you are reading dead in production.
+      - **Generated or patched code.** The file that runs may not be in the repository.
+
+      So finish with a run. Set a breakpoint and read the real stack. Or do a quick **mutation**: change the line, run the tests, and
+      see what fails. If nothing fails, either the line does not matter or no test protects it. Both facts are useful.
+  - h: Using an AI agent without fooling yourself
+    md: |
+      An agent can search faster than you can. It can also describe a tidy design that does not exist. Ask it for **claims that can be
+      checked**: "List each step from the route to the charge, with file, line and the text of the line. Mark every step that you
+      inferred." Open each reference yourself. Then ask for the one test that would prove the path wrong, and run it.
+
+      In an interview, say it this way: the agent proposes, the running program decides.
+real:
+  name: How Google's developers search code
+  md: |
+    A 2015 study by Sadowski, Stolee and Elbaum, *How Developers Search for Code: A Case Study*, combined a survey of 27 Google
+    developers with search logs. Developers ran an average of **five search sessions with 12 queries in total each workday**.
+    They mostly searched code they already partly knew, and they were often looking for an example, or for where
+    something is and what it does. Search is not a sign that you are new. It is how people work in a codebase that no one can hold in memory.
+numbers:
+  - { n: about 1.8M, what: "lines in PostgreSQL's .c and .h files, counted in December 2026" }
+  - { n: "5 sessions, 12 queries", what: "average code searching per developer per workday at Google, in a 2015 study" }
+  - { n: 1 second, what: "how long PostgreSQL waits for a lock before it checks for a deadlock, by default" }
+  - { n: 20 minutes, what: a sensible limit for the first map before you follow one path }
+say: |
+  "I do not try to understand a million lines. I start with one question and one visible symptom. I search for the fixed part of
+  the error text, find the line that produces it, and walk up the callers to an entry point. When a line looks strange I use git blame and
+  log dash S to find the commit and the review that explain it. Then I write my conclusion as one sentence and try to break it with a
+  breakpoint or a failing test, because dynamic dispatch and configuration hide things that search cannot see. At the end I leave
+  a one-page map with file references. I use an AI agent to speed up the search, but I open every line it cites."
+traps:
+  - "Reading from `main` downwards. You spend the day in start-up code that has nothing to do with the question."
+  - "Trusting \"find references\" as complete. Registries, reflection and configuration create calls that no tool lists."
+  - "Stopping at `git blame` and naming a person. The last editor often only moved or formatted the line."
+  - "Reading the main branch when production runs a release from eight months ago."
+cards:
+  - { q: "What is the first thing to write down before you open a large codebase?", a: "One question that has an end, such as \"which line decides X?\"" }
+  - { q: "What is the difference between `git log -S` and `git log -G`?", a: "`-S` finds commits that change how many times a text occurs. `-G` finds commits whose changed lines match a pattern." }
+  - { q: "Why might a function with no visible callers still run in production?", a: "It can be registered by a decorator, configuration, reflection, a plugin folder or a function pointer." }
+  - { q: "How do you find risky files in a repository quickly?", a: "Look for files that are both large and frequently changed." }
+  - { q: "What does it mean if you break a line and every test still passes?", a: "The line does not matter, or no test protects it. Find out which before you edit it." }
+  - { q: "How do you make an AI agent's code explanation checkable?", a: "Ask for file, line and quoted code for each step, with inferred steps marked. Then run a test that could disprove it." }
+links:
+  - { t: "How Developers Search for Code: A Case Study (2015)", u: "https://research.google/pubs/how-developers-search-for-code-a-case-study/" }
+  - { t: "PostgreSQL lock manager README", u: "https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/README" }
+  - { t: "git log documentation (-S, -G, -L)", u: "https://git-scm.com/docs/git-log" }
+games:
+  - id: history-detective
+    type: trace
+    title: Which commit does each command show?
+    level: 5
+    prompt: "A payment call has a 90 second limit, and the client wants to know why. Use the history to work out what each command reports."
+    setup: |
+      The five commits, oldest first:
+
+      | Commit | Change |
+      |---|---|
+      | A | creates `pay.py`. Line 2 is `    limit = 30` |
+      | B | changes line 2 to `    limit = 90` |
+      | C | changes line 2 to `    limit = 90  # seconds`, and adds a `dry` argument on line 1 |
+      | D | moves `pay.py` to `billing/pay.py` with no other change |
+      | E | wraps the body in `if not dry:`, so the line becomes `        limit = 90  # seconds` |
+    steps:
+      - { q: "Plain `git blame billing/pay.py`: which commit is shown for the `limit` line?", a: [E], options: [A, B, C, D, E], why: "E changed the indentation, so E is the last commit that touched the line. That does not explain the number." }
+      - { q: "Now `git blame -w billing/pay.py`. Which commit is shown for the `limit` line?", a: [C], options: [A, B, C, D, E], why: "`-w` ignores whitespace, so E no longer counts. Blame follows the rename in D by itself. C added the comment, so C is now the last real edit." }
+      - { q: "`git log -S'limit = 90'` over the whole repository. Which commit introduced the text?", a: [B], options: [A, B, C, D, E], why: "Only B changes the number of occurrences, from 0 to 1. In C and E the count stays at 1. D is a pure rename, and git pairs the two files." }
+      - { q: "`git log -G'limit = 90'` over the whole repository. Which commits are listed?", a: ["B, C and E"], options: ["B only", "B, C and E", "A and B", "C and E"], why: "`-G` matches changed lines. B, C and E each have an added or removed line with that text. D changed no lines." }
+      - { q: "Which commit's pull request do you open to answer the client's question?", a: [B], options: [B, C, E], why: "B is where somebody decided on 90. Blame alone led you to E, and then to C. Neither made the decision." }
+    why: "Blame answers \"who touched this last?\". The question was \"who decided this?\". `-S` skips the formatting noise and goes to the decision. You can rebuild this repository in two minutes and check every answer."
+    hint: "`-S` counts occurrences before and after each commit. It lists the commit only if the count changed."
+  - id: hidden-dispatch
+    type: output
+    title: Read code with hidden callers
+    level: 4
+    lang: python
+    prompt: "This is a small version of a pattern you will meet in most large Python services. No line calls `audit` or `charge` by name. What is printed?"
+    code: |
+      HANDLERS = {}
+
+      def on(event, order=10):
+          def register(fn):
+              HANDLERS.setdefault(event, []).append((order, fn.__name__, fn))
+              return fn
+          return register
+
+      @on("invoice.due")
+      def charge(ctx):
+          ctx["log"].append("charge")
+          if ctx.get("retry"):
+              emit("invoice.due", {"log": ctx["log"]})
+
+      @on("invoice.due", order=5)
+      def audit(ctx):
+          ctx["log"].append("audit")
+
+      def emit(event, ctx):
+          for _, _, fn in sorted(HANDLERS[event], key=lambda h: h[:2]):
+              fn(ctx)
+
+      ctx = {"log": [], "retry": True}
+      emit("invoice.due", ctx)
+      print(ctx["log"])
+    answer: "['audit', 'charge', 'audit', 'charge']"
+    why: "`audit` runs first because its order is 5, although it is defined second. Then `charge` emits the same event again, with a new context that has no `retry` key. So the second round stops there. The customer is charged twice, and no search for `charge(` shows it."
+    hint: "Follow the registry, not the order of the definitions. Which keys does the second context have?"
+  - id: blast-radius
+    type: code
+    title: Which entry points can this change break?
+    level: 4
+    prompt: |
+      You must change one function in a codebase that you do not know. `calls` lists pairs `[caller, callee]`. `entries` lists the entry
+      points (routes, jobs, commands). Return every entry point that can reach `target`, **nearest first**, as pairs `[entry, distance]`.
+
+      Distance is the smallest number of calls from the entry point to the target. Break ties by name. If the target itself is an entry point, its distance is
+      0. The call graph can contain cycles.
+    fn: blastRadius
+    starter: |
+      function blastRadius(calls, entries, target) {
+        // calls: [["routePay", "charge"], ...]
+        return []
+      }
+    tests:
+      - { in: [[["routePay", "charge"], ["charge", "send"]], ["routePay"], "send"], out: [["routePay", 2]] }
+      - { in: [[["a", "x"], ["b", "x"], ["c", "y"]], ["c", "b", "a"], "x"], out: [["a", 1], ["b", 1]] }
+      - { in: [[["job", "retry"], ["retry", "charge"], ["charge", "retry"], ["routePay", "charge"]], ["job", "routePay"], "charge"], out: [["routePay", 1], ["job", 2]] }
+      - { in: [[["a", "b"]], ["a", "z"], "z"], out: [["z", 0]] }
+      - { in: [[], ["a"], "b"], out: [] }
+      - { in: [[["m", "m"], ["m", "t"]], ["m"], "t"], out: [["m", 1]] }
+      - { in: [[["r1", "a"], ["a", "b"], ["b", "t"], ["r1", "t"], ["r2", "b"], ["cron", "r2"], ["cli", "other"]], ["r1", "r2", "cron", "cli"], "t"], out: [["r1", 1], ["r2", 2], ["cron", 3]] }
+    solution: |
+      function blastRadius(calls, entries, target) {
+        const callers = new Map()
+        for (const [from, to] of calls) {
+          if (!callers.has(to)) callers.set(to, [])
+          callers.get(to).push(from)
+        }
+        const dist = new Map([[target, 0]])
+        const queue = [target]
+        for (let i = 0; i < queue.length; i++) {
+          for (const c of callers.get(queue[i]) || []) {
+            if (!dist.has(c)) { dist.set(c, dist.get(queue[i]) + 1); queue.push(c) }
+          }
+        }
+        return entries.filter(e => dist.has(e)).map(e => [e, dist.get(e)])
+          .sort((x, y) => x[1] - y[1] || (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0))
+      }
+    python: |
+      from collections import defaultdict, deque
+
+      def blastRadius(calls, entries, target):
+          callers = defaultdict(list)
+          for frm, to in calls:
+              callers[to].append(frm)
+          dist = {target: 0}
+          queue = deque([target])
+          while queue:
+              fn = queue.popleft()
+              for c in callers[fn]:
+                  if c not in dist:
+                      dist[c] = dist[fn] + 1
+                      queue.append(c)
+          return sorted(([e, dist[e]] for e in entries if e in dist), key=lambda p: (p[1], p[0]))
+    hints:
+      - "Starting from each entry point repeats a lot of work. Which direction needs only one search?"
+      - "Reverse every edge, then run a breadth-first search from the target."
+      - "Record the distance the first time you see a function. That also stops cycles."
+    complexity: "O(V + E) for the search, plus O(k log k) to sort k entry points"
+    say: |
+      "I reverse the call graph and run one breadth-first search from the function I want to change. The first visit gives the shortest
+      distance, and the visited map handles recursion. I would also tell the client that this is a lower bound: calls made through
+      registries or configuration are missing from a static graph."
+    why: "One reverse search replaces one search per entry point. The result is your regression test list, nearest first."
+  - id: grep-finds-nothing
+    type: choice
+    title: The error text is not in the code
+    level: 4
+    prompt: |
+      Users see `Shipment 5512 blocked: carrier rejected zone EU-7`. You run a recursive, plain-text `grep` for that whole line over all source files in
+      the repository, including ignored folders. It finds nothing. Which explanations are possible? Select all that apply.
+    options:
+      - { t: "The source has a template, and the number and zone are filled in at run time", ok: true, why: "The most common cause. Search for a fixed fragment such as `carrier rejected zone`." }
+      - { t: "The text comes from another service, and this code only passes it on", ok: true, why: "Look at the raw response from the carrier's API. The words may belong to that system." }
+      - { t: "The message is stored in a database table that administrators can edit", ok: true, why: "Common in older business systems. Search the data as well as the code." }
+      - { t: "The line that raises the error has never been committed with a test", why: "Tests have no effect on whether the text is in the source. It would still be found." }
+      - { t: "The function that builds the text is reached only through a function pointer", why: "That hides the **caller**, not the text. A text search still finds the string." }
+      - { t: "Production runs a different version from the branch that you checked out", ok: true, why: "Check the deployed commit before you spend an hour on the wrong code." }
+    why: "A failed search is evidence. It tells you that the text is assembled, stored elsewhere, or from another version. Indirect calls make it hard to walk *up* from the line, but they do not hide the line."
+  - id: four-pm-call
+    type: sim
+    title: "Client call at 16:00: charged twice"
+    level: 5
+    role: Forward deployed engineer, first day on site
+    prompt: "You have access to the code since 11:00. Find out why some invoices are charged twice, and be honest about what you know."
+    meters:
+      - { id: time, label: Time left, start: 100 }
+      - { id: proof, label: Strength of evidence, start: 5 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: a
+    nodes:
+      a:
+        text: "1.1 million lines and no documentation. You have one example: invoice 77120, charged at 02:00:04 and 02:05:09. Where do you start?"
+        choices:
+          - { t: "Find the code that writes a row to the charges table, and list what can call it", to: b, fx: { time: -15, proof: 20 }, say: "Three callers: a web route, a nightly job, and a retry worker. The times suggest the last two." }
+          - { t: "Read the billing module from the top, so that you do not miss anything", to: a2, fx: { time: -45 }, say: "By 13:30 you know a lot about tax rounding. Nothing about double charges." }
+          - { t: "Ask an AI agent for an explanation of the whole billing design", to: a2, fx: { time: -20, trust: -5 }, say: "You receive a clear page about an idempotency layer. You look for it. It was removed two years ago." }
+      a2:
+        text: "Time has gone. You still have the example invoice and its two timestamps, five minutes apart."
+        choices:
+          - { t: "Start from the example: which code writes a charge, and what runs every 5 minutes?", to: b, fx: { time: -15, proof: 20 }, say: "A retry worker runs every five minutes. Now you have a path to test." }
+          - { t: "Tell the client that you need two more weeks before you can say anything", to: late, fx: { trust: -40 }, say: "They needed one fact today." }
+      b:
+        text: "The retry worker picks up charges with status `pending` after five minutes. The payment call has a 90 second limit. `git log -S` shows that the idempotency key was removed in a commit called \"simplify client\". What now?"
+        choices:
+          - { t: "Write a test: the provider charges the card but its reply is lost. Then run the retry worker", to: c, fx: { time: -20, proof: 50 }, say: "The test shows two charges. You have the path, the commit, and a way to repeat it." }
+          - { t: "It fits perfectly, so go to the call and present it as the cause", to: d, fx: { proof: 5, trust: -5 }, say: "It is probably right. You have not seen it happen." }
+          - { t: "Put the key back and deploy before the call", to: broke, fx: { trust: -45 }, say: "The provider now rejects the old key format, and every charge fails for ten minutes." }
+      c:
+        text: "15:50. The finance director joins the call and asks: \"How many customers, and is it still happening?\""
+        choices:
+          - { t: "\"It is still possible tonight. I can pause the retry worker now. I counted 41 possible pairs, and need finance to confirm them.\"", to: win, fx: { trust: 30 }, say: "They agree to pause it. Late charges are easier to repair than double ones." }
+          - { t: "\"It is a race between the retry worker and a lost acknowledgement in the payment client.\"", to: part, fx: { trust: -10 }, say: "True, and it does not answer either question." }
+      d:
+        text: "On the call, their senior developer asks: \"Did you reproduce it? We suspected that worker last year and it was not the cause.\""
+        choices:
+          - { t: "\"Not yet. It is my leading theory. I will run a test for the lost reply and send you the result by 18:00.\"", to: part, fx: { trust: 5, proof: 10 }, say: "Honest, and it gives them a time. A test before the call would have been stronger." }
+          - { t: "\"The code is clear. It has to be that.\"", to: lost, fx: { trust: -40 }, say: "They stop listening. You have claimed certainty that you do not have." }
+      win: { text: "One symptom, one path, one test, one safe action. You read about 400 lines out of 1.1 million, and you can prove what they do.", end: win }
+      part: { text: "The finding is probably right, but the client does not yet have what they need: proof, or an answer in their own terms.", end: partial }
+      late: { text: "You asked for time to understand everything. The client heard that you know nothing.", end: fail }
+      broke: { text: "You changed a system before you understood it. The original bug was smaller than your fix.", end: fail }
+      lost: { text: "The theory may even be correct. Without evidence, a confident tone made it weaker.", end: fail }
+    why: "Work from one concrete example, not from the top of the code. Prove it with a test before you claim it. Then answer the client's questions in their order: is it still happening, who is affected, what do we do now?"
+  - id: explain-approach
+    type: explain
+    title: "\"How do you approach a codebase you have never seen?\""
+    level: 4
+    audience: A senior engineer who interviews for a client-facing role
+    seconds: 90
+    prompt: "Answer aloud. Use one real example from your own work, or the PostgreSQL deadlock trace from this lesson."
+    rubric:
+      - Starts with a question or a symptom, not with "I read the README"
+      - Names a concrete way to find the first line, such as a search for fixed error text
+      - Uses history to learn why the code is the way it is
+      - Says how the conclusion was tested at run time
+      - Names one thing that static reading can miss
+      - Ends with what was left behind for the next person
+    model: |
+      "I start from a question. For example, I wanted to know when PostgreSQL decides that there is a deadlock. I searched for the error
+      text and found it in deadlock dot c. I walked up the callers to the function that puts a process to sleep while it waits for a
+      lock. There I saw a timer of one second, so the check does not run at once. That was my theory. To test it, I would run the
+      two-session deadlock test that ships with the source, set the timeout to five seconds, and see the error arrive later. If a line looks strange, I look
+      for the commit that added it. I am careful with function pointers and registries, because search does not show those calls. Then I write
+      a short map with file names, so the next person starts where I finished."
+    why: "Interviewers listen for a method that has a start, a check and an end. \"I read the docs and ask questions\" has none of them."

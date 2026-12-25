@@ -1,0 +1,318 @@
+id: dist-raft
+track: distributed
+title: "Raft: elections, logs and safety"
+minutes: 50
+hook: |
+  Your Kubernetes cluster keeps its memory in etcd, on five small servers. At 04:10 the leader's power supply dies, one millisecond after it told a client "saved".
+  About a second later another server is in charge, and the saved value is there. No person decided anything. **Four machines that cannot see the whole picture agreed on who leads, and on what was promised.**
+predict:
+  q: |
+    Five servers each hold a copy of a log. The leader may say "saved" once **three** copies have an entry. The leader then dies. A new leader needs votes from **three** servers.
+    Why is it certain that at least one voter has the entry? And what must that voter do with this knowledge?
+  a: |
+    Two groups of three out of five must share at least one server, because `3 + 3 > 5`. That shared server has the entry. It must **refuse its vote** to any candidate whose log is behind its own.
+    So a candidate without the entry cannot reach three votes. This is the centre of Raft's safety.
+layers:
+  child: |
+    Five friends each write the same diary. One is the captain, and says what to write. A line counts once three friends have written it. If the captain leaves, they vote. Nobody votes for a friend whose diary is behind their own.
+  client: |
+    We keep your critical settings on five machines that vote. If up to two of them fail, the others choose a new leader within seconds, and nothing that was confirmed is lost.
+    If three fail, the system stops instead of guessing. That is on purpose: a pause can be repaired, and two different truths often cannot.
+  engineer: |
+    Raft replicates a log through one leader per term. A majority elects the leader, and a majority stores an entry before it commits. Voters reject candidates with less up-to-date logs, so each committed entry is in every future leader's log.
+    A leader commits only entries of its own term by counting copies.
+diagram:
+  caption: One leader, five logs, three copies make a commit
+  nodes:
+    - { id: client, label: Client, x: 0, y: 2, kind: actor }
+    - { id: s1, label: S1 leader, sub: term 4, x: 2, y: 2, kind: service }
+    - { id: s2, label: S2 follower, sub: has entry 7, x: 1, y: 0, kind: store }
+    - { id: s3, label: S3 follower, sub: has entry 7, x: 3, y: 0, kind: store }
+    - { id: s4, label: S4 follower, sub: slow disk, x: 1, y: 4, kind: store }
+    - { id: s5, label: S5 follower, sub: network cut, x: 3, y: 4, kind: store }
+    - { id: sm, label: State machine, sub: applies in log order, x: 4, y: 2, kind: compute }
+  edges:
+    - { from: client, to: s1, label: write }
+    - { from: s1, to: s2, label: AppendEntries }
+    - { from: s1, to: s3, label: AppendEntries }
+    - { from: s1, to: s4 }
+    - { from: s1, to: s5, label: retry, dashed: true }
+    - { from: s1, to: sm, label: apply }
+  steps:
+    - { focus: [client, s1], say: "All writes go to the leader. It adds the command to its own log as entry 7, marked with term 4." }
+    - { focus: [s1, s2, s3, s4, s5], say: "It sends the entry to all followers at once. Each message also names the entry **before** it, so that a follower with a gap can say no." }
+    - { focus: [s1, s2, s3], say: "S2 and S3 save it to disk and answer. With the leader's own copy, that makes three of five. Entry 7 is **committed**." }
+    - { focus: [s1, sm, client], say: "The leader applies the entry to its state machine and answers the client. It did not wait for the slowest servers." }
+    - { focus: [s4, s5], say: "S4 and S5 catch up later. If S1 dies now, S5 can stand for election, but S2 and S3 refuse it, because their logs are newer." }
+sections:
+  - h: What you buy with Raft
+    md: |
+      Raft gives you a **replicated log**: the same commands, in the same order, on several machines. If each machine applies the same log to a deterministic program, all of them reach the same state.
+      etcd, Consul and CockroachDB use it. Kafka's KRaft mode uses a variant for its metadata.
+
+      | Servers | Majority | Failures survived |
+      |---|---|---|
+      | 3 | 2 | 1 |
+      | 4 | 3 | **1** |
+      | 5 | 3 | 2 |
+      | 7 | 4 | 3 |
+
+      Four servers survive no more failures than three, and each write needs one more copy. So use odd numbers. More servers also do **not** make writes faster, because one leader does all the ordering. Systems that need more throughput run many Raft groups, one for each range of data.
+  - h: "Terms and elections"
+    md: |
+      Time is divided into **terms**, numbered 1, 2, 3. Each term has at most one leader. A term number works like a logical clock: a server that sees a higher one updates itself, and a leader that sees a higher one steps down.
+
+      1. A follower that hears nothing for its **election timeout** becomes a candidate. It adds one to the term, votes for itself, and asks the others.
+      2. A server gives **one vote per term**, first come, first served, and writes it to disk before it answers. Without that write, a restart could let it vote twice.
+      3. It refuses if the candidate's log is less *up to date*: compare the term of the last entry first, and if they are equal, compare the length.
+      4. A majority of votes makes a leader. It sends heartbeats at once, so that the others stay calm.
+
+      Two candidates can split the votes. Raft's answer is simple: **random** timeouts, 150 to 300 ms in the paper. One server usually wakes first and wins.
+      In the paper's test with five servers, 5 ms of randomness was enough for a median downtime of 287 ms.
+    reveal:
+      q: A log ends in (term 3, length 4). Another ends in (term 2, length 9). Which is more up to date?
+      a: |
+        The **shorter** one, because its last term is higher. The five extra entries come from an old leader. A leader elected in a later term proves that a majority had moved on, so those extra entries cannot have been committed.
+  - h: Making the logs equal
+    md: |
+      Each `AppendEntries` message carries the index and term of the entry just before the new ones. If the follower does not have exactly that entry, it refuses. The leader steps back and tries earlier, until they agree. From there, the leader's version wins: the follower removes entries that *conflict*, and copies the leader's.
+
+      This gives the **log matching** property: if two logs have an entry with the same index and term, everything before it is equal too.
+
+      A leader never changes its own log. It only appends. So a follower may lose entries, but only entries that were never committed.
+  - h: "The rule that candidates forget"
+    md: |
+      Is an entry committed as soon as a majority has it? **No**, not if it comes from an *earlier* term. This is Figure 8 in the paper:
+
+      1. S1 leads term 2, and copies an entry to S2 only. Then it crashes.
+      2. S5 wins term 3 with votes from S3 and S4, writes a different entry at the same index, and crashes.
+      3. S1 returns, wins term 4, and copies its old term-2 entry to S3. Now three of five have it.
+      4. S1 crashes again. S5 can still **win**, because its last term is 3, and that is higher than 2. It overwrites the entry on all servers.
+
+      If S1 had answered "committed" in step 3, a promise would be broken. So a leader counts copies only for entries of its **own current term**. Older entries are committed together with the first new one. For this reason a new leader normally writes an empty entry (a **no-op**) at once.
+    reveal:
+      q: In step 3, suppose that S1 had also copied a new term-4 entry to both S2 and S3 before it crashed. Could S5 still win?
+      a: |
+        No. S2 and S3 now have a last term of 4, which is higher than S5's 3, so they refuse. S5 can collect only its own vote and S4's: two of five.
+        The term-4 entry is committed, and the old term-2 entry before it is now safe as well.
+  - h: "Reads, repeats and daily operation"
+    md: |
+      **Reads.** A leader that was cut off may not know that it has been replaced. If it answers from memory, the read can be stale. Safe choices: *ReadIndex* (note the commit index, and confirm by one heartbeat round that you still lead), or a *leader lease* (no message, but you trust clocks to run at nearly the same speed).
+
+      **Repeats.** If a leader commits and dies before it answers, the client sends the command again. Raft would then apply it twice. The state machine must remember client ids and sequence numbers.
+
+      **Trouble in practice.**
+      - Each write waits for a disk flush. A slow disk delays heartbeats and causes elections. etcd's defaults are a 100 ms heartbeat and a 1,000 ms election timeout, so for servers far apart you must raise both.
+      - A server that returns from a network cut may have a very high term, and force the healthy leader to step down. **Pre-vote** fixes this: ask "would you vote for me?" before you raise the term.
+      - Change members one at a time. Add a new server as a **learner** without a vote until its log has caught up.
+real:
+  name: "Cloudflare, 2 November 2020: a switch that was half dead"
+  md: |
+    A network switch failed only partly. In a three-node etcd cluster, two nodes could no longer talk to each other, while both could still reach the third. Each node had a different picture of who was alive.
+    Raft promises safety in this case. It does not promise progress. According to Cloudflare, the cluster could not settle on a stable leader and became read-only. The system that manages their databases depended on etcd. It could not see that two database clusters were healthy, and promoted new primaries. Rebuilding the replicas afterwards took hours.
+    The API and the dashboard were affected for 6 hours and 33 minutes, although the switch fault was short. Cloudflare called its report "A Byzantine failure in the real world". Researchers have since reproduced the fault, and debated the exact cause in etcd.
+numbers:
+  - { n: "⌊n/2⌋ + 1", what: "majority of n servers: 2 of 3, 3 of 5, 4 of 7" }
+  - { n: "150 to 300 ms", what: "random election timeout suggested in the Raft paper" }
+  - { n: "100 ms and 1,000 ms", what: "etcd's default heartbeat interval and election timeout" }
+  - { n: 1 round trip + disk flush, what: "smallest commit time: to the fastest majority, not to all" }
+say: |
+  "Raft keeps the same log on several servers. One leader per term orders the writes, and an entry is committed once a majority has it on disk. If the leader dies, a follower times out, raises the term and asks for votes. A server votes once per term, and never for a log that is behind its own.
+  Any two majorities share a server, so a new leader always has every committed entry. There is one subtle rule: a leader counts copies only for entries of its own term, so it starts with a no-op.
+  In practice I watch disk latency, because slow flushes cause elections. I also do not let a leader answer reads from memory, unless it has confirmed that it still leads."
+traps:
+  - "Saying \"committed means that a majority has it\" and stopping there. Name the current-term rule."
+  - "Saying that the longest log wins. The last term is compared first."
+  - "Adding servers to make writes faster. One leader orders everything, and each added server is more work."
+  - "Saying \"reads from the leader are always fresh\". An old leader may not know that it was replaced."
+  - "Saying that Raft gives exactly-once. A retry after a lost answer is applied twice, unless the state machine removes duplicates."
+cards:
+  - { q: "How does a voter compare two logs?", a: "By the term of the last entry first. If those are equal, by length." }
+  - { q: "Why must a vote be on disk before the reply?", a: "A server that restarts could otherwise vote twice in one term, and two leaders could win the same term." }
+  - { q: "When may a leader mark an entry as committed by counting copies?", a: "When a majority has it **and** it belongs to the leader's current term. Older entries commit with it." }
+  - { q: "Why does a new leader append a no-op?", a: "To commit something of its own term. That also commits the older entries, and tells it where the commit index is." }
+  - { q: "What problem does pre-vote solve?", a: "A server returning from a network cut, with a high term, would force a healthy leader to step down." }
+  - { q: "How many failures do four servers survive?", a: "One, the same as three. The majority of four is three." }
+  - { q: "Which two costs set Raft's write latency?", a: "The round trip to the fastest majority, and flushing the entry to disk." }
+links:
+  - { t: "Raft paper, extended version (Ongaro and Ousterhout)", u: "https://raft.github.io/raft.pdf" }
+  - { t: "Cloudflare: A Byzantine failure in the real world", u: "https://blog.cloudflare.com/a-byzantine-failure-in-the-real-world/" }
+  - { t: "etcd: Tuning", u: "https://etcd.io/docs/v3.6/tuning/" }
+games:
+  - id: who-can-win
+    type: trace
+    title: Who can win this election?
+    level: 5
+    prompt: "Five servers, plain Raft without pre-vote. Use the voting rule exactly."
+    setup: |
+      Each number is the term of one log entry. S1 led term 4 and has just crashed. The other four can reach each other.
+
+      ```text
+      index    1  2  3  4  5
+      S1       1  1  4            (crashed)
+      S2       1  1  2  2  2
+      S3       1  1  4
+      S4       1  1  2
+      S5       1  1  4
+      ```
+    steps:
+      - q: "S2 has the longest log and becomes a candidate in term 5. How many votes does it get, with its own?"
+        a: ["2"]
+        why: "S4 votes yes: same last term 2, and S2 is longer. S3 and S5 refuse, because their last term 4 is higher than 2. Two votes are not three."
+      - q: "S4 tries in term 6. How many votes does it get, with its own?"
+        a: ["1"]
+        why: "S3 and S5 have a higher last term. S2 has the same last term and a longer log. All three refuse."
+      - q: "S3 tries in term 7. How many votes can it get, with its own?"
+        a: ["4"]
+        why: "S5 has an equal log, and equal is good enough. S2 and S4 have a lower last term. S1 is down."
+      - q: "S3 is now leader. What happens to entries 3, 4 and 5 on S2?"
+        a: ["They are removed and replaced by S3's log"]
+        options: ["They are removed and replaced by S3's log", "They are merged after S3's entries", "They stay, and S2 is excluded", "S3 copies them, since S2's log is longer"]
+        why: "They conflict with the leader's log from index 3. They were on at most two servers (index 3) or one, so they were never committed."
+      - q: "A client had sent the command in S2's entry 4, back in term 2. What did that client see?"
+        a: ["No success reply, so the result was unknown"]
+        options: ["A success reply, which is now broken", "No success reply, so the result was unknown", "A reply that the command was rejected for good"]
+        why: "The leader answers only after the commit, and this entry never had a majority. The client must look it up, or send it again with the same id."
+      - q: "Later, S2 alone is cut off. It keeps starting elections, and is now at term 11. The link returns. It answers S3's message with term 11. What does S3 do?"
+        a: ["It steps down, and a new election follows"]
+        options: ["It steps down, and a new election follows", "It ignores S2, because S2's log is behind", "It tells S2 to go back to term 7"]
+        why: "In plain Raft, any higher term makes a leader step down, even if the sender could never win. Pre-vote prevents this: S2 could not have raised its term without a possible majority."
+    why: "Last term first, then length. The longest log lost, and the committed entry (term 4, index 3) is in the log of the only servers that could win."
+    hint: "For each voter, compare the last term. Look at the length only if the terms are equal."
+  - id: advance-commit
+    type: code
+    title: Move the commit index, safely
+    level: 5
+    prompt: |
+      You are the leader. `terms[i]` is the term of your log entry number `i + 1`. `match` holds, for each **follower**, the highest log index that it is known to share with you. The cluster is you plus those followers.
+
+      Return the new commit index: the highest index that a majority holds **and** whose entry is from `currentTerm`. If there is none above `commit`, return `commit`.
+    fn: advanceCommit
+    starter: |
+      function advanceCommit(terms, match, currentTerm, commit) {
+        return commit
+      }
+    tests:
+      - { in: [[1, 1, 2], [3, 2, 1, 0], 2, 0], out: 0 }
+      - { in: [[1, 1, 2], [3, 3, 1, 0], 2, 0], out: 3 }
+      - { in: [[1, 2], [2, 2, 1, 1], 4, 1], out: 1 }
+      - { in: [[1, 2, 4], [3, 3, 1, 1], 4, 1], out: 3 }
+      - { in: [[3, 3, 3, 3], [4, 2], 3, 1], out: 4 }
+      - { in: [[3, 3, 3, 3], [4, 2, 1], 3, 1], out: 2 }
+      - { in: [[5, 5], [], 5, 0], out: 2 }
+      - { in: [[2, 2, 2], [0, 0, 0, 0], 2, 2], out: 2 }
+      - { in: [[1, 1, 2, 5, 5, 5, 5, 5], [8, 7, 6, 5, 3, 0], 5, 3], out: 6 }
+      - { in: [[1, 1, 2, 2, 2, 6], [6, 5, 5, 5, 0, 0], 6, 2], out: 2 }
+    solution: |
+      function advanceCommit(terms, match, currentTerm, commit) {
+        const held = [terms.length, ...match].sort((a, b) => b - a)   // the leader holds all of its own log
+        const majority = Math.floor(held.length / 2) + 1
+        const n = held[majority - 1]                                  // at least `majority` servers hold index n
+        return n > commit && terms[n - 1] === currentTerm ? n : commit
+      }
+    python: |
+      def advanceCommit(terms, match, currentTerm, commit):
+          held = sorted([len(terms)] + match, reverse=True)   # the leader holds all of its own log
+          majority = len(held) // 2 + 1
+          n = held[majority - 1]                              # at least `majority` servers hold index n
+          return n if n > commit and terms[n - 1] == currentTerm else commit
+    hints:
+      - "Do not forget the leader's own copy. It holds every index up to `terms.length`."
+      - "Sort the indexes from high to low. The value at position `majority` (counting from 1) is held by at least a majority."
+      - "Check the term of that entry. If it is older than `currentTerm`, no lower index can help either, because terms never decrease along a log."
+    complexity: "O(n log n) for n servers. The length of the log does not matter."
+    say: |
+      "I collect the highest index that each server holds, my own included, and sort from high to low. The value at the majority position is the highest index on a majority. I commit it only if that entry is from my current term.
+      If it is older, a server with a newer last term could still win an election and overwrite it. That is Figure 8 in the paper. Checking one index is enough, because terms never go down along the log."
+    why: "Most people write the sorted median and forget the term check. The last test, a new leader whose no-op has reached only one follower, is where that loses confirmed data."
+  - id: vanishing-entry
+    type: bug
+    title: The confirmed write that vanished
+    level: 5
+    lang: python
+    prompt: |
+      This follower handler passes its tests. In production, the network can delay a message and deliver it after newer ones. Once a month, an entry that was confirmed to a client is missing after a leader crash.
+
+      `self.log` is a Python list, and entry number 1 is `self.log[0]`. `step_down` saves a new term to disk. Which line is wrong?
+    code: |
+      def on_append(self, m):
+          if m.term < self.term:
+              return Reply(self.term, ok=False)
+          self.step_down(m.term)
+          self.reset_election_timer()
+          if m.prev_index > len(self.log) or self.term_at(m.prev_index) != m.prev_term:
+              return Reply(self.term, ok=False)
+          self.log[m.prev_index:] = m.entries
+          self.disk.save_log(self.log)
+          last_new = m.prev_index + len(m.entries)
+          self.commit_index = max(self.commit_index, min(m.leader_commit, last_new))
+          return Reply(self.term, ok=True, match=last_new)
+    bug: "        self.log[m.prev_index:] = m.entries"
+    fix: |
+      Remove entries only from the first real conflict:
+      ```python
+      for i, entry in enumerate(m.entries):
+          pos = m.prev_index + i
+          if pos < len(self.log) and self.log[pos].term != entry.term:
+              del self.log[pos:]
+          if pos >= len(self.log):
+              self.log.append(entry)
+      ```
+    why: |
+      The slice throws away everything after `prev_index`, even if it is correct. The leader sends entry 5, and later entries 5 and 6. The follower stores both and confirms 6, and the leader commits it. Now the delayed first message arrives. It is valid, from the same term, and the slice deletes entry 6.
+      The follower has promised a copy that it no longer has. If the leader crashes now, a server without entry 6 may win.
+    hint: "What happens if an old message with fewer entries arrives after a newer one, in the same term?"
+  - id: fresh-read
+    type: order
+    title: A fresh read from a brand-new leader
+    level: 4
+    prompt: |
+      A follower has just won an election. The first client read arrives **after** the leader's no-op is committed. The leader uses ReadIndex, as described in the Raft thesis, and not leases. Put the steps in order.
+    items:
+      - The candidate receives votes from a majority for the new term
+      - The leader appends an empty entry of its own term to its log
+      - A majority stores the empty entry, so the leader knows the true commit index
+      - The client's read arrives, and the leader notes the current commit index as the read index
+      - The leader sends a heartbeat round, and a majority answers in the same term
+      - The leader waits until its state machine has applied everything up to the read index
+      - The leader reads the value from its state machine and answers the client
+    why: |
+      The no-op comes first because a new leader *has* all committed entries, but does not yet know which of them are committed. The heartbeat round must come **after** the read arrives. An earlier round proves only that it was leader before.
+      The wait for the state machine matters, because committed and applied are two different positions. No step writes the read to the log, so the read needs no disk flush.
+    hint: "What must the leader learn about the past, and what must it prove about the present?"
+  - id: two-data-centres
+    type: choice
+    title: "\"We have two data centres. Make it survive.\""
+    level: 4
+    prompt: |
+      A client has data centres in Lyon and Paris. They want the Raft-based configuration store to continue **automatically** if either whole site is lost, and never to lose a confirmed write. What do you propose?
+    options:
+      - { t: "Three servers in Paris and two in Lyon, as one five-server cluster", why: "Losing Lyon is fine. Losing Paris leaves two of five, which is no majority, so everything stops." }
+      - { t: "Two servers in each city, and one more in a small third site", ok: true, why: "Losing any one site leaves at least three of five. The third site needs little, but it must fail independently of the other two." }
+      - { t: "Three servers in each city, so that both sites are equally strong", why: "The majority of six is four. Losing either site leaves three, so this stops in both cases." }
+      - { t: "One three-server cluster in each city, with asynchronous copying between them", why: "The second cluster can be behind, so a switch can lose confirmed writes. An automatic switch during a link cut can also leave both active." }
+      - { t: "Five servers as three and two, and a script in Lyon that restarts alone when Paris is silent", why: "Lyon cannot tell a dead Paris from a cut link. In a cut, Paris continues with three servers and Lyon starts a second truth." }
+    why: "Two sites can never do this with majority voting. One of them must hold at least half of the votes, and losing that one leaves no majority. The honest answer to the client is the price of a small third site, or a person who decides on the failover."
+    hint: "For each plan, remove one city and count the votes."
+  - id: explain-raft-safety
+    type: explain
+    title: "Convince me that the write is safe"
+    level: 5
+    audience: A senior interviewer who knows Raft and will look for gaps
+    seconds: 150
+    prompt: |
+      *"The leader told the client 'saved', and one millisecond later it burned down. Convince me that the write survives. Then tell me one case in which a majority has an entry and it can still be lost."* Answer out loud.
+    rubric:
+      - "Says that \"saved\" is sent only after a majority has the entry on disk"
+      - Says that an election needs a majority, and that two majorities share at least one server
+      - "Says that a voter refuses a log that is behind its own, comparing last term first and then length"
+      - Concludes that a server without the entry cannot become leader
+      - "Gives the exception: an entry from an earlier term, copied to a majority by a later leader"
+      - "Gives the fix: count copies only for the current term, which is why a new leader writes a no-op"
+      - Does not claim that the cluster always makes progress
+    model: |
+      "The leader says 'saved' only after a majority has written the entry to disk, so three of five in our case. It burned down, so at least two of the four others have it.
+      A new leader needs three votes. Any three servers share at least one with the three that had the entry. That voter compares logs, last term first and then length, and refuses a candidate that is behind. So a server without the entry cannot win, and a leader never deletes from its own log. The write survives.
+      Now the exception. Say the entry was written in term 2 but reached only two servers. In term 3 another server wrote something else in the same place. In term 4 the first leader returns and copies the old entry to a third server. A majority has it, but the term-3 server can still win an election, because its last term is higher, and it overwrites the entry.
+      So Raft does not count copies for old terms. The new leader first commits an entry of its own term, usually an empty one, and the old entries become safe with it. All of this is about safety. If three of five are gone, the cluster stops and waits."
+    why: "Most candidates can tell the first half. The second half shows that you know *why* the rule exists, and not only its name."

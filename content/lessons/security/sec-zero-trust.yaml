@@ -1,0 +1,332 @@
+id: sec-zero-trust
+track: security
+title: Zero trust and enterprise identity
+minutes: 40
+hook: |
+  A contractor's laptop is infected at home. On Monday he connects to the company VPN, with the right password and the right code. The VPN gives his laptop an address *inside* the network.
+  From there, the malware can see 340 internal servers. Most of them ask for nothing, because "only employees can reach them".
+  **One login opened 340 doors. Nobody broke the firewall. It was looking the other way.**
+predict:
+  q: |
+    A company removes its VPN and puts every internal app behind a proxy that checks each request. An attacker steals an employee's password and also reads her one-time code on a fake login page.
+    What else could the proxy check that the attacker does not have?
+  a: |
+    Things that cannot be read out on a fake page. For example: is this a **company device**, proven by a key in its hardware? And was the login tied to the **real website's address**, as a passkey is?
+    A password and a code are information, and information can be passed on. A key that never leaves the device cannot.
+layers:
+  child: |
+    In an old castle, everybody who got past the gate could walk into every room. In a hotel, each door asks for your card, each time. The card opens only your room, and the hotel can switch it off at once.
+  client: |
+    Today, someone who gets onto your network can reach almost everything. We change that. Every application checks who is asking, from which device, and whether that person needs it. A stolen password then opens little or nothing,
+    and when somebody leaves, one change in your directory closes all of it.
+  engineer: |
+    Zero trust removes network location as a source of authority. Each request passes a policy enforcement point, and a policy decision uses the user, device state, resource and context, for a short time. The strength of the system is the strength of its identity plane: phishing-resistant login, bound
+    sessions, workload identities without static secrets, and fast deprovisioning.
+diagram:
+  caption: Every request is decided, not only the login
+  nodes:
+    - { id: user, label: User and laptop, sub: hardware-backed keys, x: 0, y: 1, kind: actor }
+    - { id: idp, label: Identity provider, sub: passkey login, x: 1, y: 0, kind: service }
+    - { id: policy, label: Policy decision, sub: user + device + app, x: 2, y: 0, kind: compute }
+    - { id: device, label: Device inventory, sub: patched? managed?, x: 3, y: 0, kind: store }
+    - { id: proxy, label: Access proxy, sub: enforcement point, x: 2, y: 1, kind: service }
+    - { id: app, label: One internal app, sub: checks its own rights, x: 4, y: 1, kind: service }
+    - { id: logs, label: Access log, x: 2, y: 3, kind: store }
+  edges:
+    - { from: user, to: idp, label: login }
+    - { from: user, to: proxy, label: each request }
+    - { from: idp, to: policy, label: who }
+    - { from: device, to: policy, label: which device }
+    - { from: proxy, to: policy, label: "allow?" }
+    - { from: proxy, to: app, label: signed identity }
+    - { from: proxy, to: logs }
+    - { from: idp, to: proxy, label: session revoked, dashed: true }
+  steps:
+    - { focus: [user, idp], say: "The user logs in once, with a passkey. The identity provider (IdP) is the company's central login service, for example Okta or Microsoft Entra ID." }
+    - { focus: [user, proxy], say: "The laptop is not \"inside\" anything. It asks for **one app**, through a proxy that is reachable from the internet." }
+    - { focus: [proxy, policy, idp, device], say: "For each request the proxy asks for a decision: is this user in the finance group, on a managed laptop that is up to date?" }
+    - { focus: [proxy, app], say: "The app gets a signed statement about the user and still checks **its own** rules: may she see *this* invoice?" }
+    - { focus: [idp, proxy], say: "When something changes, such as a stolen laptop, the IdP pushes an event, and open sessions end now and not at the next login." }
+sections:
+  - h: What the words mean
+    md: |
+      NIST's zero trust paper (SP 800-207, 2020) has a simple core: **being on a network is not a permission.** It names two roles that interviewers like to hear.
+
+      - The **policy decision point** decides. It uses facts about the user, the device, the resource and the moment.
+      - The **policy enforcement point** stands in the path and applies the decision. It can be a proxy, a gateway or a sidecar next to a service.
+
+      The two are separate so that you can write a rule once and enforce it in many places.
+
+      What it is *not*: a product that you buy, or the end of firewalls. Keep the network limits. Just stop treating them as proof of identity. And the proxy does not replace permission checks in the app. It answers "may she use the billing app?", and never "is invoice 8812 hers?"
+  - h: Login that cannot be passed on
+    md: |
+      Modern phishing does not collect passwords for later. A fake site sits **in the middle** and passes everything to the real site at once: the password, the SMS code, even the number in a push message. Then it keeps the session cookie.
+
+      | Method | Relay through a fake site | Why |
+      |---|---|---|
+      | SMS or app code | Works | It is a number, and numbers can be typed anywhere |
+      | Push with number matching | Works | The fake site shows the user the real number |
+      | **Passkey / security key** (WebAuthn) | Fails | The browser signs for the *actual* site address, and the fake address has no key |
+
+      Two holes remain. The first is the **fallback**: if the login page still offers "send me a code", the attacker will choose that. So a strong method protects you only when the weak ones are off, including in account recovery at the help desk.
+
+      The second is the **session**. After login, a cookie is enough. Malware on the laptop copies it and needs no login at all. The answers are managed devices, short sessions for admin tools, and cookies bound to a key in the device. Chrome's version of this,
+      *Device Bound Session Credentials*, became generally available on Windows in spring 2026.
+  - h: "SAML, OIDC and SCIM: three different jobs"
+    md: |
+      Your customer will ask for SSO and SCIM in one breath. They solve different problems.
+
+      | | Job | When it runs |
+      |---|---|---|
+      | **SAML 2.0** | Login, by a signed XML statement (*assertion*) | When a user logs in |
+      | **OIDC** | Login, by a signed JSON token | When a user logs in |
+      | **SCIM** | Creates, changes and **deactivates** accounts through an API | When the directory changes |
+
+      SSO alone does not remove anybody. If Ana is dismissed, she cannot log in *again*, but her open session, her API keys and her personal tokens live on until you end them. SCIM tells you that she left. **Your code** must do the rest.
+
+      Three rules for the code that receives a SAML response:
+
+      1. Use a maintained library. Take the user's data only from the exact element that the signature covers.
+      2. Check the audience, the time limits, and that the response answers a request that you sent.
+      3. Choose the customer's IdP configuration **first**, and accept only users that belong to that customer. Otherwise one customer's admin can issue a statement about another customer's employee.
+    reveal:
+      q: "Two libraries read the same signed XML and see different things. Why is that a security hole?"
+      a: |
+        One parser checks the signature, and the other reads the user name. If an attacker writes XML that they understand differently, the first says "valid" about one element and the second takes the name from another. This happened in ruby-saml in 2025 (CVE-2025-25291 and CVE-2025-25292): with one
+        validly signed document, an attacker could build a login for any user of that organisation.
+  - h: Machines are users too
+    md: |
+      Most identities in a company are not people. They are jobs, services and integrations, and they often hold a password that never expires.
+
+      - **Between your services**: give each workload an identity from the platform and use short certificates or tokens. mTLS proves which service calls. You still need a rule for what it may do.
+      - **From CI to the cloud**: use OIDC federation. The CI system signs a token that says "repository X, branch main", and the cloud returns credentials for an hour. There is no stored key to steal. Match the repository **and** the branch or environment, or any branch can deploy.
+      - **For people with great power**: no permanent admin rights. They ask for a role, give a reason, and receive it for an hour. This is *just-in-time access*.
+
+      Keep one or two **break-glass accounts** that work when the IdP is down. Store their hardware keys in a safe, and raise an alarm at each use.
+  - h: How to introduce it
+    md: |
+      Do not begin with a two-year network project. Begin with the paths attackers use:
+
+      1. Make a list: apps, owners, machine credentials. You cannot rotate what you do not know.
+      2. Put phishing-resistant login on admin accounts, email and the IdP itself.
+      3. Move one risky app from the VPN to the proxy. Log decisions for two weeks **before** you block.
+      4. Remove standing admin rights and static keys. Then reduce the VPN.
+
+      Say the cost too: the IdP is now the most valuable target and a single point of failure. You trade 340 weak doors for one that you must guard very well.
+real:
+  name: "Cloudflare, Thanksgiving 2023: one token and three accounts"
+  md: |
+    In October 2023, attackers stole session tokens from Okta's customer support system. They used one to enter Cloudflare. The company reacted quickly and changed thousands of credentials.
+
+    It missed four: **one service token and three service accounts**, because people believed that they were not in use. From 14 November the attacker tried them. They opened the internal wiki, the bug tracker and the source code system. Cloudflare discovered the intruder on 23 November and removed the access the next day.
+
+    The company reported that its access controls, firewall rules and hardware security keys had limited the attacker's ability to move further, and that no customer data or systems were touched. Both halves matter. Zero trust kept the damage small. Machine identities without an owner let the attacker in.
+numbers:
+  - { n: "SP 800-207", what: "NIST's zero trust architecture document, August 2020" }
+  - { n: "1 + 3", what: "service token and service accounts that Cloudflare missed among thousands in 2023" }
+  - { n: "9 days", what: "from the first misuse on 14 November to detection on 23 November 2023, at Cloudflare" }
+  - { n: "CVE-2025-25291", what: "ruby-saml login bypass caused by two XML parsers that disagreed" }
+say: |
+  "Zero trust means that being on the network gives you nothing. Each request to each app is decided from the user, the device and the resource. So the identity plane becomes the thing to protect. I start with passkeys for admins and for the identity provider, and I switch off the weaker fallbacks, because attackers
+  relay codes in real time. Then I handle sessions, since a stolen cookie needs no login. SSO controls new logins. SCIM tells my app that somebody left, and my app must then end sessions and API keys. For machines, I use short-lived federated credentials and an owner for each one. Cloudflare changed
+  thousands of credentials in 2023 and was entered through four that it had missed. The cost is that the identity provider is now a single point of failure, so I plan break-glass access and test it."
+traps:
+  - "\"We have zero trust, we bought the product.\" Ask which apps still accept any request from the internal network."
+  - "\"We have MFA, so we cannot be phished.\" Codes and push messages can be relayed. Name phishing-resistant MFA."
+  - "Saying that SSO removes a dismissed employee's access. It only stops the next login."
+  - "Replacing the app's own permission checks with the proxy's. The proxy does not know who owns invoice 8812."
+  - "Matching only the organisation in a CI federation rule, so that any repository or branch can take the production role."
+cards:
+  - { q: "Decision point or enforcement point: what is the difference?", a: "The decision point evaluates the policy. The enforcement point is in the request path and applies the answer." }
+  - { q: "Why does a passkey resist a relay attack, when a push with number matching does not?", a: "The browser signs for the real site address. A number can be shown on a fake site and passed on." }
+  - { q: "What does SCIM do that SAML does not?", a: "It creates, updates and deactivates accounts when the directory changes, without waiting for a login." }
+  - { q: "What must your app do when SCIM sets a user to inactive?", a: "End sessions, refresh tokens, API keys and running jobs. SCIM only delivers the news." }
+  - { q: "How does CI reach the cloud without a stored key?", a: "OIDC federation: CI signs a token about the repository and branch, and the cloud exchanges it for short credentials." }
+  - { q: "Why do you need a break-glass account?", a: "Everything depends on the IdP. If it fails, someone must still get in, and each use must raise an alarm." }
+  - { q: "What is XML signature wrapping?", a: "The signature covers one element, but the app reads the user from another element that the attacker added." }
+links:
+  - { t: "NIST SP 800-207: Zero Trust Architecture", u: "https://csrc.nist.gov/pubs/sp/800/207/final" }
+  - { t: "Cloudflare: Thanksgiving 2023 security incident", u: "https://blog.cloudflare.com/thanksgiving-2023-security-incident" }
+  - { t: "GitHub: Sign in as anyone, bypassing SAML with parser differentials", u: "https://github.blog/security/sign-in-as-anyone-bypassing-saml-sso-authentication-with-parser-differentials/" }
+games:
+  - id: wrapped-assertion
+    type: trace
+    title: A valid signature for the wrong person
+    level: 5
+    prompt: "An intern logs in through SSO and changes the response in his own browser before it is sent to your app. Follow what your code does with it."
+    setup: |
+      The app receives this (simplified):
+
+      ```xml
+      <Response>
+        <Assertion ID="a2">
+          <User>cfo@client.example</User>
+          <Audience>your-app</Audience>
+        </Assertion>
+        <Assertion ID="a1">
+          <Signature><Reference URI="#a1"/> ... </Signature>
+          <User>intern@client.example</User>
+          <Audience>your-app</Audience>
+        </Assertion>
+      </Response>
+      ```
+
+      The code does this:
+      1. Find the `Signature`. Check it against the element that `Reference` names, using the client's public key.
+      2. If it is valid, read the user from the **first** `Assertion` in the document, and check that `Audience` is `your-app`.
+
+      Assertion `a1` is exactly as the identity provider signed it.
+    steps:
+      - q: "What is the ID of the element that the signature check covers?"
+        a: [a1, "#a1"]
+        why: "The reference points to `a1`. Everything else in the document is unprotected text."
+      - q: "Does the signature check succeed?"
+        a: ["Yes"]
+        options: ["Yes", "No"]
+        why: "`a1` was not changed, so its digest and signature are correct. The check says nothing about `a2`."
+      - q: "What is the ID of the assertion from which the app reads the user?"
+        a: [a2, "#a2"]
+        why: "The code takes the first assertion in the document. The attacker put his own one there."
+      - q: "Who is logged in?"
+        a: ["The CFO"]
+        options: ["The CFO", "The intern", "Nobody, the audience check fails"]
+        why: "`a2` contains the right audience, because the attacker wrote it himself. Checks on unsigned text prove nothing."
+      - q: "What did the attacker need?"
+        a: ["One assertion that the IdP had signed for himself"]
+        options: ["One assertion that the IdP had signed for himself", "The IdP's private key", "The CFO's password", "A weakness in the signature algorithm"]
+        why: "Every normal employee has that. This is why it is so serious: any user becomes any other user of that organisation."
+      - q: "Which change removes the cause?"
+        a: ["Read the user only from the element that was verified"]
+        options: ["Read the user only from the element that was verified", "Also check the expiry time of the first assertion", "Use a longer signing key", "Send the response over TLS only"]
+        why: "The verifier should *return* the verified element, and later code should see nothing else. Refusing responses with more than one assertion is a good extra check. TLS does not help, because the attacker's own browser carries the message."
+    why: "\"Is there a valid signature?\" is the wrong question. Ask: \"Is the exact thing I am about to use covered by it?\" The same mistake appears with webhooks, JWTs and signed packages."
+  - id: scim-false
+    type: bug
+    title: The dismissed employee who stayed active
+    level: 5
+    lang: python
+    prompt: "A client disables Ana in its directory. The SCIM log shows a PATCH request, and your API answers 200. Ana still works in the app. The value arrived as the text `\"False\"`, which some directories have really sent. Which line keeps her active?"
+    code: |
+      def patch_user(tenant_id, user_id, body):
+          user = db.get_user(tenant_id, user_id)
+          if user is None:
+              return 404
+          for op in body["Operations"]:
+              if op["op"].lower() != "replace":
+                  return 501
+              changes = op["value"]
+              if op.get("path"):
+                  changes = {op["path"]: op["value"]}
+              if "active" in changes:
+                  user.active = bool(changes["active"])
+          db.save(user)
+          if not user.active:
+              end_sessions(user)
+              revoke_api_keys(user)
+          return 200
+    bug: "            user.active = bool(changes[\"active\"])"
+    fix: |
+      Parse strictly, and refuse what you do not understand:
+      ```python
+      user.active = parse_bool(changes["active"])   # True/False, "true"/"false" in any case, else a 400 error
+      ```
+    why: |
+      In Python, `bool("False")` is `True`, because every non-empty text is true. So the request to deactivate Ana *activates* her, saves that, and skips the code that ends her sessions. The answer 200 tells the directory that all is well.
+      Offboarding fails silently, so test it with real directories, and compare the active users in both systems each night.
+    hint: "Try each conversion in this code with the exact value from the log."
+  - id: sso-path
+    type: order
+    title: Login for a customer's employee
+    level: 4
+    prompt: "A user of your product types her work email. Her company uses its own identity provider with SAML. Put the steps in the only safe order."
+    items:
+      - "The app maps her email domain to the one customer that has proven that it owns the domain"
+      - "The app redirects her to **that** customer's identity provider, with a request ID that it remembers"
+      - "The identity provider checks her passkey and applies its own rules"
+      - "Her browser posts the signed response to the app's callback address"
+      - "The app checks the signature with the certificate stored for that customer"
+      - "From the verified assertion, the app checks audience, time limits and the request ID"
+      - "The app finds or creates her account **inside that customer** and starts a new session"
+    why: "Two orders matter most. The customer is chosen *before* the certificate, or one customer could sign for another's users. The signature is checked *before* any field is believed, because an unverified field is just text from a browser."
+  - id: stolen-thing
+    type: match
+    title: Make the stolen thing worthless
+    level: 4
+    prompt: "In each case, the attacker already has something. Match it with the control that most directly makes **that thing** useless."
+    pairs:
+      - { l: "A password and a one-time code, typed into a fake site and relayed within seconds", r: "Login with a passkey only, with no fallback to codes" }
+      - { l: "A session cookie, copied from a running browser by malware", r: "Sessions bound to a private key in the device's hardware" }
+      - { l: "A cloud access key, printed in a public CI log two months ago", r: "CI exchanges a signed job token for credentials that last one hour" }
+      - { l: "A developer account that has been a production admin since 2022", r: "Admin role granted on request, for a limited time and with a reason" }
+      - { l: "A valid token from the reporting service, sent to the payment service", r: "Each service refuses tokens that name a different audience" }
+      - { l: "A place on the office network, through an infected printer", r: "Internal apps ask for user and device identity on each request" }
+    decoys: ["A new password every 30 days", "TLS on all internal connections"]
+    why: "The method is always the same. Ask what the attacker holds, and then make it short-lived, tied to a device, tied to a place, or not enough by itself."
+  - id: passkey-hole
+    type: choice
+    title: The attacker had a passkey too
+    level: 5
+    prompt: |
+      A company allows administrators to log in only with a passkey. Codes and push messages are switched off. One morning, an administrator account is misused. She was on a flight, and her phone and laptop are clean. The log shows:
+
+      ```text
+      08:51 helpdesk  action=reset_mfa  target=m.weber  ticket=4471 "lost phone, urgent"
+      08:56 idp       action=enroll     target=m.weber  type=passkey  device=unmanaged
+      08:58 idp       action=login      user=m.weber    method=passkey  result=success
+      ```
+
+      Which change closes this hole?
+    options:
+      - { t: "Make a reset need proof as strong as the login, for example her manager confirming on a known channel, plus an alert to her", ok: true, why: "The attacker phoned the help desk and registered *his own* passkey. The login was cryptographically perfect. The weakest accepted method was a story told on the phone." }
+      - { t: "Ask callers for their employee number, date of birth and the name of their manager before a reset", why: "This looks stricter, but these facts are in leaks and on social networks. Facts can be learned and repeated by anybody." }
+      - { t: "Require a second passkey at each administrator login, registered on a different device", why: "After a full reset, the attacker can register two as easily as one. The new rule guards the login, and the hole is in the enrolment." }
+      - { t: "Shorten administrator sessions to 30 minutes, with a new passkey check each time", why: "It limits stolen cookies. This attacker holds a valid passkey and passes every check." }
+    why: "A login is as strong as the weakest way to **replace** it. Include enrolment and recovery in every design, and ask a client: \"What happens when an administrator calls and says that her phone is gone?\""
+  - id: go-live-monday
+    type: sim
+    title: SSO go-live, Monday 08:10
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A manufacturer with 900 users switched your product to SSO last night. You are in their building."
+    meters:
+      - { id: work, label: People able to work, start: 40 }
+      - { id: safe, label: Accounts kept safe, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "140 people say: \"I can log in, but my projects are gone.\" The IT manager stands beside you. What do you check first?"
+        choices:
+          - { t: "Compare one affected person's old account with the one she is in now", to: s2, fx: { work: 5 }, say: "She now has two accounts. The old one is `ana.lopez@plant.example`. The new, empty one is `alopez@group.example`." }
+          - { t: "Switch SSO off for everyone", to: s1b, fx: { work: 10, safe: -10 }, say: "Old passwords work again. But 300 people had been told to forget theirs, and the reset emails begin." }
+          - { t: "Restore last night's database backup", to: s1c, fx: { work: -25 }, say: "The projects were never deleted. You have just removed the work of the early shift." }
+      s1b:
+        text: "The help desk has 90 password calls. The IT manager asks what was wrong. You do not know yet."
+        choices:
+          - { t: "\"I acted before I understood it. Give me ten minutes with one affected account.\"", to: s2, fx: { work: 5 }, say: "You find two accounts for the same person, with two different email addresses." }
+          - { t: "\"Probably a mistake in your directory.\"", to: lost, fx: { work: -10 }, say: "He opens his configuration. It follows your guide line by line." }
+      s1c:
+        text: "The night shift's changes are missing too. The plant director has joined you."
+        choices:
+          - { t: "Say so, bring back the newer state, and look at one affected account", to: s2, fx: { work: 15 }, say: "Forty minutes lost, and the data is back. The account shows the cause: two addresses for one person." }
+          - { t: "Say that the restore needs time to show its effect", to: lost, fx: { work: -20 }, say: "At 09:30 he calls your manager himself." }
+      s2:
+        text: "The directory sends a new group address. Your app did not find it, so it created new accounts. You need to join old and new. How?"
+        choices:
+          - { t: "Take the IT manager's export with old address and permanent directory ID, check the unclear cases together, and link by ID", to: s3, fx: { work: 45, safe: 10 }, say: "134 match exactly. 6 need a look: two people are called A. Lopez, and one of them is in the payroll team." }
+          - { t: "Run a script that joins accounts when the names are similar", to: mix, fx: { work: 35, safe: -50 }, say: "It is finished in five minutes. Alberto Lopez now has Ana Lopez's payroll projects." }
+          - { t: "Let each user claim an old account by typing the old address", to: claim, fx: { work: 30, safe: -45 }, say: "Quick and friendly. Nothing checks that the old address was theirs." }
+      claim:
+        text: "At 10:00 the IT manager asks: \"So could I type the finance director's old address?\" You try it. It works."
+        choices:
+          - { t: "Close the form, review the claims made so far, and link by his export", to: s3, fx: { safe: 40, work: 5 }, say: "61 claims were made. All were honest, but you had to prove that, one by one." }
+          - { t: "Add a warning that claims are logged", to: mix, fx: { safe: -15 }, say: "A log tells you later who took it." }
+      s3:
+        text: "By 11:00 everyone is working. The IT manager is pleased: \"Now switch off all passwords today, for every account, also for admins.\""
+        choices:
+          - { t: "Agree, but first set up two break-glass admin accounts with hardware keys and an alarm, and test one", to: win, fx: { safe: 20, work: 5 }, say: "It takes 25 minutes. You also move the link rule to the permanent ID, so that a changed email cannot repeat this morning." }
+          - { t: "Do it at once. That is what SSO is for", to: locked, fx: { safe: 5 }, say: "It is cleaner today. Nobody asks what happens when the identity provider has a bad day." }
+      win: { text: "Two lessons for an interview: identify people by a **permanent ID** and not by email, and never remove the last other way in without a tested emergency door.", end: win }
+      locked: { text: "In May, an expired certificate breaks SSO. Nobody can log in to replace it, because replacing it needs a login. Support needs six hours to verify the customer by phone.", end: partial }
+      mix: { text: "A person has seen payroll data that was not his. The problem is no longer an inconvenient Monday. It is a data breach that must be assessed and perhaps reported.", end: fail }
+      lost: { text: "The technical problem was small. The trust was not. They go back to the old system.", end: fail }
+    why: "Joining two accounts is a security decision, because it gives one identity the rights of another. Use evidence from the directory's owner, never similarity or a claim."

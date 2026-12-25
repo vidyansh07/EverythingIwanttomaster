@@ -1,0 +1,411 @@
+id: dsa-recognition
+track: dsa
+title: "Pattern recognition: from constraints to algorithm"
+minutes: 40
+hook: |
+  The interviewer pastes a problem: count the stretches of a ledger that add up to zero. You have seen "contiguous stretch"
+  before, so you start a sliding window. Twelve minutes later one test fails, then another. The last line of the statement
+  said **amounts may be negative**. That line ruled out your algorithm before you typed a character.
+predict:
+  q: |
+    An array has `n = 200,000` numbers. Your plan compares every pair. Your language does about 100 million simple steps a
+    second, and the time limit is 2 seconds. Does the plan fit? If not, what complexity would?
+  a: |
+    No. There are `n(n−1)/2`, about 20 billion pairs. That is 200 seconds. `n log n` is about 3.5 million steps, which takes
+    under 0.1 second. So the size alone tells you to look for a sort, a heap, a binary search, a hash map or a single pass.
+layers:
+  child: |
+    You lost a toy in a big school. You could look behind every door. Or you could ask first: "Was I in the gym or the
+    library?" One good question removes most of the doors. Good problem solvers ask the question before they start walking.
+  client: |
+    The same feature can take a tenth of a second or three minutes, depending on the method. Before we write code, we look
+    at how much data you have and what is always true about it. Those facts tell us which method will still be fast next year.
+  engineer: |
+    Constraints bound the complexity you can afford, and properties of the data decide which patterns are valid. Input size
+    gives the budget. Sign, order, range and whether queries arrive online give the preconditions. Pick the pattern whose
+    precondition holds and whose cost fits, then state its invariant before coding.
+diagram:
+  caption: Two filters, then one invariant
+  nodes:
+    - { id: brief, label: Problem text, x: 0, y: 1, kind: actor }
+    - { id: size, label: Sizes, sub: "n, value range, k", x: 1, y: 0, kind: compute }
+    - { id: facts, label: Facts, sub: "sign, order, online?", x: 1, y: 2, kind: compute }
+    - { id: budget, label: Complexity budget, x: 2, y: 0, kind: service }
+    - { id: legal, label: Legal patterns, x: 2, y: 2, kind: service }
+    - { id: pick, label: One pattern, x: 3, y: 1, kind: service }
+    - { id: inv, label: Invariant, sub: then code, x: 4, y: 1, kind: store }
+  edges:
+    - { from: brief, to: size }
+    - { from: brief, to: facts }
+    - { from: size, to: budget }
+    - { from: facts, to: legal }
+    - { from: budget, to: pick, label: fast enough }
+    - { from: legal, to: pick, label: correct }
+    - { from: pick, to: inv }
+  steps:
+    - { focus: [brief, size, facts], say: "Read the statement twice. First collect **sizes**, then collect **facts** about the data." }
+    - { focus: [size, budget], say: "Sizes give a budget. `n = 200,000` rules out anything quadratic." }
+    - { focus: [facts, legal], say: "Facts decide what is *correct*. Negative numbers break most sum-based sliding windows, however fast they are." }
+    - { focus: [budget, legal, pick], say: "Keep the pattern that passes **both** filters. If none does, look for a hidden small parameter." }
+    - { focus: [pick, inv], say: "Say the invariant aloud: what is true after every step. Only then write code." }
+sections:
+  - h: The input size is a budget
+    md: |
+      A useful rule of thumb is 100 million simple steps a second in C++, Java or optimised JavaScript. Pure Python loops do
+      closer to 10 million. These are orders of magnitude, not promises.
+
+      | Largest n | What usually fits | Typical patterns |
+      |---|---|---|
+      | 10-12 | `n!` | permutations |
+      | 20-22 | `2^n · n` | bitmask, full subset search |
+      | 40 | `2^(n/2) · n` | meet in the middle |
+      | 500 | `n³` | interval DP, all-pairs paths |
+      | 5,000 | `n²` | two-dimensional DP, all pairs |
+      | 200,000 | `n log n` | sort, heap, binary search on the answer |
+      | 10,000,000 | `n` | hash map, two pointers, prefix sums |
+      | 10^18 | `log n` | binary search, fast powers, arithmetic |
+
+      Read the *other* numbers too. If values are at most 100, you can count by value. If only 5 service types exist, a factor
+      of `5²` is free. An unusual limit such as `n ≤ 40` is almost a signpost.
+  - h: Facts decide which patterns are legal
+    md: |
+      A pattern is a bargain: it skips work because some property makes that work useless. Without the property, it skips answers.
+
+      | Pattern | The property it needs |
+      |---|---|
+      | Sliding window on a sum | Growing the window never lowers the sum, so no negative values |
+      | Two pointers from both ends | Sorted order, or another reason to discard one end for good |
+      | Binary search on the answer | Once a value works, all larger (or all smaller) ones work |
+      | Greedy | An exchange argument: swapping in the greedy choice never hurts |
+      | Prefix sums | The operation can be undone, as addition can. Maximum cannot |
+
+      Ask about these before you choose: *Can values be negative? Are there duplicates? Is it sorted? Do I have all the input
+      at once? Must I return the items or only the count?* Each question can change the algorithm, so none is small talk.
+    reveal:
+      q: "Prefix sums answer \"sum from i to j\" in O(1). Why does the same trick fail for \"maximum from i to j\"?"
+      a: |
+        `sum(i..j) = P[j] − P[i−1]` removes the prefix by subtracting it. Maximum has no inverse: if the largest value is in
+        the removed part, the prefix maximum no longer tells you anything about the rest. You need another structure, such as a
+        sparse table, a segment tree, or a monotonic deque when the ranges slide.
+  - h: Find the wasted work
+    md: |
+      When no pattern jumps out, write the brute force in one sentence and ask what it computes again and again.
+
+      - It re-adds the same numbers for each range. Use **prefix sums**.
+      - It searches the past for one value. Use a **hash map**.
+      - It rescans for the next larger item. Use a **monotonic stack**.
+      - It solves the same smaller problem many times. Use **dynamic programming**.
+      - It asks for the smallest item repeatedly while items change. Use a **heap**.
+
+      This is also the best thing to say aloud. "The brute force is quadratic because it re-adds overlapping ranges" shows the
+      interviewer how you got there, which a memorised answer does not.
+  - h: When no pattern fits, change the question
+    md: |
+      Four moves solve many hard problems:
+
+      1. **Complement.** On a circle, the best stretch that wraps around is everything except the *worst* stretch that does not.
+      2. **Difference.** "Exactly k" is often "at most k" minus "at most k − 1".
+      3. **Split and combine.** With 40 items, list the `2^20` subsets of each half and join the halves with a binary search.
+      4. **Guess and check.** If checking a proposed answer is easy, search over answers.
+
+      Each move has an edge that interviewers test. The complement of the worst stretch may be *empty*, which matters when
+      every number is negative and the answer must contain at least one.
+  - h: The first five minutes
+    md: |
+      1. Restate the problem and give a tiny example with an awkward value in it.
+      2. Ask two or three questions that could change the algorithm.
+      3. State the brute force and its cost against the budget.
+      4. Name the wasted work, the pattern, and the invariant.
+      5. Agree the plan, then code.
+
+      Stop at step 3 if the brute force fits. For `n = 200`, a clear cubic solution beats a clever one with a bug.
+real:
+  name: Stack Overflow, 20 July 2016
+  md: |
+    Stack Overflow went down for 34 minutes. A post held about 20,000 whitespace characters in a row, and a regular
+    expression that trimmed trailing whitespace ran on it. The engine started at the first space, scanned to the end of the run,
+    failed, then started again at the second space. That is about `20,000² / 2`, or 200 million steps, for one line of text.
+    The post was on the home page, so the servers spent their CPU there. The team replaced the regex with a substring function.
+    The code had looked harmless because nobody had asked: how large can this input get, and what is the cost if it does?
+numbers:
+  - { n: "10^8 per second", what: "rough simple steps in compiled code; about 10^7 in a pure Python loop" }
+  - { n: "log2(10^6) ≈ 20", what: "so n log n for a million items is about 20 million" }
+  - { n: "2^20 ≈ 10^6", what: "subsets of 20 items; 2^40 is about 10^12" }
+say: |
+  "Before I choose, let me read the limits. With 200,000 items, a quadratic pass is about 20 billion pairs, so I need
+  n log n or better. Values can be negative, so a sliding window on the sum is not safe: growing the window could lower the
+  sum. The brute force re-adds overlapping ranges, which points to prefix sums. A range sums to zero exactly when two prefix
+  sums are equal, so I can count equal prefixes with a hash map in one pass. The invariant is that before I handle position j,
+  the map holds the count of every earlier prefix. That is linear time and linear memory. Shall I code that?"
+traps:
+  - "Matching on the noun (\"subarray, so sliding window\") and skipping the precondition."
+  - "Reading only n. The value range, the number of queries or the alphabet size is often the real hint."
+  - "Forcing a clever method when the brute force fits the limits easily."
+  - "Asking questions whose answers would not change your plan, while never asking about negatives, duplicates or empty input."
+cards:
+  - { q: "n = 40 and you must choose a subset. Which idea does the limit suggest?", a: "Meet in the middle: list 2^20 subsets for each half, then combine by sorting and searching." }
+  - { q: "What must be true for a sliding window on a sum?", a: "Extending the window never lowers the sum, so values are non-negative." }
+  - { q: "Why can prefix sums not answer range maximum?", a: "Maximum has no inverse, so you cannot remove the prefix." }
+  - { q: "How do you find the best wrapping subarray on a circle?", a: "Total minus the minimum non-wrapping subarray, except when that would leave an empty choice." }
+  - { q: "The brute force keeps searching the past for one exact value. Which tool?", a: "A hash map from value to what you need to know about it." }
+  - { q: "Roughly how many pairs exist for n = 200,000?", a: "About 20 billion, or 200 seconds at 10^8 steps a second." }
+links:
+  - { t: "Python wiki: time complexity of built-in operations", u: "https://wiki.python.org/moin/TimeComplexity" }
+games:
+  - id: route-the-problem
+    type: sort
+    title: Route each problem to its pattern
+    level: 5
+    prompt: "Each statement hides one fact that decides the method. Choose the most direct pattern that is correct and still fast for 100,000 items."
+    buckets: [Sliding window, Prefix sums + hash map, Binary search on the answer, Monotonic stack or deque]
+    items:
+      - { t: "Longest run of requests whose total size is at most B bytes. Sizes are positive", b: 0, why: "Positive sizes mean the sum only grows as the window grows, so shrinking from the left is safe." }
+      - { t: "Count runs of ledger entries that sum to exactly zero. Entries may be negative", b: 1, why: "Negatives break the window. Equal prefix sums mark zero-sum runs." }
+      - { t: "Cut an ordered list of 100,000 tasks into k consecutive batches so that the largest batch total is as small as possible", b: 2, why: "Checking one limit is a greedy pass, and any larger limit also works." }
+      - { t: "For each day, find how many days pass until a warmer one", b: 3, why: "Days waiting for an answer sit on a stack with falling temperatures." }
+      - { t: "Shortest run with sum at least K. Entries may be negative", b: 3, why: "It sounds like a window, but negatives break it. A deque of increasing prefix sums restores the logic." }
+      - { t: "Longest run of price moves with as many rises as falls", b: 1, why: "Score +1 and −1. The run is balanced when two prefix scores are equal, so store the first index of each score." }
+      - { t: "Smallest LRU cache size that reaches a 95% hit rate on a recorded trace", b: 2, why: "For LRU, a larger cache holds everything a smaller one holds, so the hit rate never falls as size grows." }
+      - { t: "Longest run of log lines that mentions at most 3 different users", b: 0, why: "Adding a line never lowers the number of users, so the window rule holds. No sum is involved." }
+      - { t: "Highest CPU reading in the last 600 samples, reported at every sample", b: 3, why: "Maximum cannot be undone when a sample leaves. A deque keeps only samples that can still win." }
+    why: "The nouns look alike: run, longest, shortest. The deciding facts are the sign of the values, whether a check is monotone, and whether the operation can be undone."
+    hint: "For every item with a sum, look for the word \"negative\" or \"positive\" first."
+  - id: meet-middle-gain
+    type: estimate
+    title: What does splitting 40 items in half buy?
+    level: 4
+    prompt: |
+      Brute force checks all `2^40` subsets of 40 invoices, one step each.
+      Meet in the middle does this instead: build `2^20` sums for each half (one step per sum), sort one half (`m log2 m` steps for
+      `m = 2^20`), then run one binary search of 20 steps for each sum in the other half.
+      **How many times fewer steps** does the second plan take?
+    calc: "Math.pow(2,40) / (2*Math.pow(2,20) + 20*Math.pow(2,20) + 20*Math.pow(2,20))"
+    answer: 24966
+    unit: times fewer
+    within: 1.5
+    steps:
+      - "Build both halves: `2 × 2^20` steps."
+      - "Sort one half: `2^20 × 20` steps."
+      - "Search for each sum of the other half: `2^20 × 20` steps."
+      - "Total: `42 × 2^20`, about 44 million. Brute force is `2^40`, about 1.1 trillion."
+      - "Ratio: `2^20 / 42 ≈ 25,000`."
+    why: "At 10^8 steps a second, three hours becomes half a second. The price is memory: a million sums per half. Say both sides of that trade."
+  - id: negative-numbers-arrive
+    type: sim
+    title: The interviewer changes one word
+    level: 5
+    role: Candidate in a 40-minute coding interview
+    prompt: "Problem: given transaction amounts, count the consecutive stretches that sum to exactly K. Protect your time and show how you think."
+    meters:
+      - { id: time, label: Time left, start: 90 }
+      - { id: signal, label: Interviewer confidence, start: 50 }
+    start: s1
+    nodes:
+      s1:
+        text: "The statement gives `n ≤ 200,000` and one example: `[2, 3, 1, 4], K = 5`. What do you do first?"
+        choices:
+          - { t: "Ask whether amounts can be zero or negative, and say why it matters", to: s2, fx: { time: -5, signal: 20 }, say: "\"Good question. Yes, refunds are negative.\" You now know a window on the sum is unsafe." }
+          - { t: "Start a sliding window, because the word is \"consecutive\"", to: w1, fx: { time: -30, signal: -5 }, say: "The example passes. The interviewer says nothing and writes something down." }
+          - { t: "Ask whether you may use the standard library sort", to: w1, fx: { time: -8, signal: -10 }, say: "\"Sure.\" But sorting destroys consecutive order, so the answer changed nothing. You begin a window." }
+      w1:
+        text: "Your window works on the example. The interviewer types a new test: `[6, -1, 2], K = 5`. Your code returns 0. The right answer is 1, for `6 − 1`."
+        choices:
+          - { t: "Say the window assumed that growing never lowers the sum, which is now false, and drop it", to: s2, fx: { time: -5, signal: 15 }, say: "\"Exactly.\" Naming the broken assumption earns back most of what the detour cost." }
+          - { t: "Add a special case that keeps extending past negative values", to: patch, fx: { time: -25, signal: -20 }, say: "The new test passes and an older one now fails." }
+      patch:
+        text: "You have two special cases and a third failing test. Twelve minutes remain."
+        choices:
+          - { t: "Stop, name the false assumption, and start from the brute force", to: s2, fx: { time: -5, signal: 10 }, say: "The interviewer visibly relaxes. Late, but it is the right move." }
+          - { t: "Add a third special case", to: lost, fx: { time: -30, signal: -30 }, say: "Time runs out inside an `if`." }
+      s2:
+        text: "Negatives are allowed. You describe the brute force: fix a start, extend, and count matches. That is 20 billion steps. How do you improve it?"
+        choices:
+          - { t: "It re-adds overlapping ranges. Use prefix sums, and for each prefix P count earlier prefixes equal to P − K", to: s3, fx: { time: -5, signal: 20 }, say: "\"Walk me through why that is correct.\" You write `P[j] − P[i] = K`." }
+          - { t: "Sort the amounts, then use two pointers", to: s2b, fx: { time: -12, signal: -15 }, say: "\"What happens to 'consecutive' after sorting?\" You see it at once." }
+      s2b:
+        text: "Sorting loses the positions. The interviewer hints: \"What does the brute force compute more than once?\""
+        choices:
+          - { t: "Range sums. Prefix sums remove that, and a hash map finds the partner", to: s3, fx: { time: -5, signal: 10 }, say: "\"Good.\" Using a hint well is a positive signal." }
+          - { t: "Nothing obvious. Optimise the inner loop instead", to: lost, fx: { time: -30, signal: -25 }, say: "A constant factor cannot save a quadratic method at this size." }
+      s3:
+        text: "You are coding the hash map version. What goes in the map before the loop starts?"
+        choices:
+          - { t: "`{0: 1}`, for the empty prefix, so that stretches starting at index 0 count", to: win, fx: { signal: 15 }, say: "You test `[5], K = 5` and get 1. Then you test an empty list without being asked." }
+          - { t: "Nothing. It fills as the loop runs", to: s3b, fx: { time: -10, signal: -5 }, say: "`[5], K = 5` returns 0." }
+      s3b:
+        text: "A single amount equal to K is not counted. You have eight minutes."
+        choices:
+          - { t: "Trace `[5]` by hand, see that the empty prefix is missing, and add it", to: win, fx: { time: -5, signal: 5 }, say: "One traced example finds it in under a minute." }
+          - { t: "Add `if amount == K: count += 1`", to: half, fx: { signal: -15 }, say: "`[5]` passes. `[2, 3]` still returns 0." }
+      win: { text: "Correct, linear, tested, and the interviewer heard **why** at each turn. The first question was worth ten minutes.", end: win }
+      half: { text: "The pattern was right, but the patch hides the reason. The feedback says: \"needed the invariant\".", end: partial }
+      lost: { text: "You ran out of time defending a method whose precondition was false. Dropping a wrong plan early is a skill they grade.", end: fail }
+    why: "Ask the question that could rule out your plan. If a test breaks the plan, name the false assumption instead of adding cases around it."
+  - id: reverse-pairs-trace
+    type: trace
+    title: Derive the algorithm from the limits
+    level: 5
+    prompt: "Do not write code. Reason from the limits to the method, one decision at a time."
+    setup: |
+      `latency[i]` is the response time of request `i`, in arrival order. Count the pairs `i < j` with `latency[i] > 2 × latency[j]`.
+      Limits: `n = 100,000`, values up to `10^9`.
+    steps:
+      - q: "About how many pairs does the brute force check?"
+        a: ["5 billion"]
+        options: ["5 million", "500 million", "5 billion", "10 trillion"]
+        why: "`100,000² / 2 = 5 × 10^9`. At 10^8 steps a second that is 50 seconds, so look for `n log n`."
+      - q: "You sort all the values and use two pointers. What information have you lost?"
+        a: ["Which request came first"]
+        options: ["Which request came first", "The number of duplicates", "The size of the values", "Nothing important"]
+        why: "The condition has two parts: `i < j` and the value test. A full sort answers the second and destroys the first."
+      - q: "Which method sorts by value but still knows which side came first?"
+        a: ["Merge sort, counting just before each merge"]
+        options: ["Merge sort, counting just before each merge", "Quicksort with a random pivot", "Heap sort", "A hash map of values"]
+        why: "Just before a merge, everything in the left half arrived before everything in the right half, and both halves are sorted."
+      - q: "The halves are `[2, 7, 9]` and `[1, 3, 4]`. How many pairs (x from the left, y from the right) have `x > 2y`?"
+        a: ["5"]
+        why: "2 beats nothing, since `2 > 2` is false. 7 beats 1 and 3. 9 beats 1, 3 and 4. Total 5."
+      - q: "How does the right-hand pointer move as x grows through the sorted left half?"
+        a: ["It only moves forward"]
+        options: ["It only moves forward", "It restarts for each x", "It moves in both directions", "It needs a binary search each time"]
+        why: "A larger x beats everything a smaller x did. So counting is linear in the two halves together."
+      - q: "A colleague saves a pass by counting inside the merge itself, whenever it takes `y` before `x`. What goes wrong?"
+        a: ["It counts pairs with x > y, not x > 2y"]
+        options: ["It counts pairs with x > y, not x > 2y", "It counts pairs in the wrong arrival order", "It makes each level quadratic", "Nothing, the two are the same"]
+        why: "The merge compares `x` with `y`. For 9 and 7 it takes 7 first, but `9 > 14` is false. That shortcut works for plain inversions only, so here you need a separate counting pass per level."
+    why: "Two conditions, order and value, is the signal. Divide and conquer fixes one condition for free so that a sorted scan can handle the other. With about 17 levels and linear work at each, the total is a few million steps."
+  - id: best-fit
+    type: code
+    title: Fill the payout budget
+    level: 5
+    prompt: |
+      A finance team holds up to **40** unpaid invoices and one payment budget. Pay each invoice fully or not at all.
+      Return the **largest total that does not exceed the budget**. Amounts are positive integers up to `10^12`, in cents.
+      The classic knapsack table indexed by budget would need up to a trillion cells. Let the limits tell you what to do.
+    fn: bestFit
+    starter: |
+      // amounts: number[] (at most 40), budget: number
+      function bestFit(amounts, budget) {
+        return 0
+      }
+    tests: 
+      - {"in": [[5, 8, 13, 27], 30], "out": 27}
+      - {"in": [[10, 20], 5], "out": 0}
+      - {"in": [[], 100], "out": 0}
+      - {"in": [[7, 7, 7], 21], "out": 21}
+      - {"in": [[100, 60, 50], 110], "out": 110}
+      - {"in": [[999999999989, 500000000003, 499999999979, 3], 1000000000000], "out": 999999999992}
+      - {"in": [[6, 6, 6, 10, 10, 10], 25], "out": 22}
+      - {"in": [[444439589175, 64335349840, 912254243635, 115380810795, 651520749048, 244107653877, 104650323160, 471423994714, 272293031823, 615979998169, 76247805478, 632026593455, 702448538713, 652644932277, 78494888361, 652428765391, 63243337236, 254711152332], 4000000000000], "out": 3999974576175}
+    solution: |
+      function bestFit(amounts, budget) {
+        const sums = (items) => {
+          let all = [0]
+          for (const x of items) {
+            const size = all.length
+            for (let i = 0; i < size; i++) all.push(all[i] + x)
+          }
+          return all
+        }
+        const half = amounts.length >> 1
+        const left = sums(amounts.slice(0, half))
+        const right = sums(amounts.slice(half)).sort((a, b) => a - b)
+        let best = 0
+        for (const s of left) {
+          if (s > budget) continue
+          let lo = 0, hi = right.length - 1            // right[0] is 0, so it always fits
+          while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1
+            if (s + right[mid] <= budget) lo = mid
+            else hi = mid - 1
+          }
+          best = Math.max(best, s + right[lo])
+        }
+        return best
+      }
+    python: |
+      from bisect import bisect_right
+
+      def bestFit(amounts, budget):
+          def sums(items):
+              all_sums = [0]
+              for x in items:
+                  all_sums += [s + x for s in all_sums]
+              return all_sums
+
+          half = len(amounts) // 2
+          left = sums(amounts[:half])
+          right = sorted(sums(amounts[half:]))
+          best = 0
+          for s in left:
+              if s <= budget:
+                  best = max(best, s + right[bisect_right(right, budget - s) - 1])
+          return best
+    hints:
+      - "`2^40` is too many, but `2^20` is about a million. What if you list the subset sums of each half?"
+      - "Every subset is one choice from the left half plus one from the right half."
+      - "Fix a left sum `s`. You want the largest right sum that is at most `budget − s`. Sort the right sums."
+    complexity: "O(2^(n/2) · n) time, O(2^(n/2)) memory"
+    say: |
+      "The amounts are too large for a table over the budget, but 40 items is small. I split them in half and list about a million
+      sums for each half. I sort one list, and for each sum in the other I binary search for the best partner that still fits.
+      Every subset splits into exactly one left part and one right part, so nothing is missed. The cost is memory for a million sums."
+    why: "`n ≤ 40` with huge values is the signature of meet in the middle. Paying the largest invoice first fails on `[100, 60, 50]` with budget 110: it stops at 100, while 60 + 50 is exact."
+  - id: circular-run
+    type: code
+    title: Best shift around the clock
+    level: 4
+    prompt: |
+      `deltas[i]` is a trading desk's profit in hour `i` of a repeating day, so the last hour is followed by the first.
+      Return the largest total of a **non-empty** consecutive run of hours. A run may wrap past the end, but may not use any hour twice.
+      Aim for O(n) time and O(1) extra memory.
+    fn: bestCircularRun
+    starter: |
+      // deltas: number[] with at least one element
+      function bestCircularRun(deltas) {
+        return 0
+      }
+    tests: 
+      - {"in": [[5, -3, 5]], "out": 10}
+      - {"in": [[1, -2, 3, -2]], "out": 3}
+      - {"in": [[-3, -2, -7]], "out": -2}
+      - {"in": [[4]], "out": 4}
+      - {"in": [[0, -1, 0]], "out": 0}
+      - {"in": [[8, -20, 7, 6]], "out": 21}
+      - {"in": [[2, -9, 3, 4, -1, 2, -8, 3]], "out": 8}
+      - {"in": [[-45, 21, -33, -13, 3, -32, 19, -35, 23, -11, 21, 37, -27, -37, 24, 23, 31, -26, -3, -38, 20, 41, -42, 22, -43, 29, -24, 13, 37, 18, 4, 49, -10, 9, 24, 8, -4, -12, -19, -27]], "out": 172}
+    solution: |
+      function bestCircularRun(deltas) {
+        let total = 0, maxEnd = 0, minEnd = 0
+        let best = -Infinity, worst = Infinity
+        for (const x of deltas) {
+          maxEnd = Math.max(maxEnd + x, x)
+          best = Math.max(best, maxEnd)
+          minEnd = Math.min(minEnd + x, x)
+          worst = Math.min(worst, minEnd)
+          total += x
+        }
+        return best < 0 ? best : Math.max(best, total - worst)
+      }
+    python: |
+      def bestCircularRun(deltas):
+          total = max_end = min_end = 0
+          best, worst = float("-inf"), float("inf")
+          for x in deltas:
+              max_end = max(max_end + x, x)
+              best = max(best, max_end)
+              min_end = min(min_end + x, x)
+              worst = min(worst, min_end)
+              total += x
+          return best if best < 0 else max(best, total - worst)
+    hints:
+      - "Solve the version without wrapping first: the best run ending here is either `x` alone or `x` added to the best run ending one step earlier."
+      - "If the best run wraps, what shape is the part you leave out?"
+      - "The part left out is one ordinary run, and you want it to be as low as possible."
+      - "What does `total − worst` give for `[-3, -2, -7]`, and is that run allowed?"
+    complexity: "O(n) time, O(1) memory"
+    say: |
+      "The best run either wraps or it does not. If not, I keep the best sum ending at each hour. If it wraps, the hours I leave out
+      form one ordinary run, so I want the minimum run, and the answer is the total minus that. The edge case is when every hour
+      loses money: then the minimum run is the whole day and I would be choosing nothing, so I return the best single hour."
+    why: "Copying the array twice also works, but then you must limit the run to n hours, which needs a deque. The complement turns a new problem into one you already know."

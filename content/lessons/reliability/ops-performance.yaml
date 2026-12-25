@@ -1,0 +1,308 @@
+id: ops-performance
+track: reliability
+title: Profiling and tail latency
+minutes: 40
+hook: |
+  The dashboard says that an average request takes 120 milliseconds. The client's best sales person says that the product is "always slow". Her page sends 50 requests, and it is ready when
+  the *last* one is back. One request in a hundred takes 2 seconds. **The average describes a request. She waits for the slowest of fifty.**
+predict:
+  q: |
+    A page needs 50 requests in parallel, and each has a 1 percent chance of being slow. What share of page views is slow?
+  a: |
+    About **39.5 percent**. The chance that all 50 are quick is `0.99^50 = 0.605`. A "rare" p99 event happens on four pages out of ten.
+layers:
+  child: |
+    Your class can leave for the trip only when the last child has its shoes on. It does not help if most children are quick. To leave earlier, help the slowest one.
+  client: |
+    An average hides the people who suffer. We look at the slowest one percent, because busy users meet it every day. First we measure where the time really goes. Then we repair the one part that matters. Without measurement, teams often spend
+    weeks on code that was never the problem.
+  engineer: |
+    Look at percentiles, not means. Fan-out turns a leaf's p99 into the root's median. Decide first whether the time is on-CPU or off-CPU, because they need different tools. Near full utilisation, queues dominate. What you cannot make
+    predictable, make tolerable: hedged requests, small work units, bounded background work.
+diagram:
+  caption: A root waits for its slowest leaf, unless it hedges
+  nodes:
+    - { id: user, label: User, x: 0, y: 1, kind: actor }
+    - { id: root, label: Root server, sub: waits for all, x: 1, y: 1, kind: service }
+    - { id: a, label: Leaf 1, sub: 8 ms, x: 2, y: 0, kind: compute }
+    - { id: b, label: Leaf 2, sub: "1,800 ms, compacting", x: 2, y: 1, kind: compute }
+    - { id: c, label: Leaf 100, sub: 9 ms, x: 2, y: 2, kind: compute }
+    - { id: b2, label: Leaf 2 replica, sub: 7 ms, x: 1, y: 3, kind: compute }
+  edges:
+    - { from: user, to: root }
+    - { from: root, to: a }
+    - { from: root, to: b, label: first copy }
+    - { from: root, to: c }
+    - { from: root, to: b2, label: "hedge, after 10 ms", dashed: true }
+  steps:
+    - { focus: [user, root], say: "One user request arrives. The data is spread over 100 leaves." }
+    - { focus: [root, a, b, c], say: "The root asks all leaves. Ninety-nine answer in under 10 ms." }
+    - { focus: [b, root], say: "Leaf 2 is cleaning up its files. The user would wait 1,800 ms, although the average leaf is quick." }
+    - { focus: [root, b2], say: "After 10 ms without an answer, the root sends the same **read** to a replica." }
+    - { focus: [b2, root, user], say: "The replica answers in 7 ms. The user waits about 17 ms. The root cancels the first copy." }
+sections:
+  - h: Percentiles, and how load tests lie
+    md: |
+      p99 = 2 seconds means that 1 percent of requests take 2 seconds *or longer*. For one user with 200 requests a day, that is twice a day.
+
+      A load test can hide exactly these cases. A simple tester sends a request, waits for the answer, and then sends the next. If the server freezes for a second, the tester also stops. It records **one** slow request, while real users would have sent a hundred in that second. This mistake is called **coordinated omission**. Good tools
+      send on a fixed schedule and measure from the time when the request *should* have started.
+  - h: Working or waiting?
+    md: |
+      This is the first question in every performance case.
+
+      | | On-CPU: it works | Off-CPU: it waits |
+      |---|---|---|
+      | Typical cause | JSON, regular expressions, bad algorithm | Database, lock, pool, disk, other service |
+      | Sign | CPU time ≈ total time | CPU time is much smaller than total time |
+      | Tool | CPU profiler, flame graph | Trace, wall-clock or off-CPU profile |
+      | Wrong repair | More threads in Python | A faster CPU |
+
+      A **sampling profiler** looks at the call stack about 100 times a second. It costs little, so it can run in production. `py-spy` does this for Python from outside the process, and Python 3.15 (October 2026) includes a sampling profiler, `profiling.sampling`, which can attach to a running process. Node has `node --cpu-prof`.
+      Deterministic profilers such as `cProfile` record each call, which makes code with many small calls look slower than it is.
+
+      In a **flame graph**, the *width* of a box is the share of samples, and height is only the depth of the stack. Left to right is alphabetical, not time. Look for wide boxes at the top edge: that is where the CPU really is.
+    reveal:
+      q: You make a function 10 times faster. The profile showed that it used 20 percent of the request time. How much faster is the request?
+      a: |
+        It now takes `0.80 + 0.20 ÷ 10 = 0.82` of the time, so it is about 1.22 times faster. This is Amdahl's law: the part that you did not touch sets the limit. Even an infinitely fast function would give only 1.25 times.
+  - h: Why "85 percent busy" is already slow
+    md: |
+      If work arrives at random times, requests sometimes meet and must queue. For a simple queue with one server, the average time in the system is
+
+      `response time = service time ÷ (1 − utilisation)`
+
+      With 10 ms of work: 20 ms at 50 percent, 100 ms at 90 percent, 200 ms at 95 percent. Nothing in the code changed. This is why a small rise in traffic can multiply latency, and why teams leave room. Many workers behind *one* shared queue do much better than this formula, because a long job blocks only one of them. The shape of the curve stays the same:
+      flat, then a wall.
+  - h: Where tails come from, and how to live with them
+    md: |
+      A tail often comes from things that happen *sometimes*: garbage collection, compaction, a cold cache, a retry, a noisy neighbour, a CPU limit on the container.
+
+      - **Remove the cause** if there is one. Cut background work into small slices. Reuse connections. Limit the largest request.
+      - **Hedge** reads that are safe to repeat, after about the p95 time, with a cap on the extra load. Without the cap, hedges double the traffic just when everything is slow.
+      - **Reduce the fan-out**: fewer calls, or batch them.
+      - **Return a good-enough answer** if the product allows it, for example search results without the slowest shard.
+
+      The rule breaks when *everything* is slow. Hedging helps against one slow machine. If the whole fleet is overloaded, extra copies make it worse.
+  - h: A routine that convinces an interviewer
+    md: |
+      1. **State the target**: "p99 of the order page below 500 ms at 300 requests a second."
+      2. **Reproduce it** with a realistic mix. A test with one user and one product runs entirely from warm caches.
+      3. **Split the time**: network, waiting, CPU. Use one slow trace, not the average one.
+      4. **Predict the gain** before you change anything: "This is 40 percent of the time, so removing it brings us to about 60 percent."
+      5. **Change one thing, and measure again** under the same load. If the prediction was wrong, your picture of the system is wrong. That is worth more than the fix.
+
+      Then keep it: save the profile from before and after, and add a check to the pipeline, so that the gain does not disappear in three months.
+real:
+  name: Google, The Tail at Scale, 2013
+  md: |
+    Jeffrey Dean and Luiz André Barroso described this problem in a paper in 2013. Their example: a server usually answers in 10 ms, but 1 request in 100 takes a second. If a user request must collect answers from **100** such servers, 63 percent of the user requests take more than one second.
+
+    They then measured a repair in BigTable. The test read 1,000 keys that were spread over 100 servers. If an answer took longer than 10 ms, the client sent a second, *hedged* request to another copy. The 99.9th percentile for getting all values fell from **1,800 ms to 74 ms**, with only 2 percent more requests.
+
+    Their message: at scale, you cannot remove every source of delay. Build a system that is predictable, out of parts that are not.
+numbers:
+  - { n: "1,800 → 74 ms", what: "p99.9 with hedged requests in Google's BigTable test, for 2% more requests" }
+  - { n: "63%", what: "user requests over 1 s with a fan-out of 100 and 1% slow servers" }
+  - { n: "1 ÷ (1 − ρ)", what: "how response time grows with utilisation ρ in a simple queue" }
+  - { n: "1.25×", what: "best possible speed-up if you remove a part that takes 20%" }
+say: |
+  "First I ask which percentile, and for whom, because an average hides the slow cases, and fan-out makes them common. Then I ask whether the request is working or waiting. If CPU time is close to the total time, I take a sampling profile in production and look for the wide boxes at the top of the flame graph. If it is much smaller, a CPU profile is useless,
+  and I use a trace or a wall-clock profile to find the lock, the pool or the query. I also check utilisation, because above about 80 percent queues grow quickly. For what is left in the tail, I use hedged reads with a cap. And I measure again under a load test with a fixed schedule, so that a freeze is not hidden."
+traps:
+  - "Optimising the function that looks ugly. Without a profile, you are guessing."
+  - "Reading a flame graph from left to right as if it were time."
+  - "Reporting that a function is ten times faster, and not how much of the request it was."
+  - "Suggesting hedged requests for writes, or without a limit on extra load."
+cards:
+  - { q: "A page makes 50 parallel calls, and 1% are slow. How many pages are slow?", a: "1 − 0.99^50 ≈ 39.5 percent." }
+  - { q: "What is coordinated omission?", a: "The load tester stops sending while the server is frozen, so it records one slow request instead of all those that real users would have had." }
+  - { q: "CPU time is 100 ms, and the request takes 2 s. Which tool do you use?", a: "A trace or a wall-clock (off-CPU) profile. The request is waiting, not working." }
+  - { q: "What does width mean in a flame graph?", a: "The share of samples with that function on the stack. The order from left to right has no meaning in time." }
+  - { q: "Service time is 10 ms and utilisation is 90%. What is the response time in a simple queue?", a: "10 ÷ (1 − 0.9) = 100 ms." }
+  - { q: "When does hedging hurt?", a: "When the whole system is overloaded, when there is no cap, or when the call is not safe to repeat." }
+links:
+  - { t: "The Tail at Scale (Communications of the ACM, 2013)", u: "https://research.google/pubs/pub40801/" }
+  - { t: "Brendan Gregg: Flame Graphs", u: "https://www.brendangregg.com/flamegraphs.html" }
+  - { t: "Python: profiling.sampling", u: "https://docs.python.org/3.15/library/profiling.sampling.html" }
+games:
+  - id: fifteen-percent-more
+    type: estimate
+    title: Fifteen percent more traffic
+    level: 4
+    prompt: |
+      A single worker process needs 20 ms of work for each request, and it is busy 80 percent of the time. Marketing brings 15 percent more traffic. Requests arrive at random and wait in one line. With the simple queue formula, what is the average response time **after** the campaign starts?
+    calc: "20/(1-0.8*1.15)"
+    answer: 250
+    unit: ms
+    within: 1.15
+    steps:
+      - "Before: `20 ÷ (1 − 0.80) = 100` ms."
+      - "New utilisation: `0.80 × 1.15 = 0.92`."
+      - "After: `20 ÷ (1 − 0.92) = 250` ms."
+    why: "Traffic grew by 15 percent, and latency by 150 percent. No code changed. At 25 percent more traffic, utilisation would be 100 percent, and the line would never stop growing. This is the argument for headroom in a sizing talk with a client."
+  - id: two-load-testers
+    type: output
+    title: Two testers, one frozen server
+    level: 5
+    lang: python
+    prompt: "The server answers in 1 ms, but it freezes from second 5 to second 6. Tester A waits for each answer before it continues. Tester B sends every 10 ms, whatever happens. What does this program print?"
+    code: |
+      import math
+
+      def p99(xs):
+          xs = sorted(xs)
+          return xs[math.ceil(0.99 * len(xs)) - 1]
+
+      def finish(t):                      # when a request sent at t is done
+          start = 6000 if 5000 <= t < 6000 else t
+          return start + 1
+
+      a, t = [], 0
+      while t < 10000:
+          done = finish(t)
+          a.append(done - t)
+          t = done + 9                    # A sends only after the answer
+
+      b = [finish(t) - t for t in range(0, 10000, 10)]
+
+      print(p99(a), p99(b))
+    answer: "1 901"
+    why: |
+      A sends one request into the freeze, at 5,000. It waits 1,001 ms and records **one** slow result among 900, so p99 is 1 ms. B sends 100 requests during the freeze, with waits of 1,001, 991, 981 and so on, down to 11 ms. For 1,000 results, p99 is the 990th in order. Ten are above it, so it is the eleventh largest: 901 ms.
+      The server is the same. Tester A's report would say that everything is fine.
+    hint: For B, list the largest waits and count how many lie above the 990th value.
+  - id: honest-flame-graph
+    type: choice
+    title: The profile that points to the wrong place
+    level: 5
+    prompt: |
+      A Python worker handles one request at a time and was busy with requests for the whole test. Requests take 1.9 seconds on average. You ran a sampler for 30 seconds at 100 samples a second. It records a sample *only when the process is on the CPU*. What do you do next?
+    lang: text
+    code: |
+      # stack                                samples
+      handle;validate;re.compile                 410
+      handle;render;json.dumps                   110
+      handle;auth;hmac.digest                     50
+      handle;db.fetch;parse_row                   30
+      # total                                    600
+    options:
+      - { t: "Take a wall-clock profile or a trace, because the process was off the CPU for 80 percent of the time", ok: true, why: "30 seconds at 100 a second would be 3,000 samples. Only 600 were on the CPU, which is 20 percent. About 1.5 of the 1.9 seconds are waiting, and this profile cannot show where." }
+      - { t: "Compile the regular expression once at start, because it takes 68 percent of the samples", why: "68 percent of 20 percent is about 14 percent of the request. It is worth five minutes later, but the request would still take more than 1.6 seconds." }
+      - { t: "Move the worker to a machine with a faster CPU, since every line in the profile is CPU work", why: "Every line is CPU work because the tool records nothing else. A CPU twice as fast saves at most 10 percent." }
+      - { t: "Start more threads in the worker, so that the four functions can run at the same time", why: "It does not shorten any single request. And you still do not know what the request waits for: if it is a lock or a full pool, more threads make it worse." }
+    why: "Before you read a profile, compare its total with the time that passed. If samples are missing, the answer is in the part that was not recorded."
+    hint: How many samples would there be if the CPU had been busy for the whole 30 seconds?
+  - id: merge-then-quantile
+    type: code
+    title: The percentile of the whole fleet
+    level: 4
+    prompt: |
+      Each pod reports a latency histogram. `bounds` holds the upper limits of the buckets, in ms. `pods[k][i]` is the number of requests of pod `k` in bucket `i`, **not** cumulative. The last count, at index `bounds.length`, is for everything above the last bound.
+
+      Merge all pods and return the `q` quantile, rounded to the nearest whole number. Find the bucket in which the running count first reaches `q × total`, and interpolate linearly inside it. The first bucket starts at 0. If the quantile lies in the overflow bucket, return the last bound. If there are no requests, return `null`.
+    fn: fleetQuantile
+    starter: |
+      function fleetQuantile(bounds, pods, q) {
+        // merge first, then find the quantile
+      }
+    tests:
+      - { in: [[100, 200, 400], [[10, 0, 0, 0]], 0.5], out: 50 }
+      - { in: [[100, 200, 400], [[5, 5, 0, 0], [0, 0, 10, 0]], 0.75], out: 300 }
+      - { in: [[100, 200, 400], [[0, 0, 0, 0], [0, 0, 0, 0]], 0.99], out: null }
+      - { in: [[100, 200, 400], [[1, 0, 0, 9]], 0.5], out: 400 }
+      - { in: [[100, 200, 400], [], 0.5], out: null }
+      - { in: [[100, 200, 400], [[5, 0, 5, 0]], 0.5], out: 100 }
+      - { in: [[10, 50, 100, 500, 1000, 5000], [[9000, 900, 50, 0, 0, 0, 0], [0, 0, 0, 0, 0, 50, 0]], 0.99], out: 50 }
+      - { in: [[10, 50, 100, 500, 1000, 5000], [[900, 50, 10, 0, 0, 0, 0], [0, 0, 0, 0, 0, 40, 0]], 0.99], out: 4000 }
+    solution: |
+      function fleetQuantile(bounds, pods, q) {
+        const sum = Array(bounds.length + 1).fill(0)
+        for (const pod of pods) pod.forEach((c, i) => { sum[i] += c })
+        const total = sum.reduce((a, b) => a + b, 0)
+        if (total === 0) return null
+        const rank = q * total
+        let seen = 0
+        for (let i = 0; i < bounds.length; i++) {
+          if (sum[i] > 0 && seen + sum[i] >= rank) {
+            const low = i === 0 ? 0 : bounds[i - 1]
+            return Math.round(low + (bounds[i] - low) * (rank - seen) / sum[i])
+          }
+          seen += sum[i]
+        }
+        return bounds[bounds.length - 1]
+      }
+    python: |
+      def fleetQuantile(bounds, pods, q):
+          merged = [0] * (len(bounds) + 1)
+          for pod in pods:
+              for i, count in enumerate(pod):
+                  merged[i] += count
+          total = sum(merged)
+          if total == 0:
+              return None
+          rank, seen = q * total, 0
+          for i, bound in enumerate(bounds):
+              if merged[i] and seen + merged[i] >= rank:
+                  low = bounds[i - 1] if i else 0
+                  return int(low + (bound - low) * (rank - seen) / merged[i] + 0.5)
+              seen += merged[i]
+          return bounds[-1]
+    hints:
+      - "Add the counts bucket by bucket over all pods. Do not compute one quantile per pod."
+      - "`rank = q × total`. Walk through the buckets and keep the number of requests that you have already passed."
+      - "Inside the bucket, the position is `(rank − seen) ÷ count`. Use it between the lower and the upper bound."
+    complexity: "O(pods × buckets) time, O(buckets) space. The number of requests does not matter."
+    say: |
+      "Percentiles cannot be averaged, but histogram counts can be added. So I merge the buckets first and then walk to the rank. Inside the bucket I interpolate, which assumes that values are spread evenly. The error is therefore at most the width of one bucket, so I would place bucket limits close to the SLO threshold. In the last two tests, a sick pod changes the fleet's p99 or does not, depending on its share of the traffic."
+    why: "This is close to what Prometheus does with `histogram_quantile` over a `sum by (le)`. Knowing where the error comes from is a strong senior signal."
+  - id: tame-the-tail
+    type: design
+    title: Bring the search page under 300 ms
+    level: 5
+    prompt: |
+      A search query asks 100 partitions, and each partition has two replicas. The page's p99 is 1.4 seconds. The evidence: leaves are normally at 35 percent CPU and answer in 12 ms. Each leaf stops for about one second when it compacts its files, which is 2 percent of the time. The replicas do not compact at the same moment. Only 8 percent of queries repeat.
+      Choose the changes.
+    budget: 8
+    unit: engineer-weeks
+    needs:
+      - "Page p99 under 300 ms"
+      - "Protection against any single slow leaf, not only compaction"
+      - Results must be complete, because lawyers use this search
+      - Extra load on the leaves of at most 10 percent, also on a bad day
+    parts:
+      - { id: hedge, name: Hedged reads, cost: 3, note: Ask the other replica after the p95 time }
+      - { id: cap, name: Hedge budget of 5 percent, cost: 1, note: No more hedges when it is used up }
+      - { id: cancel, name: Cancel the slower copy, cost: 1, note: Tell the leaf to stop its work }
+      - { id: slices, name: Compact in small slices, cost: 3, note: Short pauses instead of one long one }
+      - { id: cpu, name: Leaves with twice the CPU, cost: 5, note: Quicker work on every leaf }
+      - { id: cache, name: Result cache, cost: 3, note: Serves repeated queries }
+      - { id: partial, name: Answer without slow leaves, cost: 2, note: Cut off after 250 ms }
+      - { id: retry, name: Timeout of 1 s and retry, cost: 1, note: Gives up on a stuck leaf }
+      - { id: split, name: Split into 200 partitions, cost: 4, note: Half the data on each leaf }
+    checks:
+      - { label: One slow leaf does not hold the page, all: [hedge], why: "Only a second copy after a few milliseconds helps against every kind of slow leaf. A timeout of one second is already too late for a 300 ms target." }
+      - { label: The known cause becomes small, all: [slices], why: "With 100 leaves and 2 percent busy time, about 87 percent of pages would meet a compaction. Hedging that often uses up the hedge budget, so reduce the cause as well." }
+      - { label: Extra load stays limited, all: [cap, cancel], why: "On a bad day, every leaf is slow, and hedges without a cap would double the traffic. Cancelling stops work that nobody needs." }
+      - { label: Results are complete, none: [partial], why: "Leaving out slow leaves is a good trick for web search. In a legal search, a missing document is a serious error." }
+      - { label: The fan-out does not grow, none: [split], why: "With 200 leaves, more pages meet a slow one. The leaf's work was never the problem." }
+    model: [hedge, cap, cancel, slices]
+    why: "The leaves are idle most of the time, so more CPU buys nothing for the tail. The page waits for a rare pause: make the pause short, and add a limited way around it."
+    hint: "At 35 percent CPU and 12 ms, is the leaf's normal work the problem?"
+  - id: average-is-fine
+    type: explain
+    title: "\"The average is 120 milliseconds. Why do people complain?\""
+    level: 4
+    audience: The client's head of operations
+    seconds: 60
+    prompt: "She has a report with an average of 120 ms, and 40 complaints from her sales team. Each sales page sends 50 requests, and 1 in 100 takes 2 seconds. A supplier has offered her servers that are twice as fast, and she wants to order them today. Explain what happens, what you will do first, and what she should do with the offer."
+    rubric:
+      - Accepts that the report and the complaints are both true
+      - Explains the effect of 50 requests with one everyday comparison
+      - Gives one number that she can repeat, about 4 pages in 10
+      - Says what will be measured from now on, instead of the average
+      - Asks her to wait with the servers, and says what evidence would justify them
+    model: |
+      "Your report is right, and your sales team is right as well. One request takes 120 milliseconds on average. But one sales page sends fifty of them, and it is ready when the last one is back. It is like a group of fifty people who leave a hotel together: if one person in a hundred is late, about four groups in ten leave late.
+      From today we will report how long the *whole page* takes for the slowest five percent of views, because your team feels that number. This week we follow some slow pages from start to end and find what those late requests have in common. Please wait with the new servers until Friday. If those requests are busy calculating, the servers will help. If they are waiting for something, such as a database lock, they will wait just as long on a faster machine. On Friday I will show you which one it is."
+    why: "Agreeing with both facts keeps her on your side. The comparison explains why a small number becomes a large one, and the new measure prevents the same discussion next month. The question \"working or waiting?\" protects her budget, and a manager can follow it."

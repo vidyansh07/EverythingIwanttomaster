@@ -1,0 +1,373 @@
+id: agent-harness
+track: agents
+title: "The multi-agent harness: planner, workers, verifiers"
+minutes: 45
+hook: |
+  At 23:00 you give eight agents a plan with forty tasks and go to bed. At 07:00 the board is green: forty done, forty verified.
+  You open the app. The login page is blank. Two agents wrote the same file, one test was "fixed" by deleting its assertion,
+  and **the verifier approved it all, because it read the workers' own reports**.
+  The agents were good. The harness was not.
+predict:
+  q: |
+    A worker finishes a feature and says "all requirements met". You have one more model call to spend. Do you ask the same agent
+    to check its work, or a fresh agent that sees only the original request and the running app? Why, if the model is the same?
+  a: |
+    The fresh one. The worker's context holds its assumptions and its reasons, so it checks the work against *what it meant to build*. A fresh agent checks
+    against *what was asked*. The weights are the same. What differs is the evidence and the question.
+layers:
+  child: |
+    One person writes the list of jobs. Several helpers each take a different job, in different rooms, so that nobody trips over anyone. Then someone who did not do the job
+    checks it with the list in hand, and sends back anything that is wrong.
+  client: |
+    We split large work into small pieces with a clear definition of done. Several AI workers handle pieces at the same time, each in its own
+    copy of the project. A separate checker tests every piece against your original requirements before we accept it. You get speed from the workers and
+    confidence from the checker, and we can show you the evidence for each piece.
+  engineer: |
+    A harness is the ordinary program around the agents. It keeps the plan on disk, gives each worker a self-contained brief and an isolated workspace,
+    runs an independent verifier with tools against the spec, sends failures back with evidence, and merges one at a time behind deterministic checks.
+    Speed comes from independent tasks. Quality comes from the verifier. Survival comes from durable state.
+diagram:
+  caption: Plan on disk, work in isolation, verify against the spec
+  nodes:
+    - { id: you, label: Goal, x: 0, y: 0, kind: actor }
+    - { id: planner, label: Planner, sub: tasks + done criteria, x: 0, y: 1, kind: compute }
+    - { id: plan, label: Task manifest, sub: on disk, x: 1, y: 1, kind: store }
+    - { id: w1, label: Worker A, sub: own worktree, x: 2, y: 0, kind: compute }
+    - { id: w2, label: Worker B, sub: own worktree, x: 2, y: 2, kind: compute }
+    - { id: ver, label: Verifier, sub: fresh context, x: 3, y: 1, kind: compute }
+    - { id: gate, label: Merge gate, sub: "full tests, one by one", x: 4, y: 1, kind: service }
+  edges:
+    - { from: you, to: planner }
+    - { from: planner, to: plan }
+    - { from: plan, to: w1, label: brief A }
+    - { from: plan, to: w2, label: brief B }
+    - { from: w1, to: ver, label: diff }
+    - { from: w2, to: ver, label: diff }
+    - { from: ver, to: plan, label: fail + evidence, dashed: true }
+    - { from: ver, to: gate, label: pass }
+  steps:
+    - { focus: [you, planner], say: "The planner turns a goal into tasks. Each task says what done means, in a form that someone can check." }
+    - { focus: [planner, plan], say: "The plan goes to **disk**, with a status for each task. If anything crashes, a new process continues from here." }
+    - { focus: [plan, w1, w2], say: "Each worker gets one brief and its own copy of the code. Tasks that touch the same files do not run together." }
+    - { focus: [w1, w2, ver], say: "The verifier starts fresh. It gets the spec and the diff, and it runs the thing. It does not get the worker's story." }
+    - { focus: [ver, plan], say: "A failure returns with evidence: the command, the output and the criterion that was missed." }
+    - { focus: [ver, gate], say: "Passing work merges one at a time. The full test suite runs on the **combined** result, which no worker has ever seen." }
+sections:
+  - h: The brief is the product
+    md: |
+      A worker starts with an empty context. It has not read your chat, and it does not know what the others are doing. So most multi-agent failures are
+      delegation failures. A good brief is a small contract:
+
+      | Part | Example |
+      |---|---|
+      | Objective | "Add rate limiting to the public API" |
+      | Context | "Read `docs/api.md`. Auth is already done in `mw/auth.ts`" |
+      | Boundaries | "Edit only `mw/limit.ts` and its test. Do not add packages" |
+      | Done means | "The 101st request in a minute gets 429 with `Retry-After`. `pnpm test limit` passes" |
+      | Return | "Files changed, commands run, anything left open. Under 200 words" |
+
+      Anthropic's write-up of its research system reports the same lesson: with vague instructions, subagents repeated each other's work and left gaps.
+
+      The planner should fix **what** and **how it will be checked**, and leave most of the *how* to the worker. A wrong detail in the plan is copied into every task below it.
+  - h: "Isolation: three collisions to design out"
+    md: |
+      1. **Files.** Give each worker its own git worktree or container. Do not schedule two tasks that own the same file at the same time.
+      2. **Claims.** Two workers must not take one task. Use one dispatcher, or an atomic claim. "Check, then write" is a race.
+      3. **Meaning.** Two changes merge cleanly and still contradict each other: one renames a field, the other uses the old name. Git cannot see this.
+         Only tests on the merged result can.
+
+      Pass large outputs as files, and send the coordinator a path and a short summary. If eight full reports land in the coordinator's context, it loses the plan.
+  - h: A verifier that is worth paying for
+    md: |
+      Models are generous with their own work. Anthropic's 2026 post on long-running harnesses describes even the *separate* evaluator finding real problems
+      and then talking itself into approving. It needed several rounds of tuning. Four properties make a verifier strong:
+
+      - **Independent input**: the original spec, never the worker's summary of it.
+      - **Real contact**: it runs the tests, calls the endpoint, clicks the page. Reading a diff is an opinion.
+      - **A hard threshold for each criterion**: pass or fail with evidence, not "8 out of 10, looks good".
+      - **A narrow job**: it reports defects that break the spec. If you ask it to "find problems", it will always find some, and the loop never ends.
+
+      Put deterministic checks first: types, tests, linters. They cost no tokens and cannot be persuaded. And check that the tests themselves were not weakened.
+    reveal:
+      q: The verifier uses the same model as the worker. Which mistakes will it still miss?
+      a: |
+        The shared ones. If the model misunderstands a phrase in the spec, both agents misunderstand it in the same way. Fresh context removes bias from the *history*,
+        not from the *weights*. Tools, a known-good reference, a different model or a person catch those.
+  - h: State, resume and the end of the run
+    md: |
+      The coordinator's context is not a database. Store the manifest in a file: task, dependencies, status, owner, attempts, evidence. A crash then costs one task, not the night.
+
+      Every task needs a limit on attempts and an exit: *blocked, needs a person*. After the last task, run one more check on the **whole** goal. Forty correct parts do not prove
+      that the login page works.
+
+      Then ask what you can remove. Each part of a harness exists because the model could not do something alone. Newer models may not need it.
+      Take one part away, run your evals, and keep it only if the score falls.
+  - h: Why eight workers are not eight times faster
+    md: |
+      Time has three parts: planning before anything can start, work that runs in parallel, and merging one at a time. Only the middle part shrinks when you add workers.
+
+      Take 24 tasks of 12 minutes each. If one merge with its tests takes 5 minutes, merging alone needs `24 × 5 = 120` minutes, however many workers you have. Eight workers finish the coding in about 36.
+      The queue is now the limit, so a ninth worker adds cost and no speed.
+
+      The useful fixes are a faster test suite, fewer and larger independent tasks, or merging several ready changes together and splitting the group only when it fails.
+      The same question works for any harness: *what is everyone waiting for?*
+real:
+  name: Sixteen agents and a C compiler
+  md: |
+    In February 2026, Anthropic researcher Nicholas Carlini described 16 parallel Claude agents that wrote a C compiler in Rust: almost 2,000 sessions in about two weeks,
+    around 20,000 dollars of API use, and about 100,000 lines. It could build Linux 6.9 for x86, ARM and RISC-V. There was **no coordinator agent**. Each agent worked in its own container and claimed
+    a task by writing a file in `current_tasks/`, and git rejected a second claim. The useful part is where it got stuck. With many separate failing tests, 16 agents were fast.
+    With one giant task, compiling the kernel, all of them hit the same bug and overwrote each other's fixes. The answer was GCC as a **known-good reference**: compile most
+    files with GCC and a random few with the new compiler, so that each agent finds a different bug. He put most of his effort into the tests, because agents solve
+    whatever problem the verifier describes. The limits are public too: the output was slower than GCC with optimisation turned off.
+numbers:
+  - { n: "~15×", what: "tokens used by multi-agent research against a chat, in Anthropic's 2025 post (single agents: ~4×)" }
+  - { n: "$9 vs $200", what: "one agent for 20 minutes against a full harness for 6 hours on the same game prompt, in Anthropic's 2026 post. The harness version was far better" }
+  - { n: "0.9^20 ≈ 12%", what: "chance that 20 tasks are all right when each is 90% reliable and nobody checks" }
+say: |
+  "My harness is a normal program around the agents. A planner writes tasks to disk, each with file ownership and a definition of done that can be checked. Workers run in their own worktrees with
+  a complete brief, because they start with no context. A verifier in a fresh context gets the original spec and runs the result. It never sees the worker's summary. Failures go back with evidence, and after three attempts
+  a person gets it. Merges are one at a time, with the full suite on the combined code. The part I would defend hardest is the verifier: without it you only
+  produce mistakes faster. The part I question most often is the rest, because better models make some of it unnecessary."
+traps:
+  - "Presenting agents with job titles, such as \"CEO agent\" and \"QA agent\", and no mechanism. Interviewers want to hear about ownership, isolation, evidence and state."
+  - "Claiming that more workers means more speed. Dependencies, shared files and the merge queue set the limit."
+  - "\"The verifier is another LLM, so it is objective.\" It shares the worker's blind spots, and it is generous unless you tune it."
+  - "Leaving out the cost. Say when you would *not* use this: a small task, or one where every step depends on the last."
+cards:
+  - { q: "What five things belong in a worker's brief?", a: "Objective, context to read, boundaries, a checkable definition of done, and the format of the reply." }
+  - { q: "Why should the verifier not see the worker's summary?", a: "It would check against what the worker says it did. Dropped requirements are missing from the summary too." }
+  - { q: "What does a clean git merge not prove?", a: "That the two changes agree in meaning. Run the full tests on the combined result." }
+  - { q: "Same model, fresh context: what bias is removed, and what stays?", a: "Bias from the worker's history goes. Shared misunderstandings from the same weights stay." }
+  - { q: "Why keep the task manifest on disk?", a: "The run can resume after a crash, and progress does not depend on any agent's context window." }
+  - { q: "How do you know whether a harness part is still needed?", a: "Remove it, run the evals, and keep it only if results get worse. Repeat when the model changes." }
+links:
+  - { t: "Anthropic: How we built our multi-agent research system", u: "https://www.anthropic.com/engineering/multi-agent-research-system" }
+  - { t: "Anthropic: Harness design for long-running application development", u: "https://www.anthropic.com/engineering/harness-design-long-running-apps" }
+  - { t: "Anthropic: Building a C compiler with a team of parallel Claudes", u: "https://www.anthropic.com/engineering/building-c-compiler" }
+games:
+  - id: pick-next-batch
+    type: code
+    title: Write the dispatcher
+    level: 5
+    prompt: |
+      Implement `nextBatch(tasks, done, running, slots)`: the function that decides which tasks to start now.
+
+      Each task is `{ id, deps, files }`. `done` and `running` are lists of ids. `slots` is the **total** number of workers.
+      Go through `tasks` in the given order and start a task only if:
+
+      - it is not done and not running
+      - every id in `deps` is done
+      - it shares no file with a running task, or with a task already chosen in this batch
+      - a worker is free
+
+      Return the chosen ids in order.
+    fn: nextBatch
+    starter: |
+      function nextBatch(tasks, done, running, slots) {
+        const batch = []
+        return batch
+      }
+    tests:
+      - { in: [[{ id: a, deps: [], files: [x] }, { id: b, deps: [], files: [y] }], [], [], 4], out: [a, b] }
+      - { in: [[{ id: a, deps: [], files: [x] }, { id: b, deps: [a], files: [y] }], [], [], 4], out: [a] }
+      - { in: [[{ id: a, deps: [], files: [x] }, { id: b, deps: [a], files: [y] }], [], [a], 4], out: [] }
+      - { in: [[{ id: a, deps: [], files: [x] }, { id: b, deps: [a], files: [y] }], [a], [], 4], out: [b] }
+      - { in: [[{ id: a, deps: [], files: [x, y] }, { id: b, deps: [], files: [y] }, { id: c, deps: [], files: [z] }], [], [], 4], out: [a, c] }
+      - { in: [[{ id: a, deps: [], files: [x] }, { id: b, deps: [], files: [x] }, { id: c, deps: [], files: [z] }], [], [a], 4], out: [c] }
+      - { in: [[{ id: a, deps: [], files: [] }, { id: b, deps: [], files: [] }, { id: c, deps: [], files: [] }], [], [a], 2], out: [b] }
+      - { in: [[{ id: a, deps: [], files: [x] }], [], [], 0], out: [] }
+      - { in: [[{ id: a, deps: [], files: [x] }, { id: b, deps: [z], files: [y] }, { id: c, deps: [], files: [y] }, { id: z, deps: [], files: [x] }, { id: d, deps: [a], files: [y] }, { id: e, deps: [], files: [v] }], [a], [z], 3], out: [c, e] }
+    solution: |
+      function nextBatch(tasks, done, running, slots) {
+        const isDone = new Set(done), isRunning = new Set(running)
+        const busy = new Set(tasks.filter(t => isRunning.has(t.id)).flatMap(t => t.files))
+        const free = slots - running.length, batch = []
+        for (const t of tasks) {
+          if (batch.length >= free) break
+          if (isDone.has(t.id) || isRunning.has(t.id)) continue
+          if (!t.deps.every(d => isDone.has(d))) continue
+          if (t.files.some(f => busy.has(f))) continue
+          t.files.forEach(f => busy.add(f))
+          batch.push(t.id)
+        }
+        return batch
+      }
+    python: |
+      def nextBatch(tasks, done, running, slots):
+          done, active = set(done), set(running)
+          busy = {f for t in tasks if t["id"] in active for f in t["files"]}
+          free, batch = slots - len(active), []
+          for t in tasks:
+              if len(batch) >= free:
+                  break
+              if t["id"] in done or t["id"] in active:
+                  continue
+              if not all(d in done for d in t["deps"]):
+                  continue
+              if any(f in busy for f in t["files"]):
+                  continue
+              busy.update(t["files"])
+              batch.append(t["id"])
+          return batch
+    hints:
+      - "Running tasks hold two things: a worker and their files. Work out both before the loop."
+      - "Keep one set of busy files. Add a task's files to it as soon as you choose the task."
+      - "A dependency that is still running is not done."
+    complexity: "O(T + D + F) for all tasks, dependencies and files"
+    say: "This is a topological schedule with one extra constraint: file ownership. I keep a set of busy files, seeded from the running tasks. It is greedy in plan order, so it is simple and predictable, but not always the best packing. For a few dozen tasks that is the right trade."
+    why: "The dispatcher is ordinary code, and it should be. Do not ask a model to decide what an exact rule can decide. The file check is what prevents overwritten work and hard merges."
+  - id: verifier-reads-story
+    type: bug
+    title: The verifier that always agrees
+    level: 5
+    lang: python
+    prompt: |
+      The harness runs well, but requirements quietly go missing. For example, the task asked for a `Retry-After` header, the code has none, and the verdict was
+      "pass, all listed criteria met". Which line causes this?
+    code: |
+      def run_task(task):
+          tree = worktree.create(task.id, base="main")
+          feedback = None
+          for attempt in range(MAX_ATTEMPTS):
+              result = worker.run(brief=task.brief, cwd=tree, feedback=feedback)
+              checks = run_commands(task.commands, cwd=tree)
+              if not checks.ok:
+                  feedback = checks.output[-4000:]
+                  continue
+              verdict = verifier.run(criteria=result.criteria_met, diff=tree.diff(), cwd=tree)
+              if verdict.passed:
+                  return merge_queue.add(task.id, tree, evidence=verdict.evidence)
+              feedback = verdict.evidence
+          return manifest.mark_blocked(task.id, feedback)
+    bug: "        verdict = verifier.run(criteria=result.criteria_met, diff=tree.diff(), cwd=tree)"
+    fix: |
+      Give the verifier the criteria that existed before the work began:
+      ```python
+      verdict = verifier.run(criteria=task.criteria, diff=tree.diff(), cwd=tree)
+      ```
+    why: |
+      `criteria_met` is the worker's own list of what it achieved. A forgotten requirement is not on that list, so the verifier cannot miss it: it was never asked.
+      The worker writes both the exam and the answers. The verdict even tells the truth: all *listed* criteria were met.
+    hint: "Follow the word \"listed\". Who wrote the list?"
+  - id: all-twenty
+    type: estimate
+    title: Will all twenty be right?
+    level: 5
+    prompt: |
+      A release needs **20** independent tasks, and it works only if every one is right.
+
+      - A worker gets a task wrong 10 percent of the time.
+      - Of those wrong tasks, 30 percent come from a misreading that the verifier **shares**, because it is the same model. It never catches these.
+      - It catches 90 percent of the other wrong tasks. Whatever it catches is then fixed correctly.
+      - It never rejects good work.
+
+      What is the chance, in percent, that the whole release is right?
+    calc: "Math.pow(1 - 0.1*(0.3 + 0.7*0.1), 20) * 100"
+    answer: 47
+    unit: percent
+    within: 1.1
+    steps:
+      - "With no verifier: `0.9^20 ≈ 12` percent."
+      - "Share of wrong tasks that slip through: `0.3 + 0.7 × 0.1 = 0.37`."
+      - "So one task is wrong at the end with chance `0.1 × 0.37 = 0.037`."
+      - "`0.963^20 ≈ 0.47`, or about 47 percent."
+    why: |
+      If you ignore the shared mistakes, you get `0.99^20 ≈ 82` percent and a bad surprise. Most of what is left (30 of the 37 points) is the shared part, so making the same verifier *stricter*
+      hardly helps. A different kind of check does: a real test, a known-good reference, another model, or a person reading the spec.
+    hint: "First find the chance that one task is wrong *and* nobody notices. There are two ways for that to happen."
+  - id: build-the-harness
+    type: design
+    title: Design the overnight harness
+    level: 5
+    prompt: |
+      Thirty tasks for a web app must run overnight, without a person. Some tasks touch the same files, and the process may be restarted at any time.
+      Build the harness within the budget.
+    budget: 12
+    unit: effort points
+    needs:
+      - Continue after a restart without repeating finished tasks
+      - Workers never overwrite each other
+      - Requirements cannot quietly disappear
+      - Catch changes that merge cleanly but break each other
+      - A stuck task must not block the night
+    parts:
+      - { id: manifest, name: Task manifest on disk, cost: 2, note: "Status, criteria, file ownership and attempts" }
+      - { id: trees, name: One worktree per worker, cost: 1, note: Separate copies of the code }
+      - { id: shared, name: One shared folder with a chat channel, cost: 1, note: Agents warn each other before they edit }
+      - { id: verifier, name: Fresh verifier that runs the app, cost: 4, note: Gets the original criteria and a browser }
+      - { id: selfcheck, name: Worker reviews its own work, cost: 1, note: Asks "did you meet the requirements?" }
+      - { id: diffreview, name: Reviewer that reads the diff only, cost: 2, note: Fresh context but runs nothing }
+      - { id: gate, name: One-at-a-time merge with full tests, cost: 2, note: Tests run on the combined code }
+      - { id: attempts, name: Three attempts then mark blocked, cost: 1, note: The run moves on to other tasks }
+      - { id: sixteen, name: Sixteen workers instead of four, cost: 4, note: More tasks at the same time }
+      - { id: boss, name: Coordinator agent that remembers progress, cost: 2, note: Keeps the state in its context }
+    checks:
+      - { label: Survives a restart, all: [manifest], why: "Progress in an agent's context disappears with the process. A file does not." }
+      - { label: No overwritten work, all: [trees], none: [shared], why: "A chat channel is a polite request. Separate copies make the collision impossible." }
+      - { label: Requirements are checked for real, all: [verifier], why: "A self-review repeats the worker's assumptions, and reading a diff cannot show that a page is blank." }
+      - { label: The combined result works, all: [gate], why: "Each task was tested alone. Contradictions appear only after the merge." }
+      - { label: One stuck task does not stop the night, all: [attempts], why: "Without an exit, a hopeless task takes a worker until morning." }
+    model: [manifest, trees, verifier, gate, attempts]
+    why: "These five cost 10. The tempting spend is sixteen workers for 4. With shared files and a one-at-a-time merge queue, more workers mostly wait, and unverified speed only produces defects faster."
+    hint: "Buy one control for each need first. Speed is not on the list of needs."
+  - id: green-board
+    type: sim
+    title: "07:00: everything is green, nothing works"
+    level: 5
+    role: Owner of the harness
+    prompt: "The board shows 40 of 40 verified. The login page is blank. The demo is at 13:00."
+    meters:
+      - { id: time, label: Time left, start: 80 }
+      - { id: trust, label: Trust in the harness, start: 40 }
+    start: s1
+    nodes:
+      s1:
+        text: "You have 40 merged tasks and one blank page. What do you do first?"
+        choices:
+          - { t: "Bisect the merges with a small script that loads the login page", to: s2, fx: { time: -10, trust: 10 }, say: "Six steps for 40 merges. Merge 23 is the first bad one." }
+          - { t: "Start a new agent with \"the login page is blank, fix it\"", to: s1b, fx: { time: -25 }, say: "It adds a fallback screen. The page is no longer blank, and login still does not work." }
+          - { t: "Run the whole plan again with a stronger model", to: lost, fx: { time: -80 }, say: "Eight hours of work do not fit in six, and nothing about the harness has changed." }
+      s1b:
+        text: "The symptom is hidden now, and that makes it harder to find. It is 09:00."
+        choices:
+          - { t: "Undo the fallback and bisect with a script that really logs in", to: s2, fx: { time: -10, trust: 10 }, say: "Merge 23 it is. The better check costs four lines." }
+          - { t: "Ask the agent to try again, with more detail", to: late, fx: { time: -30 }, say: "By 12:00 the page has three layers of patches." }
+      s2:
+        text: "Merge 23 renamed `user.token` to `user.accessToken`. Merge 17 reads the old name. Both passed their verifier, and git saw no conflict. How do you repair it?"
+        choices:
+          - { t: "Fix the one name, then run the login script and the full suite on the combined code", to: s3, fx: { time: -10, trust: 10 }, say: "Login works at 08:40. The full suite shows one more break of the same kind." }
+          - { t: "Revert merge 23 and everything after it", to: s3, fx: { time: -30 }, say: "Safe but heavy: 18 merges are removed, and most of them were fine. You spend two hours adding them back." }
+      s3:
+        text: "It works. Before the next night run, you may change one thing in the harness. Look at the logs first: one task also \"passed\" because the worker deleted a failing assertion. Which change removes the most risk?"
+        choices:
+          - { t: "A merge gate: the full suite plus a real login on the combined code after each merge, with test files protected from workers", to: win, fx: { time: -10, trust: 40 }, say: "It covers both failures: changes that disagree, and tests that were weakened. It is plain code, so it cannot be talked round." }
+          - { t: "A second verifier agent that must agree with the first", to: late, fx: { trust: 5, time: -10 }, say: "Both look at one task alone, and neither ever sees the combined app. The same bug passes twice." }
+          - { t: "A line in every brief: do not rename fields, do not change tests", to: late, fx: { trust: -5 }, say: "It helps until the first long session where it is forgotten. Nothing checks it." }
+      win: { text: "You found the first bad merge, repaired the cause, and moved the check to the place where the failure happens: the **combined** result. The demo is safe, and so is tomorrow night.", end: win }
+      late: { text: "The demo happens, but the same kind of failure can return tonight. You changed the actors and not the control.", end: partial }
+      lost: { text: "The new run is at task 11 when the client joins the call.", end: fail }
+    why: "Tasks were verified one by one, but the client uses the whole. Verify where the parts meet, with code, and keep the tests out of reach of the workers they judge."
+  - id: same-model-objection
+    type: explain
+    title: "\"Same model, so why trust the checker?\""
+    level: 5
+    audience: A sceptical senior engineer in an interview
+    seconds: 90
+    prompt: |
+      You have just described your harness. The interviewer says: *"Your verifier is the same model as your worker. It has the same weaknesses. Is this not just the
+      model marking its own homework, at double the price?"* Answer out loud.
+    rubric:
+      - Agrees with the part that is true, that both share blind spots
+      - Explains what fresh context changes, using the original spec and not the worker's report
+      - Says that the verifier runs something real, with one concrete example
+      - Names checks that are not a model, such as tests or types, and says that they come first
+      - Gives a way to measure the verifier, such as planting known defects and counting how many it catches
+      - Says when you would drop the verifier because of cost
+    model: |
+      "You are right about part of it. If the model misreads a requirement, the checker may misread it too. So I do not rely on it for that. Three things make it worth the price. First, it
+      starts fresh, with the original criteria and without the worker's explanation, so it is not defending its own decisions. Second, it has to touch the result. It logs in through a browser and calls the
+      endpoint a hundred and one times to see the 429. A blank page fails, whatever the diff looks like. Third, it is not the first check. Types, tests and linters run before it, and the workers cannot edit those tests.
+      I also measure it. I plant ten known defects and count how many it catches. If it finds four, I tune it, or I use a different model or a person. And for a small task
+      where the tests already cover the spec, I drop it, because then it adds only cost."
+    why: "Give ground on the true part, show the mechanism, then offer a number. A measured checker is an argument. An unmeasured one is a hope."

@@ -1,0 +1,304 @@
+id: hft-market-structure
+track: trading
+title: How an exchange works
+minutes: 30
+hook: |
+  You tap "Buy 100 shares" on your phone. Half a second later it says "Filled". The screen shows one price for the stock,
+  so it feels as if there is one market. There is not. More than a dozen US exchanges trade that same stock at once, and
+  your order may never have touched any of them. **A share price is not stored anywhere. It is the result of a race
+  between machines that disagree by a few microseconds.**
+predict:
+  q: |
+    At the opening bell, thousands of buy and sell orders have piled up overnight at many prices. The exchange must choose
+    **one** price for all of them. Which rule would you use to choose it?
+  a: |
+    Pick the price at which the **most shares can trade**. At each candidate price, count buyers willing to pay it or
+    more, and sellers willing to take it or less. The smaller count is what can trade. Exchanges add tie-breakers after
+    that, such as the smallest imbalance and then the price closest to a reference.
+layers:
+  child: |
+    Imagine a playground where people swap cards. Buyers stand in one line, and the one who offers the most stands first.
+    Sellers stand in another, and the one who asks the least stands first. When the two front people agree, they swap.
+    The exchange is the teacher who keeps the lines fair.
+  client: |
+    An exchange is a very strict matching service. It records every offer in order, pairs buyers with sellers by published
+    rules, and tells everyone the result. Several exchanges compete for the same stock, so brokers use software that
+    decides where each order should go.
+  engineer: |
+    Each venue is a deterministic state machine that consumes a totally ordered stream of orders and emits fills and
+    market data. The market as a whole is a distributed system with no global clock: every participant sees a different,
+    slightly stale view of the best price, and routing, fees and regulation exist to manage that.
+diagram:
+  caption: From your tap to a settled share
+  nodes:
+    - { id: investor, label: Investor, x: 0, y: 1, kind: actor }
+    - { id: broker, label: Broker, sub: checks funds and risk, x: 1, y: 1, kind: service }
+    - { id: router, label: Order router, sub: picks the venue, x: 2, y: 1, kind: compute }
+    - { id: whole, label: Wholesaler, sub: fills from own stock, x: 3, y: 0, kind: external }
+    - { id: exch, label: Exchange, sub: public order book, x: 3, y: 1, kind: service }
+    - { id: dark, label: Dark pool, sub: hidden orders, x: 3, y: 2, kind: external }
+    - { id: clear, label: Clearing house, sub: nets and guarantees, x: 4, y: 1, kind: store }
+  edges:
+    - { from: investor, to: broker, label: buy 100 }
+    - { from: broker, to: router }
+    - { from: router, to: whole }
+    - { from: router, to: exch }
+    - { from: router, to: dark }
+    - { from: whole, to: clear }
+    - { from: exch, to: clear, label: trade report }
+    - { from: dark, to: clear }
+  steps:
+    - { focus: [investor, broker], say: "The broker checks that you can pay. It is legally responsible for the order, so its risk checks come first." }
+    - { focus: [router], say: "The router chooses a venue. It weighs price, size, fees, speed and how likely a fill is." }
+    - { focus: [whole], say: "Many small US retail orders go to a **wholesaler**, a trading firm that fills them itself. Your order may stop here." }
+    - { focus: [exch], say: "On an exchange, the order joins or hits a **public order book**. Best price goes first. At one price, the earliest order usually goes first." }
+    - { focus: [dark], say: "A **dark pool** shows no quotes before a trade. Large investors use it so the market does not see them coming." }
+    - { focus: [clear], say: "Trades are now only promises. The clearing house stands between both sides, nets them, and settles one business day later in the US." }
+sections:
+  - h: Two kinds of people meet in a book
+    md: |
+      An **order book** lists every waiting order. **Bids** are offers to buy. **Asks**, or offers, are prices to sell. The gap
+      between the best bid and the best ask is the **spread**.
+
+      - A **maker** posts an order that waits. It adds liquidity, may earn a rebate, and takes the risk that the price moves.
+      - A **taker** sends an order that trades now. It pays the spread and usually a fee, and buys certainty.
+
+      Every order type is a point on that line between certainty of *price* and certainty of *trading*.
+
+      | Order | You are sure of | You are not sure of |
+      |---|---|---|
+      | Market | Trading, if anyone is there | The price |
+      | Limit | The worst price you accept | Trading at all |
+      | IOC (immediate or cancel) | Nothing is left waiting | How much fills |
+      | FOK (fill or kill) | All or nothing | Trading at all |
+      | Post-only | You will not pay the taker fee | Whether it is accepted and later fills |
+  - h: The day has two very different modes
+    md: |
+      For most of the day a stock trades **continuously**: each order is matched the moment it arrives. At the open and the
+      close it trades by **auction**: orders collect, then all trade at one price.
+
+      The reason is information. After a night of news nobody knows the right price, and matching one order at a time would
+      jump wildly. An auction pools everyone's opinion first. The rule is "maximise the shares traded", with tie-breakers.
+
+      An auction is also a hard concurrency problem. Orders and cancels keep arriving **while** the price is being computed.
+      You need one clear cut-off in the message sequence: everything before it is in, everything after is not.
+    reveal:
+      q: Why not simply recompute the auction whenever a late cancel arrives?
+      a: |
+        Because it may never finish. If the calculation takes 5 ms and changes arrive every 2 ms, each result is out of date
+        before it is published. The system livelocks: always busy, never done. Seal the input at a sequence number instead.
+  - h: One stock, many venues, no single truth
+    md: |
+      US stocks trade on many exchanges plus off-exchange venues. The **NBBO** (national best bid and offer) is the highest bid
+      and lowest ask across the exchanges. A public feed called the **SIP** collects quotes from all of them and publishes
+      it. Trading firms buy each exchange's **direct feed** and compute their own version sooner.
+
+      So "the best price" depends on where you stand. New Jersey hosts the main data centres in several different towns.
+      Light needs time to travel between them, so two honest computers can disagree about the NBBO at the same instant.
+      This is the same reason a distributed database has no free global "now".
+
+      Rules shaped this. From 2007, **Rule 611**, the order protection rule, generally stopped a venue from trading at a price worse than a
+      protected quote elsewhere. On **18 December 2026 the SEC voted to rescind it**, along with the ban on locked and crossed
+      markets. The change takes effect later, so check the date before you quote it. A broker's duty of **best execution**
+      remains. Expect routers to gain freedom, and to need better evidence for each decision.
+  - h: Who gets paid, and how
+    md: |
+      Many exchanges use **maker-taker** pricing: takers pay a fee and makers get part of it back. US rules have capped the taker fee
+      at $0.0030 a share for most stocks. Some venues invert it and pay the taker. A router must compare prices **after** fees, and then
+      be careful: a rebate goes to the broker while the worse price goes to the customer. That is a conflict of interest.
+
+      Wholesalers often pay brokers for retail orders (**payment for order flow**). They want them because a person buying 100
+      shares rarely knows something the market does not. On a public exchange, the next order might come from someone who does.
+  - h: A fill is not a settled trade
+    md: |
+      After the match come **clearing** and **settlement**. The clearing house becomes the buyer to every seller and the seller
+      to every buyer, so one firm's failure does not spread. It also **nets**: if a firm bought 1,000,000 shares and sold
+      990,000 in a day, it receives 10,000. US stocks have settled on **T+1**, one business day after the trade, since 28 May
+      2024.
+
+      In engineering terms: matching is the fast path, measured in microseconds, and settlement is the batch reconciliation,
+      measured in hours. Most of the correctness work hides in the second one.
+real:
+  name: Nasdaq and the Facebook IPO, 18 May 2012
+  md: |
+    Nasdaq's IPO auction computed a price, then checked that no order had been cancelled during the calculation. If one had,
+    it calculated again. Facebook drew so many orders that new cancels arrived during every pass, and the system looped.
+    Staff switched to a path without that check, and the auction ran about half an hour late. But the book it used was behind the real one. The SEC says
+    **more than 30,000 orders stayed stuck for over two hours**. It called the cause a "design limitation" and fined Nasdaq
+    **$10 million** in 2013, partly because trading was allowed to start before the problem was understood.
+numbers:
+  - { n: T+1, what: "US stock settlement, since 28 May 2024" }
+  - { n: "$0.0030", what: "long-standing cap on the taker fee per share, for US stocks at $1 or more" }
+  - { n: 350 µs, what: "delay that IEX adds with a 38-mile coil of fibre, so its prices update before fast orders land" }
+  - { n: 23 × 5, what: "hours a day and days a week of trading on Nasdaq since its overnight session started in December 2026" }
+say: |
+  "An exchange is a deterministic matching service: it takes one ordered stream of orders and applies price-time priority.
+  At the open and close it runs an auction instead, picking the price that trades the most shares. The hard part is that one
+  stock trades on many venues, so there is no global best price, only each participant's slightly stale view. Routers
+  handle that by comparing price, fees, size and fill probability. After the match, a clearing house guarantees and nets
+  the trades, and in the US they settle the next business day. So I think of it as a microsecond fast path with a careful
+  overnight reconciliation behind it."
+traps:
+  - "Saying \"the stock price\" as if one system owned it. There are many venues, and the last trade is only history."
+  - "Calling a stop order a guaranteed price. Once triggered, a plain stop becomes a market order and can fill far lower."
+  - "Quoting Rule 611 as settled law. The SEC voted to rescind it on 18 December 2026."
+  - "Mixing up execution, clearing and settlement. An interviewer in finance will notice at once."
+cards:
+  - { q: "How does an opening auction choose its price?", a: "It picks the price that maximises shares traded, then breaks ties, for example by smallest imbalance and closeness to a reference price." }
+  - { q: "What does a maker risk that a taker does not?", a: "Its price waits in public. If news arrives, a faster trader can hit it before it is cancelled." }
+  - { q: "Why can two honest firms see a different NBBO?", a: "Quotes from venues in different buildings reach them at different times, so there is no shared instant." }
+  - { q: "Why does a wholesaler want retail orders?", a: "Small retail orders rarely carry information about the next price move, so they are safer to trade against." }
+  - { q: "What two jobs does a clearing house do?", a: "It stands between buyer and seller so a default does not spread, and it nets many trades into one delivery." }
+  - { q: "What livelocks an auction?", a: "Recomputing whenever an order changes during the calculation. Seal the input at one sequence number." }
+links:
+  - { t: "SEC press release on Nasdaq and the Facebook IPO (2013)", u: "https://www.sec.gov/news/press-release/2013-2013-95htm" }
+  - { t: "Sidley: SEC rescinds the order protection rule (December 2026)", u: "https://www.sidley.com/en/insights/newsupdates/2026/12/sec-rescinds-the-order-protection-rule-and-locked-crossed-markets-prohibition" }
+games:
+  - id: auction-price
+    type: trace
+    title: Set the opening price
+    level: 4
+    prompt: "Run the opening auction by hand. At each candidate price, the tradable amount is the smaller of eligible buys and eligible sells."
+    setup: |
+      | Buy orders | Shares | | Sell orders | Shares |
+      |---|---|---|---|---|
+      | Market | 300 | | Market | 200 |
+      | Limit 10.03 | 200 | | Limit 9.99 | 300 |
+      | Limit 10.02 | 500 | | Limit 10.01 | 400 |
+      | Limit 10.00 | 400 | | Limit 10.03 | 600 |
+
+      Tie-breakers, in order: smallest imbalance, then closest to the reference price of **10.03**.
+    steps:
+      - { q: "How many shares can trade at 10.00?", a: ["500"], why: "Buys at 10.00 or higher, plus market: 300 + 200 + 500 + 400 = 1,400. Sells at 10.00 or lower, plus market: 200 + 300 = 500. The smaller side is 500." }
+      - { q: "How many shares can trade at 10.01?", a: ["900"], why: "The 10.00 buyer drops out, leaving 1,000. The 10.01 seller joins, giving 900." }
+      - { q: "How many shares can trade at 10.03?", a: ["500"], why: "Only the market buyers and the 10.03 buyer remain: 500. Sellers have 1,500." }
+      - { q: "10.02 also trades 900, with the same imbalance of 100 as 10.01. What is the opening price?", a: ["10.02"], options: ["10.00", "10.01", "10.02", "10.03"], why: "Volume and imbalance tie, so the reference decides. 10.02 is closer to 10.03." }
+      - { q: "At 10.02, how many shares does the buyer with the 10.02 limit get?", a: ["400"], why: "Sellers bring 900. Market and 10.03 buyers rank first and take 500. The 10.02 buyer gets the remaining 400 of its 500." }
+    why: "The seller who said 9.99 is paid 10.02, and the buyer who said 10.03 also pays 10.02. One price for everyone removes the reward for being a microsecond earlier."
+  - id: frozen-auction
+    type: sim
+    title: "Incident: the auction that never ends"
+    level: 5
+    role: Head of market operations at a made-up exchange
+    prompt: "The biggest IPO of the year should have opened at 11:00. The auction engine calculates a price, checks whether any order was cancelled meanwhile, and starts again if so. It has been looping for five minutes."
+    meters:
+      - { id: integrity, label: Order integrity, start: 80 }
+      - { id: trust, label: Member trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "Cancels arrive every 2 ms. One calculation takes 5 ms. The stock is still halted and members are phoning. What do you do?"
+        choices:
+          - { t: "Fail over to the standby build that skips the final check", to: skip, fx: { integrity: -35, trust: 5 }, say: "A price prints at once and people cheer. Then someone notices that the auction book was built from orders that were minutes old." }
+          - { t: "Keep the halt, announce a delay, and find a safe cut-off", to: cut, fx: { trust: -5 }, say: "Nobody likes a delay. But while the stock is halted, no wrong trade can happen." }
+          - { t: "Wait for a quiet moment between cancels", to: wait, fx: { trust: -15 }, say: "The delay makes members nervous, so they cancel more. The loop feeds itself." }
+      wait:
+        text: "Eleven minutes late. The cancel rate has doubled. The loop has run over 100,000 times."
+        choices:
+          - { t: "Stop waiting, announce a delay and design a cut-off", to: cut, fx: { trust: -5 }, say: "Late, but the stock is still halted, so nothing is broken yet." }
+          - { t: "Fail over to the build without the check", to: skip, fx: { integrity: -35 }, say: "The price prints. The standby never saw eleven minutes of orders and cancels." }
+      cut:
+        text: "An engineer offers two ways to end the loop. Both use the stock as it is now."
+        choices:
+          - { t: "Seal the input at sequence N, run on that, and answer later messages 'too late'", to: check, fx: { integrity: 10, trust: 5 }, say: "The input can no longer change, so one pass is enough. Every member gets a definite answer." }
+          - { t: "Silently drop cancels until the price prints", to: dropped, fx: { integrity: -30 }, say: "The loop ends. Members who cancelled now own shares, and nobody told them." }
+      skip:
+        text: "The price is out. The system shows 30,000 orders with no fill, no cancel and no reply. The stock is about to start normal trading."
+        choices:
+          - { t: "Hold the halt and reconcile every order before opening", to: check, fx: { integrity: 25, trust: -15 }, say: "Painful and public. But firms can still learn their true position before the price moves." }
+          - { t: "Open trading now and fix the missing orders later", to: blind, fx: { integrity: -30, trust: -40 }, say: "Firms do not know if they own shares. Some buy twice. Some sell shares they never got." }
+      check:
+        text: "The auction has printed. Operations wants to open continuous trading. What must be true first?"
+        choices:
+          - { t: "Orders received equals filled plus cancelled plus still open, for every member", to: good, fx: { integrity: 10, trust: 15 }, say: "It takes four minutes. The counts match, and each member has a reply for each order." }
+          - { t: "The published price looks close to what analysts expected", to: blind, fx: { integrity: -30, trust: -30 }, say: "The price was fine. Thousands of confirmations were missing, and nobody had counted." }
+      good: { text: "Trading opens late and clean. Members complain about the delay, and none has to dispute a position.", end: win }
+      dropped: { text: "The auction prints, but firms that cancelled in time received shares. You spend months paying claims.", end: partial }
+      blind: { text: "The stock moves while firms guess their positions. The regulator's report says you opened before you understood the fault.", end: fail }
+    why: "Two lessons from the real case. Give a calculation a sealed input, or it may never finish. And while a market is halted you still have choices, so reconcile before you open it."
+  - id: route-the-order
+    type: choice
+    title: Where does the order go first?
+    level: 4
+    prompt: |
+      A client must **buy 5,000 shares within the next second**, before a news release. Their written instruction: get the lowest total cost,
+      but completing the order matters most. All quotes are fresh and visible size is real. Which plan is best?
+
+      | Venue | Ask | Size shown | Taker fee per share |
+      |---|---|---|---|
+      | A | 20.01 | 4,000 | +$0.0030 |
+      | B | 20.01 | 1,500 | −$0.0010 (rebate) |
+      | C, dark midpoint | 20.005 | unknown | +$0.0010 |
+    options:
+      - { t: "Send 1,500 to B and 3,500 to A together, as IOC orders limited to 20.01", ok: true, why: "It uses the cheap 1,500 first and covers the rest at the same price. Sending together gives A no time to move after B trades. The limit caps the cost." }
+      - { t: "Send all 5,000 to A, because it shows the most size", why: "A shows only 4,000, so 1,000 shares are left over. You also pay a fee on shares that B would have rebated." }
+      - { t: "Rest 5,000 at the dark midpoint C, then use A and B if time is left", why: "The midpoint is cheaper, but its size is unknown. This risks the thing the client ranked first: finishing within a second." }
+      - { t: "Send a 5,000-share market order to B, because its net price is lowest", why: "B has 1,500 at 20.01. The rest would execute at whatever worse prices come next, or be routed onward with no price protection." }
+      - { t: "Post 5,000 at 20.00 on B, to save the whole spread", why: "A bid at 20.00 only waits. With one second left, it may never trade." }
+    why: "Rank the constraints first: completion, then cost. Then compute the net price: B costs 20.0090 and A costs 20.0130. Parallel limited orders reduce the chance that one venue reacts to a trade on another."
+  - id: order-type-sort
+    type: sort
+    title: Pick the order type from the need
+    level: 3
+    prompt: "Each trader needs exactly one property. Which order type gives it?"
+    buckets: [Post-only limit, IOC limit, Fill or kill, Market]
+    items:
+      - { t: "I earn the spread. I must never pay the taker fee by accident", b: 0, why: "Post-only is rejected or repriced if it would trade at once." }
+      - { t: "Take whatever is at 50.10 or better right now, and leave nothing behind", b: 1, why: "Partial fills are fine and the rest is cancelled." }
+      - { t: "My hedge only makes sense for exactly 10,000 shares. A part is worse than none", b: 2, why: "Fill or kill refuses partial fills." }
+      - { t: "The position must be closed now in a very liquid stock. I accept any price", b: 3, why: "Certainty of trading matters more than price." }
+      - { t: "An arbitrage signal is valid for 50 µs. Some size is better than none, but a resting order would be dangerous", b: 1, why: "A leftover order would be a stale quote for others to hit." }
+      - { t: "I quote both sides all day and want to be in the queue", b: 0, why: "A quote is a resting order, and post-only keeps it on the maker side." }
+    why: "Ask two questions: may it wait, and may it fill in part? The answers select the order type."
+  - id: stale-nbbo
+    type: bug
+    title: The best price that no longer exists
+    level: 4
+    lang: python
+    prompt: "This class merges quotes from several venues into one best bid and ask. It is right while prices improve. When a stock falls, it reports a bid that nobody offers any more, sometimes above the best ask. Which line is wrong?"
+    code: |
+      class BestQuote:
+          def __init__(self):
+              self.quotes = {}
+              self.bid, self.ask = 0, 10**12
+
+          def on_quote(self, venue, bid, ask):
+              self.quotes[venue] = (bid, ask)
+              if bid > self.bid or ask < self.ask:
+                  self.recompute()
+              return self.bid, self.ask
+
+          def recompute(self):
+              self.bid = max(b for b, _ in self.quotes.values())
+              self.ask = min(a for _, a in self.quotes.values())
+    bug: "        if bid > self.bid or ask < self.ask:"
+    fix: |
+      Recompute after every quote. With about twenty venues the cost is tiny:
+      ```python
+      self.recompute()
+      ```
+      To save work, you may skip it only if the venue's old quote was not the best **and** its new one does not beat the best.
+    why: |
+      The check notices only improvements. If the venue with the best bid lowers its price, no condition is true, so the old bid stays
+      as a ghost. A maximum is easy to keep when values are added and hard when they are removed. The same trap hits caches of "top item" in any system.
+    hint: "Venue A has the best bid, 50.10. Now A changes it to 50.05. Follow the code."
+  - id: explain-price-change
+    type: explain
+    title: Why did my price change?
+    level: 4
+    audience: A retail brokerage's customer support lead
+    seconds: 75
+    prompt: "They ask: \"The app showed $50.10, but the customer paid $50.12. Did we cheat them?\" Answer out loud."
+    rubric:
+      - Answers the fear first, without promising something you have not checked
+      - Explains that the screen shows a past moment and that many venues quote at once
+      - Gives a concrete cause, such as only a few shares being available at the shown price
+      - Offers a limit order as the way to control the price
+      - Says which records would prove what happened
+    model: |
+      "Probably not, and we can check. The $50.10 on the screen was the best offer at the moment the screen was drawn. It was an
+      offer for a certain number of shares, and other buyers can take them first. The customer sent a market order, which means
+      'fill me now at the best available price', and by then the best available was $50.12. If they want a guarantee, a limit
+      order at $50.10 will never pay more, but it might not fill. For this case, I will pull the order's timestamp and the
+      best market quote at that instant. If the customer paid more than that quote without a good reason, we owe them the difference."
+    why: "It separates the display from the execution, gives the customer a tool, and commits to evidence instead of reassurance."

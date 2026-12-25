@@ -1,0 +1,403 @@
+id: hft-order-book
+track: trading
+title: Order books and matching engines
+minutes: 35
+hook: |
+  Two buyers send the same order, at the same price, 40 nanoseconds apart. Only one seller is there. One buyer gets the
+  shares. The other gets nothing, and may ask a regulator to check that it was fair. The exchange must answer the question
+  **"who was first?"** a hundred thousand times a second, give the same answer in every replay, and keep giving it when the
+  server catches fire.
+predict:
+  q: |
+    A matching engine must handle a million messages a second for its busiest group of stocks. Would you use one thread
+    or sixteen for one stock's order book? Why?
+  a: |
+    **One.** Each order depends on the result of the one before it, so the work cannot run in parallel. Sixteen threads would
+    queue on one lock and add cache misses. They would also make the order of events depend on the thread scheduler, so a
+    replay could give a different result. Scale by giving **different stocks** to different threads.
+layers:
+  child: |
+    There is a queue at a shop for each price. The person offering the most money goes first. If two offer the same, the one
+    who came first goes first. If you want to change your mind and ask for more, you go to the back of your queue.
+  client: |
+    The matching engine is the referee. It handles requests strictly one by one, by a published rule, and writes everything
+    down before it answers. If the machine fails, a second one that has followed every step takes over with the same book.
+  engineer: |
+    A limit order book is a map from price to a FIFO queue, plus an index from order id to queue node, so add, cancel and
+    match at the best price are O(1). One thread per shard applies a sequenced log. Determinism turns replication into
+    "send the same input to both machines".
+diagram:
+  caption: Sequence first, then match, then tell the world
+  nodes:
+    - { id: gw, label: Order gateways, sub: session and risk checks, x: 0, y: 1, kind: service }
+    - { id: seq, label: Sequencer, sub: "stamps 1, 2, 3...", x: 1, y: 1, kind: compute }
+    - { id: log, label: Replicated log, x: 2, y: 1, kind: store }
+    - { id: prim, label: Primary engine, sub: one thread, x: 3, y: 0, kind: compute }
+    - { id: stand, label: Standby engine, sub: "same input, muted", x: 3, y: 2, kind: compute }
+    - { id: feed, label: Fills and feeds, x: 4, y: 0, kind: external }
+  edges:
+    - { from: gw, to: seq, label: orders }
+    - { from: seq, to: log, label: append }
+    - { from: log, to: prim }
+    - { from: log, to: stand }
+    - { from: prim, to: feed, label: output }
+    - { from: stand, to: feed, label: on failover, dashed: true }
+  steps:
+    - { focus: [gw], say: "Gateways check the session, the format and the risk limits. They do not decide priority." }
+    - { focus: [seq], say: "The sequencer gives each message a number. **This is the moment that decides who was first.**" }
+    - { focus: [log], say: "The numbered message is copied to a second machine before anyone is told it was accepted." }
+    - { focus: [prim], say: "One thread reads the log and updates the book in memory. No locks and no database." }
+    - { focus: [stand], say: "The standby reads the same log and builds the same book. Its output is thrown away." }
+    - { focus: [stand, feed], say: "If the primary dies, the standby is already at the right state. It starts to publish from the last number sent." }
+sections:
+  - h: The data structure
+    md: |
+      Three operations matter: **add**, **cancel** and **match at the best price**. In real equity feeds most orders are cancelled, not
+      traded, so cancel must be as fast as add.
+
+      | Piece | Structure | Why |
+      |---|---|---|
+      | Price level | Doubly linked FIFO queue | Oldest at the head, remove from the middle in O(1) |
+      | Side of the book | Array indexed by price tick, or a sorted map | The next best price is usually a neighbour |
+      | Order id | Hash map or array to the queue node | Cancel arrives with an id, not with a position |
+
+      Engineers often prefer the **array**. Prices move in fixed steps called ticks, and most activity sits within a few ticks of the
+      best price. An array of levels is contiguous in memory, so walking to the next level often hits the CPU cache. A
+      balanced tree has better behaviour for sparse prices but follows a pointer at every step.
+
+      Two rules avoid pain later. Store prices as **integers** in ticks, never as floating point. Allocate order nodes from a
+      **pool** at start-up, so that no order waits for the memory allocator.
+  - h: Priority rules are the product
+    md: |
+      **Price-time priority**: best price first, then earliest. The incoming order trades at the **resting** order's price. If
+      a sell rests at 10.01 and you bid 10.05, you pay 10.01.
+
+      **Pro-rata**: at one price, everyone gets a share in proportion to size. Some futures use it, often mixed with
+      time priority. The incentive changes completely. Price-time rewards **speed**. Pro-rata rewards **size**, so traders
+      post more than they want.
+
+      Changing an order follows from the same idea:
+
+      - Reducing the size normally keeps your place. You hurt nobody.
+      - Raising the size or changing the price sends you to the back. Otherwise people would hold a place with one share and
+        then grow it.
+    reveal:
+      q: Why is a place at the front of the queue worth money?
+      a: |
+        The front order trades against small, harmless orders. The back order trades only when the whole level is consumed,
+        which usually means a large buyer or seller is moving the price through it. So the back gets filled mostly when it
+        is about to lose.
+  - h: Determinism makes replication simple
+    md: |
+      A database replicates **results**. A matching engine can replicate **inputs**, because the same inputs in the same order
+      must give the same book. This is *state machine replication*. It works only if the engine reads nothing else:
+
+      - no wall clock inside matching. Time is a field that the sequencer stamped on the message
+      - no random numbers, and no iteration over a hash map with unstable order
+      - no floating point that may differ between builds
+      - no direct reads of outside state, such as a limit in a database. Send the change as a message
+
+      The reward is large. Recovery is "load last night's snapshot and replay". Debugging is "replay yesterday up to message
+      8,120,455". A new version can be tested against a full real day and compared byte by byte.
+  - h: Scale by symbol, not by thread
+    md: |
+      Different stocks do not affect each other, so give each group of symbols its own sequencer, log and thread. The map from symbol to shard is
+      fixed for the day. Move busy symbols overnight, not during trading.
+
+      This has a limit that interviewers like to test: a single very busy symbol still has one thread, and no shard can help it. There the only options
+      are to make each message cheaper and to move work such as reporting and feed formatting to other threads. A rule that spans symbols,
+      such as "this firm may lose at most $5 million today", also breaks the clean split. Give each shard a part of the limit, or check
+      it at the gateway.
+  - h: When can you say "accepted"?
+    md: |
+      If you acknowledge an order and then lose it, the client believes they have an order that does not exist. So the message
+      must be on more than one machine **before** the acknowledgement. Writing to a second machine's memory over a fast
+      network takes microseconds. Waiting for a disk flush takes much longer, so engines commonly replicate first and write to disk
+      behind.
+
+      Failover has its own trap: **two primaries**. If the old primary was only slow, both may publish. Use an epoch
+      number that goes up at each takeover, and have gateways and feeds reject anything from an older epoch.
+real:
+  name: LMAX and the single-threaded core
+  md: |
+    LMAX, a London trading venue, chose the opposite of what most people expect. Martin Fowler's 2011 article describes a
+    business logic processor that runs on **one thread, in memory, with event sourcing**, and handles **6 million orders a
+    second** on a 3 GHz Nehalem server of that time. Input and output work, such as replication and journalling, runs on other
+    threads that share a ring buffer called the Disruptor. Nightly snapshots shorten the replay. The point is not that
+    threads are bad. It is that contention costs more than the business logic.
+numbers:
+  - { n: O(1), what: "target cost of add, cancel by id, and match at the best price" }
+  - { n: 6M/s, what: "orders on one thread at LMAX, reported in 2011" }
+  - { n: "0", what: wall-clock reads allowed inside matching logic }
+say: |
+  "I would keep each side of the book as price levels, each a first-in first-out queue, with a map from order id to its node, so add,
+  cancel and match at the top are constant time. Orders go through a sequencer that sets one total order, and one thread
+  per group of symbols applies it. I would not add threads to one book, because each match depends on the last. The engine
+  is deterministic: time comes in on the message, so a standby can replay the same log and hold the same book. I acknowledge
+  an order only after the log is on a second machine, and I use epochs to stop two primaries from publishing."
+traps:
+  - "Drawing a relational table with row locks as the hot path. Persist the log, and keep the book in memory."
+  - "Using floating point prices. 0.1 + 0.2 is not 0.3, and two price levels that should be one will split."
+  - "Optimising add and match, but making cancel a linear scan of the queue. Cancels are most of the traffic."
+  - "Forgetting that the engine must not read the clock. It is the most common way for a replica to drift."
+cards:
+  - { q: "Which three structures make an order book fast?", a: "Price levels in an array or sorted map, a FIFO queue per level, and an id-to-node index for cancels." }
+  - { q: "At whose price does a trade happen?", a: "The resting order's price. The incoming order may get a better price than its limit." }
+  - { q: "Which amendments lose queue position?", a: "Raising the size or changing the price. Reducing the size normally keeps it." }
+  - { q: "How does pro-rata change behaviour compared with price-time?", a: "It rewards displayed size instead of speed, so traders post more than they want to trade." }
+  - { q: "Why can a matching engine replicate inputs and not results?", a: "It is deterministic, so the same ordered inputs produce the same book on every machine." }
+  - { q: "How do you scale a matching engine?", a: "Shard by symbol. One thread owns each book, because matches within a book depend on each other." }
+  - { q: "What stops two primaries from publishing?", a: "A takeover epoch. Receivers reject messages that carry an older one." }
+links:
+  - { t: "Martin Fowler: The LMAX Architecture", u: "https://www.martinfowler.com/articles/lmax.html" }
+  - { t: "Jane Street: How to Build an Exchange", u: "https://www.janestreet.com/tech-talks/building-an-exchange/" }
+games:
+  - id: build-matcher
+    type: code
+    title: Write the matching engine
+    level: 4
+    prompt: |
+      Implement price-time priority. `events` is a list of:
+
+      - `["N", id, side, price, qty]`: a new limit order. `side` is `"B"` or `"S"`. Prices are integer ticks.
+      - `["X", id]`: cancel what is left of the order.
+      - `["A", id, qty]`: set the open quantity. **Lower or equal keeps the place in the queue. Higher goes to the back** of the same price.
+
+      Return the trades in the order they happen, each as `[restingId, incomingId, price, qty]`. Trades use the resting
+      order's price. Ignore a cancel or amendment for an unknown, filled or cancelled order.
+    fn: matchOrders
+    starter: |
+      function matchOrders(events) {
+        const trades = []
+        // your book goes here
+        return trades
+      }
+    tests:
+      - { in: [[]], out: [] }
+      - { in: [[["N", 1, "S", 101, 50], ["N", 2, "B", 100, 50]]], out: [] }
+      - { in: [[["N", 1, "S", 101, 50], ["N", 2, "S", 101, 50], ["N", 3, "B", 105, 70]]], out: [[1, 3, 101, 50], [2, 3, 101, 20]] }
+      - { in: [[["N", 1, "B", 99, 10], ["N", 2, "B", 100, 10], ["N", 3, "S", 98, 25], ["N", 4, "B", 98, 5]]], out: [[2, 3, 100, 10], [1, 3, 99, 10], [3, 4, 98, 5]] }
+      - { in: [[["N", 1, "S", 101, 50], ["N", 2, "S", 101, 50], ["X", 1], ["X", 9], ["N", 3, "B", 101, 60], ["N", 4, "S", 100, 10]]], out: [[2, 3, 101, 50], [3, 4, 101, 10]] }
+      - { in: [[["N", 1, "B", 100, 30], ["N", 2, "B", 100, 30], ["A", 1, 20], ["N", 3, "S", 100, 25]]], out: [[1, 3, 100, 20], [2, 3, 100, 5]] }
+      - { in: [[["N", 1, "B", 100, 30], ["N", 2, "B", 100, 30], ["A", 1, 40], ["N", 3, "S", 100, 45]]], out: [[2, 3, 100, 30], [1, 3, 100, 15]] }
+      - { in: [[["N", 1, "B", 100, 10], ["N", 2, "S", 100, 10], ["A", 1, 50], ["N", 3, "S", 100, 10], ["N", 4, "B", 101, 4], ["A", 3, 0], ["N", 5, "B", 101, 9]]], out: [[1, 2, 100, 10], [3, 4, 100, 4]] }
+      - { in: [[["N", 1, "S", 103, 5], ["N", 2, "S", 102, 5], ["N", 3, "S", 101, 5], ["N", 4, "S", 102, 5], ["A", 2, 3], ["N", 5, "B", 102, 100], ["N", 6, "S", 90, 200], ["N", 7, "B", 95, 10]]], out: [[3, 5, 101, 5], [2, 5, 102, 3], [4, 5, 102, 5], [5, 6, 102, 87], [6, 7, 90, 10]] }
+    solution: |
+      function matchOrders(events) {
+        const book = { B: new Map(), S: new Map() }   // price -> FIFO of orders
+        const live = new Map()                        // id -> order
+        const trades = []
+        const better = (side, a, b) => side === 'B' ? a > b : a < b
+        const rest = o => {
+          const side = book[o.side]
+          if (!side.has(o.price)) side.set(o.price, [])
+          side.get(o.price).push(o)
+          live.set(o.id, o)
+        }
+        const best = side => {
+          let top = null
+          for (const [price, queue] of book[side]) {
+            while (queue.length && queue[0].qty === 0) queue.shift()
+            if (!queue.length) book[side].delete(price)
+            else if (top === null || better(side, price, top)) top = price
+          }
+          return top
+        }
+        for (const [kind, id, a, b, c] of events) {
+          const old = live.get(id)
+          if (kind === 'X') { if (old) old.qty = 0; continue }
+          if (kind === 'A') {
+            if (!old || old.qty === 0) continue
+            if (a <= old.qty) old.qty = a
+            else { old.qty = 0; rest({ ...old, qty: a }) }
+            continue
+          }
+          const side = a, price = b, opp = a === 'B' ? 'S' : 'B'
+          let qty = c
+          while (qty > 0) {
+            const p = best(opp)
+            if (p === null || (side === 'B' ? p > price : p < price)) break
+            const r = book[opp].get(p)[0], n = Math.min(qty, r.qty)
+            trades.push([r.id, id, p, n])
+            r.qty -= n
+            qty -= n
+          }
+          if (qty > 0) rest({ id, side, price, qty })
+        }
+        return trades
+      }
+    python: |
+      from collections import deque
+
+      def matchOrders(events):
+          book = {"B": {}, "S": {}}      # price -> FIFO of [id, side, price, qty]
+          live, trades = {}, []
+
+          def rest(o):
+              book[o[1]].setdefault(o[2], deque()).append(o)
+              live[o[0]] = o
+
+          def best(side):
+              for p in list(book[side]):
+                  q = book[side][p]
+                  while q and q[0][3] == 0:
+                      q.popleft()
+                  if not q:
+                      del book[side][p]
+              if not book[side]:
+                  return None
+              return max(book[side]) if side == "B" else min(book[side])
+
+          for e in events:
+              old = live.get(e[1])
+              if e[0] == "X":
+                  if old:
+                      old[3] = 0
+              elif e[0] == "A":
+                  if old and old[3] > 0:
+                      if e[2] <= old[3]:
+                          old[3] = e[2]
+                      else:
+                          old[3] = 0
+                          rest([old[0], old[1], old[2], e[2]])
+              else:
+                  _, oid, side, price, qty = e
+                  opp = "S" if side == "B" else "B"
+                  while qty > 0:
+                      p = best(opp)
+                      if p is None or (p > price if side == "B" else p < price):
+                          break
+                      r = book[opp][p][0]
+                      n = min(qty, r[3])
+                      trades.append([r[0], oid, p, n])
+                      r[3] -= n
+                      qty -= n
+                  if qty > 0:
+                      rest([oid, side, price, qty])
+          return trades
+    hints:
+      - "Keep two maps: price to queue for each side, and id to order object."
+      - "Lazy cancel is easy: set the quantity to 0, and drop zero orders when they reach the front."
+      - "For a larger amendment, zero the old entry and append a fresh one at the same price."
+      - "A leftover quantity rests only after the matching loop ends."
+    complexity: "This version scans all price levels for the best price: O(levels) per match. A production book tracks the best price in a tick array, so the usual step is O(1). Cancel is O(1) here."
+    say: |
+      "I keep a FIFO queue per price and an index by order id. An incoming order loops while the best opposite price is
+      acceptable, trading at the resting price. What is left rests at the back of its level. Cancels are lazy: mark
+      zero and skip it later. I use integer ticks. In production I would replace the level scan with a tick array."
+    why: "The amendment rule is where most answers fail. Growing an order must cost its place, or one share could reserve the front of the queue for a large order."
+    hint: "What should happen to an order's old position when its size goes up?"
+  - id: replica-drift
+    type: bug
+    title: The standby that disagrees
+    level: 5
+    lang: python
+    prompt: "The standby replays the same log as the primary. On busy mornings the two books differ by a few orders. Restarting the replay from the log gives a third answer. Which line causes it?"
+    code: |
+      class Engine:
+          def on_event(self, ev):
+              if ev.seq != self.last_seq + 1:
+                  raise GapError(self.last_seq, ev.seq)
+              self.last_seq = ev.seq
+              self.expire_orders()
+              if ev.kind == "NEW":
+                  self.match(ev.order)
+              elif ev.kind == "CANCEL":
+                  self.cancel(ev.order_id)
+
+          def expire_orders(self):
+              now = time.time_ns()
+              while self.expiry_heap and self.expiry_heap[0].at <= now:
+                  self.remove(heapq.heappop(self.expiry_heap))
+    bug: "        now = time.time_ns()"
+    fix: |
+      Use the time that the sequencer stamped on the event, so every replica sees the same "now":
+      ```python
+      def on_event(self, ev):
+          ...
+          self.expire_orders(ev.stamped_ns)
+      ```
+      If orders must expire during quiet periods, the sequencer sends a timer event into the same log.
+    why: |
+      Expiry depends on when each machine happens to process the event. The primary may match an order that the standby has
+      already expired. Both follow the code correctly, but the input is no longer the same. The clock is a hidden second input.
+      The gap check is fine: it catches a missing event, but here every event arrived.
+    hint: "Which value here is not in the log?"
+  - id: queue-value
+    type: trace
+    title: Who gets the fill?
+    level: 4
+    prompt: "Follow one price level under two different rules. Everything happens at a bid of 100."
+    setup: |
+      Orders arrive in this sequence, all buying at 100:
+
+      1. **Ana** 200
+      2. **Ben** 600
+      3. **Cho** 200
+
+      Then Ana reduces to 100. Then Ben raises to 700. Then a sell order for **500** arrives at 100.
+    steps:
+      - { q: "Under price-time priority, who is first in the queue now?", a: [Ana], options: [Ana, Ben, Cho], why: "Reducing the size keeps the place." }
+      - { q: "Who is second?", a: [Cho], options: [Ana, Ben, Cho], why: "Ben raised his size and went to the back. Cho moved up." }
+      - { q: "Under price-time, how many shares does Ben get?", a: ["200"], why: "Ana takes 100 and Cho takes 200. Ben, now last, gets the remaining 200." }
+      - { q: "Under pure pro-rata, how many shares does Ben get?", a: ["350"], why: "The level holds 100 + 700 + 200 = 1,000. Ben has 70 percent, so he gets 70 percent of 500." }
+      - { q: "Which rule rewards Ben for showing 7,000 when he wants only 700?", a: [Pro-rata], options: [Price-time, Pro-rata], why: "His share grows with displayed size. The risk is that a large seller fills the whole order." }
+    why: "The matching rule is an incentive. Price-time makes firms compete on speed, and pro-rata makes them compete on displayed size."
+  - id: exchange-core
+    type: design
+    title: Build the exchange core
+    level: 5
+    prompt: "Design the core for one group of symbols at a new venue: 500,000 messages a second, with failover to a standby in the same region."
+    budget: 10
+    unit: complexity points
+    needs:
+      - Every replica applies messages in the same order
+      - Handle 500,000 messages a second
+      - No acknowledged order is lost when one machine dies
+      - Two machines never publish as primary at the same time
+      - A cold restart rebuilds the book in minutes, even late in the day
+    parts:
+      - { id: seq, name: Single sequencer, cost: 2, note: Stamps one total order }
+      - { id: mem, name: Single-threaded in-memory book, cost: 2, note: No locks on the hot path }
+      - { id: sync, name: Log copied before the ack, cost: 3, note: The standby has it before the client is told }
+      - { id: async, name: Log copied after the ack, cost: 1, note: Saves a few microseconds per order }
+      - { id: fence, name: Takeover epochs, cost: 2, note: Gateways reject an older primary }
+      - { id: snap, name: Periodic snapshots, cost: 1, note: "Load one, then replay the rest" }
+      - { id: sql, name: PostgreSQL order table, cost: 2, note: Row locks and SQL queries on the book }
+      - { id: multi, name: Sixteen threads per book, cost: 3, note: Fine-grained locks per price level }
+      - { id: active, name: Two active engines, cost: 4, note: Both sites match and merge later }
+    checks:
+      - { label: One total order of events, all: [seq], none: [active, multi], why: "Two active engines or racing threads can match in different orders. A completed trade cannot be merged later." }
+      - { label: 500K messages a second, all: [mem], none: [sql], why: "One thread in memory has room to spare. Row locks and round trips for each message do not." }
+      - { label: An acknowledged order survives, all: [sync], none: [async], why: "If the ack goes first, a crash in that gap loses an order the client believes is live." }
+      - { label: One primary at a time, all: [fence], why: "The old primary may be slow and not dead. Receivers need a way to refuse it." }
+      - { label: Fast restart, all: [snap], why: "Replaying the whole day's log takes longer as the day goes on." }
+    model: [seq, mem, sync, fence, snap]
+    why: "The model costs exactly 10. The tempting saving is the asynchronous copy: 2 points and a few microseconds cheaper, but it breaks the promise that an acknowledgement makes."
+    hint: "For each failure, ask what the client was already told."
+  - id: ack-lost
+    type: choice
+    title: The client got no answer
+    level: 5
+    prompt: |
+      The primary dies. The standby takes over within 200 ms. A client sent order `C-771` just before the crash and received **no
+      acknowledgement**. The client's system must act now. What should it do?
+    options:
+      - { t: "Ask for the status of C-771, or resend it with the same id so the engine can reject a duplicate", ok: true, why: "No reply means unknown, not failed. The client's order id is an idempotency key, so asking or resending with it is safe." }
+      - { t: "Resend it with a new id, because an unacknowledged order was never accepted", why: "The log may have been replicated and the crash may have hit just before the ack. Then both orders are live and the client buys twice." }
+      - { t: "Assume it is live, because the standby holds everything the primary received", why: "The message may never have reached the sequencer. The client would then rely on a position that does not exist." }
+      - { t: "Wait for the end-of-day report, since only that is authoritative", why: "The report is correct but hours late. The client would carry an unknown position through the whole session." }
+    why: "Synchronous replication protects acknowledged orders. It says nothing about the ones in flight. That gap needs a client-chosen id and a status query, exactly as payments do."
+  - id: structure-to-job
+    type: match
+    title: Why is it built that way?
+    level: 3
+    prompt: "Match each design choice to the problem it removes."
+    pairs:
+      - { l: Map from order id to queue node, r: Cancels would scan a long queue }
+      - { l: Prices stored as integer ticks, r: One price level could split in two }
+      - { l: Order nodes from a fixed pool, r: A memory allocation could stall one unlucky order }
+      - { l: Contiguous array of price levels, r: Each step to the next price would chase a pointer }
+      - { l: Limit changes sent through the log, r: A replica could apply a setting at a different moment }
+    decoys: [Two firms could see different feeds]
+    why: "Each choice protects one of two things: predictable speed or identical replay."

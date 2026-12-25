@@ -1,0 +1,319 @@
+id: bc-other-chains
+track: blockchain
+title: "Solana, BNB Chain, XRP Ledger and their trade-offs"
+minutes: 35
+hook: |
+  On 6 October 2022 someone forged a proof and created two million BNB, worth over half a billion dollars. Within hours,
+  the validators of BNB Smart Chain agreed to **stop the whole chain**. Most of the money never got out. Was that a rescue or a
+  proof that a few companies are in charge? It was both. The same property causes speed, the rescue and the risk.
+predict:
+  q: |
+    Two chains lose a third of their validators at the same moment. One stops completely. The other keeps making blocks, but does not
+    promise that they are permanent. Which is better for a payment company, and which for a game?
+  a: |
+    A payment company usually prefers the **stop**. A wrong "paid" costs more than a delay. A game prefers to continue and fix things
+    later. No design gives both, because a node cannot tell a crashed peer from one that it cannot reach. Each chain has picked a side.
+layers:
+  child: |
+    Three clubs keep score in different ways. One uses a few very fast scorers. One uses a chosen team that takes turns. One asks a
+    list of trusted friends and waits until almost all of them agree. Faster clubs need better pens or fewer people.
+  client: |
+    These networks differ in who runs them, how fast a payment is final and what happens on a bad day. We choose by your need: many
+    cheap transactions, compatibility with Ethereum tools, or simple payments with built-in currency exchange. Advertised speed is
+    the least useful number.
+  engineer: |
+    Compare five things: who may propose, how many must agree, what the fault threshold is, how execution runs in parallel, and what
+    halts it. Solana trades hardware for throughput. BNB Smart Chain trades validator count for short EVM blocks. The XRP Ledger trades
+    open membership for quick agreement without mining or staking.
+diagram:
+  caption: Solana names its state first, so work can run side by side
+  nodes:
+    - { id: tx1, label: "Tx 1: pays Ana", sub: "writes A, Ana", x: 0, y: 0, kind: actor }
+    - { id: tx2, label: "Tx 2: pays Ben", sub: "writes B, Ben", x: 0, y: 2, kind: actor }
+    - { id: tx3, label: "Tx 3: pays Ana", sub: "writes C, Ana", x: 0, y: 4, kind: actor }
+    - { id: sched, label: Leader, sub: reads the account lists, x: 1, y: 2, kind: service }
+    - { id: core1, label: CPU core 1, x: 3, y: 0, kind: compute }
+    - { id: core2, label: CPU core 2, x: 3, y: 2, kind: compute }
+    - { id: later, label: Next round, sub: waits for Ana, x: 3, y: 4, kind: queue }
+    - { id: votes, label: Validators, sub: 80% in one round, x: 4, y: 2, kind: service }
+  edges:
+    - { from: tx1, to: sched }
+    - { from: tx2, to: sched }
+    - { from: tx3, to: sched }
+    - { from: sched, to: core1, label: no conflict }
+    - { from: sched, to: core2, label: no conflict }
+    - { from: sched, to: later, label: conflict on Ana, dashed: true }
+    - { from: core2, to: votes }
+  steps:
+    - { focus: [tx1, tx2, tx3], say: "Every Solana transaction lists the accounts it will read and write **before** it runs." }
+    - { focus: [sched, core1, core2], say: "Transactions 1 and 2 share no account that either writes, so two cores run them at once." }
+    - { focus: [sched, later], say: "Transaction 3 also writes Ana's account. It must wait. One popular account becomes a queue, whatever the core count." }
+    - { focus: [votes], say: "Validators then vote. Since October 2026, a block can be final after one round when 80 percent of stake agrees." }
+sections:
+  - h: "Solana: more hardware, more parallel work"
+    md: |
+      Solana bets that computers keep getting faster, so one shared state can serve everyone. Slots last about 400 milliseconds, and the
+      leader schedule is known in advance. Transactions go straight to the coming leaders. There is no global public waiting room.
+
+      The key idea is **declared state access**. Because each transaction names its accounts, those without conflicts run in parallel.
+      Fees can rise for one hot account and stay low elsewhere.
+
+      The costs are real. Validators need strong machines and bandwidth, and heavy load has stopped the chain before, for example
+      for about 17 hours in September 2021.
+
+      Consensus was replaced in 2026. **Alpenglow** went live on 21 October 2026. Validators no longer send votes as transactions.
+      They exchange signed votes that are combined into certificates. A block is final after one round with 80 percent of stake, or
+      after two rounds with 60 percent each. The stated target is about 150 milliseconds, down from 12.8 seconds. That is a
+      **target**. We found no published measurements from mainnet at the time of writing.
+  - h: "BNB Smart Chain: Ethereum's engine, fewer drivers"
+    md: |
+      BNB Smart Chain runs the EVM, so Solidity contracts and tools carry over. Speed comes from a small set of producers: 21 validators
+      are active in each epoch, chosen by stake. Each makes 16 blocks in a row.
+
+      Block time fell from 3 seconds to 1.5, 0.75 and then **0.45 seconds** with the Fermi upgrade on 14 January 2026. With normal voting,
+      a block is final about 1.1 seconds later. Later 2026 upgrades (Osaka/Mendel in April, Pasteur in August) kept that
+      interval.
+
+      The trade is control. A small set of known operators can coordinate quickly. That helps in an emergency, and also means that
+      pressure on a few parties can stop or censor the chain.
+    reveal:
+      q: "Why did the block gas limit fall from 75 to 55 million when block time dropped to 0.45 seconds?"
+      a: |
+        Capacity is gas per **second**, not per block. `75 ÷ 0.75 = 100` million gas per second, and `55 ÷ 0.45 ≈ 122`. Shorter blocks
+        improve waiting time. They add throughput only as far as nodes can execute and spread the data. Always ask for the per-second figure.
+  - h: "XRP Ledger: agreement by trusted list"
+    md: |
+      The XRP Ledger has no mining and no staking reward. Each server keeps a **Unique Node List** (UNL): validators it trusts not to
+      collude. In rounds, servers adjust their proposals until at least 80 percent of that list agrees. A new ledger closes every
+      3 to 6 seconds. Most servers use the same recommended list, which had 35 validators in late 2026.
+
+      It is a payment system first. Tokens, an exchange with order books, escrow and an AMM are **built into the protocol** rather than
+      written as contracts. That removes many contract bugs and also limits what outsiders can build.
+
+      Changes arrive as **amendments**. More than 80 percent of trusted validators must support one for two weeks without a break. A
+      protocol for native lending was reported to pass that level in late November 2026, after months of votes. Check xrpl.org for its present state.
+
+      Safety depends on **overlap**. If two groups of servers trusted very different lists, they could accept different histories.
+  - h: The comparison to draw on a whiteboard
+    md: |
+      | | Ethereum | Solana | BNB Smart Chain | XRP Ledger |
+      |---|---|---|---|---|
+      | Who agrees | Anyone with stake | Anyone with stake and strong hardware | 21 of a staked set per epoch | A trusted list, often 35 |
+      | Block time | 12 s | about 0.4 s | 0.45 s | 3 to 6 s |
+      | If votes are missing | Blocks go on, finality waits | Stops at too little stake | Finality slows, then stops | Stops |
+      | Programs | EVM contracts | Contracts with declared accounts | EVM contracts | Mostly built-in features |
+      | Main price | Low L1 capacity | Hardware demands | Few operators | Trust in list publishers |
+
+      A good answer starts from the client's need and names the price. "Which is best?" has no answer without a workload.
+real:
+  name: "BNB Chain stops itself, October 2022"
+  md: |
+    The bridge between two BNB chains checked withdrawals with Merkle proofs. A flaw in how one proof library handled extra data let an
+    attacker prove deposits that did not exist, twice, for one million BNB each. At the time that was more than $550 million. BNB Chain
+    asked its validators to suspend block production. The network had 26 active validators then, so agreement took hours, not days. Only
+    a part, reported as roughly $100 million, reached other chains. Compare this with May 2025, when Sui validators refused transactions from
+    the thief's addresses after the Cetus attack. Both show a power that the word "decentralised" hides. Ask a chain: **who can stop it, and
+    have they done so?**
+numbers:
+  - { n: "80% / 60%", what: "stake for final in one round / in each of two rounds, Solana Alpenglow" }
+  - { n: 0.45 s, what: "BNB Smart Chain block time since 14 January 2026" }
+  - { n: "21 × 16", what: "validators per epoch × blocks in a row, BNB Smart Chain" }
+  - { n: "80%", what: "share of the trusted list that must agree on the XRP Ledger" }
+say: |
+  "I compare chains on five points: who proposes, how many must agree, how execution runs in parallel, what halts it, and who can change
+  it. Solana asks for strong hardware and declared accounts, and gets parallel execution in one shared state. BNB Smart Chain keeps the
+  EVM and gets 0.45-second blocks by letting 21 validators produce in turn. The XRP Ledger has no mining or staking. Servers wait for
+  80 percent of a trusted list, and payments are built in. Speed always has a price: hardware, fewer operators, or trust in a list.
+  For your case I would start with one question. On a bad day, should the system stop or continue?"
+traps:
+  - "Comparing advertised transactions per second. Vendors count votes, empty transfers or test networks. Ask for sustained figures on your workload."
+  - "Calling the XRP Ledger proof of stake. Validators earn no protocol reward, and holding XRP gives no vote."
+  - "Saying that more CPU cores solve everything on Solana. Transactions that write the same account still run one after another."
+  - "Equating a halt with lost funds. A halted chain keeps its state. The harm is delay."
+cards:
+  - { q: "What lets Solana run transactions in parallel?", a: "Each one lists the accounts it reads and writes before it runs, so the leader can see conflicts." }
+  - { q: "What are Alpenglow's two paths to finality?", a: "One round with 80 percent of stake, or two rounds with 60 percent each." }
+  - { q: "How does BNB Smart Chain reach 0.45-second blocks?", a: "A small set of 21 validators per epoch, 16 blocks in a row each, and strong hardware." }
+  - { q: "What is a UNL?", a: "The list of validators that an XRP Ledger server trusts not to collude. 80 percent of it must agree." }
+  - { q: "What happens when too many XRP Ledger validators go offline?", a: "The ledger stops confirming. It prefers a halt to two histories." }
+  - { q: "What is needed to activate an XRP Ledger amendment?", a: "More than 80 percent support from trusted validators, held for two weeks." }
+links:
+  - { t: "Solana: Alpenglow upgrade", u: "https://solana.com/upgrades/alpenglow" }
+  - { t: "BEP-619: 0.45-second block interval", u: "https://github.com/bnb-chain/BEPs/blob/master/BEPs/BEP-619.md" }
+  - { t: "XRP Ledger consensus protocol", u: "https://xrpl.org/docs/concepts/consensus-protocol" }
+games:
+  - id: parallel-schedule
+    type: code
+    title: Schedule transactions like a leader
+    level: 4
+    prompt: |
+      Write `schedule(txs)`. Each transaction is `{reads: [...], writes: [...]}` with account names. The list order is the order of priority.
+
+      Two transactions **conflict** if one writes an account that the other reads or writes. Two that only read the same account do not
+      conflict. A transaction must run in a later round than every **earlier** transaction that it conflicts with.
+
+      Return an array with the smallest possible round for each transaction, starting at 1.
+    fn: schedule
+    starter: |
+      function schedule(txs) {
+        // Everything one after another: correct, but no parallel work.
+        return txs.map((_, i) => i + 1)
+      }
+    tests:
+      - { in: [[{ reads: [], writes: [a, ana] }, { reads: [], writes: [b, ben] }, { reads: [], writes: [c, ana] }]], out: [1, 1, 2] }
+      - { in: [[{ reads: [price], writes: [a] }, { reads: [price], writes: [b] }, { reads: [price], writes: [c] }]], out: [1, 1, 1] }
+      - { in: [[{ reads: [price], writes: [a] }, { reads: [], writes: [price] }, { reads: [price], writes: [b] }]], out: [1, 2, 3] }
+      - { in: [[{ reads: [], writes: [x] }, { reads: [], writes: [x] }, { reads: [], writes: [x] }, { reads: [], writes: ["y"] }]], out: [1, 2, 3, 1] }
+      - { in: [[]], out: [] }
+      - { in: [[{ reads: [x], writes: [x] }]], out: [1] }
+      - { in: [[{ reads: [], writes: [p] }, { reads: [p], writes: [q] }, { reads: [q], writes: [r] }, { reads: [p], writes: [s] }, { reads: [r, s], writes: [t] }]], out: [1, 2, 3, 2, 4] }
+      - { in: [[{ reads: [], writes: [m] }, { reads: [m], writes: [k1] }, { reads: [m], writes: [k2] }, { reads: [m], writes: [k3] }, { reads: [k1], writes: [m] }, { reads: [m], writes: [k4] }]], out: [1, 2, 2, 2, 3, 4] }
+    solution: |
+      function schedule(txs) {
+        const lastWrite = new Map(), lastRead = new Map()
+        return txs.map(({ reads, writes }) => {
+          let round = 1
+          for (const a of reads) round = Math.max(round, (lastWrite.get(a) ?? 0) + 1)
+          for (const a of writes) round = Math.max(round, (lastWrite.get(a) ?? 0) + 1, (lastRead.get(a) ?? 0) + 1)
+          for (const a of reads) lastRead.set(a, Math.max(lastRead.get(a) ?? 0, round))
+          for (const a of writes) lastWrite.set(a, round)
+          return round
+        })
+      }
+    python: |
+      def schedule(txs):
+          last_write, last_read, out = {}, {}, []
+          for tx in txs:
+              r = 1
+              for a in tx["reads"]:
+                  r = max(r, last_write.get(a, 0) + 1)
+              for a in tx["writes"]:
+                  r = max(r, last_write.get(a, 0) + 1, last_read.get(a, 0) + 1)
+              for a in tx["reads"]:
+                  last_read[a] = max(last_read.get(a, 0), r)
+              for a in tx["writes"]:
+                  last_write[a] = r
+              out.append(r)
+          return out
+    hints:
+      - "Comparing every pair works in O(n²). Can you remember only one or two numbers per account?"
+      - "A read waits for the last write. A write waits for the last write **and** the latest read."
+      - "Use the maximum for the last read, because readers of one account can sit in different rounds."
+    complexity: O(total number of listed accounts) time
+    say: |
+      "It is the reader and writer rule from databases. I keep, per account, the round of the last write and the latest read. A read goes
+      after the last write, a write goes after both. The answer also shows the limit: if everyone writes one account, the rounds equal the
+      number of transactions, and more cores do not help."
+    why: "The shared price feed is read by everyone and costs nothing. One popular pool that everyone **writes** turns a parallel chain into a serial one."
+  - id: votor-rounds
+    type: trace
+    title: Fast path, slow path or no path
+    level: 4
+    prompt: "Decide what happens to each Solana block under Alpenglow's voting rules."
+    setup: |
+      Simplified rules. **Round 1:** validators vote for the block. At 80 percent or more of all stake, it is **final**. At 60 percent or
+      more, it is **notarised** and goes to round 2. **Round 2:** at 60 percent or more, it is final. If validators do not get a block in
+      time, they vote to **skip** the slot. At 60 percent, the slot is skipped.
+    steps:
+      - q: "Slot 1: 83 percent of stake votes for the block in round 1. How many rounds until it is final?"
+        a: ["1"]
+        why: "80 percent or more finishes at once. This is the normal case and the reason for the 150 ms target."
+      - q: "Slot 2: 71 percent votes in round 1. What is the state of the block after round 1?"
+        a: [Notarised]
+        options: [Final, Notarised, Skipped]
+        why: "Between 60 and 80 percent is progress, not finality. A user must still wait."
+      - q: "Slot 2, round 2: 64 percent votes to finalise. What is the state now?"
+        a: [Final]
+        options: [Final, Notarised, Skipped]
+        why: "The slow path needs 60 percent in both rounds."
+      - q: "Slot 3: the leader has crashed. 90 percent of stake votes to skip. What does the chain do?"
+        a: ["Moves on to the next slot without a block"]
+        options: ["Moves on to the next slot without a block", "Halts until the leader is back", "Finalises an empty block from the crashed leader", "Forks into two chains"]
+        why: "One dead leader costs its slots and nothing more. The schedule already names the next leader."
+      - q: "25 percent of stake goes offline and everyone else is honest. Which path do blocks take?"
+        a: ["Slow path only"]
+        options: ["Fast path", "Slow path only", "None, the chain halts"]
+        why: "At most 75 percent can vote. That misses 80 but passes 60. Payments still finish, a little later."
+      - q: "45 percent goes offline. Which path is left?"
+        a: ["None, the chain halts"]
+        options: ["Fast path", "Slow path only", "None, the chain halts"]
+        why: "55 percent cannot reach 60 for a block or for a skip. The chain waits for validators to return."
+    why: "Two thresholds give a graceful step down: fast, slower, stopped. Ask what share of stake runs in one data centre or on one client, because that is the share that fails together."
+  - id: bsc-fallback
+    type: estimate
+    title: When fast finality fails
+    level: 4
+    prompt: |
+      On BNB Smart Chain, validators normally vote and a block is final in about 1.1 seconds. If that voting fails, you fall back to counting
+      producers: you want blocks from **more than two thirds of 21 validators** (15 of them) on top of yours. Each validator makes **16
+      blocks in a row**, at **0.45 seconds** each. How many **seconds** should your deposit system wait?
+    calc: "15*16*0.45"
+    answer: 108
+    unit: seconds
+    within: 1.15
+    steps:
+      - "Blocks needed: `15 validators × 16 blocks = 240 blocks`."
+      - "Time: `240 × 0.45 = 108 seconds`."
+      - "Compare: about 100 times longer than the normal case."
+    why: "A rule such as \"wait 15 blocks\" would take 7 seconds and could include **one** validator only. Count distinct producers, or better, ask the node for the finalised block and alarm when it stops moving."
+    hint: "Sixteen blocks in a row come from the same validator."
+  - id: match-failure
+    type: match
+    title: Match the bad day to the design
+    level: 4
+    prompt: "Which design property explains each event?"
+    pairs:
+      - { l: "One popular token launch slows its own trades, while other payments stay cheap", r: "Transactions that write the same account cannot run in parallel" }
+      - { l: "26 validators agree to stop the chain within hours of a theft", r: "Block production by a small set of known operators" }
+      - { l: "A quarter of a trusted validator list disappears, and no ledger is confirmed until it returns", r: "Agreement needs 80 percent of the listed validators" }
+      - { l: "A third of stake goes offline, blocks still appear, but exchanges stop crediting deposits", r: "Separate rules for the chain head and for finality" }
+      - { l: "A contract team finds that its feature needs a two-week vote by validators", r: "Financial functions are part of the protocol, not user code" }
+      - { l: "During heavy load a payment vanishes, and the support team finds no public queue to look it up in", r: "Senders pass transactions directly to the next leaders" }
+    decoys: ["Miners choose the chain with the most work"]
+    why: "The popular launch and the vanished payment are Solana. The stop after a theft is BNB Smart Chain. The trusted list and the two-week vote are the XRP Ledger. Blocks without finality are Ethereum. Learn the property, not the brand, and you can reason about a chain that you have never seen."
+  - id: unl-outage
+    type: choice
+    title: Nine validators go dark
+    level: 5
+    prompt: |
+      All XRP Ledger servers you care about use the same list of **35** validators. At 10:00 a cloud failure takes **9** of them offline
+      together. The rest are honest and connected. Your client has sent a payment at 09:59:58 and it is not validated yet.
+      What do you tell them at 10:02?
+    options:
+      - { t: "\"No new ledger can be validated. The payment is undecided, so do not send it again with a new sequence number.\"", ok: true, why: "26 of 35 is 74 percent, below the 80 percent needed. The payment may still succeed when validators return." }
+      - { t: "\"The payment is final, because 26 honest validators still form a large majority.\"", why: "A simple majority is not the rule. Confirming at 74 percent would allow different histories if the missing part were hostile." }
+      - { t: "\"The network has forked, so check both sides before you act.\"", why: "With one shared list, two groups cannot both reach 80 percent. The design halts to avoid a fork." }
+      - { t: "\"The payment has failed, so send it again now.\"", why: "Unknown is not failed. A second payment with a new sequence number could be paid as well." }
+    why: |
+      The ledger has a tool for long outages, the *Negative UNL*, which stops counting validators that stay offline. It changes slowly and
+      itself needs agreement, so it does not rescue a sudden loss. In practice, set `LastLedgerSequence` on each payment. After that ledger has
+      passed without it, you **know** that it failed and can safely send again.
+    hint: "Calculate 26 ÷ 35 first. Then ask whether \"not confirmed\" means \"failed\"."
+  - id: explain-choice
+    type: explain
+    title: "\"Just tell me which chain is best\""
+    level: 4
+    audience: The chief operating officer of a payroll company
+    seconds: 120
+    prompt: |
+      She pays 9,000 contractors in 30 countries once a month, in digital dollars. She has heard that Solana is the fastest. She asks
+      which chain to use. Answer out loud.
+    rubric:
+      - Starts from her workload (9,000 payments a month) and not from chain features
+      - Says that raw speed does not matter at this volume
+      - Names at least two criteria that do matter, such as finality, local cash-out, issuer support or stop risk
+      - Gives a clear recommendation or a short list, with one stated downside
+      - Explains one bad day in plain words, and what she would see
+      - Ends with a small, dated test
+    model: |
+      "You make nine thousand payments a month. Every chain we discuss can do that in minutes, so speed will not decide this. Three other
+      things will. First, can your contractors turn the digital dollars into local money? Second, does the dollar issuer support the chain
+      directly, so that we avoid bridges, which are where large thefts happen? Third, what happens on a bad day?
+
+      My short list is Solana and one Ethereum layer 2. Both have wide wallet and issuer support. The downside of Solana is that the
+      whole network has stopped before, sometimes for hours. If that happened on payday, no money would be lost, but your people would wait.
+      So we should build the payment file so that it can switch to the second network.
+
+      I suggest a test: fifty volunteers in three countries in the January pay run. We measure how many had local cash within a day. If it is
+      above 95 percent, we extend it in February."
+    why: "Interviewers and clients listen for the order: workload, criteria, recommendation, price, test. Naming a chain in the first sentence is the junior answer."

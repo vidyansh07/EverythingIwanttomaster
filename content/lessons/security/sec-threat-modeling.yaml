@@ -1,0 +1,386 @@
+id: sec-threat-modeling
+track: security
+title: Threat modelling a real system
+minutes: 35
+hook: |
+  You have built a small service that copies data from a client's CRM into their warehouse. It works. In the review,
+  the client's security lead asks one question: "Your database holds OAuth tokens for 300 companies, ours included. What happens on
+  the day someone else has that database?" You have good answers about encryption. She was not asking about encryption.
+  **She was asking what one stolen thing unlocks.**
+predict:
+  q: |
+    The tokens are encrypted in the database. The web server decrypts them when it needs to call the CRM.
+    An attacker gets code execution on the web server, but never touches the database directly. How much did the
+    encryption help?
+  a: |
+    Against this attacker, almost nothing. The web server is *allowed* to decrypt, so the attacker asks for every token
+    and receives it. Encryption at rest helps against a stolen backup or a database dump. This is why you name the attacker
+    and their position **before** you choose the control.
+layers:
+  child: |
+    Before a school trip, the teacher walks the route in her head. Where could someone get lost? Where is the road?
+    She cannot remove every danger. She picks the worst ones, puts an adult at each, and counts heads at the end.
+  client: |
+    Before we build, we spend an hour drawing how your data moves and asking who could abuse each step. You get a short list of the
+    risks that matter, what we will do about each one, and which small ones you agree to live with. It costs far less than
+    finding them after launch.
+  engineer: |
+    Model the system as data flows that cross trust boundaries. Enumerate threats at each crossing (STRIDE is a checklist
+    for this), rank by attacker cost and blast radius, choose a treatment for each, and turn each mitigation into a test.
+    The output is a set of owned decisions, not a diagram.
+diagram:
+  caption: A CRM sync service. Dangers sit where a line crosses into a zone with different trust
+  nodes:
+    - { id: user, label: Customer admin, x: 0, y: 1, kind: actor }
+    - { id: web, label: Web API, sub: faces the internet, x: 1, y: 1, kind: service }
+    - { id: queue, label: Job queue, sub: "tenant_id, job", x: 2, y: 1, kind: queue }
+    - { id: worker, label: Sync worker, x: 3, y: 1, kind: compute }
+    - { id: broker, label: Token broker, sub: only holder of tokens, x: 3, y: 3, kind: service }
+    - { id: vault, label: Token store, sub: encrypted by KMS, x: 1, y: 3, kind: store }
+    - { id: crm, label: Customer CRM, x: 4, y: 3, kind: external }
+    - { id: wh, label: Warehouse, x: 4, y: 1, kind: store }
+  edges:
+    - { from: user, to: web, label: login }
+    - { from: web, to: queue, label: enqueue }
+    - { from: queue, to: worker }
+    - { from: worker, to: broker, label: read accounts }
+    - { from: broker, to: vault, label: decrypt one }
+    - { from: broker, to: crm, label: call with token }
+    - { from: worker, to: wh, label: write rows }
+  steps:
+    - { focus: [user, web], say: "**Boundary 1: internet to us.** Everything in this request is a claim until we check it, including ids in the body." }
+    - { focus: [web, queue, worker], say: "**Boundary 2: a hidden one.** The worker can read every tenant. If it trusts `tenant_id` from the message, whoever writes the message chooses the tenant." }
+    - { focus: [worker, broker], say: "The worker never sees a token. It asks the broker for an **action** (\"read accounts for tenant 7\"), so a broken worker cannot carry tokens away." }
+    - { focus: [broker, vault], say: "Only the broker may use the KMS key. A stolen database dump is unreadable on its own." }
+    - { focus: [broker, crm], say: "**Boundary 3: us to them.** The CRM sees a valid token. It cannot tell us from a thief unless we give it a limit, such as our fixed IP range and a narrow scope." }
+sections:
+  - h: Four questions, in order
+    md: |
+      Adam Shostack's framing is the one most teams use, and it fits on a whiteboard:
+
+      1. **What are we working on?** Draw processes, stores, outside parties and data flows. Ten boxes is enough.
+      2. **What can go wrong?** Walk each flow and look for abuse, not for bugs.
+      3. **What are we going to do about it?** Give every risk a decision and an owner.
+      4. **Did we do a good job?** Turn each mitigation into a test, and look again when the drawing changes.
+
+      Candidates jump to question 3 and list controls: "TLS, WAF, encryption". An interviewer then asks "against whom?"
+      A control with no named attacker cannot be judged. Start with **assets** (what is worth stealing), then
+      **attackers and their starting position** (a stranger, a paying customer, a stolen laptop, a compromised vendor).
+  - h: Trust boundaries are where the work is
+    md: |
+      A **trust boundary** is any line where the two sides have different rights, or where one side cannot verify the other.
+      The internet edge is the obvious one. The ones that cause incidents are quieter:
+
+      - A **queue or cache** between a low-privilege writer and a high-privilege reader.
+      - A **support tool** that can see all tenants, used by people who can be tricked.
+      - A **vendor integration** that holds a long-lived token to your systems.
+      - A **build pipeline** that can deploy to production.
+
+      The queue in the first line has a classic failure with a name: the **confused deputy**. A component with broad rights is asked,
+      by someone with few rights, to do something on their behalf. It checks its *own* permission, which passes. The
+      cure is to carry the original caller's identity along and check *that*.
+    reveal:
+      q: |
+        A worker runs with a service role that can read every customer's files. The API puts `{file_key}` on its queue, and
+        `file_key` comes from the request body. Both hops use TLS and both services are authenticated. What is still open?
+      a: |
+        Any customer can name another customer's file. TLS and service authentication prove *which service* is talking.
+        They say nothing about *whose data* it may ask for. Bind the key to the tenant from the verified session, and
+        check again in the worker.
+  - h: STRIDE as a checklist, not a ceremony
+    md: |
+      STRIDE came out of Microsoft in 1999. Each letter breaks one property that you want:
+
+      | Threat | Breaks | In the sync service |
+      |---|---|---|
+      | **S**poofing | Authentication | A fake CRM webhook triggers a sync |
+      | **T**ampering | Integrity | A job's `tenant_id` is changed in transit |
+      | **R**epudiation | Accountability | "I never exported that list", and no log can show otherwise |
+      | **I**nformation disclosure | Confidentiality | Tokens appear in debug logs |
+      | **D**enial of service | Availability | One tenant's huge sync starves the others |
+      | **E**levation of privilege | Authorisation | A viewer calls the admin endpoint directly |
+
+      Do not fill in every letter for every box. Apply it to **each flow that crosses a boundary**, and stop when new
+      threats repeat old ones. Data at rest mostly faces T, I and D. Outside people and systems mostly face S and R.
+  - h: Rank by attacker cost and blast radius
+    md: |
+      You will find thirty threats and have time for five. Multiplying two guessed scores gives false precision. Two
+      questions rank better:
+
+      - **What is the cheapest path to the asset?** An **attack tree** answers this. The root is the goal. An OR node costs
+        as much as its cheapest child. An AND node costs the sum of its children. Defence only counts if it raises
+        the *cheapest* path. A stronger lock on one door is worth nothing when the window beside it is open.
+      - **What is the blast radius?** If this one thing falls, does the attacker get one record, one tenant, or everyone?
+        Shared credentials and shared admin tools usually win this ranking.
+
+      Then choose one of four treatments: **eliminate** (do not store the data), **mitigate** (make it harder or smaller),
+      **transfer** (insurance, contract) or **accept** (a named person agrees, with a review date). "Unlikely" with no owner
+      is not acceptance. It is forgetting.
+  - h: Finish with statements you can test
+    md: |
+      A model that ends as a picture is dead in a month. Write mitigations as claims that a test can break:
+
+      | Weak | Testable |
+      |---|---|
+      | "Tenants are isolated" | "A token for tenant A gets 404 for every tenant B id, in CI, on every route" |
+      | "Tokens are secure" | "The web server's role is denied `kms:Decrypt` on the token key" |
+      | "We monitor exports" | "Exporting 10,000 rows pages someone within 5 minutes" |
+
+      Look again when a **new boundary, data type or privilege** appears. A new button does not need a threat model. A new vendor
+      with write access does.
+real:
+  name: The Salesloft Drift token theft, August 2025
+  md: |
+    Google's threat intelligence team reported that, from about 8 to 18 August 2025, an actor it calls UNC6395 used stolen OAuth and
+    refresh tokens from the Drift chat integration to query the Salesforce instances of many companies. Press reports put it at more than 700
+    organisations. No Salesforce flaw was needed: the tokens were valid. The attacker then searched the exported data for *more*
+    credentials, such as AWS keys and Snowflake tokens, that people had pasted into support cases.
+
+    A threat model finds this on one whiteboard. The asset was the vendor's token store. The blast radius was every connected customer.
+    Useful controls were narrow scopes, IP limits on the connected app, and alerts on bulk queries.
+numbers:
+  - { n: "4", what: "treatments for a risk: eliminate, mitigate, transfer, accept" }
+  - { n: "700+", what: "organisations reported as affected through one vendor's stolen tokens (Drift, 2025)" }
+  - { n: 60 min, what: "a realistic first session for one feature, with a drawing of about 10 boxes" }
+say: |
+  "I start by drawing the data flows and marking where trust changes, because that is where attacks land. For each crossing I
+  ask who is on the other side and what they could fake, change, read or exhaust. Then I rank by two things: the cheapest path for the attacker,
+  and the blast radius if it works. In a sync service, the asset that worries me most is the store of customer OAuth tokens. Encryption helps if
+  a backup leaks, but not if the web server is compromised, so I would put the tokens behind a small broker that performs actions
+  and never returns a token. I would narrow scopes, pin our IP range at the CRM, and alert on bulk reads. Every risk
+  gets an owner and a decision, and every control becomes a test in CI. We look again when a new boundary appears."
+traps:
+  - "Listing controls before naming an attacker. \"Encrypted at rest\" is no answer to a compromised server that is allowed to decrypt."
+  - "Drawing one boundary around the whole VPC. Queues, workers and support tools inside it have very different rights."
+  - "Treating \"internal\" as \"trusted\". An internal queue message built from user input is still user input."
+  - "Accepting risks on the client's behalf. The person who carries the loss must be the one who accepts."
+cards:
+  - { q: "What are the four threat modelling questions?", a: "What are we working on? What can go wrong? What will we do about it? Did we do a good job?" }
+  - { q: "What is a confused deputy?", a: "A component with broad rights that acts for a caller with few rights, and checks its own permission instead of the caller's." }
+  - { q: "In an attack tree, how do OR and AND nodes combine cost?", a: "OR takes the cheapest child. AND takes the sum of its children." }
+  - { q: "Encryption at rest stops which attacker, and not which one?", a: "It stops someone with a stolen disk, dump or backup. It does not stop someone who controls a service that may decrypt." }
+  - { q: "What makes risk acceptance real?", a: "A named owner who carries the loss, a written reason, and a review date." }
+  - { q: "When should you repeat a threat model?", a: "When a new trust boundary, data type or privilege appears." }
+links:
+  - { t: "Threat Modeling Manifesto", u: "https://www.threatmodelingmanifesto.org/" }
+  - { t: "OWASP Threat Modeling Cheat Sheet", u: "https://cheatsheetseries.owasp.org/cheatsheets/Threat_Modeling_Cheat_Sheet.html" }
+  - { t: "Google: data theft through Salesloft Drift (2025)", u: "https://cloud.google.com/blog/topics/threat-intelligence/data-theft-salesforce-instances-via-salesloft-drift" }
+games:
+  - id: queue-deputy
+    type: choice
+    title: The internal queue that was not a safe place
+    level: 4
+    prompt: |
+      An upload API authenticates the user, then enqueues the JSON below. A worker with a role that can read **every** tenant's bucket
+      fetches the file, converts it, and emails the result to the user. A tester changes `file_key` in the request body and receives
+      another company's contract. Which change removes the flaw?
+    code: |
+      { "tenant_id": "<from session>", "user_id": "<from session>", "file_key": "<from request body>" }
+    lang: json
+    options:
+      - { t: "Encrypt queue messages with a KMS key that only the API and the worker can use", why: "This hides messages from outsiders. The attacker never reads the queue. They hand the API a bad value and the API encrypts it for them." }
+      - { t: "Have the worker confirm that `tenant_id` exists and is an active, paying tenant", why: "The tenant is valid: it is the attacker's own. Nothing here ties the file to that tenant." }
+      - { t: "Have the worker load the file record and require that its owner equals the session's `tenant_id`", ok: true, why: "This checks the original caller's right to this object, at the point where the powerful role is used. It closes the confused deputy." }
+      - { t: "Move the queue and worker to a private subnet that has no route from the internet", why: "Good hygiene, but the request comes in through the front door and is forwarded by a trusted service." }
+      - { t: "Make file keys random UUIDs so that a customer cannot guess another customer's key", why: "Keys leak through links, logs and emails. Hard to guess is a second layer, not an authorisation check." }
+    why: "The worker used its own permission to serve someone else's request. Ask at every hop: whose authority is being used, and who checked it?"
+  - id: treat-the-risk
+    type: sort
+    title: Is that a decision, or just a feeling?
+    level: 4
+    prompt: "These lines are from the notes of a threat modelling session. Sort each by how the risk was treated. Some were not treated at all."
+    buckets: [Eliminate, Mitigate, Transfer, Accept, Not a decision]
+    items:
+      - { t: "The ID-check vendor now returns yes or no, so we stopped receiving passport scans", b: 0, why: "Data you never hold cannot be stolen from you." }
+      - { t: "Drop the unused \"import from URL\" feature before launch", b: 0, why: "Removing the feature removes its whole attack surface." }
+      - { t: "Support staff need a second person's approval to open a customer's account", b: 1, why: "The threat remains, but it is harder and needs two people." }
+      - { t: "Split the one shared encryption key into one key per tenant", b: 1, why: "It does not stop a theft. It shrinks the blast radius, which is also mitigation." }
+      - { t: "The policy covers forensic and notification costs after a breach", b: 2, why: "Insurance moves part of the financial loss. Your reputation stays with you." }
+      - { t: "The public status page could be defaced for a few minutes. Signed by the product owner, review in June", b: 3, why: "A named owner, a reason and a date. That is acceptance." }
+      - { t: "\"Nobody would bother to attack this.\" The meeting moved on", b: 4, why: "No owner and no date. The risk was forgotten, not accepted." }
+      - { t: "The engineer wrote \"client is fine with this\" but had not asked the client", b: 4, why: "Only the person who carries the loss can accept it." }
+    why: "Four treatments exist. The common failure is a fifth pile that looks like acceptance but has no owner."
+  - id: threat-control
+    type: match
+    title: Match each abuse to the control that answers it
+    level: 3
+    prompt: "Every control on the right is useful somewhere. Pick the one that directly stops or settles the abuse on the left."
+    pairs:
+      - { l: "A script posts fake \"payment succeeded\" events to your webhook", r: "Verify a signature over the timestamp and raw body" }
+      - { l: "A build artifact is swapped in the bucket between build and deploy", r: "Check the artifact's digest against a signed record at deploy" }
+      - { l: "An administrator denies having exported the customer list", r: "Write audit events to an account that administrators cannot edit" }
+      - { l: "An error page shows a customer the SQL text and table names", r: "Return a generic error with a correlation id" }
+      - { l: "One customer's 9 GB file blocks every worker for an hour", r: "Set per-tenant concurrency and time limits" }
+      - { l: "A read-only user calls the refund route that the UI hides", r: "Check the caller's role on the server for every route" }
+    decoys: ["Write audit events to a table in the application's own database", "Allow webhook calls only over TLS"]
+    why: "In order, these are spoofing, tampering, repudiation, information disclosure, denial of service and elevation of privilege. Naming the property that breaks points to the control. The two unused ones are the usual near misses: an administrator can edit the application's own table, and TLS hides a message without proving who sent it."
+  - id: token-vault
+    type: design
+    title: Hold 300 customers' tokens without becoming the prize
+    level: 5
+    prompt: |
+      Your service stores OAuth refresh tokens for 300 customers' CRMs and must call those CRMs every hour. Assume that one day an attacker gets a copy of
+      your database, and on another day gets code execution on your web server. Spend the budget so that neither day becomes 300 breaches.
+    budget: 11
+    unit: engineering weeks
+    needs:
+      - A stolen database dump contains no usable tokens
+      - Code execution on the web server cannot extract tokens
+      - A token copied to the attacker's own machine does not work
+      - Bulk reading is noticed within minutes
+      - Hourly syncs keep working without a human
+    parts:
+      - { id: kms, name: Encrypt tokens with a KMS key, cost: 2, note: Key never leaves KMS }
+      - { id: broker, name: Token broker service, cost: 4, note: "Sole user of the key. Performs calls, never returns tokens" }
+      - { id: iplock, name: Fixed egress IPs allowlisted at the CRM, cost: 2, note: CRM rejects tokens from other networks }
+      - { id: alert, name: Alerts on unusual read volume, cost: 2, note: Per tenant and in total }
+      - { id: hash, name: Store tokens as salted hashes, cost: 1, note: Like passwords }
+      - { id: waf, name: Web application firewall, cost: 3, note: Blocks known attack patterns }
+      - { id: pentest, name: Yearly penetration test, cost: 3, note: Report for customers }
+      - { id: reauth, name: Ask users to log in for each sync, cost: 1, note: No stored tokens at all }
+    checks:
+      - { label: A database dump is useless, all: [kms], why: "Without a key held outside the database, the dump is 300 working logins." }
+      - { label: A compromised web server cannot extract tokens, all: [broker], why: "If the web server may decrypt, encryption does not slow this attacker down. Only a separate service with a narrow interface does." }
+      - { label: A copied token fails elsewhere, all: [iplock], why: "A bearer token works for whoever holds it, unless the receiving side limits where it can be used." }
+      - { label: Bulk reading is noticed, all: [alert], why: "A WAF inspects incoming requests. It does not see valid calls going out to the CRM. A yearly test is not a monitor." }
+      - { label: Hourly syncs still work, none: [hash, reauth], why: "A hash cannot be turned back into a token to send. A login for every sync ends unattended syncing." }
+    model: [kms, broker, iplock, alert]
+    why: |
+      The four parts cost 10 weeks and each answers a different attacker position. The WAF is the tempting purchase: it is visible, but it adds nothing to the four
+      needs. One honest limit remains: a compromised web server can still ask the broker for *permitted actions*. That is why the alert and narrow scopes matter.
+    hint: "For each need, ask where the attacker is standing. Which part is between them and the token?"
+  - id: attack-tree
+    type: code
+    title: Which one control hurts the attacker most?
+    level: 5
+    prompt: |
+      An attack tree node is one of:
+
+      - `{ "t": "leaf", "name": "phish", "cost": 5 }`
+      - `{ "t": "or", "kids": [...] }`: costs as much as its cheapest possible child
+      - `{ "t": "and", "kids": [...] }`: costs the sum of its children, and is impossible if any child is impossible
+
+      You can afford **one** control. A control on a technique makes **every** leaf with that `name` impossible. After you
+      act, the attacker takes the cheapest path that is left.
+
+      Write `bestControl(tree)` that returns `[name, newCost]` for the control that leaves the highest attacker cost. If no attack is
+      left, `newCost` is `null`, and that beats any number. Break ties by the name that comes first alphabetically.
+    fn: bestControl
+    starter: |
+      function bestControl(tree) {
+        // return [name, newCost]
+        return [null, 0]
+      }
+    tests:
+      - { in: [{ t: leaf, name: phish, cost: 5 }], out: [phish, null] }
+      - { in: [{ t: or, kids: [{ t: leaf, name: phish, cost: 5 }, { t: leaf, name: exploit, cost: 50 }] }], out: [phish, 50] }
+      - { in: [{ t: and, kids: [{ t: leaf, name: phish, cost: 5 }, { t: leaf, name: bypass-mfa, cost: 40 }] }], out: [bypass-mfa, null] }
+      - { in: [{ t: or, kids: [{ t: leaf, name: a, cost: 10 }, { t: leaf, name: b, cost: 10 }] }], out: [a, 10] }
+      - { in: [{ t: or, kids: [{ t: and, kids: [{ t: leaf, name: phish, cost: 5 }, { t: leaf, name: bypass-mfa, cost: 40 }] }, { t: and, kids: [{ t: leaf, name: phish, cost: 5 }, { t: leaf, name: session-theft, cost: 15 }] }, { t: leaf, name: insider, cost: 100 }] }], out: [phish, 100] }
+      - { in: [{ t: or, kids: [{ t: leaf, name: leaked-key, cost: 1 }, { t: and, kids: [{ t: leaf, name: phish, cost: 5 }, { t: leaf, name: leaked-key, cost: 1 }] }, { t: leaf, name: exploit, cost: 30 }] }], out: [leaked-key, 30] }
+      - { in: [{ t: and, kids: [{ t: leaf, name: get-dump, cost: 20 }, { t: or, kids: [{ t: leaf, name: steal-kms-role, cost: 60 }, { t: leaf, name: key-in-repo, cost: 2 }] }] }], out: [get-dump, null] }
+      - { in: [{ t: or, kids: [{ t: and, kids: [{ t: leaf, name: vendor-token, cost: 8 }, { t: leaf, name: broad-scope, cost: 0 }] }, { t: and, kids: [{ t: leaf, name: phish-admin, cost: 12 }, { t: leaf, name: broad-scope, cost: 0 }] }, { t: and, kids: [{ t: leaf, name: ssrf, cost: 25 }, { t: leaf, name: vendor-token, cost: 8 }] }] }], out: [broad-scope, 33] }
+    solution: |
+      function bestControl(tree) {
+        const names = new Set()
+        const collect = n => n.t === 'leaf' ? names.add(n.name) : n.kids.forEach(collect)
+        const cost = (n, cut) => {
+          if (n.t === 'leaf') return n.name === cut ? Infinity : n.cost
+          const c = n.kids.map(k => cost(k, cut))
+          return n.t === 'or' ? Math.min(...c) : c.reduce((a, b) => a + b, 0)
+        }
+        collect(tree)
+        let best = null, top = -1
+        for (const name of [...names].sort()) {
+          const c = cost(tree, name)
+          if (c > top) { best = name; top = c }
+        }
+        return [best, top === Infinity ? null : top]
+      }
+    python: |
+      def bestControl(tree):
+          INF = float("inf")
+          names = set()
+          def collect(n):
+              if n["t"] == "leaf":
+                  names.add(n["name"])
+              else:
+                  for k in n["kids"]:
+                      collect(k)
+          def cost(n, cut):
+              if n["t"] == "leaf":
+                  return INF if n["name"] == cut else n["cost"]
+              c = [cost(k, cut) for k in n["kids"]]
+              return min(c) if n["t"] == "or" else sum(c)
+          collect(tree)
+          best, top = None, -1
+          for name in sorted(names):
+              c = cost(tree, name)
+              if c > top:
+                  best, top = name, c
+          return [best, None if top == INF else top]
+    hints:
+      - "First write a function that returns the cheapest attack cost of a tree. Use `Infinity` for impossible: `min` and `sum` then behave correctly."
+      - "Collect the distinct technique names. For each one, compute the cost again as if that technique were impossible."
+      - "Go through the names in sorted order and replace the best only when the new cost is strictly greater. That settles ties."
+    complexity: "O(L × N) time for L distinct techniques and N nodes. O(depth) extra space."
+    say: |
+      "The cost of an attack is a fold over the tree: minimum at OR, sum at AND. I use infinity for impossible so the fold needs no special cases. Then I
+      try removing each technique and keep the one that leaves the attacker the highest cost. The lesson is that I measure the path that is left after the control, not the path I
+      blocked."
+    why: |
+      In the last test the cheapest path is a stolen vendor token at cost 8, so blocking `vendor-token` looks right. It only raises the cost to 12, because phishing an
+      admin gives the same broad scope. Narrowing the scope cuts both paths and raises it to 33. Controls on **shared steps** beat controls on the cheapest step.
+  - id: workshop
+    type: sim
+    title: One hour with the client's security lead
+    level: 5
+    role: Forward deployed engineer
+    prompt: "You run a threat modelling session for the CRM sync service. In the room: Dana (security lead), Ravi (sales director) and two engineers. Launch is planned for Monday."
+    meters:
+      - { id: cover, label: Real risks found, start: 10 }
+      - { id: trust, label: Client trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "Dana sends you a 180-line security questionnaire a minute before the start. \"Can we go through this first?\" Ravi looks at the clock."
+        choices:
+          - { t: "Promise written answers by Thursday, and use the hour to draw how data moves", to: s2, fx: { trust: 10, cover: 15 }, say: "Dana accepts, because she has a date. The drawing takes 12 minutes and one of the engineers corrects it twice." }
+          - { t: "Work through the questionnaire together, line by line", to: s1b, fx: { trust: -5 }, say: "After 25 minutes you are on line 31, \"Do you use antivirus?\". Nobody has mentioned the tokens." }
+          - { t: "Open with your slide on encryption, SSO and SOC 2", to: s1b, fx: { trust: -15 }, say: "Dana says: \"Every vendor has that slide. What can go wrong with *yours*?\"" }
+      s1b:
+        text: "Thirty-five minutes remain. Dana is polite but closed. You have found no risks yet."
+        choices:
+          - { t: "Stop, and ask Dana what would make her regret approving this", to: s2, fx: { trust: 15, cover: 10 }, say: "\"Our customer list in a competitor's hands.\" Now there is an asset. You draw the path that leads to it." }
+          - { t: "Carry on so that the document is at least complete", to: paper, fx: { trust: -20 }, say: "You finish on time with 180 answers and no threat model." }
+      s2:
+        text: "The drawing shows a web API, a queue, a worker, a token table and the CRM. An engineer says: \"The tokens are encrypted, so that box is fine.\""
+        choices:
+          - { t: "Ask which components are allowed to decrypt, and mark each one on the drawing", to: s3, fx: { cover: 35, trust: 10 }, say: "Three services can, including the web server that faces the internet. The room goes quiet. Dana writes it down." }
+          - { t: "Agree, and move on to the login page, where most attacks begin", to: s3x, fx: { cover: 5 }, say: "You find two small issues in the login flow. The token table is never discussed again." }
+      s3x:
+        text: "Dana comes back to it herself: \"So if your web server is hacked, do they get our token or not?\""
+        choices:
+          - { t: "\"Yes, today they would. I should have stopped there. Let us look at it now.\"", to: s3, fx: { cover: 30, trust: 5 }, say: "The honest answer costs you a little and wins the room." }
+          - { t: "\"The tokens are encrypted with AES-256, so it is very unlikely.\"", to: caught, fx: { trust: -40 }, say: "Dana: \"Encrypted with a key that the web server has.\"" }
+      s3:
+        text: "The fix, a token broker, takes two weeks. Ravi: \"We launch on Monday. Dana, can we accept this risk?\" Everyone looks at you."
+        choices:
+          - { t: "Offer a Monday launch with one pilot team, read-only scope and an IP allowlist, and the broker in two weeks", to: s4, fx: { trust: 20, cover: 10 }, say: "Scope and IP limits take a day and shrink the blast radius now. Ravi keeps his date. Dana gets a real reduction." }
+          - { t: "Say that launch must wait until the broker is finished", to: s4b, fx: { trust: -10 }, say: "Safe, but Ravi hears \"no\" with no choices, and begins to argue that the risk is theoretical." }
+          - { t: "Say it is their decision, and that you will build whatever they choose", to: s4b, fx: { trust: -15 }, say: "It is their decision. But they need options and consequences from you, not only the question." }
+      s4b:
+        text: "Ravi and Dana are arguing about whether anyone would attack them. Eight minutes remain."
+        choices:
+          - { t: "Put two options on the board, each with what an attacker gains, what it costs and the date", to: s4, fx: { trust: 15 }, say: "The argument stops being about fear. They choose the limited pilot in three minutes." }
+          - { t: "Suggest a follow-up meeting next week", to: drift, fx: { trust: -15 }, say: "The meeting is booked. The launch is not moved." }
+      s4:
+        text: "They agree to the limited pilot. There are five minutes left. How do you close?"
+        choices:
+          - { t: "Read back each risk with its owner, date and test, and ask Dana to confirm what remains for two weeks", to: win, fx: { cover: 10, trust: 15 }, say: "Dana signs the remaining risk with an end date. An engineer already has the first test open." }
+          - { t: "Thank everyone and send the diagram afterwards", to: drift, fx: { trust: -5 }, say: "A good picture. In two weeks nobody remembers who agreed to build the broker." }
+      win: { text: "You found the risk that mattered, kept the date by shrinking the exposure, and left with **owners, dates and tests**. That is a threat model.", end: win }
+      drift: { text: "The session was good and the follow-through was not. Risks without an owner go back to being surprises.", end: partial }
+      paper: { text: "A complete questionnaire and no idea what one stolen token unlocks. Compliance was served. Security was not.", end: fail }
+      caught: { text: "The room now doubts your other answers too. An honest \"yes, and here is the fix\" was available.", end: fail }
+    why: "Draw first, follow the asset, ask who may decrypt, offer a smaller launch instead of a yes or no, and close with owners."

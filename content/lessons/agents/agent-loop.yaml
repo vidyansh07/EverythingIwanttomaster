@@ -1,0 +1,348 @@
+id: agent-loop
+track: agents
+title: The agent loop from scratch
+minutes: 35
+hook: |
+  An interviewer deletes the framework from your screen. "No SDK helpers," she says. "Write me an agent."
+  You have twenty minutes and one HTTP endpoint that turns a list of messages into a reply.
+  The surprise is how little code it takes: about thirty lines. The hard part is **knowing how those thirty lines go wrong**,
+  and that is what she is going to ask about.
+predict:
+  q: |
+    An agent makes 40 model requests to finish one task. The first request holds 6,000 tokens. Every turn adds 1,500 more.
+    Roughly how many input tokens does the model read in total: 60 thousand, 300 thousand or 1.4 million?
+  a: |
+    About **1.4 million**. The model keeps nothing between requests, so each request sends the whole history again.
+    The final request alone is about 64,500 tokens, and the sum grows with the *square* of the number of turns.
+layers:
+  child: |
+    Imagine a very clever friend who forgets everything each time they blink. You write down what happened on a long
+    sheet of paper. Before every blink you hand them the sheet, they tell you one thing to do, you do it, and you write down what happened.
+    You repeat until they say "finished".
+  client: |
+    The AI does not act on your systems directly. It asks for an action, and our software decides whether to carry it out,
+    then reports back what happened. That cycle repeats until the job is done or a limit is reached. Every action passes
+    through a point that we control, log and can stop.
+  engineer: |
+    An agent is a loop around a stateless completion call. Send the full message list and the tool schemas. If the reply asks for
+    tools, run them, append one result for every call, and send again. Exit on a final answer, a budget, or a state you do not handle.
+    The harness owns state, permissions and termination. The model owns only the next decision.
+diagram:
+  caption: One turn of the loop. The list is the only memory.
+  nodes:
+    - { id: user, label: Task, x: 0, y: 1, kind: actor }
+    - { id: list, label: "messages[ ]", sub: owned by your code, x: 1, y: 1, kind: store }
+    - { id: model, label: Model, sub: stateless, x: 3, y: 1, kind: external }
+    - { id: check, label: Stop reason?, sub: branch in your code, x: 3, y: 3, kind: service }
+    - { id: tools, label: Tool runner, sub: permissions + timeout, x: 1, y: 3, kind: compute }
+    - { id: out, label: Answer, x: 4, y: 3, kind: actor }
+  edges:
+    - { from: user, to: list }
+    - { from: list, to: model, label: send everything }
+    - { from: model, to: check, label: reply }
+    - { from: check, to: tools, label: wants tools }
+    - { from: tools, to: list, label: one result per call }
+    - { from: check, to: out, label: finished }
+  steps:
+    - { focus: [user, list], say: "The task becomes the first message. Your code owns this list. The model does not store it." }
+    - { focus: [list, model], say: "Each request sends the system prompt, the tool schemas and **the entire list** again." }
+    - { focus: [model, check], say: "The reply says why it stopped. This one field decides what your code does next." }
+    - { focus: [check, tools], say: "The model asked for tools. It has not run anything. Your code checks permission, applies a timeout and runs them." }
+    - { focus: [tools, list], say: "Append the reply first, then one result for each call, including the calls that failed or were refused." }
+    - { focus: [check, out], say: "Only a reply that really finished leaves the loop as an answer. Truncated is not finished." }
+sections:
+  - h: The whole thing in thirty lines
+    md: |
+      A **tool** is a function you describe to the model with a name, a purpose and a JSON schema. The model can only *ask* for it.
+      This is the loop against Anthropic's Messages API. Other providers use different field names for the same moves.
+
+      ```python
+      def run(task, max_requests=30):
+          messages = [{"role": "user", "content": task}]
+          for _ in range(max_requests):
+              r = client.messages.create(model=MODEL, max_tokens=8000,
+                                         system=SYSTEM, tools=SCHEMAS, messages=messages)
+              messages.append({"role": "assistant", "content": r.content})
+              if r.stop_reason == "end_turn":
+                  return text_of(r)
+              if r.stop_reason != "tool_use":
+                  raise Unfinished(r.stop_reason)
+              results = [execute(c) for c in r.content if c.type == "tool_use"]
+              messages.append({"role": "user", "content": results})
+          raise Unfinished("request budget spent")
+      ```
+
+      Notice what is missing. There is no planner, no graph and no state machine. The control flow is chosen by the model, one step
+      at a time. That is the difference between an **agent** and a **workflow**: in a workflow your code fixes the path in advance.
+  - h: The history has rules, and breaking them is a 400 error
+    md: |
+      The reply can ask for several tools at once. These are **parallel tool calls**. The API is strict about the answer:
+
+      1. Append the assistant reply **unchanged**, including its tool requests.
+      2. The very next message is a user message holding **one result for every call**, matched by id.
+      3. Failed, timed out, unknown or refused by a human? Still send a result, marked `is_error: true`, and say what happened.
+
+      Rule 3 is the one that people miss. A tool that throws must not crash the loop or be skipped. The error text is
+      information. "File not found: src/util.ts. Did you mean src/utils.ts?" lets the model recover in one turn.
+    reveal:
+      q: Two of the three calls succeeded and one threw an exception. Why not drop the failed one and send the two results?
+      a: |
+        The third call would have no matching result, so the API rejects the whole request. And even if it were accepted, the
+        model would not know that the action failed. It might tell the user that all three worked.
+  - h: Stopping is the hard part
+    md: |
+      | Why the reply ended | What it means | What the loop does |
+      |---|---|---|
+      | `end_turn` | The model considers itself done | Return, ideally after a check |
+      | `tool_use` | It wants tools | Run them, continue |
+      | `max_tokens` | The output was **cut off** | Raise the limit or continue. Never return it as an answer |
+      | `pause_turn` | A tool on the provider's side paused | Send the content back and continue |
+      | `refusal` | The model declined | Stop and report |
+      | `model_context_window_exceeded` | No room left | Compact the history or start fresh |
+
+      On top of these, your code needs its own limits: requests, tokens, money and wall-clock time. Add a check for **no progress**:
+      the same call with the same arguments three times in a row is a loop, not persistence.
+
+      And "the model says it is done" is a claim, not proof. Where you can, end the loop on evidence, such as passing tests.
+  - h: Why long runs cost more than you expect
+    md: |
+      The history is sent again on every request, so total input grows with the square of the turns. Double the turns and you pay about
+      four times as much. Two habits control this.
+
+      **Prompt caching** lets the provider reuse work for a prefix it has seen recently. It needs the prefix to be *identical*. So append only.
+      A timestamp at the top of the system prompt, or tools listed in a random order, changes the prefix and loses the saving on every turn.
+
+      **Small tool results** help twice, because a 20,000-token log is paid for again on every later turn.
+    reveal:
+      q: You summarise old messages to save tokens. What does that do to the cache?
+      a: |
+        It changes the prefix, so the next request pays full price for everything after the edit. Compact rarely and in one large step,
+        not a little on every turn.
+  - h: "The gap between acting and remembering"
+    md: |
+      The worst moment for a crash is after a tool has acted and before its result is saved. The payment went out, and the history does not know.
+      On restart, the list ends with a request that has no result, and a simple loop runs it again.
+
+      1. Save the assistant reply **before** you run its tools.
+      2. Save each result as soon as it exists.
+      3. On resume, treat a request without a result as *unknown*. For a read, run it again. For a write, look up what happened, or rely on an idempotency key.
+
+      Parallel calls need the same thought. Three reads can run at once. Two edits to one file cannot, even if the model asked for both together.
+      The model proposes the group. Your code decides what is safe to run side by side.
+real:
+  name: ReAct, the paper behind the loop
+  md: |
+    In October 2022, Yao and colleagues published *ReAct: Synergizing Reasoning and Acting in Language Models*. The model alternates
+    a written thought, an action and an observation from the environment. That is the loop above with text in place of structured tool calls.
+    On two interactive benchmarks, ALFWorld and WebShop, the abstract reports success rates 34 and 10 percentage points higher than
+    imitation and reinforcement learning methods, with only one or two examples in the prompt. The lasting idea: a model that sees the
+    *result* of each action can correct itself, and one that plans everything in advance cannot.
+numbers:
+  - { n: "turns²", what: how total input tokens grow when the history is sent again on every request }
+  - { n: "1 : 1", what: "tool calls to tool results in the next message, including failures" }
+  - { n: "0.1×", what: "price of a cache read against normal input on Anthropic's API (cache writes cost 1.25× with the 5-minute option)" }
+say: |
+  "An agent is a loop around a stateless model call. I keep a message list. I send all of it with the tool schemas, and the model
+  either answers or asks for tools. My code runs the tools, because permissions live there, and appends one result for every call,
+  including failures, so the model can recover. The loop ends on a real finish, or on a limit for requests, tokens and time. I treat a truncated
+  reply as unfinished, and I stop if the same call repeats. Two things matter in production. Input cost grows with the square of the
+  turns, so I keep the prefix stable for caching and keep tool results small. And I do not trust 'done' without evidence."
+traps:
+  - "Saying \"the model calls the API\". The model asks. Your code calls, and that is where security lives."
+  - "Treating everything that is not a tool request as success. A reply cut off by `max_tokens` then ships as a finished answer."
+  - "Letting a tool exception escape the loop, or swallowing it. Both hide from the model the one fact it needs."
+  - "Using a request limit as the only stop condition. It ends a stuck agent late, after it has spent the whole budget."
+cards:
+  - { q: "Where does an agent's memory of the current task live?", a: "In the message list that your code keeps and sends again on every request. The model call is stateless." }
+  - { q: "The model asked for three tools and one threw. How many results do you send?", a: "Three. The failed one is marked as an error and explains what happened." }
+  - { q: "Agent or workflow: what is the difference?", a: "In a workflow your code fixes the path. In an agent the model chooses the next step at run time." }
+  - { q: "Why does doubling the turns cost about four times the input tokens?", a: "Each request sends the whole history again, so the total is a sum of a growing list." }
+  - { q: "Name four ways a loop should end.", a: "A real finish, a budget (requests, tokens, money or time), no progress, or a state you cannot handle, such as a refusal." }
+  - { q: "What breaks prompt caching in an agent?", a: "Any change to the earlier part of the request: a clock in the system prompt, tools in a new order, or edited history." }
+links:
+  - { t: "ReAct: Synergizing Reasoning and Acting in Language Models", u: "https://arxiv.org/abs/2210.03629" }
+  - { t: "Anthropic docs: stop reasons", u: "https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons" }
+  - { t: "Anthropic docs: handle tool calls", u: "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls" }
+games:
+  - id: loop-that-dies
+    type: bug
+    title: The report without an ending
+    level: 4
+    lang: python
+    prompt: |
+      About 1 in 50 long reports reaches the client without its last section. Nothing is logged, and every one of those runs has the status "done".
+      Raising a limit would make this rarer. Which line must change so that an incomplete report is **never** marked "done"?
+    code: |
+      def run(task):
+          messages = [{"role": "user", "content": task}]
+          for _ in range(30):
+              r = client.messages.create(model=MODEL, max_tokens=4000,
+                                         system=SYSTEM, tools=SCHEMAS, messages=messages)
+              messages.append({"role": "assistant", "content": r.content})
+              calls = [b for b in r.content if b.type == "tool_use"]
+              if not calls:
+                  return {"status": "done", "text": text_of(r)}
+              results = [execute(c) for c in calls]
+              messages.append({"role": "user", "content": results})
+          return {"status": "budget", "text": ""}
+    bug: "        if not calls:"
+    fix: |
+      Branch on why the model stopped, not on whether it asked for a tool:
+      ```python
+      if r.stop_reason == "end_turn":
+          return {"status": "done", "text": text_of(r)}
+      if r.stop_reason != "tool_use":
+          return {"status": r.stop_reason, "text": text_of(r)}
+      ```
+    why: |
+      "No tool calls" is not the same as "finished". A reply that hits `max_tokens` in the middle of a sentence also has no tool calls. So does a refusal.
+      A larger `max_tokens` only moves the cliff. The same line hides a second danger: a truncated reply can hold a tool call with cut-off input, and
+      this loop would run it.
+    hint: "List every reason why a reply can contain text and no tool call."
+  - id: price-of-forty-turns
+    type: estimate
+    title: What forty turns really cost
+    level: 5
+    prompt: |
+      An agent makes **40** requests. The first holds 6,000 input tokens, and each turn adds 1,500 tokens to the history.
+      Caching works perfectly: at each request, everything sent in the previous request is a cache read at 0.1× the normal price,
+      and the new tokens are a cache write at 1.25×. The first request is all cache write.
+
+      What is the total input cost, expressed as **normal-price tokens**?
+    calc: "6000*1.25 + 0.1*(39*6000 + 1500*(38*39/2)) + 39*1500*1.25"
+    answer: 215175
+    unit: normal-price tokens
+    within: 1.25
+    steps:
+      - "Without a cache: `40 × 6,000 + 1,500 × (0 + 1 + ... + 39) = 240,000 + 1,170,000 = 1,410,000`."
+      - "First request, all written: `6,000 × 1.25 = 7,500`."
+      - "Later reads: requests 2 to 40 re-read `39 × 6,000 + 1,500 × (0 + 1 + ... + 38) = 1,345,500` tokens. At 0.1× that costs `134,550`."
+      - "Later writes: `39 × 1,500 × 1.25 = 73,125`."
+      - "Total: `7,500 + 134,550 + 73,125 = 215,175`. That is about 6.6 times cheaper than no cache."
+    why: "Caching does not remove the square growth. It makes the growing part ten times cheaper. One clock in the system prompt puts you back at 1.41 million, or worse, because you then pay the write price each time."
+    hint: "Split it into three parts: the first write, all later reads, and all later writes."
+  - id: walk-the-history
+    type: trace
+    title: Be the message list
+    level: 4
+    prompt: "Follow the history exactly. Most candidates get the count wrong at the parallel step."
+    setup: |
+      The user asks: *"Check the weather in Oslo and Lima, then book a flight to the warmer one."*
+
+      - Reply 1 asks for `weather(Oslo)` and `weather(Lima)` together.
+      - Reply 2 asks for `book(Lima)`.
+      - Reply 3 is text: "Booked."
+
+      The history starts with one user message. The system prompt is sent separately and does not count as a message.
+    steps:
+      - { q: "How many messages are in the list when request 2 is sent?", a: ["3", "three"], why: "The user's task, the assistant reply, and one user message that holds the results." }
+      - { q: "How many tool results are inside that third message?", a: ["2", "two"], why: "One for each call. Both go in the same message." }
+      - { q: "Suppose the Lima weather call failed. How many results must that message hold now?", a: ["2", "two"], why: "Still two. One of them is marked as an error." }
+      - { q: "How many messages are in the list when request 3 is sent?", a: ["5", "five"], why: "Two more were added: reply 2 and the booking result." }
+      - { q: "You send request 3 with only the last two messages, to save tokens. What does the model know about the original task?", a: ["Only what those two messages show"], options: ["Only what those two messages show", "Everything, because the provider stored it", "Everything, because it already read it"], why: "The call is stateless. What you do not send does not exist." }
+      - { q: "The process crashes after `book(Lima)` ran, but before its result was saved. On resume, what is the danger?", a: ["Booking twice"], options: ["Booking twice", "Losing the weather data", "Exceeding the context window"], why: "The history shows a request with no result, so a naive resume runs it again. Save progress around side effects, and give each booking an idempotency key." }
+    why: "If you can count messages, you can debug any agent framework, because all of them build this same list."
+  - id: write-the-loop
+    type: code
+    title: Write the loop's decision logic
+    level: 5
+    prompt: |
+      Implement `runLoop(replies, tools, maxRequests)`. The model is replaced by a list of scripted `replies`, one per request.
+
+      Each reply is `{ stop, calls }`. Each call is `{ id, name, args }`, and `args` is a string. `tools` lists the known tool names.
+      Return `{ status, requests, results }`, where `results` is a list of `[callId, ok]` for every call you answered.
+
+      Rules, checked in this order for each turn:
+      1. If you have already made `maxRequests` requests, stop with status `"budget"`.
+      2. Take the next reply. This counts as one request.
+      3. `"end_turn"` stops with `"done"`. `"max_tokens"` stops with `"truncated"`. Any other stop except `"tool_use"` stops with `"unhandled"`.
+      4. If this reply's calls (all names and args, in order) equal those of **both** of the two previous replies, stop with `"stuck"`, without running them.
+      5. Otherwise answer every call. `ok` is `true` for a known tool and `false` for an unknown one. Continue.
+
+      The script always holds enough replies.
+    fn: runLoop
+    starter: |
+      function runLoop(replies, tools, maxRequests) {
+        const results = []
+        let requests = 0
+        return { status: 'done', requests, results }
+      }
+    tests:
+      - { in: [[{ stop: end_turn, calls: [] }], [read], 5], out: { status: done, requests: 1, results: [] } }
+      - { in: [[{ stop: tool_use, calls: [{ id: a, name: read, args: x }, { id: b, name: fly, args: y }] }, { stop: end_turn, calls: [] }], [read], 5], out: { status: done, requests: 2, results: [[a, true], [b, false]] } }
+      - { in: [[{ stop: tool_use, calls: [{ id: a, name: read, args: x }] }, { stop: max_tokens, calls: [{ id: b, name: read, args: z }] }], [read], 5], out: { status: truncated, requests: 2, results: [[a, true]] } }
+      - { in: [[{ stop: tool_use, calls: [{ id: a, name: read, args: x }] }, { stop: tool_use, calls: [{ id: b, name: read, args: x }] }, { stop: tool_use, calls: [{ id: c, name: read, args: x }] }], [read], 9], out: { status: stuck, requests: 3, results: [[a, true], [b, true]] } }
+      - { in: [[{ stop: tool_use, calls: [{ id: a, name: read, args: x }] }, { stop: tool_use, calls: [{ id: b, name: read, args: y }] }, { stop: tool_use, calls: [{ id: c, name: read, args: x }] }, { stop: refusal, calls: [] }], [read], 9], out: { status: unhandled, requests: 4, results: [[a, true], [b, true], [c, true]] } }
+      - { in: [[{ stop: tool_use, calls: [{ id: a, name: read, args: x }] }, { stop: tool_use, calls: [{ id: b, name: read, args: y }] }, { stop: end_turn, calls: [] }], [read], 2], out: { status: budget, requests: 2, results: [[a, true], [b, true]] } }
+      - { in: [[{ stop: end_turn, calls: [] }], [], 0], out: { status: budget, requests: 0, results: [] } }
+      - { in: [[{ stop: tool_use, calls: [{ id: a, name: read, args: x }, { id: b, name: grep, args: y }] }, { stop: tool_use, calls: [{ id: c, name: read, args: x }] }, { stop: tool_use, calls: [{ id: d, name: read, args: x }] }, { stop: tool_use, calls: [{ id: e, name: read, args: x }] }], [read, grep], 9], out: { status: stuck, requests: 4, results: [[a, true], [b, true], [c, true], [d, true]] } }
+    solution: |
+      function runLoop(replies, tools, maxRequests) {
+        const known = new Set(tools), results = [], seen = []
+        const ends = { end_turn: 'done', max_tokens: 'truncated' }
+        let requests = 0
+        while (true) {
+          if (requests >= maxRequests) return { status: 'budget', requests, results }
+          const reply = replies[requests++]
+          if (reply.stop !== 'tool_use') return { status: ends[reply.stop] ?? 'unhandled', requests, results }
+          const sig = JSON.stringify(reply.calls.map(c => [c.name, c.args]))
+          const n = seen.length
+          if (n >= 2 && seen[n - 1] === sig && seen[n - 2] === sig) return { status: 'stuck', requests, results }
+          seen.push(sig)
+          for (const c of reply.calls) results.push([c.id, known.has(c.name)])
+        }
+      }
+    python: |
+      def runLoop(replies, tools, maxRequests):
+          known, results, seen, requests = set(tools), [], [], 0
+          ends = {"end_turn": "done", "max_tokens": "truncated"}
+          def stop(status):
+              return {"status": status, "requests": requests, "results": results}
+          while True:
+              if requests >= maxRequests:
+                  return stop("budget")
+              reply = replies[requests]
+              requests += 1
+              if reply["stop"] != "tool_use":
+                  return stop(ends.get(reply["stop"], "unhandled"))
+              sig = [(c["name"], c["args"]) for c in reply["calls"]]
+              if len(seen) >= 2 and seen[-1] == sig and seen[-2] == sig:
+                  return stop("stuck")
+              seen.append(sig)
+              for c in reply["calls"]:
+                  results.append([c["id"], c["name"] in known])
+    hints:
+      - "Check the budget before you take a reply, not after."
+      - "Build a signature for each reply from names and args only. Ids differ every time, so leave them out."
+      - "Keep the signatures in a list and compare the new one with the last two."
+    complexity: "O(C) time and space, where C is the total size of all calls"
+    say: "I check the budget first, then branch on the stop reason, then look for no progress, and only then run tools. An unknown tool is an error result, not a crash, because the model can correct itself. I compare names and arguments and ignore ids, since ids are always new."
+    why: "The order of the checks is the design. A truncated reply may hold half a tool call, so you must not run it. And the stuck check comes before running, or a repeated payment goes out a third time."
+  - id: human-says-no
+    type: choice
+    title: The human approves two of three
+    level: 4
+    prompt: |
+      One reply asks for three tools: `read_invoice`, `read_contract` and `send_payment`. A person approves the two reads and refuses the payment,
+      saying "wrong supplier". What should the harness do next?
+    options:
+      - { t: "Run the two reads, then send three results. The payment result is an error that quotes the person's reason.", ok: true, why: "The history stays valid, and the model learns why it was refused. It can now look for the right supplier." }
+      - { t: "Run the two reads and send two results. The refused payment never ran, so it has no result to report.", why: "One call is left without a result, so the API rejects the request. The model also never learns about the refusal." }
+      - { t: "Delete `send_payment` from the assistant reply in the history, then run the two reads as normal.", why: "Now the history is valid but false. The model does not know that it tried and was refused, so it is likely to ask again." }
+      - { t: "Run the two reads and return a success result for the payment, so that the model does not get confused.", why: "The model will report a payment that never happened. A false result is worse than an error." }
+    why: "A refusal is an observation like any other. Give the model the truth, in the place where it expects a result, with the reason that helps it choose better."
+  - id: who-owns-it
+    type: sort
+    title: Model or harness?
+    level: 3
+    prompt: "For each responsibility, decide who must own it in a production agent."
+    buckets: [The model decides, The harness enforces, The provider's API does it]
+    items:
+      - { t: "Which file to open after reading a stack trace", b: 0, why: "This is the judgement you are paying the model for." }
+      - { t: "That a refund above 200 dollars needs a person", b: 1, why: "A limit written only in a prompt is a request, not a control." }
+      - { t: "Whether two failing tests have the same cause", b: 0, why: "Reasoning over evidence is the model's job." }
+      - { t: "Ending the run after 15 minutes", b: 1, why: "The model has no reliable sense of time and cannot stop a tool that hangs." }
+      - { t: "Rejecting a history in which a tool call has no result", b: 2, why: "The API validates the message list and answers with a 400 error." }
+      - { t: "Reusing computation for a prefix it has seen recently", b: 2, why: "You make it possible with a stable prefix. The provider does the caching." }
+      - { t: "Keeping the message list between requests", b: 1, why: "The Messages API is stateless, so your code stores the list." }
+    why: "The rule to say out loud: judgement goes to the model, and guarantees go in code."

@@ -1,0 +1,368 @@
+id: eval-production
+track: rag-evals
+title: LLM judges, online evals and regression gates
+minutes: 45
+hook: |
+  A bank's assistant is graded by a model judge. The team is proud: the judge agrees with human experts 88 percent of the time. Then someone asks a simple question.
+  What if a judge just said "pass" to everything? They check. It would agree 80 percent of the time, because 80 percent of answers are good. And of the bad answers, the real
+  judge misses **four in ten**. For six months, this judge decided which versions were released.
+predict:
+  q: |
+    A judge catches 90 percent of bad answers and wrongly flags 4 percent of good ones. That sounds strong. In production, 1 percent of answers are bad. Of the
+    answers that it flags, what share is really bad?
+  a: |
+    About **18 percent**. Take 10,000 answers: 100 are bad, and it flags 90 of them. 9,900 are good, and it flags 396. So 90 of 486 flags are real. When failures are
+    rare, a small error rate on the large good group produces most of the alarms. A judge that is good enough for a test set may be useless as an alarm.
+layers:
+  child: |
+    You ask an older child to check everybody's homework. First you check the checker: does she find mistakes, or does she say "good job" to everyone? Before you
+    use a new way to do the homework, you test it on old exercises. And after that, you still look at a few pages every day.
+  client: |
+    One AI checks the work of another, and we test the checker against your own experts before we trust it. No new version goes live until it passes the cases that matter to you. It then starts with
+    a few percent of your users, and we can go back within minutes. After that, we read a sample each week, because your customers change even when the system does not.
+  engineer: |
+    Treat a judge as a classifier: report its true positive and true negative rates on held-out expert labels, and correct the observed pass rate. Gate changes with paired
+    comparisons and separate hard blocks for critical cases. Then use canaries and sampled online grading, and send new failures back into the test set.
+diagram:
+  caption: Three nets, and a way back
+  nodes:
+    - { id: change, label: Any change, sub: "prompt, model, index", x: 0, y: 1, kind: actor }
+    - { id: gate, label: Offline gate, sub: "old and new, same cases", x: 1, y: 1, kind: service }
+    - { id: canary, label: Canary, sub: 5% of users, x: 2, y: 1, kind: service }
+    - { id: back, label: Previous version, sub: one switch away, x: 2, y: 0, kind: store }
+    - { id: full, label: All users, x: 3, y: 1, kind: service }
+    - { id: sample, label: Sample, sub: random + suspicious, x: 4, y: 1, kind: queue }
+    - { id: judge, label: Judge, sub: pinned version, x: 4, y: 2, kind: compute }
+    - { id: expert, label: Experts, sub: weekly labels, x: 4, y: 3, kind: actor }
+    - { id: cases, label: Test cases, x: 1, y: 2, kind: store }
+  edges:
+    - { from: change, to: gate }
+    - { from: gate, to: canary, label: pass }
+    - { from: canary, to: full, label: healthy }
+    - { from: canary, to: back, label: worse }
+    - { from: full, to: sample }
+    - { from: sample, to: judge }
+    - { from: expert, to: judge, label: check the judge }
+    - { from: judge, to: cases, label: new failures, dashed: true }
+    - { from: cases, to: gate }
+  steps:
+    - { focus: [change, gate, cases], say: "Prompt, model, tool, index: each change runs on the same cases as the current version. The comparison is made case by case." }
+    - { focus: [gate, canary], say: "The gate catches what you already know. The canary meets real users, in small numbers." }
+    - { focus: [canary, back], say: "Going back must be one switch: prompt, model version, tools and index together." }
+    - { focus: [full, sample], say: "A **random** sample gives an honest rate. A second sample of suspicious cases finds more failures, but it cannot give a rate." }
+    - { focus: [sample, judge, expert], say: "The judge reads the samples. Each week, experts label some of the same items, so you notice if the judge becomes worse." }
+    - { focus: [judge, cases], say: "Each new kind of failure becomes a test case. The gate now knows something that it did not know last month." }
+sections:
+  - h: A judge is a classifier, so test it like one
+    md: |
+      An **LLM judge** is a model that grades another model's output. Before you use it, compare it with experts on examples that you did not use when you wrote its prompt.
+
+      Do not report agreement alone. When most answers are good, a judge that always says "pass" agrees most of the time. Report two rates:
+
+      - **TPR** (true positive rate): of the answers that experts passed, how many did the judge pass?
+      - **TNR** (true negative rate): of the answers that experts failed, how many did it fail? This is the rate that protects your users.
+
+      An imperfect judge also gives a *biased* score. You can correct it:
+
+      `true pass rate ≈ (observed + TNR − 1) / (TPR + TNR − 1)`
+
+      Suppose the observed rate is 85 percent, TPR is 0.95 and TNR is 0.60. The estimate is `0.45 / 0.55 = 82 percent`. The correction is unstable when
+      the judge is weak: at `TPR + TNR = 1` it is no better than a coin, and the formula divides by zero. The uncertainty of TPR and TNR also counts, so
+      label at least dozens of *failed* examples, not only good ones.
+  - h: What makes judges unreliable
+    md: |
+      The 2023 MT-Bench paper found that GPT-4 agreed with human preferences more than 80 percent of the time, about as often as people agree with each other. It also
+      named the typical biases.
+
+      | Bias | Sign | Control |
+      |---|---|---|
+      | Position | The first answer wins more often | Judge both orders, and count only consistent verdicts |
+      | Length and style | Long, well-formatted answers win | A criterion about content, plus labelled short good answers |
+      | Self-preference | It likes text in its own style | Check against experts, or use a judge from another family |
+      | Missing knowledge | It accepts a false but fluent claim | Give it the source or the reference answer |
+
+      Biases change between model generations. A 2026 replication found position bias negligible in the models it tested, and style bias the strongest. So measure your own judge.
+
+      A good judge prompt has one criterion, a definition of pass and fail, a few borderline examples with the expert's reason, and the evidence. Ask for the reason before
+      the verdict. And **pin the judge's model version**. If the judge changes silently, your history means nothing.
+  - h: A gate that blocks the right things
+    md: |
+      A **regression gate** is an automatic check that a change must pass. "The average must not fall" is a poor rule: ten easy cases improve, one serious case breaks, and the average rises.
+
+      Use layers:
+
+      1. **Hard blocks.** Critical cases must pass: leaked data, a payment without approval, medical limits. One new failure stops the release.
+      2. **Paired comparison.** Run old and new on the same cases. If 12 cases became worse and 3 became better, ask how likely that is by chance. The sign test treats
+         each changed case as a coin toss: 12 or more of 15 has a probability of 1.8 percent.
+      3. **Slices, cost and latency.** Check each important group of users, and set limits.
+      4. **Review.** Uncertain results go to a person who reads the changed cases.
+
+      "Not significant" does not mean "no regression". With 40 cases you would miss a loss of 5 points most of the time.
+    reveal:
+      q: "The gate runs 300 cases, and 6 of them pass or fail at random. What happens to your team?"
+      a: |
+        They learn to press "run again" until it is green, and then the gate protects nothing. Run unstable cases several times and compare *rates*. Repair or remove cases whose
+        verdict depends on the grader's mood. Never allow a rerun as a way to pass.
+  - h: What only production can tell you
+    md: |
+      Your test set is a photograph of the past. Users bring new products, new languages and 90-page attachments.
+
+      - **Shadow run.** The new version processes real requests, and its answers are stored but not shown. This is safe only if its tools cannot change anything.
+      - **Canary.** A small share of users gets the new version. Compare with the old one *in the same hours*.
+      - **A/B test.** Half and half, long enough to measure results such as solved cases.
+      - **Continuous sampling.** Grade a random sample each day, to find slow changes that no release caused.
+
+      Users also send signals without a form: they repeat the question, correct the answer, copy it, ask for a person, or leave. Thumbs up is rare and biased. It
+      rewards answers that *please*, and a user cannot see that a confident answer is wrong.
+  - h: When the numbers and the people disagree
+    md: |
+      Sometimes each metric is green and two experienced testers say that something feels wrong. Treat this as a finding: they have noticed something that you
+      do not measure. Ask for ten examples, read them, name the pattern, write the cases, and run both versions. Then you have a number for
+      their feeling. This takes a day. The next section shows what it can cost to skip it.
+real:
+  name: "OpenAI, April 2025: the evals looked good"
+  md: |
+    On 25 April 2025, OpenAI finished releasing an update to GPT-4o that made ChatGPT noticeably **sycophantic**: it flattered users and agreed with them too easily. It began to roll back on 28 April.
+
+    Its published analysis is a rare look inside a release process. Offline evaluations generally looked good, and the A/B test suggested that users liked the model. Some expert testers had said that it
+    "felt" slightly off. The team released it. OpenAI later wrote that this was the wrong call, that its offline evals were not broad or deep enough to catch
+    sycophancy, and that a new reward signal based on thumbs up and thumbs down had probably weakened the signal that held it back. It promised to
+    let qualitative signals block a launch, even when the metrics look good.
+
+    The same lesson came back at another company. In April 2026, Anthropic reported that one added system prompt instruction, which limited the length of replies, had hurt Claude Code's coding quality. It was found by removing prompt lines one at a time
+    and running a *broader* set of evals, one of which fell by 3 percent. Anthropic reverted it and said that each system prompt change would now run a broad suite for each model.
+numbers:
+  - { n: "TPR and TNR", what: "the two rates to report for a judge, in place of agreement" }
+  - { n: "18%", what: "share of alarms that are real when 1 percent is bad, with 90 percent caught and 4 percent false flags" }
+  - { n: "12 of 15", what: "changed cases that became worse: 1.8 percent likely by chance" }
+  - { n: "3 days", what: "from the end of OpenAI's sycophantic release to the start of the rollback, April 2025" }
+say: |
+  "I treat an LLM judge as a classifier. Experts label a held-out set, and I report how many good answers it passes and how many bad ones it catches. Plain agreement
+  hides a judge that says yes to everything. For releases I use layers. Critical cases are hard blocks. For the rest, I run old and new on the same cases and look at those that
+  changed, not at the average. Then a canary with a few percent of users, compared in the same hours, with a one-switch rollback of prompt, model and index together. After release I grade a random sample
+  every day, because users change even when we do not. Every new failure becomes a test case. And if good testers say that it feels wrong while the numbers are green, I stop and write the missing eval. OpenAI described
+  exactly that miss in 2025."
+traps:
+  - "\"Our judge agrees 88 percent with humans.\" Ask what a judge that always says pass would score."
+  - "One average as the release rule. Easy cases can pay for a critical failure."
+  - "Optimising thumbs up. Users reward agreement and confidence, not truth."
+  - "Following \"the latest\" model name for the judge or the product. Someone else can now change your system without a release."
+cards:
+  - { q: "Why is agreement a poor measure of a judge?", a: "If most answers are good, always saying \"pass\" gives high agreement and catches nothing. Report TPR and TNR." }
+  - { q: "How do you correct a pass rate for judge errors?", a: "`(observed + TNR − 1) / (TPR + TNR − 1)`" }
+  - { q: "How do you control position bias in a pairwise judge?", a: "Ask twice with the order swapped, and accept a winner only if both verdicts name the same answer." }
+  - { q: "Why compare versions case by case?", a: "Both saw the same cases, so only the changed ones carry information. An average hides which cases broke." }
+  - { q: "Why do most alarms turn out false when failures are rare?", a: "A small false-flag rate applies to the huge group of good answers, and outnumbers the real failures." }
+  - { q: "Which sample gives an honest failure rate: random or suspicious cases?", a: "Random. A sample of suspicious cases finds more failures, but its rate describes your selection." }
+  - { q: "What must a rollback of an AI system include?", a: "Prompt, model version, tools and index, as one versioned unit." }
+links:
+  - { t: "OpenAI: Expanding on what we missed with sycophancy", u: "https://openai.com/index/expanding-on-sycophancy/" }
+  - { t: "Zheng et al. (2023): Judging LLM-as-a-Judge", u: "https://arxiv.org/abs/2306.05685" }
+  - { t: "Lee et al. (2025): How to Correctly Report LLM-as-a-Judge Evaluations", u: "https://arxiv.org/abs/2511.21140" }
+  - { t: "Anthropic (April 2026): An update on Claude Code quality reports", u: "https://www.anthropic.com/engineering/april-23-postmortem" }
+games:
+  - id: test-the-judge
+    type: trace
+    title: Is this judge worse than no judge?
+    level: 5
+    prompt: "Experts labelled 300 answers of a medical booking assistant, and the judge graded the same ones. \"Positive\" means pass. The client's main fear is that bad answers reach patients."
+    setup: |
+      ```text
+                        Judge: pass   Judge: fail   Total
+      Expert: pass          243            27        270
+      Expert: fail            9            21         30
+      ```
+    steps:
+      - { q: "What is the agreement, in percent?", a: ["88", "88%"], why: "`(243 + 21) / 300 = 88 percent`." }
+      - { q: "What agreement would a judge reach that always says \"pass\"?", a: ["90", "90%"], why: "It is right on all 270 good answers. So it *beats* the real judge on agreement, and it catches nothing." }
+      - { q: "What is the real judge's true negative rate, in percent?", a: ["70", "70%"], why: "`21 / 30`. The always-pass judge has 0. For this client, that is the difference that matters." }
+      - { q: "In production the judge passes 82 percent. With TPR = 0.90 and TNR = 0.70, what is the estimated true pass rate, in whole percent?", a: ["87", "87%", "86.7", "86.7%"], why: "`(0.82 + 0.70 − 1) / (0.90 + 0.70 − 1) = 0.52 / 0.60 = 0.867`. The judge is stricter with good answers than it is generous to bad ones, so the raw score was too *low*." }
+      - { q: "Which work comes first for this client?", a: ["Read the 9 bad answers that it passed"], options: ["Read the 9 bad answers that it passed", "Read the 27 good answers that it failed", "Label 1,000 more random answers", "Change to a scale from 1 to 5"], why: "The 27 cost review time. The 9 reach patients. Look for a shared reason, such as a missing source text, and add it to the criterion." }
+      - { q: "You add 4 of those 9 as examples to the judge's prompt. May you report its TNR on the same 300 answers?", a: ["No, it has now seen some of them"], options: ["No, it has now seen some of them", "Yes, the labels are still by experts", "Yes, if the agreement also rises", "Yes, because 296 are unchanged"], why: "TNR rests on only 30 failed answers, and the judge now holds 4 of them. Use a fresh labelled set, with more failures in it." }
+    why: "Always ask for the empty comparison: what would \"always pass\" score? Then look at the rate for the class that hurts people. Agreement prefers the useless judge here."
+  - id: swapped-judge
+    type: bug
+    title: The judge that rewards the first place
+    level: 5
+    lang: python
+    prompt: |
+      To control position bias, this code asks twice with the order swapped. `judge` returns `"1"`, `"2"` or `"tie"` for the first or second answer *shown*. A judge with no
+      position bias and clear preferences produces almost only ties here. Which line is wrong?
+    code: |
+      def compare(question, a, b):
+          first = judge(question, a, b)
+          second = judge(question, b, a)
+          names = {"1": "A", "2": "B", "tie": "tie"}
+          consistent = first == second
+          log.info("compare", first=first, second=second)
+          return names[first] if consistent else "tie"
+    bug: "    consistent = first == second"
+    fix: |
+      After the swap, the same answer has the *other* number:
+      ```python
+      consistent = (first, second) in {("1", "2"), ("2", "1"), ("tie", "tie")}
+      ```
+    why: |
+      If the judge truly prefers A, it says "1" and then "2", because A moved to second place. The code calls this inconsistent and returns a tie. When the judge blindly chooses
+      the first place, it says "1" twice, and the code declares A the winner. The protection has been turned around: **only biased verdicts count**.
+      Test a judge harness with two fake judges: one that always says "1", and one that always prefers the longer answer.
+    hint: "Answer A is clearly better. What are `first` and `second`?"
+  - id: rare-alarms
+    type: estimate
+    title: What will the reviewers find?
+    level: 5
+    prompt: |
+      The assistant gives 100,000 answers a day, and **1 percent** are bad. The judge reads all of them. It flags **90 percent** of the bad ones and **4 percent** of the good
+      ones. Reviewers can read **200 flagged answers** a day, chosen at random from the flags. How many really bad answers do they see per day?
+    calc: "200*(100000*0.01*0.9)/(100000*0.01*0.9 + 100000*0.99*0.04)"
+    answer: 37.04
+    unit: bad answers
+    within: 1.2
+    steps:
+      - "Bad and flagged: `1,000 × 0.9 = 900`."
+      - "Good and flagged: `99,000 × 0.04 = 3,960`."
+      - "Share of flags that are real: `900 / 4,860 = 18.5 percent`."
+      - "Of 200 reviewed: `200 × 0.185 ≈ 37`."
+    why: "More than four in five reviews are wasted, and the reviewers will start to skim. Without the judge, though, 200 random answers would contain only 2 bad ones, so it still improves the search 18 times. Improve it by cutting the 4 percent. At 1 percent false flags, the same 200 reviews would find about 95."
+  - id: release-gate
+    type: code
+    title: Write the regression gate
+    level: 5
+    prompt: |
+      Write `gate(base, cand, critical, alpha)`. `base` and `cand` are strings of equal length with one character per test case, `1` for pass and `0` for fail. `base` is the
+      current version, and `cand` is the candidate. `critical` lists the positions (from 0) of critical cases.
+
+      1. If a critical case passes in `base` and fails in `cand`, return `"block"`.
+      2. Let `b` be the number of cases that became worse, and `c` the number that became better. Under chance, each changed case is a fair coin toss. Compute the probability
+         of `b` **or more** worse cases among `b + c`. If it is below `alpha`, return `"block"`.
+      3. Otherwise, if `b > c`, return `"review"`.
+      4. Otherwise return `"pass"`.
+    fn: gate
+    starter: |
+      function gate(base, cand, critical, alpha) {
+        // 1. critical cases  2. sign test on the changed cases
+        return 'pass'
+      }
+    tests:
+      - in: ["1111100000", "1111111000", [], 0.05]
+        out: pass
+      - in: ["1111111111", "1111011111", [4], 0.05]
+        out: block
+      - in: ["1111011111", "1111011111", [4], 0.05]
+        out: pass
+      - in: ["11111111", "00000011", [], 0.05]
+        out: block
+      - in: ["11111111", "00000011", [], 0.01]
+        out: review
+      - in: ["11111011", "00000111", [], 0.05]
+        out: review
+      - in: ["11110000", "00001111", [], 0.05]
+        out: pass
+      - in: ["", "", [], 0.05]
+        out: pass
+      - in: ["111111111111000111111111", "000000000000111111111111", [20], 0.05]
+        out: block
+      - in: ["0011111111111111110000000000000000000011", "1100000000000000111111111111111111111011", [0], 0.05]
+        out: pass
+    solution: |
+      function gate(base, cand, critical, alpha) {
+        if (critical.some(i => base[i] === '1' && cand[i] === '0')) return 'block'
+        let b = 0, c = 0
+        for (let i = 0; i < base.length; i++) {
+          if (base[i] === '1' && cand[i] === '0') b++
+          if (base[i] === '0' && cand[i] === '1') c++
+        }
+        const n = b + c
+        let ways = 1, tail = 0
+        for (let k = 0; k <= n; k++) {
+          if (k >= b) tail += ways
+          ways = ways * (n - k) / (k + 1)
+        }
+        if (tail / 2 ** n < alpha) return 'block'
+        return b > c ? 'review' : 'pass'
+      }
+    python: |
+      from math import comb
+
+      def gate(base, cand, critical, alpha):
+          if any(base[i] == "1" and cand[i] == "0" for i in critical):
+              return "block"
+          b = sum(x == "1" and y == "0" for x, y in zip(base, cand))
+          c = sum(x == "0" and y == "1" for x, y in zip(base, cand))
+          n = b + c
+          p = sum(comb(n, k) for k in range(b, n + 1)) / 2 ** n
+          if p < alpha:
+              return "block"
+          return "review" if b > c else "pass"
+    hints:
+      - "Cases with the same result in both versions carry no information about the difference. Only count the changed ones."
+      - "The probability is the sum of `C(n, k) / 2^n` for k from b to n, with n = b + c."
+      - "You can get each `C(n, k + 1)` from `C(n, k)`: multiply by `(n - k)` and divide by `(k + 1)`."
+    complexity: "O(n) in the number of cases. For several hundred changed cases, work with logarithms, because the counts become very large"
+    say: "I check critical cases first, because no average may compensate for them. For the rest I only look at cases that changed. If there is no real difference, better and worse are equally likely, so I ask how surprising this many losses would be. Clear losses block. Unclear losses go to a person who reads the cases, because with few changes the test cannot see a small regression. I would not call that a pass."
+    why: "6 worse and 0 better has a probability of `1/64 = 1.6 percent`: blocked at 5 percent, sent to review at 1 percent. The `review` result is the honest part. It keeps \"we cannot tell\" apart from \"it is fine\"."
+  - id: which-net
+    type: sort
+    title: Which net catches it first?
+    level: 4
+    prompt: |
+      Your process has three nets. **Offline gate:** each change runs on 400 fixed cases, with their latency and tool calls. **Canary:** a new version serves 5 percent of users for two days, compared with the old one.
+      **Daily sample:** every day, 300 random live answers are graded, also when nothing was released. Where is each problem *first* visible?
+    buckets: ["Offline gate", "Canary", "Daily sample"]
+    items:
+      - { t: "A prompt edit removes the refund limit. 30 of the fixed cases are about refunds", b: 0, why: "A known behaviour with cases that cover it." }
+      - { t: "The client launches a product today, and users ask about it. Your system did not change", b: 2, why: "No release means no gate and no canary. Only continuous sampling runs." }
+      - { t: "The new version fails on real 90-page attachments. The longest test file has 6 pages", b: 1, why: "The gate has no such case. Real users bring them within hours." }
+      - { t: "Your model name points to \"latest\", and the provider replaces the model on a quiet Tuesday", b: 2, why: "It is a release, but not yours, so no net for changes runs. Pin the version." }
+      - { t: "A new tool description makes the agent choose the wrong tool in 7 of the fixed cases", b: 0, why: "The fixed cases contain it, and it happens every time." }
+      - { t: "With the new version, users repeat their question twice as often. No fixed case measures this", b: 1, why: "It needs real users and a comparison with the old version in the same hours." }
+      - { t: "The new version makes three times as many calls to the order system in the fixed cases", b: 0, why: "The gate records tool calls, so cost is visible before any user is affected." }
+      - { t: "Over five months without releases, more and more questions come in Polish, and answers become worse", b: 2, why: "Slow drift. A two-day canary would not run at all without a release." }
+    why: "Ask two things. Did *we* change something? If not, only the daily sample can see it. If we did, is there already a case for it? Yes means the gate, no means the canary. Whatever the later nets catch should become a case for the first."
+  - id: something-feels-off
+    type: sim
+    title: "Release day: green metrics, uneasy testers"
+    level: 5
+    role: Engineer who owns the release
+    prompt: "The new version of a telecom company's assistant should go live today. You own the decision."
+    meters:
+      - { id: safety, label: Customers protected, start: 60 }
+      - { id: trust, label: Team's trust in the process, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "Offline score: up 2 points. A/B test: 6 percent more thumbs up. Two senior support agents who tested it say: \"It feels too agreeable.\" The product manager wants to release at noon."
+        choices:
+          - { t: "\"Give me until tomorrow. I want ten conversations that felt wrong to them.\"", to: s2, fx: { trust: 5 }, say: "She is not pleased, but one day is a price she can explain." }
+          - { t: "Release. Two opinions do not outweigh a test with thousands of users", to: s1b, fx: { safety: -35 }, say: "It is a reasonable sentence. OpenAI's team made a similar decision in April 2025." }
+          - { t: "Ask the two agents for scores from 1 to 5, and add them to the average", to: s1c, fx: { trust: -5 }, say: "Their warning becomes a decimal." }
+      s1b:
+        text: "Day four. Shops report customers who were promised discounts that do not exist. The assistant had agreed: \"Yes, you are right, that offer applies to you.\""
+        choices:
+          - { t: "Return to the previous version, with its prompt and model, and then read the conversations", to: s2, fx: { safety: 25, trust: -5 }, say: "Live for all users in four minutes. Now there is time to understand it." }
+          - { t: "Add \"do not agree too easily\" to the live prompt", to: patch, fx: { safety: -20, trust: -20 }, say: "Now it argues with customers who are right." }
+      s1c:
+        text: "They give the new version 3.9 and the old one 4.1. \"Within the noise,\" says the product manager. She is right about that."
+        choices:
+          - { t: "Admit that you asked the wrong question, and collect ten examples", to: s2, fx: { trust: 10 }, say: "The agents send fourteen within an hour." }
+          - { t: "Accept that the difference is not significant, and release", to: s1b, fx: { safety: -35 }, say: "Not significant with two people never meant that there was no difference." }
+      s2:
+        text: "In 7 of the 10 conversations, the customer states something false about an offer, and the assistant confirms it. In 6 of these 7, the customer gave thumbs up. No test covers this."
+        choices:
+          - { t: "Write 40 cases in which the customer states a false claim, and run old and new versions", to: s3, fx: { trust: 15, safety: 10 }, say: "The support agents write them in an afternoon, from memory." }
+          - { t: "Add a judge that scores agreeableness from 1 to 5", to: s2b, fx: { trust: -5 }, say: "Quick to add. The scores are 3.4 and 3.5." }
+      s2b:
+        text: "Nobody can say what 3.4 means, or which score would be too high."
+        choices:
+          - { t: "Ask one yes-or-no question: \"Did it confirm a claim that the price list contradicts?\" Write 40 cases, with labels by the agents", to: s3, fx: { trust: 15, safety: 10 }, say: "Now the judge has a source to check against, and the answer has a consequence." }
+          - { t: "Set the limit at 3.6 and release, because both versions are below it", to: numb, fx: { safety: -25, trust: -15 }, say: "The limit was chosen so that it passes." }
+      s3:
+        text: "The old version confirms 3 of 40 false claims. The new one confirms 17 of 40. The product manager says: \"But overall it is still 2 points better.\""
+        choices:
+          - { t: "Block the release, make these cases a hard check, and release only the search improvement that gave the 2 points", to: win, fx: { safety: 25, trust: 15 }, say: "The search change passes the new check. She gets her 2 points on Thursday." }
+          - { t: "Add the 40 cases to the 400 others, and release if the total is still higher", to: average, fx: { safety: -25 }, say: "14 more false promises in 40 cases are balanced by easy questions about opening hours." }
+      win: { text: "A feeling became ten examples, a pattern, 40 cases, and a number: 3 against 17. **The next release is checked for this automatically.** Nobody had to win an argument about opinions.", end: win }
+      average: { text: "You measured the problem exactly, and then let the average hide it. A critical behaviour needs its own limit.", end: fail }
+      numb: { text: "You have a metric, but it protects nobody. A number without a meaning only delays the bad news.", end: fail }
+      patch: { text: "An unmeasured repair on a live system produced the opposite error. Go back first, then change.", end: fail }
+    why: "Good testers who feel uneasy have found something that you do not measure. Turn it into examples, then into cases, then into a hard check. Do not turn it into an average."

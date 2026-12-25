@@ -1,0 +1,372 @@
+id: rag-context-engineering
+track: rag-evals
+title: "Context engineering: what the model should see"
+minutes: 40
+hook: |
+  In the demo, a contracts assistant reads three documents and answers perfectly. For production, the team has a model with a
+  very large context window, so they paste in everything: 14 versions of the agreement, two years of emails and 40 tool
+  descriptions. It now tells a client that the notice period is 30 days. That was true in version 6. The current answer,
+  90 days, was also in the context. **The model had the answer. It also had 13 reasons to choose another one.**
+predict:
+  q: |
+    An agent starts with 10,000 tokens of instructions. Each step adds 2,000 tokens of tool results, and every step sends the
+    whole history again. After 50 steps the context holds 108,000 tokens. How many input tokens were sent in total?
+  a: |
+    About **3 million** (2.95 million). Step *n* sends everything from the steps before it, so the total grows with the
+    *square* of the number of steps. Without a prompt cache you pay for all of it at full price, and attention is spread
+    over it too.
+layers:
+  child: |
+    You can take an open book to the test, but only what fits on your desk. If you pile up every book from the library, the
+    right page is in there somewhere and you cannot find it. Good students choose three pages and put the question on top.
+  client: |
+    The assistant can only use what we place in front of it for each question. Giving it everything makes it slower, more
+    expensive and more likely to quote an old document. We select the current, relevant pages for each question, and we
+    keep a record of what it saw, so any answer can be explained.
+  engineer: |
+    Context is a finite budget with falling returns. For each call, assemble the smallest set of high-signal tokens that
+    makes the task solvable. Put stable content first so that the prefix can be cached, and volatile content last. Select,
+    compress, isolate or store the rest, and log a manifest of what was sent.
+diagram:
+  caption: An assembler decides what the model sees on each call
+  nodes:
+    - { id: rules, label: Rules and tools, sub: stable and cached, x: 0, y: 0, kind: store }
+    - { id: history, label: Conversation, sub: grows every turn, x: 0, y: 1, kind: store }
+    - { id: docs, label: Documents, sub: many versions, x: 0, y: 2, kind: store }
+    - { id: results, label: Tool results, sub: large and noisy, x: 0, y: 3, kind: queue }
+    - { id: asm, label: Context assembler, sub: "budget, filter, order", x: 2, y: 1, kind: service }
+    - { id: manifest, label: Manifest log, sub: ids and token counts, x: 2, y: 3, kind: store }
+    - { id: model, label: Model, sub: sees only this, x: 4, y: 1, kind: compute }
+  edges:
+    - { from: rules, to: asm, label: always }
+    - { from: history, to: asm, label: recent + summary }
+    - { from: docs, to: asm, label: current only }
+    - { from: results, to: asm, label: trimmed }
+    - { from: asm, to: model, label: one request }
+    - { from: asm, to: manifest, dashed: true, label: record }
+  steps:
+    - { focus: [rules, asm], say: "Rules and tool definitions go first and never change between calls, so the provider can reuse the cached prefix." }
+    - { focus: [history, asm], say: "Recent turns go in word for word. Older turns become a short summary of decisions, open questions and failed attempts." }
+    - { focus: [docs, asm], say: "Only passages from the **current** version are eligible. An old version is worse than a missing one, because it looks right." }
+    - { focus: [results, asm], say: "A 30,000-token API reply becomes the 5 fields that matter, plus an id for fetching the rest." }
+    - { focus: [asm, model], say: "The question goes last, next to the best evidence." }
+    - { focus: [manifest], say: "Log which pieces were sent and why. Without this, you cannot explain a wrong answer next week." }
+sections:
+  - h: The window is a budget, not a bucket
+    md: |
+      The **context window** is the text a model can read in one call. A prompt is the part you write. Context is everything
+      that arrives: instructions, tool definitions, documents, history and tool results.
+
+      "It fits" is a weak test, for three reasons.
+
+      - **Accuracy.** In the 2023 paper *Lost in the Middle*, GPT-3.5-Turbo did worse with the answer in the middle of a long
+        set of documents than with no documents at all (56.1 percent). Newer models are much better at finding a single fact.
+        But Chroma's July 2025 *Context Rot* report tested 18 models and found that results still became less reliable as
+        input grew, and that text *similar* to the answer did extra harm.
+      - **Cost and speed.** Every call sends the whole context again.
+      - **Diagnosis.** When 200 documents were in view, nobody can say which one caused the error.
+
+      Anthropic's guidance puts the goal in one line: find the smallest set of high-signal tokens that makes the desired
+      result likely.
+  - h: Make every block earn its place
+    md: |
+      Give each block a reason, a limit and a rule for leaving.
+
+      | Block | Typical waste | Better |
+      |---|---|---|
+      | Instructions | Old patches that contradict each other | Remove lines that no test needs |
+      | Tool definitions | 40 tools, 4 used | A small fixed set for the task |
+      | Documents | Several versions of the same page | Filter to the current one, with its date shown |
+      | History | Every word since the start | Recent turns, plus a summary of decisions |
+      | Tool results | A complete API reply | Needed fields, plus an id to fetch more |
+
+      A useful check: give exactly this context to a human expert, with no other access. If they could not answer, the model
+      cannot either. If they would need an hour to find the answer, the context is too big.
+    reveal:
+      q: "Which is more dangerous: a missing document, or an old version of it?"
+      a: |
+        Usually the old version. A missing document can produce "I do not know". An old version produces a confident,
+        well-formed answer with a quotation. So filter by version *before* ranking. A similarity score cannot tell which
+        version is in force.
+  - h: Order it for the cache and for the reader
+    md: |
+      Providers can cache the start of a request, called the **prefix**. A later request reuses it only up to the first
+      difference. On Anthropic's API the order is tools, then system prompt, then messages. In December 2026, reading cached
+      input costs a tenth of the normal price or less, and a five-minute cache write costs 1.25 times.
+
+      1. Tool definitions, in a fixed order.
+      2. Rules shared by everyone.
+      3. Client or project background.
+      4. Conversation so far, only ever appended to.
+      5. Evidence for this question.
+      6. The question.
+
+      One changing value at the top, such as a clock or a list of tools chosen per question, spoils everything after it.
+      Anthropic's guide also reports up to 30 percent better responses in its tests when the question comes *after* long
+      documents. Caching and quality want the same layout.
+  - h: Four moves when it does not fit
+    md: |
+      | Move | How | How it fails |
+      |---|---|---|
+      | **Select** | Retrieve or look up only what this step needs | The needed item was not found |
+      | **Compress** | Summarise, trim, drop old tool results | A detail is lost for good |
+      | **Isolate** | Give a subtask to a second agent with a clean context | The brief lacks the goal or a constraint |
+      | **Store** | Write notes to a file and read them back later | A wrong note is treated as fact |
+
+      Start with trimming old tool results. It is simple and safe when the agent can call the tool again. It does change
+      cached text, so trim rarely and in large pieces. When you
+      summarise, keep decisions, exact identifiers, open questions and **what already failed**. Summaries tend to lose
+      failures, and then the agent repeats them.
+
+      Isolation reduces what the main agent reads. A helper may read 50,000 tokens and return 1,500.
+  - h: Debug the context before the prompt
+    md: |
+      When an answer is wrong, look at the exact request first. Ask in this order:
+
+      1. Was the needed fact there?
+      2. Was something there that contradicts it?
+      3. Could a reader tell which source to trust?
+      4. Only then: were the instructions unclear?
+
+      Then test your theory. Remove the suspect block and run the same case several times. If the answer becomes right, you
+      have found a distractor. This needs a **manifest**: for each call, the id, version, token count and reason for every
+      block. It is a small amount of logging, and it turns an argument into a lookup.
+real:
+  name: Manus and the cached prefix
+  md: |
+    In July 2025, the team behind the Manus agent described what they had learned after rebuilding their agent framework four
+    times. Their agent read about **100 tokens for each token it wrote**, so input dominated the cost. They called the cache
+    hit rate the most important single metric for a production agent. At the time, cached input for Claude Sonnet cost $0.30
+    per million tokens, against $3 uncached.
+
+    Three habits followed: keep the prefix stable (no precise timestamp at the start), only append to the context, and write
+    JSON with a fixed key order. They also stopped adding and removing tools during a task. The definitions stay in place,
+    and the system blocks the choice of tools that do not fit the current state.
+numbers:
+  - { n: "100 : 1", what: "input to output tokens in the Manus agent, as reported in July 2025" }
+  - { n: "0.1× or less", what: "price of reading cached input on Anthropic's API, December 2026" }
+  - { n: "1.25×", what: "price of writing to the five-minute cache on the same API" }
+  - { n: "steps²", what: "how total input grows when each step sends the whole history again" }
+say: |
+  "Context engineering is deciding what the model sees on each call. A big window does not remove the problem, because
+  accuracy falls when similar or outdated text competes with the answer, and every step sends the whole history again. I give
+  each block a budget and a reason. Stable rules and tools go first so the prefix is cached, evidence and the question go last. I
+  filter to current versions before ranking, keep recent turns word for word, and summarise older ones, including what failed.
+  Large subtasks go to a helper with a clean context. And I log a manifest of every request, so when an answer is wrong I
+  check what the model saw before I touch the prompt."
+traps:
+  - "\"The window is a million tokens, so we can send everything.\" Fitting is not the same as finding, and old versions compete with the answer."
+  - "Putting a timestamp, a user name or a changing tool list at the top. The cache fails for everything after it."
+  - "Summarising history without the failed attempts. The agent tries them again."
+  - "Rewriting the prompt before reading the actual request. Often the fact was missing or contradicted."
+cards:
+  - { q: "How is context different from a prompt?", a: "The prompt is the text you write. Context is everything the model receives: rules, tools, documents, history and tool results." }
+  - { q: "Why does total input grow with the square of the steps in an agent loop?", a: "Each step sends all earlier steps again, so you add a growing amount every time." }
+  - { q: "What order suits both caching and quality?", a: "Tools, shared rules, client background, conversation, evidence for this question, then the question." }
+  - { q: "What are the four moves when context does not fit?", a: "Select, compress, isolate and store." }
+  - { q: "What must a summary of older work keep?", a: "Decisions, exact identifiers, open questions and failed attempts." }
+  - { q: "Why can an old document version be worse than no document?", a: "It produces a confident, quoted, wrong answer. A gap can produce \"I do not know\"." }
+  - { q: "What is a context manifest?", a: "A log for each call of every block's id, version, token count and reason for inclusion." }
+links:
+  - { t: "Anthropic: Effective context engineering for AI agents", u: "https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents" }
+  - { t: "Manus: Context engineering for AI agents", u: "https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus" }
+  - { t: "Liu et al.: Lost in the Middle", u: "https://arxiv.org/abs/2307.03172" }
+  - { t: "Chroma: Context Rot", u: "https://research.trychroma.com/context-rot" }
+games:
+  - id: context-symptoms
+    type: match
+    title: What is wrong with this context?
+    level: 4
+    prompt: "Match each symptom to the context fault that explains it."
+    pairs:
+      - { l: "At step 3 the agent invents an order number. It is still searching for that order at step 30", r: "An early error was saved as a fact and read again on every step" }
+      - { l: "The answer gives the 2023 notice period with the 2026 penalty clause", r: "Two versions are present and nothing marks which one is in force" }
+      - { l: "The right passage is still included, but accuracy fell after 60 pages on related products were added", r: "Similar but irrelevant text competes with the answer" }
+      - { l: "After the history is shortened, the agent tries a fix that had already failed", r: "The summary kept the decisions and dropped the failed attempts" }
+      - { l: "A helper agent returns polished work that breaks a limit the user set at the start", r: "The brief for the isolated subtask left out a constraint" }
+      - { l: "Answers are unchanged, but input cost rises sharply on the day a clock is added to the first line", r: "The start of the request now differs on every call" }
+    decoys: ["The context window is full, so the oldest turns were cut off"]
+    why: "Each fault has its own repair: correct the note, filter versions, narrow the selection, improve the summary, complete the brief, fix the prefix. \"Improve the prompt\" repairs none of them."
+  - id: layout-order
+    type: order
+    title: Lay out a long conversation
+    level: 4
+    prompt: |
+      A support agent runs on Anthropic's API in a 60-turn conversation. Order the request from first to last, so that each
+      change spoils as little cached text as possible and the question sits after its evidence.
+    items:
+      - Tool definitions used by every client
+      - System rules shared by every client
+      - "One client's contract terms, the same in all of its conversations"
+      - "Summary of turns 1 to 50, rewritten once every 25 turns"
+      - "Turns 51 to 59, word for word"
+      - Passages retrieved for turn 60
+      - "The question in turn 60, with the current time"
+    why: "Sort by how often each block changes. The API places tools before the system prompt, so a tool change spoils everything. When the summary is rewritten, only the text after it is lost, and that happens once in 25 turns. The clock is harmless at the end and ruinous at the start."
+    hint: For each block, ask how many calls pass before it changes.
+  - id: cached-agent-cost
+    type: estimate
+    title: The bill for 50 steps
+    level: 5
+    prompt: |
+      An agent starts with a 10,000-token prefix. Each step adds 2,000 tokens, so request 1 sends 10,000 tokens, request 2 sends
+      12,000, and request 50 sends 108,000. Assume input costs $3 per million tokens. Writing to the cache costs 1.25 times that, and
+      reading costs 0.1 times. Each request reads everything the previous request sent and writes only what is new.
+      Ignore output. What is the **input cost in dollars with caching**?
+    calc: "((10000+49*2000)*1.25 + (49*10000 + 2000*(48*49/2))*0.1)*3/1e6"
+    answer: 1.2576
+    unit: dollars
+    within: 1.3
+    steps:
+      - "Total sent: `50 × 10,000 + 2,000 × (0 + 1 + ... + 49) = 2,950,000` tokens. Uncached, that costs $8.85."
+      - "Each token is written once: `10,000 + 49 × 2,000 = 108,000` tokens at 1.25×, equal to 135,000 normal tokens."
+      - "The rest is read: `2,950,000 − 108,000 = 2,842,000` tokens at 0.1×, equal to 284,200."
+      - "`(135,000 + 284,200) × $3 / 1,000,000 = $1.26`, about seven times cheaper."
+    why: "Caching cuts the price, but the reads still grow with the square of the steps. Around two thirds of this bill is reading. For long tasks you also need to trim tool results. Trimming changes the prefix, so do it rarely and in large pieces."
+    hint: Every token is written to the cache exactly once. Everything else is a read.
+  - id: cache-never-hits
+    type: bug
+    title: The cache that never hits
+    level: 4
+    lang: typescript
+    prompt: |
+      Tools and rules total 18,000 tokens and are marked for caching. The dashboard shows almost no cache reads, even within one
+      busy conversation. `session.messages` stores exactly what was sent before. Which line is responsible?
+    code: |
+      function buildRequest(session: Session, question: string) {
+        const tools = pickRelevantTools(registry, question)
+        const system = [
+          { type: 'text', text: RULES, cache_control: { type: 'ephemeral' } },
+        ]
+        const asked = `<time>${new Date().toISOString()}</time>\n${question}`
+        const messages = [...session.messages, { role: 'user', content: asked }]
+        return { model: MODEL, max_tokens: 2000, tools, system, messages }
+      }
+    bug: "  const tools = pickRelevantTools(registry, question)"
+    fix: |
+      Send one fixed tool list, in a fixed order, for the whole conversation:
+      ```typescript
+      const tools = TOOLS_FOR_SUPPORT   // same array on every call
+      ```
+      If some tools are not allowed in a state, refuse them in code when they are called.
+    why: |
+      Tool definitions come before the system prompt in the cached prefix. A different tool list for each question changes the
+      start of the request, so the rules after it cannot be reused. The timestamp looks guilty, but it sits in the newest
+      message, after the cached part, and it is stored unchanged for the next call.
+    hint: In what order does the API join tools, system and messages?
+  - id: pack-context
+    type: code
+    title: Pack the context under a budget
+    level: 5
+    prompt: |
+      Write `packContext(items, budget)`. Each item is `{ id, tokens, score, required, doc, version }`. `doc` is `null` for
+      items that are not document passages. Required items always have `doc: null`.
+
+      1. All required items go in. If they do not fit the budget, return `null`.
+      2. A passage is eligible only if it has the **highest version** of its `doc` found anywhere in `items`.
+      3. Take the other items by highest score. On a tie, take fewer tokens first, then the smaller `id`. Skip an item that does
+         not fit, and continue with the next.
+      4. Return ids: required ones first, in input order. Then the chosen ones from **lowest to highest priority**, so
+         that the best evidence is nearest to the question.
+    fn: packContext
+    starter: |
+      function packContext(items, budget) {
+        // 1. required  2. drop old versions  3. greedy by score  4. best last
+        return items.map(i => i.id)
+      }
+    tests:
+      - in: [[{ id: rules, tokens: 10, score: 0, required: true, doc: null, version: 0 }, { id: a, tokens: 20, score: 0.9, required: false, doc: A, version: 1 }, { id: b, tokens: 20, score: 0.5, required: false, doc: B, version: 1 }], 100]
+        out: [rules, b, a]
+      - in: [[{ id: old, tokens: 10, score: 0.99, required: false, doc: A, version: 6 }, { id: new, tokens: 10, score: 0.7, required: false, doc: A, version: 14 }], 100]
+        out: [new]
+      - in: [[{ id: r1, tokens: 60, score: 0, required: true, doc: null, version: 0 }, { id: r2, tokens: 50, score: 0, required: true, doc: null, version: 0 }], 100]
+        out: null
+      - in: [[{ id: big, tokens: 90, score: 0.9, required: false, doc: A, version: 1 }, { id: mid, tokens: 50, score: 0.8, required: false, doc: B, version: 1 }, { id: tiny, tokens: 10, score: 0.1, required: false, doc: C, version: 1 }], 100]
+        out: [tiny, big]
+      - in: [[], 10]
+        out: []
+      - in: [[{ id: z, tokens: 10, score: 0.5, required: false, doc: null, version: 0 }, { id: y, tokens: 5, score: 0.5, required: false, doc: null, version: 0 }, { id: x, tokens: 5, score: 0.5, required: false, doc: null, version: 0 }], 10]
+        out: [y, x]
+      - in: [[{ id: old, tokens: 5, score: 0.9, required: false, doc: A, version: 1 }, { id: new, tokens: 500, score: 0.8, required: false, doc: A, version: 2 }], 100]
+        out: []
+      - in: [[{ id: q, tokens: 10, score: 0, required: true, doc: null, version: 0 }, { id: a1, tokens: 30, score: 0.8, required: false, doc: A, version: 3 }, { id: a2, tokens: 30, score: 0.6, required: false, doc: A, version: 3 }, { id: a0, tokens: 30, score: 0.95, required: false, doc: A, version: 2 }, { id: note, tokens: 25, score: 0.7, required: false, doc: null, version: 0 }, { id: rules, tokens: 5, score: 0, required: true, doc: null, version: 0 }], 75]
+        out: [q, rules, note, a1]
+    solution: |
+      function packContext(items, budget) {
+        const newest = new Map()
+        for (const i of items) if (i.doc !== null) newest.set(i.doc, Math.max(newest.get(i.doc) ?? i.version, i.version))
+        const required = items.filter(i => i.required)
+        let left = budget - required.reduce((sum, i) => sum + i.tokens, 0)
+        if (left < 0) return null
+        const ranked = items
+          .filter(i => !i.required && (i.doc === null || i.version === newest.get(i.doc)))
+          .sort((a, b) => b.score - a.score || a.tokens - b.tokens || (a.id < b.id ? -1 : 1))
+        const picked = []
+        for (const i of ranked) if (i.tokens <= left) { picked.push(i.id); left -= i.tokens }
+        return [...required.map(i => i.id), ...picked.reverse()]
+      }
+    python: |
+      def packContext(items, budget):
+          newest = {}
+          for i in items:
+              if i["doc"] is not None:
+                  newest[i["doc"]] = max(newest.get(i["doc"], i["version"]), i["version"])
+          required = [i for i in items if i["required"]]
+          left = budget - sum(i["tokens"] for i in required)
+          if left < 0:
+              return None
+          ranked = sorted(
+              (i for i in items if not i["required"]
+               and (i["doc"] is None or i["version"] == newest[i["doc"]])),
+              key=lambda i: (-i["score"], i["tokens"], i["id"]))
+          picked = []
+          for i in ranked:
+              if i["tokens"] <= left:
+                  picked.append(i["id"])
+                  left -= i["tokens"]
+          return [i["id"] for i in required] + picked[::-1]
+    hints:
+      - "Find the highest version of each doc in a first pass, before you look at any score."
+      - "Subtract the required tokens from the budget. A negative result means `null`."
+      - "Keep going after an item that does not fit. A smaller one may."
+      - "Build the list from best to worst, then reverse it."
+    complexity: "O(n log n) time for the sort, O(n) space"
+    say: "I filter by version before ranking, because an old version can have the best score. Then I pack by score within the budget and put the strongest evidence last. Greedy is not the best possible packing, which is a knapsack problem, but it is fast, predictable and easy to explain from a log. Returning null for oversized rules makes a silent cut impossible."
+    why: "The version filter is the real lesson. If the current passage is too large to fit, the function returns nothing rather than the old one, because a gap is safer than a confident outdated answer."
+  - id: contract-context
+    type: design
+    title: 22,000 tokens for a contracts assistant
+    level: 5
+    prompt: |
+      A lawyer asks questions about one agreement in a 40-turn conversation. It has had 13 amendments, and each one replaces some
+      clauses. Choose what goes into each request.
+    budget: 22
+    unit: thousand tokens
+    needs:
+      - Quote the clause that is in force today, not a replaced one
+      - "Understand \"and what about the other one?\""
+      - "Remember in turn 38 what the lawyer decided in turn 3"
+      - Get more text when the first passages are not enough
+    parts:
+      - { id: rules, name: Rules with reasons, cost: 2, note: "Citing, precedence and what to do when unsure" }
+      - { id: passages, name: Top current passages, cost: 6, note: Filtered to clauses in force and reranked }
+      - { id: whole, name: Original agreement in full, cost: 14, note: The complete text as first signed }
+      - { id: versions, name: All 13 amendments in full, cost: 12, note: Includes text that was later replaced }
+      - { id: index, name: Amendment table, cost: 2, note: "Clause, current amendment, effective date" }
+      - { id: recent, name: Last 4 turns word for word, cost: 5, note: The live conversation }
+      - { id: summary, name: Running decision notes, cost: 2, note: "Decisions, open questions, rejected readings" }
+      - { id: transcript, name: Full transcript, cost: 18, note: Every word since turn 1 }
+      - { id: fewtools, name: 3 tools for this job, cost: 2, note: "Search, open clause, compare" }
+      - { id: alltools, name: All 25 company tools, cost: 11, note: "Includes calendar, HR and billing" }
+      - { id: glossary, name: Legal dictionary, cost: 5, note: General definitions of legal terms }
+    checks:
+      - { label: Can quote the clause in force, all: [passages], why: "The original agreement does not contain amended wording. Only the filtered passages are current." }
+      - { label: Shows which amendment governs, any: [index, versions], why: "The lawyer needs the source and its effective date, not only the text." }
+      - { label: Replaced wording stays out, none: [versions, whole], why: "Old clauses are nearly identical to current ones. They are the worst kind of distractor. A tool can open them when history is the question." }
+      - { label: Understands follow-up questions, any: [recent, transcript], why: "\"The other one\" only has meaning next to the exact recent words." }
+      - { label: Remembers turn 3 in turn 38, any: [summary, transcript], why: "The last 4 turns do not reach back that far. Decisions need their own notes." }
+      - { label: Can fetch more, any: [fewtools, alltools], why: "The first selection will sometimes miss. A way to look again is cheaper than sending everything." }
+      - { label: Has its rules, all: [rules], why: "Without a rule for conflicts and missing clauses, the model will choose one for you." }
+    model: [rules, passages, index, recent, summary, fewtools]
+    why: "The model answer uses 19 of 22 thousand tokens. The full agreement feels safe, but it is the text *before* 13 changes. The dictionary adds nothing the model does not know."
+    hint: What does the original agreement say about a clause that amendment 9 replaced?

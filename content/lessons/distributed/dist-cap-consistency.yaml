@@ -1,0 +1,337 @@
+id: dist-cap-consistency
+track: distributed
+title: CAP, PACELC and consistency models in plain words
+minutes: 45
+hook: |
+  A ticket site sells seat 14C twice: once in Frankfurt, once in Virginia, 40 milliseconds apart. Both databases were healthy. Both said "confirmed". The architect says: "That is CAP, we chose availability."
+  It is a poor answer. **There was no network failure that day.** The site had chosen low latency, on all days, and nobody had told the business.
+predict:
+  q: |
+    A database has three copies in three regions. The cable to one region is cut. A user in the cut-off region wants to buy the last ticket. What are the only two things the local copy can do?
+  a: |
+    It can **refuse** (or wait) until it reaches the others. That protects the rule "one ticket, one buyer". Or it can **accept** without knowing what the others did, and somebody must repair a double sale later.
+    That choice, during a cut, is all that CAP is about.
+layers:
+  child: |
+    Two friends share one list of who gets the last cake. The phone line between them breaks. Each can say "wait, I must ask first", or each can say "yes, take it". If both say yes, two people come for one cake.
+  client: |
+    For each kind of data we choose: always the newest value, or a quick answer that may be a moment old. Money and seats need the first. Names, photos and counters are usually fine with the second, and it is faster and cheaper.
+    We decide this for each feature, not once for the whole system.
+  engineer: |
+    CAP: during a partition, a replicated register cannot be both linearizable and answer at every live node. PACELC adds the normal day: else, you trade latency against consistency.
+    Pick the weakest model that still protects each invariant, and choose it per operation.
+diagram:
+  caption: The same cut, two honest answers
+  nodes:
+    - { id: maj, label: Users in EU and US, x: 0, y: 1, kind: actor }
+    - { id: eu, label: Copy in EU, sub: leader, x: 2, y: 0, kind: store }
+    - { id: us, label: Copy in US, x: 2, y: 2, kind: store }
+    - { id: ap, label: Copy in Asia, sub: cut off, x: 4, y: 1, kind: store }
+    - { id: asia, label: Users in Asia, x: 4, y: 3, kind: actor }
+  edges:
+    - { from: maj, to: eu }
+    - { from: maj, to: us }
+    - { from: eu, to: us, label: replicate }
+    - { from: eu, to: ap, label: cable cut, dashed: true }
+    - { from: us, to: ap, label: cable cut, dashed: true }
+    - { from: asia, to: ap, label: buy last ticket }
+  steps:
+    - { focus: [eu, us], say: "Two of three copies can still talk. They are a **majority**, so they can go on accepting writes safely." }
+    - { focus: [ap, asia], say: "The Asian copy is alive and its users reach it. It cannot know what the majority has sold." }
+    - { focus: [ap], say: "Answer one: refuse. The data stays correct (**CP**). By CAP's definition the system is now unavailable, because a live node does not answer." }
+    - { focus: [ap, asia], say: "Answer two: accept. Everyone gets a reply (**AP**), and two people may now own one ticket." }
+    - { focus: [eu, us, ap], say: "On a normal day there is no cut. But asking a majority still costs a trip between regions. That is the **else** part of PACELC, and you pay it on each strong write." }
+sections:
+  - h: What CAP really says
+    md: |
+      Forget "pick two of three". You do not choose whether cables fail. The theorem, proved by Gilbert and Lynch in 2002, is narrow:
+
+      - **C** means *linearizable*. The system behaves as if there were one copy and each operation happened at one instant. It is not the C in ACID.
+      - **A** means that *every* node that has not failed must answer. It does not mean 99.99 percent uptime.
+      - **P** means that the network may drop messages between nodes.
+
+      So: *while a partition lasts*, a node that is cut off must refuse, or risk a wrong answer. That is all.
+
+      Two results surprise people. First, etcd is "not available" in CAP terms, although users on the majority side may notice nothing. Second, many systems are neither CP nor AP. A database with asynchronous read replicas gives stale reads *and* refuses writes when clients cannot reach the primary.
+      So do not label products. Describe **operations**: "this read is linearizable, this one may be stale".
+  - h: PACELC, the choice you make every day
+    md: |
+      Partitions are rare. Distance is constant. Daniel Abadi's PACELC says: if **P**artition, choose **A** or **C**; **E**lse, choose **L**atency or **C**onsistency.
+
+      | System, default settings | In a partition | Else |
+      |---|---|---|
+      | Spanner | Consistency | Consistency: a write waits for a majority |
+      | etcd | Consistency | Consistency: reads are linearizable unless you ask for `serializable` |
+      | Cassandra (level `ONE`) | Availability | Latency: one replica may answer |
+      | DynamoDB global tables, default mode | Availability | Latency: each region answers alone, and the last writer wins |
+
+      The cost is physics. Light in glass fibre covers about 200,000 km a second, so 1,000 km costs at least 10 ms for a round trip. No database can sell you a write that is confirmed across an ocean in 5 ms.
+    reveal:
+      q: You run in one region across three zones, with about 1 ms between them. Does PACELC still matter to you?
+      a: |
+        Much less. A majority write costs a millisecond or two, so strong consistency is usually the right default. The hard trade starts when copies are tens of milliseconds apart.
+  - h: The ladder of models
+    md: |
+      From strong to weak. Each row allows more surprises than the row above it.
+
+      | Model | Promise | Surprise that is still possible |
+      |---|---|---|
+      | **Linearizable** | Once a write is confirmed, each later read anywhere sees it (or something newer) | None for one object |
+      | **Sequential** | All clients see one order, and each client's own order is kept | Your read may be older than what a colleague has just read |
+      | **Causal** | If you could have seen A before you wrote B, nobody sees B without A | Two unrelated writes appear in different orders |
+      | **Session** | *You* see your own writes, and never go back in time | Others may still see old data |
+      | **Eventual** | If writes stop, all copies become equal | Almost anything, until then |
+
+      Session guarantees are the best value in practice. *Read-your-writes* and *monotonic reads* remove most user complaints without a trip between regions.
+  - h: Linearizable is not serializable
+    md: |
+      Interviewers like this question, because the two words are often mixed up.
+
+      - **Linearizable** is about *one object* and *real time*. Later means later.
+      - **Serializable** is about *transactions over many objects*. The result equals *some* one-after-another order. That order may ignore real time, so a serializable database may legally show you an old snapshot.
+      - **Strict serializable** is both. Spanner and etcd aim for it by default.
+
+      Linearizable reads do not save you from this: two doctors each read "two doctors on call" (true and fresh), and each signs off. Nobody is left. Two objects changed under one rule, so you need a transaction.
+  - h: Start from the invariant
+    md: |
+      Do not ask "strong or eventual?". Ask: *which rule would break if two regions acted without talking?*
+
+      1. **Nothing breaks** (likes, view counts, adding to a set): accept anywhere and merge.
+      2. **One user is confused** (own profile, own cart): use session guarantees.
+      3. **A rule across users breaks** (unique username, last seat, balance never below zero): one authority must decide. Use a majority write, or give each record one home region.
+
+      There is a clever middle way for limits. Split the stock *in advance*: 60 seats to Europe, 40 to the US. Each region sells its share without asking anyone. This is called **escrow**. You coordinate only when a share runs out.
+real:
+  name: "Facebook measured its own inconsistency"
+  md: |
+    Facebook's social graph store, TAO, is eventually consistent across regions. In 2015 a team from Facebook and the University of Southern California asked how often users could really notice. They logged a sample of reads and writes, and checked them against stricter models.
+    About **0.0004 percent** of the checked reads would have returned a different result in a linearizable system. That sounds like proof that strong consistency is not needed.
+    The authors warn against that reading. Teams with sensitive data already avoided TAO's eventual reads, so the risky cases were not in the sample. A low number of anomalies says how often, not how expensive.
+numbers:
+  - { n: "~10 ms per 1,000 km", what: "minimum round trip in fibre. Real routes are longer" }
+  - { n: "0.0004%", what: "TAO reads that a linearizable system would have answered differently (SOSP 2015)" }
+  - { n: "1 ÷ lock hold time", what: "highest write rate for one strongly consistent hot record" }
+say: |
+  "CAP is narrow. While the network is cut, a node that cannot reach the majority must refuse or risk a wrong answer. Outside a cut, PACELC is the choice that I make daily: a strongly consistent write across regions costs a round trip, perhaps 70 milliseconds.
+  So I do not label the whole system. I start from the invariant. For a balance or the last seat, one authority decides, with a majority write. For a profile, I accept local reads and add read-your-writes. For a like counter, I merge later.
+  And I keep two words apart: linearizable is about real time on one object, serializable is about transactions over many."
+traps:
+  - "Saying \"pick two of three\", or \"we chose CA\". Partitions are not optional. A CA cluster only means that you have not said what happens in one."
+  - "Using CAP to explain stale reads on a normal day. That is a latency choice."
+  - "Calling a database CP or AP without naming the operation and the settings."
+  - "Saying \"serializable\" when you mean \"always the newest value\"."
+  - "Asking for strong consistency everywhere, and not mentioning what a hot record then costs."
+cards:
+  - { q: "What does C mean in CAP?", a: "Linearizability: the system behaves like one copy, and each operation takes effect at one instant between its start and its end." }
+  - { q: "What does A mean in CAP?", a: "Every node that has not failed must answer. It is not an uptime percentage." }
+  - { q: "What does PACELC add to CAP?", a: "The normal case. Without a partition, you still trade latency against consistency." }
+  - { q: "Linearizable or serializable: which one says anything about real time?", a: "Linearizable. Serializable allows any order that is equal to a serial one." }
+  - { q: "Which two session guarantees fix most user complaints?", a: "Read-your-writes and monotonic reads." }
+  - { q: "How can two regions sell from one stock without asking each other for each sale?", a: "Escrow: give each region a share in advance, and coordinate only to move shares." }
+  - { q: "Which anomaly survives even if all reads are linearizable?", a: "Write skew: two transactions read fresh data and change different objects under one shared rule." }
+links:
+  - { t: "Jepsen: Consistency models", u: "https://jepsen.io/consistency" }
+  - { t: "Existential Consistency (Facebook, SOSP 2015)", u: "https://sns.cs.princeton.edu/assets/papers/2015-sosp-lu.pdf" }
+  - { t: "Kleppmann: Please stop calling databases CP or AP", u: "https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html" }
+games:
+  - id: legal-reads
+    type: trace
+    title: What may this read return?
+    level: 5
+    prompt: "A register holds `x = 0`. Assume that it is **linearizable** until a step says otherwise."
+    setup: |
+      Times are real time in milliseconds. An operation takes effect at one instant between its start and its end.
+
+      ```text
+      Client A   write x=1     |----------------------|          10 to 30
+      Client B   read R1            |----|                       15 to 20
+      Client C   read R2                     |------|            22 to 28
+      Client B   read R3                                 |---|   35 to 40
+      ```
+    steps:
+      - q: "Which values may **R1** return?"
+        a: ["0 or 1"]
+        options: ["Only 0", "Only 1", "0 or 1"]
+        why: "R1 overlaps the write. The write may take effect before or after R1's own instant."
+      - q: "Suppose R1 returned **1**. Which values may **R2** return?"
+        a: ["Only 1"]
+        options: ["Only 0", "Only 1", "0 or 1"]
+        why: "R1 ended at 20, before R2 started at 22. Once anyone has seen the new value, nobody may see the old one later. This holds although the write has not yet been confirmed."
+      - q: "Suppose instead that R1 returned **0**. Which values may **R2** return?"
+        a: ["0 or 1"]
+        options: ["Only 0", "Only 1", "0 or 1"]
+        why: "R2 also overlaps the write. The write may take effect before, during or after R2, as long as it is no later than 30."
+      - q: "The write was confirmed at 30. Which values may **R3** return?"
+        a: ["Only 1"]
+        options: ["Only 0", "Only 1", "0 or 1"]
+        why: "R3 starts after the write ended, so it must see it."
+      - q: "New case: the write **timed out** at 30, and R1 and R2 both returned 0. Which values may **R3** return?"
+        a: ["0 or 1"]
+        options: ["Only 0", "Only 1", "0 or 1"]
+        why: "A timeout is an unknown result. The write may never happen, may have happened, or may still take effect after 30."
+      - q: "New case: the write was confirmed at 30, and you observe R1 = 1, R2 = 0, R3 = 1. What is the **strongest** model that allows this?"
+        a: ["Sequential consistency"]
+        options: ["Linearizability", "Sequential consistency", "Eventual consistency"]
+        why: "One order explains all of it: R2 = 0, write 1, R1 = 1, R3 = 1. Each client's own order is kept, so it is sequentially consistent. It breaks real time, because R1 ended before R2 started, so it is not linearizable."
+    why: "Overlap gives freedom. A finished operation removes it. The case that people miss is the second step: a read can force the next read, even before the write is confirmed."
+    hint: First decide which operations overlap in time.
+  - id: name-the-guarantee
+    type: match
+    title: Which guarantee was missing?
+    level: 4
+    prompt: "Match each complaint to the **weakest** guarantee that would have prevented it."
+    pairs:
+      - { l: "I posted a comment and refreshed. My comment was gone. A minute later it was back.", r: Read-your-writes }
+      - { l: "I only read. The thread showed 5 comments, and after a refresh it showed 4.", r: Monotonic reads }
+      - { l: "I corrected my draft twice. One replica applied the second correction first, and kept the first.", r: Monotonic writes }
+      - { l: "A third person saw the answer \"Yes, sell it\", but not the question that it replied to.", r: Causal consistency }
+      - { l: "Bob told me by phone that the save was confirmed. I then opened the page and saw the old price.", r: Linearizability }
+      - { l: "Two managers both read \"2 on call\", which was correct. Each removed a different person. Nobody was on call.", r: Serializability }
+    decoys: [Exactly-once delivery]
+    why: |
+      The phone call is the hard one. The database never saw the message between Bob and you, so causal tracking cannot help. Only a real-time promise can. The on-call case had fresh, correct reads, so the missing part is a transaction over two rows.
+    hint: For each complaint, ask who wrote, who read, and whether the database could know that the two are connected.
+  - id: isolated-etcd
+    type: choice
+    title: One node, cut off from two
+    level: 4
+    prompt: |
+      A three-node etcd cluster loses the link between node C and the other two. Clients can still reach all three nodes. The cut lasts ten minutes. Which statements are true? **Select all that apply.**
+    options:
+      - { t: "A and B can go on accepting writes for all ten minutes", ok: true, why: "Two of three is a majority. If C was the leader, there is a short pause for an election first." }
+      - { t: "A client that asks node C for a default read gets no answer", ok: true, why: "Reads are linearizable by default. C must confirm with a majority and cannot, so the read fails or times out." }
+      - { t: "A client that asks node C for a `serializable` read can get old data", ok: true, why: "That option reads C's local copy without asking anyone. It is fast, and may be ten minutes old." }
+      - { t: "If C was the leader when the link broke, it can still answer default reads from its own memory", why: "This is the tempting one. C may believe that it leads, but it must confirm with a majority for the read. That check exists because an old leader cannot know that it was replaced." }
+      - { t: "Node C stores new writes locally and merges them when the link returns", why: "Raft has no merge. A write without a majority is never confirmed. That is what protects the data." }
+      - { t: "The cluster is \"available\" as CAP defines it, because users of A and B see no errors", why: "CAP asks every live node to answer. C is alive and refuses. Users may be happy, and the formal A is still not met." }
+    why: "Judge each node, each operation and each option. \"etcd is CP\" is too coarse to answer any of these questions."
+  - id: escrow-buckets
+    type: estimate
+    title: The hottest balance in the company
+    level: 4
+    prompt: |
+      A prepaid ad budget is one row in a database with copies in three regions. Each spend is a transaction that locks the row, needs **10 ms** of work, and then waits **70 ms** for a majority to confirm. Only then is the lock released. Spends on one row therefore run one at a time.
+
+      Sale day brings **500 spends a second**. You split the budget into equal sub-balances, and each spend uses one of them. Load spreads evenly, and rows run at 100 percent of their limit. How many sub-balances do you need at least?
+    calc: "500/(1000/(10+70))"
+    answer: 40
+    unit: sub-balances
+    within: 1.15
+    steps:
+      - "The lock is held for `10 + 70 = 80 ms`."
+      - "One row handles `1,000 ÷ 80 = 12.5` spends a second."
+      - "`500 ÷ 12.5 = 40` sub-balances."
+      - "In real life, use perhaps 80, because random load is never even, and a row at 100 percent has an endless queue."
+    why: |
+      More servers do not help, because the limit is one lock and the speed of light. Splitting the balance keeps the rule "never overspend" and removes the queue. The new cost is at the end: money can be left in one sub-balance while another is empty, so you need a way to move it.
+    hint: How long is the lock held for one spend?
+  - id: linearizable-checker
+    type: code
+    title: Write a tiny Jepsen
+    level: 5
+    prompt: |
+      You receive the history of one register, which starts at `0`. Each operation is `[kind, value, start, end]`, where `kind` is `"w"` or `"r"`. A read's `value` is what it returned.
+
+      Return `true` if the history is linearizable: some order explains all reads, and if one operation ended **strictly before** another started, it comes first in that order. There are at most 12 operations. All of them completed.
+    fn: isLinearizable
+    starter: |
+      function isLinearizable(ops) {
+        // ops: [["w", 1, 10, 30], ["r", 0, 15, 20], ...]
+        return true
+      }
+    tests:
+      - { in: [[]], out: true }
+      - { in: [[["w", 1, 10, 30], ["r", 1, 15, 20], ["r", 0, 22, 28]]], out: false }
+      - { in: [[["w", 1, 10, 30], ["r", 0, 15, 20], ["r", 1, 22, 28]]], out: true }
+      - { in: [[["w", 1, 0, 5], ["r", 0, 6, 8]]], out: false }
+      - { in: [[["w", 1, 0, 5], ["r", 0, 5, 8]]], out: true }
+      - { in: [[["w", 1, 0, 100], ["w", 2, 0, 100], ["r", 2, 10, 20], ["r", 1, 30, 40]]], out: true }
+      - { in: [[["w", 1, 0, 100], ["w", 2, 0, 100], ["r", 2, 10, 20], ["r", 1, 30, 40], ["r", 2, 50, 60]]], out: false }
+      - { in: [[["r", 3, 0, 10]]], out: false }
+      - { in: [[["w", 1, 0, 50], ["w", 2, 5, 55], ["w", 3, 8, 58], ["w", 1, 60, 90], ["r", 3, 10, 20], ["r", 1, 25, 30], ["r", 2, 35, 45], ["r", 2, 56, 62], ["r", 1, 63, 70], ["r", 1, 95, 99], ["w", 4, 100, 120], ["r", 4, 105, 110]]], out: true }
+      - { in: [[["w", 1, 0, 50], ["w", 2, 5, 55], ["w", 3, 8, 58], ["w", 1, 60, 90], ["r", 3, 10, 20], ["r", 1, 25, 30], ["r", 2, 35, 45], ["r", 2, 56, 62], ["r", 1, 63, 70], ["r", 2, 95, 99], ["w", 4, 100, 120], ["r", 4, 105, 110]]], out: false }
+    solution: |
+      function isLinearizable(ops) {
+        const n = ops.length, all = (1 << n) - 1, dead = new Set()
+        function go(done, value) {
+          if (done === all) return true
+          const key = done + ':' + value
+          if (dead.has(key)) return false
+          let firstEnd = Infinity
+          for (let i = 0; i < n; i++) if (!(done & (1 << i))) firstEnd = Math.min(firstEnd, ops[i][3])
+          for (let i = 0; i < n; i++) {
+            if (done & (1 << i)) continue
+            const [kind, v, start] = ops[i]
+            if (start > firstEnd) continue            // something else finished before this began
+            if (kind === 'r' && v !== value) continue
+            if (go(done | (1 << i), kind === 'w' ? v : value)) return true
+          }
+          dead.add(key)
+          return false
+        }
+        return go(0, 0)
+      }
+    python: |
+      def isLinearizable(ops):
+          n = len(ops)
+          dead = set()
+
+          def go(done, value):
+              if done == (1 << n) - 1:
+                  return True
+              if (done, value) in dead:
+                  return False
+              left = [i for i in range(n) if not done & (1 << i)]
+              first_end = min(ops[i][3] for i in left)
+              for i in left:
+                  kind, v, start, _ = ops[i]
+                  if start > first_end:
+                      continue                    # something else finished before this began
+                  if kind == "r" and v != value:
+                      continue
+                  if go(done | (1 << i), v if kind == "w" else value):
+                      return True
+              dead.add((done, value))
+              return False
+
+          return go(0, 0)
+    hints:
+      - "Build the order from left to right. At each step, choose which operation comes next."
+      - "An operation may come next only if no other remaining operation ended before it started. Compare its start with the smallest remaining end."
+      - "A read may come next only if it matches the current value. A write changes the current value. If you get stuck, go back and try another choice."
+      - "Remember failed states. A state is the set of finished operations plus the current value."
+    complexity: "O(2^n × n × v) time in the worst case, for n operations and v different values. Checking a register history is NP-complete in general."
+    say: |
+      "I search for a legal order. At each step, an operation can go next only if nothing else that remains had already finished before it started. Reads must match the current value, and writes change it. I backtrack, and I remember failed pairs of finished set and value, so I never explore the same state twice.
+      The worst case is exponential. Real checkers such as Knossos and Porcupine use the same idea with better pruning, and keep histories short."
+    why: "The rule `start <= smallest remaining end` is the definition of linearizability in one line. If you can write it, you can explain it."
+  - id: prepaid-wallet
+    type: design
+    title: A prepaid wallet in three regions
+    level: 5
+    prompt: |
+      A made-up travel company runs in Europe, the US and Asia. Customers hold a prepaid balance, and edit a profile that is read on each page. Choose the parts. One point is one unit of running cost and complexity.
+    budget: 9
+    unit: complexity points
+    needs:
+      - "A balance never goes below zero, even with two purchases at once in two regions"
+      - "If any one region is lost, no confirmed purchase is lost, and purchases continue"
+      - "A profile read takes under 20 ms in each region"
+      - "After a customer saves the profile, that customer sees the change"
+    parts:
+      - { id: ledger3, name: "Balance: majority of 3 regions", cost: 5, note: "Each commit waits for 2 of 3" }
+      - { id: ledger2, name: "Balance: both of 2 regions", cost: 3, note: "Each commit waits for both copies" }
+      - { id: ledgeraa, name: "Balance: write in any region", cost: 2, note: "Copied later, last writer wins" }
+      - { id: profasync, name: "Profile: local copies", cost: 2, note: "Copied between regions in the background" }
+      - { id: profstrong, name: "Profile: linearizable reads", cost: 4, note: "Each read confirms with another region" }
+      - { id: session, name: "Version token for each user", cost: 1, note: "Read waits or moves if the copy is older" }
+      - { id: clocks, name: "Very accurate clocks", cost: 2, note: "Better timestamps for last writer wins" }
+      - { id: queue, name: "Global event stream", cost: 3, note: "Publishes each change to other systems" }
+    checks:
+      - { label: Two regions cannot both spend the same money, any: [ledger3, ledger2], none: [ledgeraa], why: "With last writer wins, two purchases both succeed and one balance update disappears. Better clocks choose the winner more fairly. They do not stop the double spend." }
+      - { label: One region can be lost without data loss or a stop, all: [ledger3], why: "If a commit needs both of two copies, the loss of one stops all purchases. A majority of three goes on." }
+      - { label: Profile reads stay under 20 ms, all: [profasync], none: [profstrong], why: "A linearizable read must confirm with another region, and that is far more than 20 ms away." }
+      - { label: Customers see their own edits, all: [session], why: "Local copies are updated later. The token stops a read from using a copy that is older than the customer's last save." }
+    model: [ledger3, profasync, session]
+    why: "This costs 8. You pay for distance only where a rule about money needs it, and repair the user's experience with a cheap token. Strong consistency for the profile would cost more and miss the latency target."
+    hint: Which need talks about a rule between users, and which one is only about what one user sees?

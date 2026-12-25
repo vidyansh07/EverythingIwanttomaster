@@ -1,0 +1,321 @@
+id: gi-visa-upi
+track: giants
+title: "Card networks and UPI: moving money"
+minutes: 35
+hook: |
+  You tap your card in a cafe. The screen says **Approved** in about a second. The cafe has not received any money, and your bank has not sent any.
+  In Delhi, someone scans a code and pays for tea with UPI. Her account is debited within seconds, and the seller hears a voice say "20 rupees received". The two *banks* have not paid each other either.
+  So what exactly moved?
+predict:
+  q: |
+    A switch asks bank A to take 500 rupees from a payer. A says "done". The switch asks bank B to add 500 to the payee. B does not answer. Should the switch tell A to give the money back?
+  a: |
+    Not yet. B may have added the money, and only its answer was lost. If A also gives it back, 500 rupees have been created from nothing. The switch must treat the result as **unknown**, and B's own books must decide.
+layers:
+  child: |
+    Two friends each keep a notebook. When you pay, both notebooks are changed at once. The notebooks belong to big banks. At certain times of the day, the banks add up everything, and each one pays only the difference.
+  client: |
+    A payment is first a promise and later a transfer. The customer sees the promise in a second. The banks add up all promises and settle the difference later. Most payment problems come from a promise that one side heard and the other side did not.
+  engineer: |
+    Both systems are message switches between bank ledgers. Cards split authorisation, clearing and settlement, with a hold in between. UPI does a real-time debit and then a credit through a central switch, and banks settle net in cycles. Lost answers are resolved with status checks, reversals and dispute files.
+diagram:
+  caption: "One UPI payment. The banks settle with each other later"
+  nodes:
+    - { id: payer, label: Payer's app, sub: PIN encrypted on phone, x: 0, y: 1, kind: actor }
+    - { id: switch, label: NPCI switch, x: 2, y: 1, kind: service }
+    - { id: a, label: Payer's bank, sub: checks PIN and balance, x: 2, y: 0, kind: store }
+    - { id: b, label: Payee's bank, x: 2, y: 2, kind: store }
+    - { id: payee, label: Payee's app, x: 4, y: 1, kind: actor }
+    - { id: rbi, label: Central bank accounts, sub: net amounts only, x: 4, y: 0, kind: external }
+  edges:
+    - { from: payer, to: switch, label: pay }
+    - { from: switch, to: a, label: 1 debit }
+    - { from: switch, to: b, label: 2 credit }
+    - { from: switch, to: payee, label: 3 confirm }
+    - { from: switch, to: rbi, label: net file, dashed: true }
+  steps:
+    - { focus: [payer, switch], say: "The app sends the request. The PIN is encrypted for the bank, so the app's owner never sees it." }
+    - { focus: [switch, payee], say: "The switch turns the payee's address, such as `asha@bank`, into a real account." }
+    - { focus: [switch, a], say: "**Debit first.** The payer's bank checks the PIN, the balance and its limits, and takes the money." }
+    - { focus: [switch, b], say: "Then credit. This is the dangerous moment: money has left one account, and is not yet confirmed in the other." }
+    - { focus: [switch, payer, payee], say: "Both apps hear the result." }
+    - { focus: [switch, rbi], say: "Several times a day, each bank gets one number: the net of everything it owes and is owed." }
+sections:
+  - h: "Three different things called \"paid\""
+    md: |
+      | Step | Question it answers | Cards | UPI |
+      |---|---|---|---|
+      | **Authorisation** | May this payment happen? | In about a second. The money is held, not taken | Within the payment |
+      | **Clearing** | What is the final amount? | A later message from the merchant's bank, often the same evening | Not separate. The debit is the final amount |
+      | **Settlement** | Which bank pays which bank? | Net, on later days | Net, in cycles through the day |
+
+      Cards were designed for shops that phoned for approval and sent paper later. That history is useful. A hotel can approve 180, then clear 212 after the minibar. A petrol pump can approve before it knows the amount.
+      The price is confusion: a hold that is never cleared stays on the customer's balance for days, although no money moved.
+  - h: "Cards: five parties and one short message"
+    md: |
+      The cardholder's bank is the **issuer**. The merchant's bank is the **acquirer**. The network, such as Visa, connects them and sets the rules. It does not lend the money, and does not hold the customer's account.
+
+      An authorisation travels merchant → acquirer → network → issuer, and back. On the way, the network adds a fraud score. If the issuer does not answer in time, the network can answer for it, inside limits that the issuer chose earlier. This is **stand-in processing**. It is a deliberate choice: a small risk of loss instead of a certain refusal.
+
+      The merchant pays a fee, and most of it usually goes to the issuer as **interchange**. This pays for credit risk and rewards. In the EU, interchange on consumer cards is limited to 0.2 percent for debit and 0.3 percent for credit.
+
+      When you pay with a phone, the shop receives a **token** in place of the card number, with a code that is valid for one payment. Stolen, it is nearly useless.
+  - h: "UPI: a switch between bank accounts"
+    md: |
+      India's **Unified Payments Interface** is run by NPCI, a company owned by banks. Google Pay or PhonePe are only the front door. The money is always in a bank account.
+
+      The idea that made it spread is separation. One app works with any bank, through one address and one PIN. Volume in November 2026 was **24.72 billion** payments, about 824 million a day.
+
+      Debit goes before credit for a simple reason. If the credit came first and the debit failed, the money would be gone with the payee. In the chosen order, the worst case is money in the middle, which can be returned.
+
+      If the payee's bank does not answer, the payment can become **deemed approved**. The switch does not reverse the debit by itself. The payee's bank must check its books, and then credit the account or send the money back. The Reserve Bank of India's rule from 2019 gives it until the next day (T + 1). After that, it owes the customer 100 rupees for each day.
+    reveal:
+      q: The payee's bank gives its customer the money in seconds, but receives money from the other bank hours later. Who carries the risk in between?
+      a: |
+        The payee's bank. If the payer's bank failed before settlement, it would have paid out money that it never received. So such systems limit how much each bank may owe, collect guarantees, and settle several times a day instead of once. More cycles mean a smaller open amount.
+  - h: The question that broke the system
+    md: |
+      On 12 April 2025, UPI had serious failures for about five hours. NPCI's explanation, as reported in the press, was a flood of **"check transaction status"** calls from some banks. Payments became slow, so systems asked "is it done?" again and again. The questions used the capacity that the payments needed.
+
+      This is a **metastable** failure: the reaction to a slow system keeps it slow, even after the first cause is gone. NPCI's rule of 26 April 2025 is a model answer. Wait at least **90 seconds** before the first check. Ask at most **three times**, preferably within two hours. Stop when the answer is final.
+  - h: Netting, and who pays for all this
+    md: |
+      Suppose that A's customers send 900 to B's, and B's send 850 to A's. Only 50 moves between the banks. Netting makes billions of payments cheap. It also means that one bank's failure touches everybody in the cycle.
+      Since November 2025, UPI has 10 daily cycles for approved payments, and separate ones for disputes.
+
+      UPI was long free for merchants, and government incentives covered part of the cost. In September 2026, NPCI announced a fee of 0.4 percent for some merchant payments above 2,000 rupees. In October it was postponed until after Diwali. In reports from early December 2026, there was still no start date. In an interview, say "check the current status".
+real:
+  name: "Visa Europe, 1 June 2018: the switch that was half dead"
+  md: |
+    From 14:35 until after midnight, many Visa payments in Europe failed. Visa later told the British parliament that 5.2 million of 51.2 million transactions did not process correctly. It had two data centres, and each could carry the full load. But a network switch in the first one failed only **partly**.
+    So the backup switch did not take over. The sick site kept trying to synchronise messages with the healthy one and filled it with a backlog. It took until 19:10 to fully switch off the systems at the sick site. A clean crash would have been much easier.
+numbers:
+  - { n: "281.3 billion", what: "transactions processed by Visa in fiscal 2026; about 8,900 a second on average" }
+  - { n: "824 million/day", what: "UPI payments in November 2026 (NPCI); about 9,500 a second on average" }
+  - { n: "90 s, 3 times", what: "earliest first status check, and the most checks, in NPCI's April 2025 rule" }
+  - { n: "T + 1, ₹100/day", what: "RBI's 2019 deadline and compensation for a debit without a credit between persons" }
+  - { n: "5.2 of 51.2 million", what: "Visa transactions that failed in the June 2018 incident" }
+say: |
+  "I separate the message from the money. With a card, authorisation is a yes from the issuer and a hold. Clearing sends the final amount, and settlement moves the net between banks later. UPI does the debit and the credit in real time through a central switch, but the banks still settle net, in cycles.
+  The hard part is a lost answer. If the payee's bank is silent after the debit, I must not refund at once, because that can create money. The payee's bank checks its ledger, and it credits or returns the money by a deadline. Status checks need a delay and a maximum. In April 2025, too many
+  of them helped to bring UPI down. And I plan for partial failures: Visa's 2018 outage was a half-dead switch, not a dead one."
+traps:
+  - "Saying \"Visa transfers the money when you tap\". The tap gives an authorisation. Visa is not the bank."
+  - "Calling UPI a wallet or a blockchain. It is a switch between bank accounts."
+  - "Refunding the payer as soon as the credit times out."
+  - "Comparing average rates with claimed peak capacity. State which one you mean."
+  - "Believing the payer's screen. A merchant should trust only its own bank or provider."
+cards:
+  - { q: "What is the difference between authorisation and clearing?", a: "Authorisation is a permission and a hold. Clearing sends the final amount, which can differ." }
+  - { q: "Why does UPI debit before it credits?", a: "In the worst case, the money waits in the middle and can be returned. The other order could give away money that was never collected." }
+  - { q: "What does \"deemed approved\" mean in UPI?", a: "The payee's bank did not answer. The debit is not reversed automatically. That bank must credit or return the money." }
+  - { q: "What is stand-in processing?", a: "The card network answers for an issuer that is unavailable, inside limits that the issuer set." }
+  - { q: "Why do status checks need a delay and a maximum?", a: "In a slowdown, they multiply and take capacity from payments, which keeps the system slow." }
+  - { q: "What does netting save, and what does it risk?", a: "Only differences move between banks. But a bank that cannot pay affects all others in the cycle." }
+  - { q: "Why was Visa's partial switch failure worse than a full crash?", a: "The backup did not start, and the sick site kept sending work to the healthy one." }
+links:
+  - { t: "RBI: turn-around time and compensation for failed transactions (2019)", u: "https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0" }
+  - { t: "Bank of England on Visa Europe's June 2018 incident", u: "https://www.bankofengland.co.uk/news/2019/march/boe-announces-supervisory-action-over-visa-europes-june-2018-partial-outage-incident" }
+  - { t: "Visa annual report 2026", u: "https://annualreport.visa.com/financials" }
+games:
+  - id: silent-bank
+    type: trace
+    title: The silence after the debit
+    level: 5
+    prompt: "Follow 500 rupees. At each step, say what is **known**, not what is likely."
+    setup: |
+      Asha has 2,000 rupees in bank A. Ravi has 100 in bank B. Asha sends Ravi 500 by UPI.
+
+      1. The switch asks A for a debit. A confirms it.
+      2. The switch asks B for a credit. B adds 500 to Ravi's account.
+      3. B's answer is lost. The switch waits, then gives up waiting.
+    steps:
+      - q: "What does the switch now know about the credit?"
+        a: ["Nothing certain"]
+        options: ["It failed", "It succeeded", "Nothing certain"]
+        why: "B was silent. \"B did it and the answer was lost\" and \"B never got the request\" look the same from outside."
+      - q: "Suppose the switch now orders A to give the money back. How many rupees do Asha and Ravi have **together**?"
+        a: ["2600", "2,600"]
+        why: "Asha has 2,000 again and Ravi has 600. They started with 2,100. The early refund created 500 rupees."
+      - q: "Instead, the payment is treated as deemed approved. Whose records decide what really happened?"
+        a: ["Bank B"]
+        options: ["Bank A", "Bank B", "The payer's app", "The switch"]
+        why: "Only B knows whether Ravi's account was changed. A's part is finished, and the app shows only what it was told."
+      - q: "In the next settlement, the payment counts as approved. By how many rupees does it change bank A's net position? Write a minus sign if A pays."
+        a: ["-500", "−500"]
+        why: "A took 500 from Asha, and it owes this to B. A must not keep it only because an answer was lost."
+      - q: "Now change step 2: B never got the request, and Ravi's account is closed. The settlement above still happened. What must B do?"
+        a: ["Send the 500 back to bank A for Asha"]
+        options: ["Keep it, since the payment was approved", "Send the 500 back to bank A for Asha", "Wait until Asha complains"]
+        why: "B now holds money that belongs to nobody at B. It must return it by T + 1. After that, compensation is due for each day."
+    why: "A timeout is missing information, not bad news. The rule moves the decision to the one party that can look it up, and adds a deadline so that it does."
+    hint: Add up all balances after each step. Money must not appear or vanish.
+  - id: net-the-banks
+    type: code
+    title: Calculate who pays whom
+    level: 4
+    prompt: |
+      Write the netting job for one settlement cycle. Each event is one of:
+
+      - `[id, "pay", fromBank, toBank, amount]`
+      - `[id, "reverse", paymentId]`, which cancels a whole payment
+
+      Rules: the file can contain the **same event id twice**, and the repeat must be ignored. A reversal can appear **before** its payment. Two different reversals of one payment cancel it only once.
+      A reversal of a payment that is not in this file is ignored here.
+
+      Return `[bank, net]` for every bank whose net is not 0, sorted by bank name. Positive means that the bank receives money.
+    fn: netPositions
+    starter: |
+      function netPositions(events) {
+        const net = {}
+        for (const [id, type, from, to, amount] of events) {
+          if (type !== 'pay') continue
+          net[from] = (net[from] || 0) - amount
+          net[to] = (net[to] || 0) + amount
+        }
+        return Object.entries(net)
+      }
+    tests:
+      - { in: [[["p1", "pay", "A", "B", 100], ["p2", "pay", "B", "A", 40]]], out: [["A", -60], ["B", 60]] }
+      - { in: [[["p1", "pay", "A", "B", 100], ["p1", "pay", "A", "B", 100]]], out: [["A", -100], ["B", 100]] }
+      - { in: [[["r1", "reverse", "p1"], ["p1", "pay", "A", "B", 75]]], out: [] }
+      - { in: [[["p1", "pay", "A", "B", 75], ["r1", "reverse", "p1"], ["r2", "reverse", "p1"], ["p2", "pay", "B", "C", 5]]], out: [["B", -5], ["C", 5]] }
+      - { in: [[["p1", "pay", "A", "B", 50], ["p2", "pay", "B", "C", 50], ["p3", "pay", "C", "A", 50]]], out: [] }
+      - { in: [[["r1", "reverse", "old9"], ["p1", "pay", "B", "A", 10]]], out: [["A", 10], ["B", -10]] }
+      - { in: [[["p1", "pay", "A", "B", 500], ["p2", "pay", "B", "C", 300], ["p3", "pay", "C", "A", 200], ["r1", "reverse", "p2"], ["p4", "pay", "B", "C", 120], ["p3", "pay", "C", "A", 200], ["p5", "pay", "A", "C", 80]]], out: [["A", -380], ["B", 380]] }
+      - { in: [[]], out: [] }
+    solution: |
+      function netPositions(events) {
+        const payments = new Map(), cancelled = new Set()
+        for (const [id, type, ...rest] of events) {
+          if (type === 'reverse') cancelled.add(rest[0])
+          else payments.set(id, rest)          // the same id again changes nothing
+        }
+        const net = new Map()
+        for (const [id, [from, to, amount]] of payments) {
+          if (cancelled.has(id)) continue
+          net.set(from, (net.get(from) || 0) - amount)
+          net.set(to, (net.get(to) || 0) + amount)
+        }
+        return [...net].filter(([, v]) => v !== 0).sort((x, y) => (x[0] < y[0] ? -1 : 1))
+      }
+    python: |
+      from collections import defaultdict
+
+      def netPositions(events):
+          payments, cancelled = {}, set()
+          for id_, kind, *rest in events:
+              if kind == "reverse":
+                  cancelled.add(rest[0])
+              else:
+                  payments[id_] = rest            # the same id again changes nothing
+          net = defaultdict(int)
+          for id_, (src, dst, amount) in payments.items():
+              if id_ not in cancelled:
+                  net[src] -= amount
+                  net[dst] += amount
+          return [[bank, v] for bank, v in sorted(net.items()) if v != 0]
+    hints:
+      - "Do not add amounts while you read. First collect, then calculate."
+      - "A map by payment id removes repeats. A set of cancelled ids removes double reversals and makes the order irrelevant."
+      - "Check your result: all net positions must add up to 0."
+    complexity: "O(n + b log b) time for n events and b banks, O(n) memory."
+    say: |
+      "Files are delivered late, twice and out of order, so I make the calculation independent of order. One pass collects payments by id and cancelled ids in a set. A second pass adds what remains. Then I assert that the sum over all banks is zero before I send anything. If a payment id returns with a different amount, I would stop
+      and alert, not guess."
+    why: "Two passes make the result independent of arrival order. Subtracting a reversal when you meet it fails when it arrives first, twice, or without its payment."
+  - id: status-storm
+    type: estimate
+    title: 'How loud is "Is it done yet?"'
+    level: 5
+    prompt: |
+      A payment switch handles **9,500** payments a second. A large bank becomes slow: **20 percent** of all payments now stay without an answer for **5 minutes** and then succeed. This has lasted for an hour.
+
+      - **Old apps** ask for the status every 2 seconds until they get the answer.
+      - **New rule:** the first question comes after 90 seconds, then one every 60 seconds, and at most three in total.
+
+      How many times **fewer** status calls arrive per second under the new rule?
+    calc: "(9500*0.2*300/2) / (9500*0.2*3)"
+    answer: 50
+    unit: times fewer
+    within: 1.1
+    steps:
+      - "New waiting payments: `9,500 × 0.2 = 1,900` a second."
+      - "Old: `1,900 × 300 = 570,000` wait at any moment. Each asks every 2 seconds: `285,000` calls a second, 30 times the payment traffic."
+      - "New: each waiting payment asks at 90, 150 and 210 seconds, so 3 calls in total: `1,900 × 3 = 5,700` calls a second."
+      - "`285,000 / 5,700 = 50`."
+    why: "The factor of 50 is not the main point. Under the old rule, calls grow with **how long the bank is slow**, so extra load makes more waiting, and waiting makes more load. Under the new rule, calls depend only on how many payments start. The cap breaks the loop. The delay also helps: a payment that finishes within 90 seconds causes no call at all."
+    hint: Count the calls that one payment makes in its whole life, under each rule.
+  - id: which-stage
+    type: sort
+    title: Permission, final amount, money or argument?
+    level: 4
+    prompt: "Each event belongs to one stage in the life of a **card** payment. Which one?"
+    buckets: [Authorisation, Clearing, Settlement, Dispute]
+    items:
+      - { t: "A guest's available balance falls by 180 at check-in, but the hotel has no claim on a final amount yet", b: 0, why: "A hold. The bank has reserved money and has not moved it." }
+      - { t: "The hotel's bank sends 212 for the approved stay of 180, because of the minibar", b: 1, why: "The final amount is presented against the earlier approval." }
+      - { t: "The issuer is offline, so the network approves a purchase of 20 inside limits that the issuer set", b: 0, why: "Stand-in processing answers the permission question for the issuer." }
+      - { t: "One bank sends a single central-bank transfer that covers thousands of merchants' sales", b: 2, why: "Real money moves between banks, as one net amount." }
+      - { t: "The issuer takes 90 back through the network, because the customer says that the shoes never came", b: 3, why: "A chargeback. It can come weeks after the money moved." }
+      - { t: "The interchange fee of one purchase is calculated from its final amount", b: 1, why: "The fee needs the final amount and category, which arrive with the clearing record." }
+      - { t: "The shop uploads a courier's signature to defend a sale", b: 3, why: "Evidence against a chargeback." }
+      - { t: "A bank owes 3.1 million and is owed 2.8 million, so it pays 0.3 million", b: 2, why: "Netting. Single purchases are not visible any more." }
+    why: "Support teams mix these up daily. \"The bank took my money twice\" is often one hold plus one cleared payment, and the hold will disappear."
+  - id: unlock-the-scooter
+    type: choice
+    title: When may the scooter unlock?
+    level: 5
+    prompt: |
+      Your client rents scooters. The rider's phone opens a payment app for 60 rupees and then returns to the client's app. After that, the scooter unlocks without any staff. The payment provider sends signed messages to the backend, and also has a status API.
+      Fraud teams have found modified apps. Which unlock rule is the right one?
+    options:
+      - { t: "The backend got a valid signed success message that matches this ride's order id and amount, and has not been used before. If none comes, it asks the status API", ok: true, why: "The proof comes from the provider, not from the phone. The checks tie it to **this** ride. The status API covers a lost message." }
+      - { t: "The payment app returns to the client's app with the status SUCCESS and a transaction id, and the client's app then sends both to the backend, which logs them and unlocks", why: "All of that passes through the rider's phone. A modified app can invent it." }
+      - { t: "The backend got a success message from the provider, and its signature is valid. The signature proves who sent it, so no further comparison is needed", why: "The signature proves the sender, not the purpose. A real 1-rupee payment, or yesterday's message sent again, also has a valid signature." }
+      - { t: "The backend calls the status API every 200 ms after the payment starts, and unlocks when it reports success for this order id and amount", why: "The proof is good, but the polling is not. With many waiting payments, this is the storm of April 2025, and providers block it. Use the message first and slow, limited checks second." }
+    why: "Four checks: right **sender**, right **order**, right **amount**, first **use**. The same list protects any webhook that releases goods."
+    hint: Three rules can be fooled or can hurt the provider. Look for who could forge or repeat the proof.
+  - id: half-dead-site
+    type: sim
+    title: "Incident: the data centre that will not die"
+    level: 5
+    role: Incident lead at a card processor
+    prompt: "Friday, 14:35. You run two data centres, North and South. Both are active, and each can carry the full load alone. They copy every message to each other. Automatic failover starts when a site stops answering health checks."
+    meters:
+      - { id: ok, label: Payments that succeed, start: 90 }
+      - { id: sure, label: Correct ledgers, start: 90 }
+    start: s1
+    nodes:
+      s1:
+        text: "One payment in ten fails. North drops some network packets, but it answers most health checks, so automatic failover has not started. South looks healthy. What do you do?"
+        choices:
+          - { t: "Take North out by hand: stop new traffic, then block its links to South", to: s3, fx: { ok: 5 }, say: "You decide what the health check cannot: half dead counts as dead." }
+          - { t: "Wait for automatic failover. It was tested in March", to: s2, fx: { ok: -20 }, say: "The test in March cut the power. North today is not off, it is only bad." }
+          - { t: "Send 90 percent of new traffic to South, and leave the links between the sites as they are", to: s2, fx: { ok: -10 }, say: "Better for four minutes. Then South also becomes slow." }
+      s2:
+        text: "14:55. South's queue is growing fast. Most entries are copy messages from North, sent again and again because North does not hear the answers."
+        choices:
+          - { t: "Block all links from North to South, then let South work through its queue", to: s3, fx: { ok: 25, sure: -5 }, say: "The queue stops growing within a minute." }
+          - { t: "Add servers in South", to: drown, fx: { ok: -15 }, say: "The new servers process repeated copies faster. North sends more." }
+          - { t: "Empty South's queue to get speed back", to: lostmoney, fx: { sure: -50 }, say: "Fast again. But real authorisations were between the copies." }
+      drown:
+        text: "15:40. Two out of three payments fail. Shops put \"cash only\" signs in their windows."
+        choices:
+          - { t: "Cut North off completely, including power if needed", to: s3, fx: { ok: 40, sure: -10 }, say: "South recovers in ten minutes. You could have had this at 14:40." }
+          - { t: "Repair North's switch while it stays connected", to: lostday, fx: { ok: -30 }, say: "Each attempt starts a new wave of copies." }
+      s3:
+        text: "South now carries everything, and payments succeed. North is cut off. It holds some approvals from the last minutes that South never received. A manager asks to reconnect North \"to be safe again\" before the evening."
+        choices:
+          - { t: "Keep it cut off. Export its records and compare them with South by transaction id first", to: s4, fx: { sure: 10 }, say: "You find 3,100 approvals that South does not know, and 240 that conflict." }
+          - { t: "Reconnect it now, because one site alone is a risk", to: lostday, fx: { ok: -40, sure: -20 }, say: "The switch still drops packets. The storm of copies begins again, at 17:30 on a Friday." }
+      s4:
+        text: "For the 3,100 approvals that only North knows, the shops have a \"yes\", but South shows no hold. What do you do with them?"
+        choices:
+          - { t: "Load them into South by id, honour the approvals, and send the 240 conflicts to a person", to: win, fx: { sure: 15 }, say: "Shops get paid, and loading by id makes a second run harmless." }
+          - { t: "Ignore them. Shops can run the cards again", to: partial, fx: { sure: -25 }, say: "The customers have left with their goods. The shops lose the money and call you on Monday." }
+      win: { text: "You removed the sick site, protected the healthy one, and repaired the books by id. In the review, you add a new failover test: **drop 30 percent of packets**, not only \"power off\".", end: win }
+      partial: { text: "Payments came back, but promises to shops were broken. In payments, an incident ends when the ledgers agree, not when the graph is green.", end: partial }
+      lostday: { text: "The sick site pulled the healthy one down again. A partly failed component must stay fenced until it is proven healthy.", end: fail }
+      lostmoney: { text: "Queue entries were payments. You bought speed with missing money, and reconciliation will take weeks.", end: fail }
+    why: "Partial failures defeat health checks. The remedy is **fencing**: make the sick part unable to act, and only then trust the rest. The case resembles Visa Europe in 2018, but the details here are invented."

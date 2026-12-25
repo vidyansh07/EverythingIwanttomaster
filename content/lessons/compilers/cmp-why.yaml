@@ -1,0 +1,284 @@
+id: cmp-why
+track: compilers
+title: Why compilers matter, explained to anyone
+minutes: 30
+hook: |
+  A pricing loop takes 40 minutes in Python. An engineer adds one line above the function, `@njit`, and the same loop
+  finishes in under a minute. The formula did not change. The machine did not change. The finance director asks:
+  **"So what were we paying for during the other 39 minutes?"** If you can answer that in plain words, you understand
+  compilers.
+predict:
+  q: |
+    The loop does `total += price[i] * qty[i]` for every row. A CPU can multiply and add two numbers in about a
+    nanosecond. Standard Python needs tens of nanoseconds per row. What is it doing with the rest of the time?
+  a: |
+    It is deciding, not calculating. For every row it fetches the next instruction, checks what kind of objects `price[i]`
+    and `qty[i]` are, finds the right multiply for those kinds, and creates a new object for the result. The answers
+    are the same on every row. A compiler makes those decisions **once** and leaves only the arithmetic.
+layers:
+  child: |
+    You have a recipe in a language you cannot read. You can ask a friend to translate one line at a time, every time you
+    cook. Or the friend can write the whole recipe in your language once. The second way takes longer today and is much
+    faster for the next thousand dinners. The friend also spots the missing ingredient before you start cooking.
+  client: |
+    Your developers write in a language that people can check. The machine understands only very small steps. A compiler
+    translates one into the other, finds a whole class of mistakes before your customers can, and removes wasted
+    work. That means fewer servers, fewer outages, and the same product on a phone, a browser and a server.
+  engineer: |
+    A compiler maps a program in a source language to an equivalent one in a target language while preserving observable
+    behaviour. It moves decisions from run time to an earlier time: name lookup, type checks, dispatch, register choice.
+    The cost is time spent before the first useful result, and the limit is what can be proved without running the program.
+diagram:
+  caption: One source program, three ways to run it
+  nodes:
+    - { id: src, label: Source code, x: 0, y: 1, kind: actor }
+    - { id: front, label: Front end, sub: parse and check, x: 1, y: 1, kind: compute }
+    - { id: ir, label: Intermediate form, x: 2, y: 1, kind: store }
+    - { id: aot, label: Ahead-of-time, sub: "C, Go, Rust", x: 3, y: 0, kind: compute }
+    - { id: interp, label: Interpreter, sub: CPython, x: 3, y: 1, kind: compute }
+    - { id: jit, label: JIT compiler, sub: "V8, JVM", x: 3, y: 2, kind: compute }
+    - { id: cpu, label: CPU, x: 4, y: 1, kind: external }
+  edges:
+    - { from: src, to: front }
+    - { from: front, to: ir }
+    - { from: ir, to: aot, label: before shipping }
+    - { from: ir, to: interp, label: step by step }
+    - { from: ir, to: jit, label: when hot }
+    - { from: aot, to: cpu }
+    - { from: interp, to: cpu }
+    - { from: jit, to: cpu }
+  steps:
+    - { focus: [src, front], say: "Text goes in. The front end finds the structure and rejects programs that break the language's rules." }
+    - { focus: [ir], say: "Almost every system, Python included, produces an **intermediate form**: simpler than source, not yet tied to one CPU." }
+    - { focus: [aot, cpu], say: "An ahead-of-time compiler finishes the job on the developer's machine. Users get machine code that starts at once." }
+    - { focus: [interp, cpu], say: "An interpreter starts at once too, but it pays the decision cost again on every step." }
+    - { focus: [jit, cpu], say: "A JIT begins by interpreting, notices the hot 1 percent, and compiles only that, using what it has seen." }
+sections:
+  - h: A compiler moves decisions earlier
+    md: |
+      "Translates code to machine code" is true and does not explain much. This is better: **a compiler does work once so that
+      the program does not repeat it.** That one idea explains four different benefits.
+
+      | What you buy | The decision that moved earlier | What it looks like without it |
+      |---|---|---|
+      | **Speed** | Which operation, which type, which register | An interpreter checks again on every loop |
+      | **Safety** | "Can this name, type or call be right?" | The customer finds the typo |
+      | **Portability** | "How does this CPU do it?" | You rewrite the program for each chip |
+      | **Abstraction** | "What does this neat code cost?" | People write ugly code by hand to go fast |
+
+      The last one is easy to miss. A good compiler makes a small helper function free by pasting it into its caller. That is why
+      a team can write clear code without paying for clarity at run time.
+  - h: Compiled and interpreted are not two kinds of language
+    md: |
+      They are ways to *run* a language, and most real systems mix them. CPython compiles your file to **bytecode**, simple
+      instructions for a virtual machine, and then interprets the bytecode. V8 does the same for JavaScript and later
+      compiles hot functions to machine code. TypeScript's `tsc` checks types and then emits JavaScript.
+
+      So avoid "Python is slow because it is not compiled". Say: "CPython compiles to bytecode, but it leaves the type
+      decisions to run time, because a Python name can hold anything at any moment."
+    reveal:
+      q: A `.pyc` file is already compiled. Why does loading it not make a loop faster?
+      a: |
+        It only skips parsing, so the program **starts** faster. The bytecode inside still says "add whatever these two things
+        are". The expensive decision has not moved.
+  - h: Compiling is an investment, so find the break-even point
+    md: |
+      Compiling costs time up front. It pays back a little on every run of the code:
+
+      `break-even runs = compile cost / (slow time per run − fast time per run)`
+
+      This is why a script that runs once is happy in an interpreter, why a game is compiled before you download it, and why
+      a browser waits until a function is hot before it optimises it. The same sum decides whether a data team should
+      compile a model or a query.
+
+      Notice what the formula leaves out: *who waits*. Four hundred milliseconds in a build pipeline costs nothing. The same time in
+      front of a customer's first click costs a lot. So ask two things: does the work pay back, and can it move to a moment when nobody is waiting?
+  - h: What a compiler cannot fix
+    md: |
+      1. **Waiting.** If a job spends 80 percent of its time waiting for a database, making the code infinitely fast saves
+         at most 20 percent. This limit is called Amdahl's law.
+      2. **A bad algorithm.** Compilers rarely turn a quadratic loop into a linear one. They make the quadratic loop's steps cheap.
+      3. **Lies at the boundary.** Types are checked against what you *claimed*. If an API sends `null` where you declared a
+         string, compiled TypeScript will not notice, because the types were erased before the program ran.
+      4. **Wrong intent.** A program that charges the customer twice can type-check perfectly.
+  - h: Can you trust the translator?
+    md: |
+      In 1984 Ken Thompson, a creator of Unix, showed a compiler that inserted a back door whenever it compiled the login program. It
+      also inserted that trick whenever it compiled *a clean copy of itself*. Reading the source showed nothing. Trust in
+      a program includes trust in everything that built it.
+
+      Two modern defences follow. **Reproducible builds** let independent machines build the same source and compare the
+      output byte by byte. **Diverse double-compiling** uses a second, unrelated compiler to check the first.
+
+      The same point matters for AI-written code. A model is a very good guesser. A compiler is a deterministic judge. An
+      agent that writes, compiles, reads the error and tries again gets feedback that does not depend on anyone's opinion.
+real:
+  name: TypeScript's own compiler gets compiled to native code
+  md: |
+    For more than ten years the TypeScript compiler was a TypeScript program that ran as JavaScript. On 8 July 2026 Microsoft
+    released TypeScript 7.0, a port of that compiler to Go, which is compiled ahead of time to machine code and can use several cores with
+    shared memory. Microsoft reports full builds typically 8 to 12 times faster. For the VS Code source it went from
+    125.7 seconds to 10.6. The type-checking logic was kept the same on purpose, so the gain came from **how the
+    program runs, not from what it decides**.
+numbers:
+  - { n: 125.7 s → 10.6 s, what: "full build of VS Code, TypeScript 6 to TypeScript 7 (Microsoft, July 2026)" }
+  - { n: compile cost ÷ saving per run, what: runs needed before compiling pays off }
+  - { n: "20%", what: "most you can save by speeding up code when 80 percent of the time is waiting (Amdahl's law)" }
+say: |
+  "A compiler moves decisions earlier. An interpreter asks what kind of values are these on every loop, while a compiler
+  answers once and leaves only the arithmetic. That gives you speed, but also a check before customers see the program,
+  one source for many chips, and clear code that costs nothing extra. It is an investment, so I compare compile time with
+  the time saved per run. It does not fix waiting on a network, a bad algorithm, or false data at the boundary, so I
+  profile before I suggest rewriting anything in a faster language."
+traps:
+  - "Saying \"Python is interpreted, not compiled\". CPython compiles to bytecode first. The point is which decisions remain for run time."
+  - "Promising a speed-up from a compiled language without a profile. If the time is spent waiting, nothing changes."
+  - "Claiming that static types make outside data safe. Types describe your code, and input still needs checking at run time."
+cards:
+  - { q: "What does a compiler do, in one sentence that is not \"translate\"?", a: "It makes decisions once, ahead of time, so the running program does not repeat them." }
+  - { q: "Why does a .pyc file not speed up a loop?", a: "It saves parsing at start-up. The bytecode still decides types and operations at run time." }
+  - { q: "How do you find the break-even point of compiling?", a: "Compile cost divided by the time saved on each run." }
+  - { q: "Name three things a compiler cannot fix.", a: "Waiting on I/O, a poor algorithm, and wrong data or wrong intent." }
+  - { q: "What did Thompson's 1984 lecture show?", a: "A compiler can hide a back door that is not visible in any source code, including its own." }
+  - { q: "Why are compilers useful to coding agents?", a: "They give exact, repeatable feedback that the agent can act on without a person." }
+links:
+  - { t: "Announcing TypeScript 7.0 (Microsoft, July 2026)", u: "https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/" }
+  - { t: "Ken Thompson: Reflections on Trusting Trust (1984)", u: "https://dl.acm.org/doi/10.1145/358198.358210" }
+games:
+  - id: when-is-it-caught
+    type: sort
+    title: Who catches this mistake, and when?
+    level: 3
+    prompt: "A team builds a C program and a TypeScript web app. Find the **earliest** stage that is certain to catch each problem."
+    buckets: [The compiler, The linker, Only the running program]
+    items:
+      - { t: "TypeScript code passes a `string` to a function that takes a `number`", b: 0, why: "Both sides are in the source, so the type checker can compare them." }
+      - { t: "A C file calls `compress()`. The header is included, but the library is not in the build command", b: 1, why: "The header is a promise, so the file compiles. The linker cannot find the body: \"undefined reference\"." }
+      - { t: "A partner's API returns `null` in a field that your TypeScript type calls `string`", b: 2, why: "The type is only your claim about the partner. It is erased before the program runs." }
+      - { t: "Two C files each define a function called `init`, and both go into one program", b: 1, why: "Each file is fine alone. The clash is visible only when they are joined." }
+      - { t: "A closing brace is missing", b: 0, why: "The parser cannot build a tree." }
+      - { t: "A divisor is read from a settings file, and the file says 0", b: 2, why: "The value does not exist until the program reads the file." }
+      - { t: "TypeScript uses a variable that was never declared anywhere", b: 0, why: "Name lookup happens in the front end." }
+    why: "Ask what information each stage has. The compiler sees one program's claims, the linker sees all the pieces together, and only run time sees the outside world."
+  - id: follow-one-line
+    type: trace
+    title: Follow one function until it disappears
+    level: 4
+    prompt: "Follow this function through an optimising C compiler. Ask at each step: what does this stage know, and what can it not know?"
+    setup: |
+      ```c
+      int items(int boxes) {
+        return boxes * (2 + 3);
+      }
+      ```
+      Two callers use it: `items(8)` in the same file, and `items(n)` in another file that is compiled separately.
+    steps:
+      - { q: "In the syntax tree for the returned expression, which operator is at the top?", a: ["*"], options: ["*", "+", "return", "("], why: "The addition is an operand of the multiplication. The brackets disappear, because the shape of the tree already says it." }
+      - { q: "What is left of the expression after constant folding?", a: ["boxes * 5"], options: ["boxes * 5", "boxes * 2 + 3", "a single number", "boxes * (2 + 3)"], why: "`2 + 3` is known now. `boxes` is not, so the multiplication stays." }
+      - { q: "The compiler pastes the body into the caller `items(8)` in the same file, and folds again. Which value replaces the call?", a: ["40"], why: "Now `boxes` is known as well. The call and the multiplication are both gone. The helper function cost nothing." }
+      - { q: "What could let the compiler paste the body into the caller in the **other** file too?", a: ["Link-time optimisation"], options: ["Link-time optimisation", "A header with the function's declaration", "More registers in the CPU", "Compiling both files with debug symbols"], why: "When it compiles the other file, it sees only a declaration: name and types, no body. Link-time optimisation postpones the final work until all the bodies are visible together." }
+      - { q: "For `boxes * 5` on x86, it emits one instruction that computes `boxes + boxes * 4`. Which part chose that?", a: ["The back end"], options: ["The back end", "The parser", "The type checker", "The linker"], why: "Only the back end knows what this chip does cheaply. On another chip it may choose a real multiply." }
+    why: "Each stage can use only what it can see. Most performance questions about compilers come down to this: which fact was missing, and at which stage would it have been visible?"
+  - id: break-even
+    type: estimate
+    title: When does compiling pay for itself?
+    level: 4
+    prompt: |
+      A scoring function takes **2 microseconds** per row in the interpreter and **50 nanoseconds** per row once compiled.
+      Compiling it takes **400 milliseconds**, and this happens at the start of every run. How many rows must one run have before compiling is worth it?
+    calc: "0.4 / (2e-6 - 50e-9)"
+    answer: 205128
+    unit: rows
+    within: 1.3
+    steps:
+      - "Saving per row: `2,000 ns − 50 ns = 1,950 ns`."
+      - "Break-even: `400,000,000 ns ÷ 1,950 ns ≈ 205,000 rows`."
+      - "A quick check: at 40 times faster the compiled time almost vanishes, so `400 ms ÷ 2 µs = 200,000` is close enough."
+    why: "Below about 200,000 rows the \"faster\" version is slower. If each run is small, save the compiled result to disk, so that you pay the 400 ms once and not on every run."
+  - id: ai-and-compilers
+    type: choice
+    title: "\"AI writes our code now. Do languages still matter?\""
+    level: 4
+    prompt: |
+      A client's CTO plans to let coding agents write most of a new payments service. He asks whether a checked, compiled
+      language still matters if no person types the code. What is the strongest answer?
+    options:
+      - { t: "It matters more. The agent needs an exact judge it can query hundreds of times without a person, and type errors give it that.", ok: true, why: "The value of compile-time checks grows with the amount of code that nobody read closely. You still need tests, because types do not check intent." }
+      - { t: "It matters less. Models are trained mostly on dynamic languages, so they make almost no type errors in them.", why: "They still make them. In a dynamic language you learn about it when that line runs, which may be in production." }
+      - { t: "It does not matter. A second model can review the first one's output, which covers what a compiler would report.", why: "A reviewer model is useful for intent and design. It is still a guess, and it can share the first model's blind spot." }
+      - { t: "It matters because a program that compiles in a strict language is correct, so you can cut the test budget.", why: "Compiling proves some errors are absent. Charging a card twice is perfectly well typed." }
+    why: "Separate two kinds of checking. Compilers check **consistency**, cheaply and exactly. Tests and reviews check **intent**. Agents make the first kind more valuable, and do not replace the second."
+  - id: rewrite-in-rust
+    type: sim
+    title: "Client call: \"Rewrite it all in Rust\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A logistics client's nightly job takes 100 minutes and must finish in 45. Their VP has read that Rust is fast."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: time, label: Time left before the deadline, start: 80 }
+    start: a
+    nodes:
+      a:
+        text: "VP: \"Python is the problem. How soon can you rewrite the whole job in Rust?\" You have three weeks. You have not seen where the time goes."
+        choices:
+          - { t: "\"It may be right. Give me one day to measure where the 100 minutes go, and I will bring you a number.\"", to: b, fx: { trust: 10, time: -5 }, say: "He agrees to one day because you promised a number and a date." }
+          - { t: "\"About three weeks. Let us start with the biggest module.\"", to: rewrite, fx: { trust: 10, time: -45 }, say: "He is delighted. You have just accepted his diagnosis without checking it." }
+          - { t: "\"Rust will not help. Python is fine for this kind of job.\"", to: a2, fx: { trust: -25 }, say: "\"Have you measured that?\" You have not. You made the same mistake he did, in the other direction." }
+      a2:
+        text: "There is a silence. His lead engineer says part of the job really is heavy calculation."
+        choices:
+          - { t: "\"You are right, I guessed. Let me profile tonight's run and come back tomorrow with facts.\"", to: b, fx: { trust: 10, time: -8 }, say: "Owning it quickly gets you the access you need." }
+          - { t: "\"Fine, let us do the rewrite then.\"", to: rewrite, fx: { trust: -5, time: -45 }, say: "Now you are doing work that you argued against, still with no data." }
+      b:
+        text: "The profile of the 100 minutes: **70** waiting on 1.4 million single-row database reads, **25** in one route-scoring loop, **5** in everything else. What do you propose first?"
+        choices:
+          - { t: "Batch the reads, then compile only the scoring loop", to: c, fx: { trust: 15, time: -10 }, say: "Two small changes aimed at 95 of the 100 minutes." }
+          - { t: "Port only the scoring loop to Rust, since that is the part that computes", to: d, fx: { time: -20 }, say: "The loop becomes 20 times faster: 25 minutes become 1.25. The job now takes 76 minutes." }
+          - { t: "Run the job on a machine with twice the cores", to: d2, fx: { time: -5, trust: -5 }, say: "The job runs its steps one after another, and 70 minutes of it is waiting. It now takes 99 minutes." }
+      d:
+        text: "The loop is superb and the job still takes 76 minutes. The target is 45. The VP asks what happened."
+        choices:
+          - { t: "Show the split, admit that the waiting should have come first, and batch the reads", to: late, fx: { trust: -5, time: -15 }, say: "Reads fall from 70 minutes to 8. Now the total is about 14, a week later than it could have been." }
+          - { t: "Optimise the loop further with hand-written SIMD", to: fail, fx: { time: -40, trust: -30 }, say: "You are now polishing 1.25 minutes of a 76-minute job." }
+      d2:
+        text: "One minute saved. You still have the profile on your screen: 70 of the minutes are waiting."
+        choices:
+          - { t: "Go after the waiting: batch the reads", to: c, fx: { trust: 5, time: -10 }, say: "This time the change matches the measurement." }
+          - { t: "Ask for a faster database server", to: fail, fx: { trust: -25, time: -35 }, say: "Each read is already quick. The time is 1.4 million round trips over the network, and a faster server does not shorten the trip." }
+      c:
+        text: "Batched reads take 8 minutes. The scoring loop, compiled with Numba, takes 2. With the other 5, the job runs in **15 minutes**. The VP asks: \"So was Rust the wrong idea?\""
+        choices:
+          - { t: "\"Your instinct about the loop was right. It was a quarter of the time. The rest was waiting, which no language fixes.\"", to: win, fx: { trust: 20 }, say: "He repeats that sentence in his next board meeting." }
+          - { t: "\"Yes. This is why we should measure before we listen to articles.\"", to: partial, fx: { trust: -30 }, say: "Correct, and said in front of his team." }
+      rewrite:
+        text: "Two weeks later the Rust version copies the old structure exactly, including 1.4 million single-row reads. It takes 72 minutes."
+        choices:
+          - { t: "Profile it now, find the waiting, batch the reads, and explain the lesson openly", to: late, fx: { trust: -15, time: -20 }, say: "It works, but one day of measuring would have saved two weeks." }
+          - { t: "Ask for three more weeks to tune the Rust code", to: fail, fx: { trust: -40, time: -35 }, say: "The code is already fast. It is waiting very efficiently." }
+      win: { text: "15 minutes against a target of 45, with two small changes. You measured first, compiled only what computes, and let the client keep his dignity.", end: win }
+      partial: { text: "The job is fast and the relationship is colder. Being right is only half of this role.", end: partial }
+      late: { text: "You reached the target late. A profile on the first day would have shown the 70 minutes of waiting.", end: partial }
+      fail: { text: "The deadline passed with the job still over an hour. Compilers speed up computing. This job was mostly waiting.", end: fail }
+    why: "Amdahl's law decides the order. Even an infinitely fast loop could only save 25 of 100 minutes, so no rewrite of the loop alone could ever reach 45."
+  - id: explain-to-anyone
+    type: explain
+    title: Explain it to the finance director
+    level: 4
+    audience: A finance director who has never written code
+    seconds: 75
+    prompt: "She asks: \"One line made the job 40 times faster. What were we paying for before, and why not do this everywhere?\" Answer aloud."
+    rubric:
+      - Says that the old way repeated the same decisions for every row
+      - Uses one everyday comparison and stays with it
+      - Connects it to money, such as machine hours
+      - Answers "why not everywhere" with the up-front cost or with waiting time that does not shrink
+      - Uses no undefined terms such as bytecode, JIT or type
+    model: |
+      "Imagine a clerk with a million invoices who reads the instruction manual again before each one. The work itself takes a
+      second, and the reading takes forty. That is what we paid for. The new line has someone read the manual once, turn
+      it into a simple routine, and then just work. We rent machines by the hour, so the bill for that job falls by about
+      the same amount. We do not do it everywhere for two reasons. Preparing the routine takes time, which is wasted on small
+      jobs. And many of our jobs are not working, they are waiting for another system to reply. Preparation cannot
+      shorten a wait. So we measure first, and do this where the machine is really busy."
+    why: "The comparison carries both halves of the answer: why it was slow, and when the fix does not apply. The second half is what makes you credible."

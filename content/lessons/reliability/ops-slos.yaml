@@ -1,0 +1,328 @@
+id: ops-slos
+track: reliability
+title: SLOs, error budgets and what nines cost
+minutes: 35
+hook: |
+  A bank wants "99.99 percent uptime" in the contract, and your sales lead has already said yes. Your service calls a
+  model vendor that promises 99.9 percent. Your last bad release took 12 minutes to roll back.
+  Over 30 days, 99.99 percent allows **4 minutes and 19 seconds**. One ordinary bad release would break the contract almost three times over.
+predict:
+  q: |
+    Every request to your service needs five other services, one after another. Each one is up 99.9 percent of the time, they fail
+    independently, and you have no fallback. Even if your own code never fails, how much downtime can you expect in 30 days?
+  a: |
+    About **3.6 hours**. Availabilities multiply when every part is needed: `0.999^5 ≈ 0.995`. So 0.5 percent of 720 hours is lost.
+    Each of the five teams met its target, and you still cannot promise 99.9.
+layers:
+  child: |
+    You may spill your drink three times a month without trouble. If you have used two spills by Tuesday, you walk slowly. If you
+    have used none by the 28th, you can run a little. The number tells you when to be careful.
+  client: |
+    No system works 100 percent of the time, and each extra step towards it costs much more than the one before. So we agree on a level that
+    your users will hardly notice, and we measure it every day. While we are inside it, we ship improvements. When we get close to
+    the limit, we stop and repair.
+  engineer: |
+    An SLI is the ratio of good events to valid events. An SLO is a target for that ratio over a window. The error budget is `1 − SLO`,
+    and it is spent by incidents, deploys and dependencies together. Page people on the *burn rate* of the budget, not on causes such as CPU.
+diagram:
+  caption: From one request to a page, or to a release freeze
+  nodes:
+    - { id: user, label: Users, x: 0, y: 1, kind: actor }
+    - { id: edge, label: Gateway, sub: SLI is measured here, x: 1, y: 1, kind: service }
+    - { id: svc, label: Your service, x: 2, y: 0, kind: service }
+    - { id: dep, label: Model vendor, sub: "promises 99.9%", x: 3, y: 0, kind: external }
+    - { id: budget, label: Error budget, sub: "30 days, 1 − SLO", x: 2, y: 2, kind: store }
+    - { id: burn, label: Burn-rate rules, sub: long and short window, x: 3, y: 2, kind: compute }
+    - { id: pager, label: On-call person, x: 4, y: 1, kind: actor }
+    - { id: policy, label: Release policy, x: 4, y: 3, kind: service }
+  edges:
+    - { from: user, to: edge }
+    - { from: edge, to: svc }
+    - { from: svc, to: dep }
+    - { from: edge, to: budget, label: good / valid }
+    - { from: budget, to: burn }
+    - { from: burn, to: pager, label: fast burn }
+    - { from: burn, to: policy, label: budget gone, dashed: true }
+  steps:
+    - { focus: [user, edge], say: "Measure close to the user. If your service is dead, it cannot count its own failures. The gateway can." }
+    - { focus: [svc, dep], say: "A vendor failure spends **your** budget. The user does not care whose fault it was." }
+    - { focus: [edge, budget], say: "Every valid request is good or bad. The bad ones use up the budget." }
+    - { focus: [budget, burn], say: "The burn rate says how quickly the budget goes. At rate 1, it lasts exactly 30 days." }
+    - { focus: [burn, pager], say: "A fast burn wakes a person. A slow burn opens a ticket." }
+    - { focus: [burn, policy], say: "An empty budget changes what the team works on. Without this step, the SLO is only a chart." }
+sections:
+  - h: Three letters that people mix up
+    md: |
+      | Term | What it is | Example |
+      |---|---|---|
+      | **SLI** (indicator) | A measured ratio: good events ÷ valid events | Share of checkout requests that return a non-5xx answer within 800 ms |
+      | **SLO** (objective) | Your internal target for the SLI over a window | 99.9 percent over 30 days |
+      | **SLA** (agreement) | A contract with a penalty | Below 99.5 percent, the client gets 10 percent back |
+
+      The SLA must be looser than the SLO. The gap is your time to react before you pay.
+
+      The hard part is the word *good*. A useful SLI follows what the user feels:
+
+      - Put latency in it as a threshold, not as an average. "99 percent under 800 ms" is a ratio, so it has a budget too.
+      - Decide what is *valid*. A client's 400 usually does not count. But if your release starts to reject correct input with 400, the SLI stays green while customers fail. Watch the 4xx rate separately.
+      - For AI products, a fast HTTP 200 with a cut-off answer is a bad event. Count completed answers, not opened connections.
+  - h: What each nine costs
+    md: |
+      | SLO | Allowed downtime in 30 days | What it demands |
+      |---|---|---|
+      | 99% | 7.2 hours | One server and someone who looks at it in the morning |
+      | 99.9% | 43 minutes | On-call person, quick rollback, no single server |
+      | 99.99% | 4.3 minutes | Automatic failover. A person cannot wake, log in and decide in time |
+      | 99.999% | 26 seconds | Several regions, and every dependency needs a fallback |
+
+      Parts in **series** multiply: two parts at 99.9 give 99.8. Parts in **parallel** multiply their *failures*: two copies at 99 percent give
+      `1 − 0.01 × 0.01 = 99.99` percent, but only if they fail independently. The same bad config on both copies breaks that assumption, which is why real redundancy is always worse than the formula.
+
+      To promise more than a dependency does, you must be able to answer *without* it: a cache, a second vendor, a queue, or a simpler answer.
+  - h: A budget is a decision rule
+    md: |
+      Product wants speed. Operations wants safety. The budget ends the argument, because both agreed on the number earlier.
+
+      An **error budget policy** is written before the first bad month. For example: "If the 30-day budget is spent, we ship only fixes and security changes until we are back
+      inside it. If one incident spends more than 20 percent, it gets a postmortem. The head of engineering decides on exceptions."
+
+      A budget that is never touched is also information. Either you spend too much on reliability, or your release process is too slow, or the SLI does not see the failures that users see.
+  - h: Alert on how fast the budget burns
+    md: |
+      `burn rate = error rate ÷ (1 − SLO)`. With a 99.9 percent SLO, a 1 percent error rate is a burn rate of 10. The 30-day budget would be gone in 3 days.
+
+      Google's SRE Workbook recommends these starting values for 30 days. An alert fires only if **both** windows are above the rate:
+
+      | Action | Budget spent | Long window | Short window | Burn rate |
+      |---|---|---|---|---|
+      | Page | 2% | 1 hour | 5 minutes | 14.4 |
+      | Page | 5% | 6 hours | 30 minutes | 6 |
+      | Ticket | 10% | 3 days | 6 hours | 1 |
+
+      The long window proves that it matters. The short window proves that it is *still happening*, so the alert stops soon after the repair.
+    reveal:
+      q: Where does 14.4 come from?
+      a: |
+        Thirty days have 720 hours. To spend 2 percent of the budget in 1 hour, you must burn at `0.02 × 720 = 14.4` times the even speed.
+        In the same way, `0.05 × 720 ÷ 6 = 6` and `0.10 × 720 ÷ 72 = 1`.
+  - h: Where the rule breaks
+    md: |
+      - **Low traffic.** With 10 requests an hour, one failure is a 10 percent error rate and pages someone. Use longer windows, add synthetic requests, or group similar services.
+      - **Averages over tenants.** One client can be fully down while the total shows 99.95 percent. In enterprise work, also track the SLI for each large tenant.
+      - **Data loss.** Losing 0.1 percent of stored files is not like failing 0.1 percent of requests. A failed request can be retried. Durability needs its own, much stricter target.
+real:
+  name: Google's Chubby, the service that was too reliable
+  md: |
+    Chubby is Google's internal lock service. Google's SRE book tells how its global version almost never failed. So other teams began to depend on it as if it could never fail. When it did,
+    their products broke in ways that users could see.
+
+    The SRE team's answer was surprising. They make sure that global Chubby meets its SLO but does not greatly exceed it. In a quarter in which real
+    failures have not used enough budget, they **take the service down on purpose** for a controlled time. Teams with a hidden dependency find it soon after they add it, during a planned event.
+
+    The lesson: users build on the reliability that you *show*, not on the one that you *write down*.
+numbers:
+  - { n: "43 min", what: "budget of 99.9% over 30 days" }
+  - { n: "4.3 min", what: "budget of 99.99% over 30 days: too short for a human response" }
+  - { n: "14.4", what: "burn rate that spends 2% of a 30-day budget in one hour" }
+  - { n: "0.999⁵ ≈ 0.995", what: five needed dependencies in series }
+say: |
+  "I start from what the user feels, so the SLI is good requests divided by valid requests, measured at the gateway. Then I choose a target. 99.9 percent over 30 days
+  allows 43 minutes. 99.99 allows about 4, and no person can respond in that time, so it means automatic failover and a fallback for each dependency. The part below the target is the error budget. We
+  spend it on releases and experiments, and if it is gone, we agreed in advance to ship only fixes. I page on burn rate with two windows: 14.4 over one hour and five minutes for fast problems, and 6 over six hours for slower ones. That way
+  a short blip wakes nobody, and a slow leak is still found."
+traps:
+  - "Offering 100 percent, or four nines, without asking what the dependencies promise. The interviewer is waiting for the multiplication."
+  - "Alerting on CPU or memory as if they were user pain. They help you to find the cause. They should rarely wake anyone."
+  - "Choosing the SLO equal to the SLA. You learn that you are in trouble when you already owe money."
+  - "Measuring inside the service. A process that has crashed reports no errors."
+cards:
+  - { q: "What is a burn rate of 1?", a: "Errors arrive at exactly the speed that uses the whole budget by the end of the window." }
+  - { q: "How do you get the downtime budget for 99.9% over 30 days?", a: "0.001 × 43,200 minutes = 43.2 minutes." }
+  - { q: "Why does a burn-rate alert use a long and a short window?", a: "The long one shows that the problem is large enough. The short one shows that it is still going on, so the alert clears quickly after recovery." }
+  - { q: "How can you offer more availability than a dependency has?", a: "Only by being able to answer without it: cache, second provider, queue or a degraded answer." }
+  - { q: "Why keep the SLA looser than the SLO?", a: "The gap gives you time to act before a penalty applies." }
+  - { q: "Why does the redundancy formula 1 − p² flatter you?", a: "It assumes independent failures. Shared config, code and networks fail together." }
+links:
+  - { t: "Google SRE Book: Service Level Objectives", u: "https://sre.google/sre-book/service-level-objectives/" }
+  - { t: "Google SRE Workbook: Alerting on SLOs", u: "https://sre.google/workbook/alerting-on-slos/" }
+games:
+  - id: budget-spent
+    type: estimate
+    title: How much of the month did we just spend?
+    level: 4
+    prompt: |
+      Your API serves 40 million requests in 30 days, with an SLO of 99.9 percent of *requests*. A bad release failed 30 percent of requests for 25 minutes. It happened at the daily peak,
+      when traffic is twice the average. What percentage of the 30-day error budget did it use?
+    calc: "40e6/43200*2*25*0.3/(40e6*0.001)*100"
+    answer: 34.7
+    unit: percent of the budget
+    within: 1.15
+    steps:
+      - "Budget: `40,000,000 × 0.001 = 40,000` bad requests."
+      - "Average rate: `40,000,000 ÷ 43,200 minutes ≈ 926` a minute. At peak, about 1,852."
+      - "Bad requests: `1,852 × 25 × 0.3 ≈ 13,900`."
+      - "`13,900 ÷ 40,000 ≈ 35` percent."
+    why: "By the clock, 25 minutes at 30 percent looks like 7.5 bad minutes out of 43, or 17 percent. Counting requests doubles that, because the peak is when users are there. State which of the two your SLO counts."
+  - id: page-ticket-sleep
+    type: sort
+    title: Page, ticket, or let them sleep?
+    level: 4
+    prompt: |
+      The SLO is 99.9 percent over 30 days, with the three rules from the table: page at **14.4** (1 h and 5 min) or at **6** (6 h and 30 min), ticket at **1** (3 days and 6 h). Both windows must be above the rate. The numbers below are burn rates. What happens *now*?
+    buckets: [Page someone, Open a ticket, No alert]
+    items:
+      - { t: "5 min: 22, 30 min: 21, 1 h: 20, 6 h: 3.5, 3 d: 0.4", b: 0, why: "Both windows of the fast rule are above 14.4." }
+      - { t: "5 min: 0.2, 30 min: 4, 1 h: 16, 6 h: 3, 3 d: 0.4", b: 2, why: "The hour was bad, but the last five minutes are fine. It is already over." }
+      - { t: "5 min: 8, 30 min: 8, 1 h: 8, 6 h: 7, 3 d: 0.8", b: 0, why: "Too slow for the 14.4 rule, but above 6 for six hours and for 30 minutes." }
+      - { t: "5 min: 1.5, 30 min: 1.3, 1 h: 1.4, 6 h: 1.4, 3 d: 1.3", b: 1, why: "Nobody needs to wake up, but at this speed the budget will be gone before the 30 days end." }
+      - { t: "5 min: 60, 30 min: 10, 1 h: 5, 6 h: 0.9, 3 d: 0.1", b: 2, why: "A new burst. If it goes on for about ten more minutes, the one-hour window passes 14.4 and pages." }
+      - { t: "5 min: 0, 30 min: 0, 1 h: 0.1, 6 h: 0.2, 3 d: 1.8", b: 2, why: "Two days ago was bad and is finished. The budget is lower, but nothing is happening now." }
+    why: "The rule needs *large enough* and *still happening*. Try to say both reasons for each line."
+  - id: green-but-broken
+    type: choice
+    title: The SLO is green and the client is angry
+    level: 5
+    prompt: |
+      Your chat assistant for insurance agents streams its answers. The SLI is "HTTP status is not 5xx", counted at your gateway. It shows 99.97 percent against a target of 99.9.
+      But agents complain every day that answers stop in the middle of a sentence. Which change fixes the *measurement*?
+    options:
+      - { t: "Count a request as good only if its final event reached the gateway within the time limit", ok: true, why: "With streaming, the 200 status is sent before the first word. A failure after that is invisible to a status-code SLI. Good must mean a complete answer." }
+      - { t: "Raise the target from 99.9 to 99.99 percent so that smaller problems use up the budget", why: "The cut-off answers are counted as *good*. A stricter target on a blind indicator still sees nothing." }
+      - { t: "Add an alert on the average time to first token, because a slow start often comes before a cut", why: "These streams start well and break later. An average would also hide a small share of bad cases." }
+      - { t: "Move the count from the gateway into the service, where the streaming code knows more", why: "The service may crash in the middle of a stream and never report it. Closer to the user is better, and the definition would still be wrong." }
+    why: "Fix the definition of *good* before you touch the target. Strong candidates raise this without being asked for any streaming, batch or asynchronous system."
+    hint: When is the HTTP status code sent in a streamed response?
+  - id: burn-rule
+    type: fill
+    title: Write the slower page for a different SLO
+    level: 4
+    lang: text
+    prompt: "This service has an SLO of **99.5** percent over 30 days. Complete the PromQL rule that pages when 5 percent of the budget is spent in six hours, and only if it is still happening. Work out the factor and the threshold yourself."
+    text: |
+      (
+        sum(rate(http_requests_total{code=~"5.."}[6h]))
+          / sum(rate(http_requests_total[6h]))
+        > (___1___ * ___2___)
+      )
+      ___3___
+      (
+        sum(rate(http_requests_total{code=~"5.."}[___4___]))
+          / sum(rate(http_requests_total[___4___]))
+        > (___1___ * ___2___)
+      )
+    blanks: [["6"], ["0.005"], ["and"], ["30m"]]
+    bank: ["14.4", "0.001", "0.995", "or", "1h", "3d"]
+    why: "The factor is `0.05 × 720 ÷ 6 = 6`. It does not depend on the SLO. The budget does: `1 − 0.995 = 0.005`, so the threshold is 3 percent errors. Copying 0.001 from a 99.9 example would page at 0.6 percent, five times too early. The short window is one twelfth of the long one: 30 minutes. With `or`, a short burst would page alone."
+  - id: first-page-minute
+    type: code
+    title: When would the pager have rung?
+    level: 5
+    prompt: |
+      Replay an incident against a burn-rate rule. `errors[i]` and `totals[i]` are counts for minute `i`. The SLO allows **1 bad request in `oneIn`** (99.9 percent means 1,000).
+
+      Return the first minute at which the burn rate is **at least** `rate` over the last `longW` minutes **and** over the last `shortW` minutes (both include the current minute). The long window must be complete. A window without traffic never alerts. Return `-1` if the rule never fires.
+
+      Avoid floating point: compare whole numbers. Aim for O(n), whatever the window sizes.
+    fn: firstPage
+    starter: |
+      function firstPage(errors, totals, oneIn, rate, longW, shortW) {
+        // return the first minute that pages, or -1
+      }
+    tests:
+      - { in: [[0,0,0,5,5,0], [10,10,10,10,10,10], 10, 2, 4, 2], out: 4 }
+      - { in: [[8,0,0,0,0], [10,10,10,10,10], 10, 2, 4, 2], out: -1 }
+      - { in: [[9,9,9], [10,10,10], 10, 2, 4, 2], out: -1 }
+      - { in: [[0,0,0,0,0], [0,0,0,0,0], 10, 2, 4, 2], out: -1 }
+      - { in: [[2,2,2,2], [10,10,10,10], 10, 2, 4, 2], out: 3 }
+      - { in: [[0,0,0,0,1,1], [100,100,100,0,1,1], 10, 2, 4, 2], out: -1 }
+      - { in: [[0,0,0,0,0,0,0,0,0,0,0,0,300,300,300,300,0,0,0,0], [1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000], 1000, 50, 12, 3], out: 13 }
+      - { in: [[], [], 1000, 14, 60, 5], out: -1 }
+    solution: |
+      function firstPage(errors, totals, oneIn, rate, longW, shortW) {
+        const e = [0], t = [0]
+        for (let i = 0; i < errors.length; i++) {
+          e.push(e[i] + errors[i])
+          t.push(t[i] + totals[i])
+        }
+        const burning = (end, w) => {
+          const bad = e[end] - e[end - w], all = t[end] - t[end - w]
+          return all > 0 && bad * oneIn >= rate * all
+        }
+        for (let end = longW; end <= errors.length; end++) {
+          if (burning(end, longW) && burning(end, shortW)) return end - 1
+        }
+        return -1
+      }
+    python: |
+      def firstPage(errors, totals, oneIn, rate, longW, shortW):
+          e, t = [0], [0]
+          for bad, total in zip(errors, totals):
+              e.append(e[-1] + bad)
+              t.append(t[-1] + total)
+
+          def burning(end, w):
+              bad, total = e[end] - e[end - w], t[end] - t[end - w]
+              return total > 0 and bad * oneIn >= rate * total
+
+          for end in range(longW, len(errors) + 1):
+              if burning(end, longW) and burning(end, shortW):
+                  return end - 1
+          return -1
+    hints:
+      - "Burn rate = (bad ÷ all) ÷ (1 ÷ oneIn). Multiply both sides until no division is left."
+      - "Add the counts first and divide once. An average of per-minute error rates gives a quiet minute the same weight as a busy one."
+      - "Prefix sums give the total of any window with one subtraction."
+    complexity: "O(n) time and O(n) space. Two running sums would need only O(longW) space."
+    say: |
+      "I keep prefix sums of errors and totals, so each window is one subtraction. The condition bad over total at least rate times budget becomes a whole-number comparison, which avoids rounding at the border. I sum counts across the window rather than averaging per-minute rates,
+      because a minute with one request must not weigh as much as a minute with a thousand."
+    why: "The test with a quiet period punishes people who average per-minute rates. This is the same mistake as averaging percentages in a report."
+  - id: four-nines-contract
+    type: sim
+    title: "\"Our standard is four nines\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A bank's head of procurement wants 99.99 percent in the contract. Your product looks up answers in the bank's own document system and writes them with a vendor's model (99.9 percent). Protect the deal without signing something false."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: risk, label: Contract safety, start: 40 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"Every supplier signs 99.99. It is our standard. Can you confirm it today?\" Your sales lead nods at you."
+        choices:
+          - { t: "\"Which bank process stops if we are down for ten minutes, and what does that cost?\"", to: s2, fx: { trust: 12 }, say: "She calls the operations manager into the meeting. The number now has to have a reason." }
+          - { t: "\"Yes. We can add another region later to reach it.\"", to: signed, fx: { trust: 8, risk: -40 }, say: "Everyone smiles. A second region does not help when the one model vendor is down." }
+          - { t: "\"No. Nobody can honestly promise that.\"", to: s1b, fx: { trust: -20 }, say: "\"Three other suppliers did.\" You may be right, but you gave her nothing to take back to her boss." }
+      s1b:
+        text: "She closes her folder. \"Then why should I continue with you?\""
+        choices:
+          - { t: "\"Because I can show you what we do in the minutes when it fails. May I ask what those minutes cost you?\"", to: s2, fx: { trust: 15 }, say: "She opens the folder again and asks operations to join." }
+          - { t: "\"Fine, 99.99, but only for our own code and not for the vendor.\"", to: excluded, fx: { trust: -10, risk: -5 }, say: "Her lawyer writes down the exclusion. He will read it aloud after the first outage." }
+      s2:
+        text: "Operations says: \"Agents answer calls with it. Without the summary they can still work, but they are slower. Without the *documents* they must stop.\" What do you propose?"
+        choices:
+          - { t: "Two targets: a high one for document search, a lower one for the generated summary, with search as the fallback", to: s3, fx: { trust: 20, risk: 25 }, say: "Operations likes it at once, because it matches how the agents work." }
+          - { t: "One target of 99.9 percent for the whole product, the same as the vendor's", to: s2b, fx: { trust: -5, risk: -10 }, say: "Your colleague does the sum: 99.9 for the vendor times 99.9 for everything else is already below 99.9." }
+          - { t: "Add a second model vendor and keep 99.99 for the whole product", to: s2c, fx: { trust: 5, risk: -15 }, say: "It fixes the model. But search depends on the bank's own document system, and you do not know its availability." }
+      s2b:
+        text: "You have just offered a number that you would miss in a normal month."
+        choices:
+          - { t: "Correct yourself, show the multiplication, and split search from summary", to: s3, fx: { trust: 10, risk: 25 }, say: "The operations manager smiles: \"You are the first supplier who did that sum in front of us.\"" }
+          - { t: "Leave it. Penalties are small and rarely claimed", to: signed, fx: { risk: -30 }, say: "The bank's contracts team claims every penalty. It is their job." }
+      s2c:
+        text: "The bank's architect says that their document system was down for two hours last month."
+        choices:
+          - { t: "\"Then nobody can offer 99.99 on top of it. Let us set separate targets for the parts that we control.\"", to: s3, fx: { trust: 15, risk: 25 }, say: "The architect agrees. You have used their number, not your opinion." }
+          - { t: "\"We will copy your documents to our side, so that we do not depend on it.\"", to: late, fx: { trust: -10, risk: 5 }, say: "Technically sound. It also starts a data-protection review that takes four months." }
+      s3:
+        text: "She accepts the split: search at 99.9 during office hours, summaries at 99.5, with search as the fallback. \"What will you measure, and what do we get if you miss it?\""
+        choices:
+          - { t: "Measure at the gateway, share the live dashboard, give credits below the SLA, and hold a stricter internal target", to: win, fx: { trust: 20, risk: 20 }, say: "She has a number, a source and a remedy. That is what she needed for her boss." }
+          - { t: "\"We will send a monthly report with our uptime.\"", to: vague, fx: { trust: -15, risk: -5 }, say: "\"Counted how, and by whom?\" The question goes to legal." }
+      win: { text: "You found the cost of downtime, split the promise by what users need, and agreed on how to measure it. The contract is true, and it was signed.", end: win }
+      late: { text: "You solved the dependency and lost the quarter. The smaller promise was available on day one.", end: partial }
+      vague: { text: "The structure was right, but an SLA without an agreed measurement is an argument with a date. It is signed three weeks late.", end: partial }
+      excluded: { text: "The number is on the first page and the exclusion is on page 31. In the first vendor outage, the client feels tricked.", end: fail }
+      signed: { text: "In week five, the vendor is down for 40 minutes. You have used the allowance of nine months in one morning.", end: fail }
+    why: "Ask what downtime costs, separate the parts, and offer a fallback. A strict number without a cost behind it is a habit, not a requirement."

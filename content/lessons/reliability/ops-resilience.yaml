@@ -1,0 +1,326 @@
+id: ops-resilience
+track: reliability
+title: Circuit breakers, bulkheads and chaos
+minutes: 40
+hook: |
+  A shop shows "You may also like" under the basket. One afternoon, the recommendation service stops answering. It does not fail, it only hangs. Fifteen seconds later, nobody can pay.
+  Payment is healthy. The database is healthy. **The least important feature of the page has taken all the threads.**
+predict:
+  q: |
+    A server has 200 threads and handles 100 requests a second, about 50 ms each. One request in five calls the recommendation service, which now hangs. The client library waits 30 seconds. How long does it take
+    until no thread is free?
+  a: |
+    About **10 seconds**. Twenty requests a second get stuck, and each holds a thread for 30 seconds. `200 ÷ 20 = 10` seconds, a little less because the healthy requests also need some threads. The hang would need 600 threads, and you have 200.
+layers:
+  child: |
+    A ship is divided into rooms with strong doors. If one room gets a hole, only that room fills with water. Without the doors, one small hole sinks the whole ship.
+  client: |
+    Parts of your system will fail, including parts that belong to other companies. We build it so that a failure stays small: the shop still sells while the suggestions are missing. And we test this on purpose, in daylight, with people watching, instead of finding out during your busiest week.
+  engineer: |
+    A slow dependency holds resources in proportion to `rate × time held`. Bound that with timeouts and a separate concurrency limit for each dependency (bulkhead). Stop calling a dependency that is clearly down (circuit breaker), and give a fallback that does not
+    share its failure. Then run experiments with a hypothesis and a stop rule, because an untested fallback is usually broken.
+diagram:
+  caption: Each dependency has its own limit, its own breaker and its own plan B
+  nodes:
+    - { id: user, label: Customer, x: 0, y: 1, kind: actor }
+    - { id: page, label: Basket page, sub: 200 threads, x: 1, y: 1, kind: service }
+    - { id: bpay, label: Payment pool, sub: max 60 calls, x: 2, y: 0, kind: compute }
+    - { id: brec, label: Suggestion pool, sub: "max 10 calls, breaker", x: 2, y: 2, kind: compute }
+    - { id: pay, label: Payment, x: 3, y: 0, kind: external }
+    - { id: rec, label: Recommendations, sub: hangs, x: 3, y: 2, kind: service }
+    - { id: fall, label: Bestseller list, sub: "local file, plan B", x: 1, y: 3, kind: store }
+  edges:
+    - { from: user, to: page }
+    - { from: page, to: bpay }
+    - { from: bpay, to: pay, label: 2 s timeout }
+    - { from: page, to: brec }
+    - { from: brec, to: rec, label: 150 ms timeout }
+    - { from: page, to: fall, label: if refused, dashed: true }
+  steps:
+    - { focus: [user, page, bpay, brec], say: "The page needs two services. Payment is critical. Suggestions are not." }
+    - { focus: [brec, rec], say: "Recommendations hang. Each call is given up after 150 ms, and at most **10** calls can wait at once. The other 190 threads are safe." }
+    - { focus: [brec], say: "Most calls fail, so the breaker **opens**. For the next 10 seconds, calls are refused at once and use no waiting time." }
+    - { focus: [page, fall], say: "The page shows a list of bestsellers from a local file. That file does not need the broken service." }
+    - { focus: [brec, rec], say: "After 10 seconds, the breaker is **half-open** and lets one test call through. If it works, the breaker closes. If not, it waits again." }
+    - { focus: [page, bpay, pay], say: "During all of this, customers can pay." }
+sections:
+  - h: Slow is worse than dead
+    md: |
+      A service that refuses connections costs you a millisecond. A service that hangs costs you a thread, a connection and memory for as long as you wait. The number of busy slots is Little's law:
+
+      `busy = calls per second × seconds held`
+
+      So each remote call needs three limits: a **timeout**, a **maximum number of calls at once**, and a decision about **what to do instead**. The timeouts and retries themselves are part of the lesson on partial failure. Here we look at what stops the damage from spreading.
+  - h: Bulkheads, and how to size them
+    md: |
+      A **bulkhead** gives each dependency its own small pool of slots. If the pool is full, the next call fails at once.
+
+      Size it from the peak: 40 calls a second × 0.2 seconds at p99 = 8 slots. Add some room, say 12. A pool of 100 protects nothing. A pool of 5 refuses normal traffic at the peak.
+
+      The same idea works at larger sizes: separate worker pools for large tenants, separate queues for batch and live work, and **cells**, which are complete copies of the system that each serve a part of the customers. If one cell gets a bad config, 5 percent of the customers suffer and not all.
+  - h: The circuit breaker
+    md: |
+      | State | Behaviour | Changes when |
+      |---|---|---|
+      | **Closed** | Calls go through, results are counted | The failure rate passes the limit, with a minimum number of calls |
+      | **Open** | Calls are refused at once | The cool-down time is over |
+      | **Half-open** | A few test calls go through | Success closes it, failure opens it again |
+
+      It helps both sides: the caller fails quickly, and the dependency gets quiet time to recover.
+
+      Details that interviewers ask about:
+
+      - **What counts as a failure?** Timeouts, connection errors and 5xx. A 400 or 404 is the *caller's* mistake. If you count it, one client with bad requests closes the door for everyone.
+      - **How wide is it?** If one of three replicas is sick, one breaker for the whole service may block two healthy ones. Use one per host, or let the load balancer remove the sick host.
+      - **Who sees it?** Each opening should be a metric. A breaker that is open for two weeks is a removed feature that nobody noticed.
+    reveal:
+      q: Is a circuit breaker always better than a simple cap on retries?
+      a: |
+        No. A breaker is a switch, so a partial failure is awkward: with 30 percent errors, it either blocks the 70 percent that work, or it does nothing. AWS engineers have warned about this kind of two-state behaviour, which is hard to test. A retry budget and a
+        concurrency limit react *gradually*. Use a breaker when you have a good fallback and the dependency usually fails completely.
+  - h: Fallbacks fail too
+    md: |
+      A fallback is code that runs only on the worst day. Three typical mistakes:
+
+      1. **It shares the failure.** "If the cache is down, read the database" sends the full traffic to a database that is sized for 5 percent of it.
+      2. **It is not tested.** Nobody has run it for a year.
+      3. **It is wrong in silence.** Showing a price of 0 is worse than showing an error.
+
+      Prefer behaviour that is *the same* every day. If you have three zones and always run enough servers to lose one, then nothing has to start, scale or decide when a zone fails. AWS calls this **static stability**.
+
+      Decide for each check whether it **fails open** (let the request pass) or **fails closed** (refuse it). A quota check can often fail open. A permission check must fail closed.
+  - h: Break it on purpose
+    md: |
+      **Chaos engineering** is an experiment, not random damage:
+
+      1. Write down a hypothesis about something users feel: "If suggestions hang, orders per minute do not change."
+      2. Choose a small blast radius: one server, 1 percent of the users, or test accounts.
+      3. Agree on a stop rule and a tested way to stop, for example "orders fall by 2 percent".
+      4. Run it in working hours, with the owners present.
+      5. Repair what you find, then repeat it automatically.
+
+      Do not start if you already know that it will fail. Repair that first. And do not start without good metrics: you would only create an outage that you cannot see.
+real:
+  name: Google Cloud, 12 June 2025
+  md: |
+    Every call to a Google Cloud API passes a system called Service Control, which checks quotas and policies. A new feature there had been rolled out region by region, but its code had never run with real data. It also had no feature flag and no handling for one kind of error.
+
+    At about 10:45 Pacific time, a policy with blank fields was written and copied to all regions within seconds. The new code met a null pointer and crashed, everywhere. Engineers found the cause in about 10 minutes and had switched off the path in about 40.
+
+    Most regions recovered. In large ones such as us-central1, it took much longer, up to 2 hours and 40 minutes. All the restarting tasks read from the same database at the same moment, because they had **no randomised backoff**, and they overloaded it. Google's list of repairs includes making the check **fail open**, so that API calls still pass when the checker is broken.
+numbers:
+  - { n: "rate × time held", what: "slots that a dependency occupies in your process" }
+  - { n: "2 h 40 min", what: "recovery in Google's us-central1 on 12 June 2025, against about 40 minutes to switch off the cause" }
+  - { n: "50%", what: "extra capacity needed to lose one of three zones, if servers run at the same load as before" }
+say: |
+  "A dependency that hangs is worse than one that is dead, because it holds my threads: calls per second times seconds held. So each remote call gets a timeout and its own concurrency limit, sized from peak rate times p99 latency. When a dependency fails completely and I have a useful fallback, I add a circuit breaker. It counts timeouts and 5xx, not the caller's
+  400s, and it closes again after a successful test call. The fallback must not depend on the thing that failed. For checks, I decide in advance: quotas can fail open, permissions fail closed. Then I prove it with a small experiment that has a hypothesis and a stop rule."
+traps:
+  - "Listing breaker, retry, bulkhead and timeout as one block. Say which problem each one solves."
+  - "A fallback to the database when the cache is down, without checking that the database can carry it."
+  - "Counting 4xx answers as failures of the dependency."
+  - "Describing chaos engineering as \"we switch off servers at random\". Without a hypothesis and a stop rule, it is only an outage."
+cards:
+  - { q: "Why is a hanging dependency worse than a dead one?", a: "Each call holds a thread and a connection until the timeout. Busy slots = calls per second × seconds held." }
+  - { q: "How do you size a bulkhead?", a: "Peak calls per second × p99 latency in seconds, plus some room." }
+  - { q: "What are the three states of a circuit breaker?", a: "Closed: calls pass. Open: refused at once. Half-open: a few test calls decide." }
+  - { q: "Which responses should a breaker count as failures?", a: "Timeouts, connection errors and 5xx. Normal 4xx answers are the caller's mistake." }
+  - { q: "What is static stability?", a: "The system keeps working through a failure without having to change anything, because the spare capacity is already running." }
+  - { q: "What must a chaos experiment have before it starts?", a: "A hypothesis about user impact, a small blast radius, a stop rule with a tested way to stop, and good metrics." }
+links:
+  - { t: "Google Cloud incident report, 12 June 2025", u: "https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW" }
+  - { t: "Principles of Chaos Engineering", u: "https://principlesofchaos.org/" }
+games:
+  - id: breaker-replay
+    type: code
+    title: Build the breaker
+    level: 4
+    prompt: |
+      Write a circuit breaker and replay calls through it. `calls` is a list of `[time, wouldSucceed]`, in order of time. Each call finishes at once. Return a string with one letter for each call: `S` (sent, succeeded), `F` (sent, failed) or `R` (refused, not sent).
+
+      - Closed: calls are sent. After `limit` failures **in a row**, the breaker opens at that time. A success resets the count.
+      - Open: calls are refused while `time < openedAt + coolDown`.
+      - After that, the next call is sent as a test. If it succeeds, the breaker closes with a count of 0. If it fails, the breaker opens again, starting from that time.
+    fn: replayBreaker
+    starter: |
+      function replayBreaker(calls, limit, coolDown) {
+        // return a string of S, F and R
+      }
+    tests:
+      - { in: [[[0, true], [1, false], [2, true]], 2, 10], out: "SFS" }
+      - { in: [[[0, false], [1, false], [2, true], [11, true], [12, true]], 2, 10], out: "FFRSS" }
+      - { in: [[[0, false], [1, false], [11, false], [12, true], [20, true], [21, true]], 2, 10], out: "FFFRRS" }
+      - { in: [[[0, false], [1, true], [2, false], [3, true], [4, false]], 2, 10], out: "FSFSF" }
+      - { in: [[], 3, 5], out: "" }
+      - { in: [[[0, false], [10, true], [11, false], [12, true]], 1, 10], out: "FSFR" }
+      - { in: [[[0, false], [1, false], [2, false], [3, false], [32, true], [33, false], [34, false], [35, false], [36, true], [65, false], [66, true], [94, true], [95, true]], 3, 30], out: "FFFRSFFFRFRRS" }
+    solution: |
+      function replayBreaker(calls, limit, coolDown) {
+        let openedAt = null, fails = 0, out = ''
+        for (const [time, ok] of calls) {
+          if (openedAt !== null && time < openedAt + coolDown) { out += 'R'; continue }
+          const testing = openedAt !== null
+          if (ok) {
+            openedAt = null
+            fails = 0
+            out += 'S'
+          } else {
+            fails++
+            if (testing || fails >= limit) { openedAt = time; fails = 0 }
+            out += 'F'
+          }
+        }
+        return out
+      }
+    python: |
+      def replayBreaker(calls, limit, coolDown):
+          opened_at, fails, out = None, 0, []
+          for time, ok in calls:
+              if opened_at is not None and time < opened_at + coolDown:
+                  out.append("R")
+                  continue
+              testing = opened_at is not None
+              if ok:
+                  opened_at, fails = None, 0
+                  out.append("S")
+              else:
+                  fails += 1
+                  if testing or fails >= limit:
+                      opened_at, fails = time, 0
+                  out.append("F")
+          return "".join(out)
+    hints:
+      - "You do not need three named states. `openedAt` and the current time tell you which one you are in."
+      - "One failed test call is enough to open the breaker again, whatever `limit` is."
+      - "Reset the failure count when the breaker closes. If not, one old failure can open it too early."
+    complexity: "O(n) time, O(1) state for each breaker."
+    say: |
+      "The state is only two values: when it opened, and how many failures came in a row. Half-open is not stored. It is simply the first call after the cool-down. In production I would change three things. I would count a failure *rate* over a window with a minimum number of calls, because failures in a row are too sensitive on a busy service.
+      I would let only one of many parallel requests be the test call. And I would add jitter to the cool-down, so that all servers do not test at the same second."
+    why: "The follow-up question is nearly always about concurrency: without a guard, every waiting request becomes a \"test call\" in the same millisecond, and the weak service falls over again."
+  - id: one-bad-client
+    type: bug
+    title: One customer closes the door for everybody
+    level: 4
+    lang: python
+    prompt: "A single customer sends product ids that do not exist. A minute later, the catalogue is \"unavailable\" for all customers, although the catalogue service is healthy. Which line is responsible?"
+    code: |
+      def get_product(product_id):
+          if breaker.is_open():
+              return cached_product(product_id)
+          try:
+              resp = http.get(f"{CATALOG}/products/{product_id}", timeout=0.3)
+          except (Timeout, ConnectionError):
+              breaker.record_failure()
+              return cached_product(product_id)
+          if resp.status_code >= 400:
+              breaker.record_failure()
+              return cached_product(product_id)
+          breaker.record_success()
+          return resp.json()
+    bug: "    if resp.status_code >= 400:"
+    fix: |
+      Count only what says that the *service* is unhealthy, and pass the caller's mistakes back to the caller:
+      ```python
+      if resp.status_code >= 500 or resp.status_code == 429:
+          breaker.record_failure()
+          return cached_product(product_id)
+      breaker.record_success()
+      if resp.status_code == 404:
+          raise ProductNotFound(product_id)
+      ```
+    why: |
+      A 404 is a correct answer from a healthy service. The breaker counts it as a failure, so enough bad requests from one customer open it for all. An attacker could do this on purpose. A 429 is a decision: it means "slow down", so most teams do count it.
+    hint: Which responses prove that the catalogue service is working?
+  - id: lose-a-zone
+    type: estimate
+    title: Lose a zone and touch nothing
+    level: 4
+    prompt: |
+      At peak, you receive 90,000 requests a second. One server handles 1,500 a second at 100 percent load. You run in three zones with an equal number of servers in each. If one zone dies, the remaining servers must carry the peak **at no more than 80 percent load**, without starting anything new. How many servers do you run in total?
+    calc: "Math.ceil(90000/2/(1500*0.8))*3"
+    answer: 114
+    unit: servers
+    within: 1.08
+    steps:
+      - "After the loss, two zones share the load: `90,000 ÷ 2 = 45,000` for each."
+      - "Usable capacity of one server: `1,500 × 0.8 = 1,200`."
+      - "`45,000 ÷ 1,200 = 37.5`, so 38 servers in each zone."
+      - "`38 × 3 = 114`."
+    why: "On a normal day, these servers run at about 53 percent, and somebody will call that waste. The answer: it is the price of not depending on autoscaling at the moment when every other customer in that region also asks for new servers."
+  - id: open-or-closed
+    type: choice
+    title: When the checker itself is down
+    level: 5
+    prompt: |
+      Your payments platform calls five small helper services before it answers a request. You must decide what happens if a helper does not respond. The API servers have their own load shedding. Select **all** helpers for which "continue without it" is acceptable.
+    options:
+      - { t: "The quota service, which limits how many calls each customer may make per day", ok: true, why: "The worst case is that some customers get extra calls for a while, and load shedding still protects the servers. Google chose this direction after its June 2025 outage." }
+      - { t: "The feature flag service, if each server keeps the last values that it received", ok: true, why: "The last known values are a safe answer. Without them, you would fall back to defaults in the code, which may differ from what is live." }
+      - { t: "The sanctions check, which compares the receiver of a payment with a legal blocklist", why: "Sending money to a blocked person is a legal offence and cannot be undone. Hold the payment and check it later." }
+      - { t: "The permission service, which decides whether this user may see this account", why: "Continuing means that everybody can see every account while it is down. An attacker would then try to take it down." }
+      - { t: "The duplicate check, which looks up the idempotency key before money is moved", why: "Without it, a client's retry can pay twice. An outage is exactly the time when clients retry." }
+    why: "Compare the worst result of a wrong \"yes\" with the worst result of a wrong \"no\". If the wrong \"yes\" breaks the law, leaks data or moves money twice, fail closed."
+  - id: breaker-side-effects
+    type: match
+    title: The safety device that made it worse
+    level: 4
+    prompt: "Match each design with the problem that it causes."
+    pairs:
+      - { l: "One breaker for a service with three replicas, and one replica is broken", r: "Calls to the two healthy replicas are refused as well" }
+      - { l: "The breaker opens after any 5 failures within a minute, on a service with 20,000 requests a second", r: "Normal background errors open it again and again" }
+      - { l: "All 400 servers wait exactly 30 seconds before the test call", r: "The recovering service is hit by a wave at regular times" }
+      - { l: "A bulkhead of 4 slots for 40 calls a second that take 0.2 seconds each", r: "About half of the normal calls are refused at the peak" }
+      - { l: "If the cache fails, every request reads from the database", r: "A second, healthy system goes down too" }
+      - { l: "If the price service fails, the fallback returns 0", r: "Orders are accepted with wrong data, and no alarm rings" }
+    decoys: ["A client with invalid requests blocks the others", "The caller's threads all wait for the full timeout"]
+    why: "Each pattern has a size, a scope and a clock. Most failures come from one of the three. For the bulkhead: `40 × 0.2 = 8` slots are needed, and 4 are there."
+  - id: game-day
+    type: sim
+    title: "Game day: \"You want to break our shop on purpose?\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "The client's sale is in three weeks. You want to test whether the shop survives if the recommendation service hangs. Their operations director is sceptical."
+    meters:
+      - { id: trust, label: Director's trust, start: 45 }
+      - { id: proof, label: Proof of resilience, start: 10 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"We pay you to keep it running. Why should I let you break it?\""
+        choices:
+          - { t: "\"It will break some day. I would like that to be on a Tuesday at 10, for 1 percent of visitors, with my hand on the off switch.\"", to: s2, fx: { trust: 20 }, say: "\"One percent. And who presses the switch?\" She is now asking about details, not about whether." }
+          - { t: "\"Netflix does it all the time. It is best practice.\"", to: s1b, fx: { trust: -15 }, say: "\"We are not Netflix. We have six engineers.\"" }
+          - { t: "\"Then we test only in staging. There is no risk there.\"", to: staging, fx: { trust: 10, proof: 10 }, say: "She agrees at once. Staging has three users and different timeouts." }
+      s1b:
+        text: "She looks at the clock. You have one more try."
+        choices:
+          - { t: "Show what 10 minutes without payments cost on last year's sale day, and offer a limited test", to: s2, fx: { trust: 25 }, say: "The number is from her own report. She asks what exactly you would do." }
+          - { t: "Suggest a code review of all timeouts instead", to: staging, fx: { trust: 5, proof: 5 }, say: "Reasonable and cheap. A review finds the timeouts that people remember." }
+      s2:
+        text: "You plan the test: suggestions hang for 1 percent of visitors. What do you write down as the hypothesis and the stop rule?"
+        choices:
+          - { t: "\"Completed orders in the test group stay equal to the control group. Stop at a 2 percent difference or after 15 minutes.\"", to: s3, fx: { trust: 10, proof: 15 }, say: "She signs it. The switch is tested twice before you begin." }
+          - { t: "\"The system remains stable. We stop if something looks wrong.\"", to: vague, fx: { trust: -10 }, say: "At minute 6, a graph moves. Three people disagree about whether it \"looks wrong\"." }
+          - { t: "\"The breaker opens within 5 seconds. We stop if it does not.\"", to: s2b, fx: { proof: 5 }, say: "The breaker opens after 3 seconds. Then the director asks: \"And could people pay?\"" }
+      s2b:
+        text: "You tested the mechanism. Nobody measured the customers."
+        choices:
+          - { t: "Repeat it, with completed orders against a control group", to: s3, fx: { trust: 5, proof: 15 }, say: "It takes another 15 minutes, and now it answers her question." }
+          - { t: "Report success, because the breaker works as designed", to: vague, fx: { trust: -15 }, say: "She writes: \"breaker OK, impact unknown\"." }
+      s3:
+        text: "Minute 4: the breaker opens as planned. But orders in the test group are down by 9 percent. The fallback, a bestseller list, calls the same slow service for its prices."
+        choices:
+          - { t: "Stop now, write down the finding, and check that the test group is back to normal", to: s4, fx: { trust: 15, proof: 20 }, say: "It was 4 minutes, for 1 percent of visitors. The director says: \"In the sale, that would have been everybody.\"" }
+          - { t: "Continue to the planned 15 minutes, to collect more data", to: over, fx: { trust: -40 }, say: "You broke the rule that she signed. The finding was clear after 4 minutes." }
+      s4:
+        text: "The team repairs the fallback: the list now comes from a local file with its prices. The sale is in two weeks. What next?"
+        choices:
+          - { t: "Repeat the same test, then run it every week in an automatic job with the same stop rule", to: win, fx: { trust: 15, proof: 40 }, say: "Orders stay equal. In week two, the job finds a new timeout that somebody added." }
+          - { t: "Close the finding, because the repair was reviewed by two people", to: unproven, fx: { proof: 5 }, say: "It is probably right. The first fallback was reviewed by two people as well." }
+      win: { text: "A small and agreed experiment found a hidden dependency two weeks before the sale. The repair is proven, and it stays proven.", end: win }
+      staging: { text: "The test passes. On sale day, you learn that the fallback calls the same service as the feature. Staging could not show it, because nobody waits there.", end: partial }
+      vague: { text: "The test ran, and nobody can say what it proved. The next one will be harder to sell.", end: partial }
+      unproven: { text: "You found the problem and did not prove the repair. That is better than most teams, and it is still a hope.", end: partial }
+      over: { text: "The finding is valuable, but the director remembers that you ignored the stop rule. There will be no second game day.", end: fail }
+    why: "The hypothesis must be about customers, not about the mechanism. The stop rule is a promise. And a repair counts only when the same experiment passes."

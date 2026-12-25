@@ -1,0 +1,335 @@
+id: dist-clocks
+track: distributed
+title: Clocks, ordering and vector clocks
+minutes: 40
+hook: |
+  A customer deletes her address. It comes back. She deletes it again, and it comes back again. The database is healthy and each delete returns "OK".
+  One application server has a clock that is nine minutes fast. The address it saved carries a time from the *future*, so each delete looks **older** than the thing it deletes. **Nothing crashed. The system sorted by a number that was wrong.**
+predict:
+  q: |
+    Two servers each write a new value for the same record. One write is stamped 12:00:00.100, the other 12:00:00.105, each by its own server's clock. Which one happened last? What would you need to be sure?
+  a: |
+    You cannot tell. Clocks on ordinary servers easily differ by several milliseconds, which is more than this gap. To be sure you need either a **known limit on the clock error** that is smaller than the gap, or
+    evidence that one writer had *seen* the other's value.
+layers:
+  child: |
+    Two children keep diaries, and their watches do not agree. Which one wrote first? The watches cannot tell you. But if Ana's diary says "I got Ben's letter", then Ben wrote his letter before that. Letters give a better order than watches.
+  client: |
+    Each server has its own clock, and they never agree exactly. If software decides "the latest change wins" by looking at clocks, a server with a fast clock wins unfairly, and correct changes vanish without an error.
+    For important records we number the changes, so that we know which change was based on which.
+  engineer: |
+    Wall clocks jump and disagree, so use a monotonic clock for durations and logical clocks for order. Lamport timestamps respect causality, but cannot detect concurrency. Vector clocks detect both, at a size that grows with the number of writers.
+    Hybrid logical clocks keep causal order close to real time.
+diagram:
+  caption: Three processes, two messages. Time runs from left to right
+  nodes:
+    - { id: a, label: "a [1,0,0]", sub: P1 local, x: 0, y: 0, kind: compute }
+    - { id: b, label: "b [2,0,0]", sub: P1 sends m1, x: 1, y: 0, kind: compute }
+    - { id: g, label: "g [3,0,0]", sub: P1 local, x: 4, y: 0, kind: compute }
+    - { id: d, label: "d [2,1,0]", sub: P2 receives m1, x: 2, y: 1, kind: service }
+    - { id: e, label: "e [2,2,0]", sub: P2 sends m2, x: 3, y: 1, kind: service }
+    - { id: c, label: "c [0,0,1]", sub: P3 local, x: 0, y: 2, kind: store }
+    - { id: f, label: "f [2,2,2]", sub: P3 receives m2, x: 4, y: 2, kind: store }
+  edges:
+    - { from: a, to: b }
+    - { from: b, to: g }
+    - { from: b, to: d, label: m1 }
+    - { from: d, to: e }
+    - { from: e, to: f, label: m2 }
+    - { from: c, to: f }
+  steps:
+    - { focus: [a, b], say: "Each process adds one to **its own** position for each event. P1 goes from `[1,0,0]` to `[2,0,0]`." }
+    - { focus: [b, d], say: "A message carries the sender's vector. P2 takes the larger number in each position, and then adds one to its own: `[2,1,0]`." }
+    - { focus: [e, f], say: "P3 does the same: the maximum of `[0,0,1]` and `[2,2,0]`, plus its own event, is `[2,2,2]`." }
+    - { focus: [a, f], say: "Every number in `a` is at most the number in `f`, so `a` happened before `f`. News of `a` travelled through both messages." }
+    - { focus: [g, e], say: "`[3,0,0]` against `[2,2,0]`: each is larger somewhere. They are **concurrent**. Neither could know about the other, and no clock on a wall can change that." }
+sections:
+  - h: Your computer has two clocks
+    md: |
+      - The **wall clock** (`time.time()`, `Date.now()`) says what time it is. It is corrected from outside, so it can jump forward *or backward*.
+      - The **monotonic clock** (`time.monotonic()`, `performance.now()`) only moves forward. It is meant for measuring durations. Its start point is arbitrary, so its values mean nothing on another machine.
+
+      The rule: **durations and deadlines use the monotonic clock. Dates for humans and for other systems use the wall clock.** To pass a deadline to another service, send the time *left*, not a clock reading.
+
+      ```python
+      start = time.monotonic()
+      handle(request)
+      took = time.monotonic() - start      # never negative
+      ```
+
+      How wrong is the wall clock? A cheap quartz crystal can drift by around 50 parts per million, about 4 seconds a day. NTP corrects this, usually to within milliseconds in a data centre. NTP assumes that the trip there and the trip back take equally long. When they do not, the error can be up to half the round trip, and *nobody is told*.
+  - h: Last writer wins, and who loses
+    md: |
+      Many replicated stores settle a conflict by keeping the value with the highest timestamp. This is **last writer wins** (LWW). It is simple, and all copies end up equal. It has two costs:
+
+      1. **Concurrent writes are dropped.** Both clients got "OK", and one value is gone. This happens with *perfect* clocks too.
+      2. **A fast clock wins against the future.** A value stamped nine minutes ahead beats each real change for nine minutes.
+
+      LWW is fine when each key is written once, or when losing an update is harmless, such as "last seen at". It is not fine for a cart, a balance or a permission.
+    reveal:
+      q: Would perfectly synchronised clocks make last writer wins safe for a shopping cart?
+      a: |
+        No. Two devices each add an item to the same old cart, 200 ms apart. With perfect clocks, the later cart wins, and the first item disappears. The problem is that the second writer had not *seen* the first write. Clocks do not record that.
+  - h: Happened-before, without clocks
+    md: |
+      Leslie Lamport's idea from 1978: forget the time, and ask *could A have influenced B?* A **happened before** B if they are in that order in one process, or if A sent a message that B received, or through a chain of these. Otherwise they are **concurrent**.
+
+      | Tool | Rule | It can tell you | It cannot |
+      |---|---|---|---|
+      | **Lamport clock** | One counter. On receive: `max(mine, theirs) + 1` | An order in which causes come before effects | Whether two events were concurrent |
+      | **Vector clock** | One counter for each process. Merge by maximum | Before, after, or concurrent | Real time. It also grows with the number of writers |
+
+      The interview question is always the direction. If A happened before B, then `L(A) < L(B)`. The reverse is **false**: a smaller Lamport number does not prove that A came first.
+
+      Amazon's 2007 Dynamo paper used vector clocks to keep *both* versions of a cart after a conflict, and gave them to the application to merge. Today's DynamoDB is a different system. Its global tables use LWW by default.
+  - h: When you need order and real time together
+    md: |
+      **Hybrid logical clocks** (HLC) store a pair: the largest wall time seen so far, and a counter for ties. A received message pulls your clock forward, so effects always sort after causes, and the value stays close to real time. CockroachDB uses them. They still depend on clocks that are roughly right: its default limit is 500 ms between nodes, and a node that is too far away shuts itself down.
+
+      **Bounded clocks** go further. Google's TrueTime returns an *interval* that contains the true time. In the 2012 Spanner paper the uncertainty was usually below 7 ms and about 4 ms on average, thanks to GPS and atomic clocks. Spanner takes a commit timestamp, and then **waits** until that timestamp is certainly in the past. It buys order by waiting out the doubt.
+
+      And often you need none of this. If all writes to a record go through one leader or one log partition, a plain sequence number gives a perfect order. **Try that first.**
+  - h: A last word on leap seconds
+    md: |
+      UTC has sometimes added a second to follow the Earth's rotation. Systems handled it by repeating a second (time goes backward), or by *smearing* it over many hours. According to press reports from October 2026, the world's metrology conference voted on 15 October to stop these corrections from 20 May 2027.
+
+      That removes one cause of clock jumps. NTP corrections, virtual machine pauses and human mistakes remain, so the two-clocks rule stays.
+real:
+  name: "Cloudflare, 1 January 2017: the second that ran backward"
+  md: |
+    At midnight UTC a leap second was added. Cloudflare's DNS software, written in Go, measured how long each upstream resolver took by subtracting two wall-clock times. For a moment, time went backward and the result was **negative**.
+    The number went into a weighted random choice. Go's `rand.Int63n` panics when its argument is not positive, so the process crashed. At its peak about 0.2 percent of DNS queries were affected. The fix changed one character: a check for `== 0` became `<= 0`.
+    The deeper fix came in Go 1.9, later that year: `time.Now()` now also carries a monotonic reading, and subtraction uses it. The language made the safe way the default way.
+numbers:
+  - { n: "50 ppm ≈ 4 s a day", what: drift of an uncorrected ordinary quartz clock }
+  - { n: "½ round trip", what: "largest NTP error that uneven network paths can hide" }
+  - { n: "500 ms", what: "CockroachDB's default limit for clock difference between nodes" }
+  - { n: "~4 ms, 2012", what: "average TrueTime uncertainty in the Spanner paper" }
+say: |
+  "I use two rules. For durations and timeouts I use the monotonic clock, because the wall clock can jump backward. For order between machines I do not trust timestamps, because the clock error can be bigger than the gap between two events.
+  If one leader owns the record, a sequence number is enough. If several nodes accept writes, I need to know if one write had seen the other, and that is what a version vector gives me. Lamport clocks give a consistent order, but they cannot tell me that two writes were concurrent.
+  Last writer wins is only acceptable if losing an update is acceptable. With one fast clock, it loses the *right* update."
+traps:
+  - "Saying \"a smaller Lamport timestamp means that it happened first\". Only the other direction is true."
+  - "Proposing better NTP as the fix for lost concurrent updates. Perfect clocks still drop one."
+  - "Sending `time.monotonic()` to another machine as a deadline. The number has no meaning there."
+  - "Adding vector clocks where one leader could simply number the writes."
+cards:
+  - { q: "Which clock measures a timeout, and why?", a: "The monotonic clock. The wall clock can jump, even backward." }
+  - { q: "L(A) < L(B). What do you know?", a: "Only that B did not happen before A. A may have happened before B, or they may be concurrent." }
+  - { q: "When are two vector clocks concurrent?", a: "When each one is larger than the other in at least one position." }
+  - { q: "What does a process do with its vector when it receives a message?", a: "It takes the maximum in each position, and then adds one to its own position." }
+  - { q: "Name two ways that last writer wins loses data.", a: "It drops one of two concurrent writes, and a node with a fast clock beats correct later writes." }
+  - { q: "What is Spanner's commit wait?", a: "After it picks a timestamp, it waits until the clock interval shows that this time has certainly passed. Only then is the commit visible." }
+links:
+  - { t: "Lamport: Time, Clocks, and the Ordering of Events (1978)", u: "https://lamport.azurewebsites.net/pubs/time-clocks.pdf" }
+  - { t: "Cloudflare: How and why the leap second affected our DNS", u: "https://blog.cloudflare.com/how-and-why-the-leap-second-affected-cloudflare-dns/" }
+  - { t: "Spanner: Google's Globally-Distributed Database (OSDI 2012)", u: "https://www.usenix.org/system/files/conference/osdi12/osdi12-final-16.pdf" }
+games:
+  - id: stamp-the-events
+    type: trace
+    title: Stamp eight events
+    level: 4
+    prompt: "Work out the Lamport and vector timestamps on paper first. The hard part is what they allow you to conclude."
+    setup: |
+      Three processes. All counters start at 0. Vectors are written `[P1, P2, P3]`. Each process runs its events from top to bottom. A receive counts as an event.
+
+      ```text
+      P1                    P2                    P3
+      b  local              d  local              a  sends m1 to P1
+      c  receives m1        e  sends m2 to P3     g  receives m2
+      f  sends m3 to P2     h  receives m3
+      ```
+    steps:
+      - q: "What is the **Lamport** timestamp of `f`?"
+        a: ["3"]
+        why: "`a` = 1 and `b` = 1. `c` = max(1, 1) + 1 = 2. `f` = 3."
+      - q: "What is the **vector** of `f`?"
+        a: ["[3,0,1]"]
+        options: ["[3,0,1]", "[3,0,0]", "[2,0,1]", "[3,1,1]"]
+        why: "P1 has had three events, and it learned about one event of P3 through m1. It knows nothing about P2."
+      - q: "What is the vector of `h`?"
+        a: ["[3,3,1]"]
+        options: ["[3,3,1]", "[3,2,1]", "[3,3,2]", "[1,3,1]"]
+        why: "Merge `[0,2,0]` with `[3,0,1]` to get `[3,2,1]`, and then P2 adds one for the receive itself."
+      - q: "`g` has Lamport 3, and `h` has Lamport 4. What is the relation between them?"
+        a: ["They are concurrent"]
+        options: ["g happened before h", "h happened before g", "They are concurrent"]
+        why: "`g` = `[0,2,2]` and `h` = `[3,3,1]`. `g` is larger in P3's position, `h` in the others. The Lamport numbers suggest an order that does not exist."
+      - q: "What is the relation between `a` and `h`?"
+        a: ["a happened before h"]
+        options: ["a happened before h", "h happened before a", "They are concurrent"]
+        why: "`[0,0,1]` is at most `[3,3,1]` in every position. The chain is a, m1, c, f, m3, h, although P3 never wrote to P2."
+      - q: "P1's wall clock was 9 seconds fast during all of this. How many of the eight vectors change?"
+        a: ["0", "none", "zero"]
+        why: "Vectors count events and messages. They never read a clock."
+    why: "Lamport numbers can be compared, but they hide concurrency. Vectors show it. For `g` and `h`, a store that sorted by Lamport number would drop one of two updates that did not know about each other."
+  - id: drift-hours
+    type: estimate
+    title: How long until the lease is worthless?
+    level: 4
+    prompt: |
+      A firewall change blocks NTP, and nobody notices. Server A's clock runs **50 ppm fast**, and server B's runs **50 ppm slow**. They agree at the moment of the change.
+
+      Your lock table stores an expiry as a wall-clock time. The holder writes "10 seconds from now" with its own clock, and other servers compare it with *their* clock. After how many **hours** does the difference between A and B reach the full 10 seconds?
+    calc: "10/(2*50e-6)/3600"
+    answer: 27.8
+    unit: hours
+    within: 1.15
+    steps:
+      - "They drift apart at `50 + 50 = 100 ppm`, or `0.0001` seconds each second."
+      - "`10 ÷ 0.0001 = 100,000` seconds."
+      - "`100,000 ÷ 3,600 ≈ 27.8` hours."
+    why: |
+      In little more than a day, A sees a lease that B has just taken as already expired, and both work at once. Two lessons. Set an alert on clock offset, not only on "NTP is running". And let one place, the lock store, decide on expiry with one clock.
+  - id: siblings
+    type: code
+    title: Keep the versions that nobody has replaced
+    level: 4
+    prompt: |
+      A replicated store finds several versions of one key. Each version is `[value, clock]`, where `clock` maps a node name to a counter. A missing node counts as 0.
+
+      Return the values that must be kept, in input order. Drop a version if another version's clock is **at least as large everywhere and larger somewhere**. If two versions have equal clocks, they are the same write: keep only the first.
+    fn: survivors
+    starter: |
+      function survivors(versions) {
+        // versions: [["milk", { A: 1 }], ["milk+eggs", { A: 1, B: 1 }], ...]
+        return versions.map(v => v[0])
+      }
+    tests:
+      - { in: [[["milk", { A: 1 }], ["milk+eggs", { A: 1, B: 1 }]]], out: ["milk+eggs"] }
+      - { in: [[["phone", { A: 2, B: 1 }], ["laptop", { A: 1, B: 2 }]]], out: ["phone", "laptop"] }
+      - { in: [[["x", { A: 3 }]]], out: ["x"] }
+      - { in: [[]], out: [] }
+      - { in: [[["first", { A: 1, B: 0 }], ["copy", { A: 1 }]]], out: ["first"] }
+      - { in: [[["new", { A: 2, B: 2 }], ["old1", { A: 2, B: 1 }], ["old2", { A: 1, B: 2 }]]], out: ["new"] }
+      - { in: [[["born", {}], ["edit", { C: 1 }]]], out: ["edit"] }
+      - { in: [[["a", { A: 5, B: 1 }], ["b", { A: 4, B: 1, C: 1 }], ["c", { A: 4, B: 1 }], ["d", { B: 7 }], ["e", { A: 5, B: 1 }], ["f", { A: 4, B: 0, C: 1 }]]], out: ["a", "b", "d"] }
+    solution: |
+      function survivors(versions) {
+        const covers = (big, small) =>
+          Object.entries(small).every(([node, count]) => (big[node] ?? 0) >= count)
+        return versions.filter(([, mine], i) =>
+          !versions.some(([, other], j) => {
+            if (i === j || !covers(other, mine)) return false
+            const equal = covers(mine, other)
+            return equal ? j < i : true
+          })
+        ).map(v => v[0])
+      }
+    python: |
+      def survivors(versions):
+          def covers(big, small):
+              return all(big.get(node, 0) >= count for node, count in small.items())
+
+          kept = []
+          for i, (value, mine) in enumerate(versions):
+              replaced = False
+              for j, (_, other) in enumerate(versions):
+                  if i == j or not covers(other, mine):
+                      continue
+                  if not covers(mine, other) or j < i:   # strictly newer, or an earlier copy
+                      replaced = True
+              if not replaced:
+                  kept.append(value)
+          return kept
+    hints:
+      - "Write a helper `covers(big, small)`: is every counter in `small` at most the same counter in `big`?"
+      - "If `covers(other, mine)` is true and `covers(mine, other)` is false, the other version has replaced mine."
+      - "If both are true, the clocks are equal. Then the position decides."
+    complexity: "O(n² × k) time for n versions and k nodes in a clock. n is small in practice."
+    say: |
+      "A version is dead if some other version has seen everything that it has seen, and more. So I compare each pair with one helper that checks whether one clock covers the other. If neither covers the other, the writes were concurrent, and I must keep both and let the application merge.
+      It is quadratic, but a key rarely has more than a few concurrent versions."
+    why: "This is how a Dynamo-style store decides between \"replace\" and \"conflict\". No clock on a wall is involved."
+  - id: address-returns
+    type: sim
+    title: The address that will not stay deleted
+    level: 5
+    role: Engineer on support duty
+    prompt: "A customer has a legal right to have her address deleted. Your store has several replicas and resolves conflicts by last writer wins. The application servers supply the write timestamps."
+    meters:
+      - { id: data, label: Data you can trust, start: 40 }
+      - { id: trust, label: Customer trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "Her report: \"I save an address, then delete it at once. It comes back. If I wait about ten minutes after saving, deleting works.\" Every delete was logged as successful. What do you check?"
+        choices:
+          - { t: "The stored write timestamps of the address and of the delete", to: s2, fx: { trust: 5 }, say: "The address is stamped 14:09:02. The delete, which came later, is stamped 14:00:31." }
+          - { t: "Replica lag, by reading the key from all replicas", to: s1b, fx: { trust: -10 }, say: "All replicas agree with each other: the address is there. Lag would show copies that differ." }
+          - { t: "The cache, by purging her page from it", to: s1b, fx: { trust: -10 }, say: "The page loads fresh from the database, and the address is there." }
+      s1b:
+        text: "The copies agree, and the wrong value is truly stored. An accepted delete had no effect, but only within ten minutes of the save. What does that window suggest?"
+        choices:
+          - { t: "The save carries a time from the future, so compare the timestamps", to: s2, fx: { trust: 5 }, say: "The address is stamped 14:09:02. The delete is stamped 14:00:31." }
+          - { t: "The delete is too weak, so send it at the strongest consistency level", to: slow, fx: { trust: -20 }, say: "All replicas confirm it. All of them then correctly prefer the higher timestamp. Hours go by." }
+      s2:
+        text: "Every record with a future time was written by one server, `app-7`. Its clock has been nine minutes fast since a virtual machine move two days ago. First action?"
+        choices:
+          - { t: "Take app-7 out of traffic, and then correct its clock", to: s3, fx: { data: 25 }, say: "No new bad timestamps. When the clock jumps back, no live request is in the middle of a measurement." }
+          - { t: "Correct the clock on app-7 at once, while it serves traffic", to: s3, fx: { data: 10, trust: -5 }, say: "It stops the problem. But app-7's next edits are stamped *earlier* than its own recent ones, so some are ignored for nine minutes." }
+          - { t: "Set the other servers' clocks nine minutes ahead, so that all agree", to: worse, fx: { data: -40, trust: -30 }, say: "Tokens expire early, invoices carry wrong times, and more records get a future time." }
+      s3:
+        text: "Nine minutes later, new deletes work again. A colleague wants to close the ticket. What is still wrong?"
+        choices:
+          - { t: "Two days of ignored changes: compare the request log with stored data, and apply them again", to: s4, fx: { data: 25, trust: 15 }, say: "You find 212 changes that were accepted and then lost, 31 of them deletions. You repair them, and tell the customers." }
+          - { t: "Nothing, because the future times are now all in the past", to: partial, fx: { trust: -25 }, say: "New changes work. The deletes that lost in the past two days are still lost, and 31 people believe that their data is gone." }
+      s4:
+        text: "Last question, from the lead: \"How do we make this impossible for addresses?\""
+        choices:
+          - { t: "Give each record a version, and accept a change only if the version still matches", to: win, fx: { data: 15, trust: 10 }, say: "A change now says which version it replaces. No clock is involved, and a conflict gives an error instead of silence." }
+          - { t: "Synchronise the clocks more often, and alert when one is 100 ms away", to: guarded, fx: { data: 5 }, say: "The window shrinks from minutes to milliseconds. Two edits at nearly the same time can still lose one." }
+      win: { text: "You read the evidence, stopped the source, repaired the **past**, and removed clocks from the decision. The clock alert is still worth adding, as a second line of defence.", end: win }
+      guarded: { text: "Good monitoring, and it would have caught this in minutes. The data model can still drop a confirmed change.", end: partial }
+      partial: { text: "The symptom has gone, and the damage has not. With last writer wins, losses leave no error, so you must look for them.", end: partial }
+      slow: { text: "More replicas agreed on the wrong answer. Consistency levels do not repair a bad timestamp.", end: fail }
+      worse: { text: "Clocks that agree with each other and disagree with the world break everything that talks to the outside.", end: fail }
+    why: "The clue was the window: a problem that heals after a fixed time suggests a timestamp in the future. Fixing the clock stops new damage. It does not bring back what was lost."
+  - id: which-clock
+    type: sort
+    title: Which clock for this job?
+    level: 4
+    prompt: "Choose the right source of time or order for each job. Some of them look like the wrong kind at first."
+    buckets: [Monotonic clock, Wall clock, Logical clock or counter]
+    items:
+      - { t: "Give up on a database call after 800 ms", b: 0, why: "A duration in one process. A clock correction must not shorten or extend it." }
+      - { t: "Inside the one process that grants leases, end a lease 10 seconds after it was granted", b: 0, why: "One process makes the decision, so this is a duration. With a wall clock, a time correction could end the lease early." }
+      - { t: "Delete a stored file 90 days after upload, although the server restarts each week", b: 1, why: "It is a duration, but a monotonic reading means nothing after a restart. Over 90 days, a small clock error does not matter." }
+      - { t: "Put two updates to one row in order, when all writes go through a single leader", b: 2, why: "The leader can simply number them. A timestamp can repeat or go backward." }
+      - { t: "Print \"ordered on 3 May, 14:05\" on an invoice", b: 1, why: "Humans need calendar time." }
+      - { t: "Check the `exp` field of a token that another service issued", b: 1, why: "Two machines share only calendar time. Allow a small difference, for example 30 to 60 seconds." }
+      - { t: "Decide if two offline edits to one note were made without seeing each other", b: 2, why: "This asks about knowledge, not time. A version vector answers it." }
+      - { t: "Reject a write from a worker whose lock has since moved to another worker", b: 2, why: "A fencing number that grows with each lock grant. Comparing times would bring clock errors back." }
+      - { t: "Let a consumer continue a change log exactly where it stopped", b: 2, why: "A log position is exact. Two changes can share one timestamp." }
+    why: "Short duration in one process: monotonic. Meeting point with humans or other companies: wall clock. \"Which came first, and did it know about the other?\": a counter."
+  - id: hlc-receive
+    type: bug
+    title: The reply that is older than its question
+    level: 5
+    lang: python
+    prompt: |
+      This is the receive step of a hybrid logical clock. Timestamps are compared as pairs `(wall, count)`. Under heavy load, a node sometimes stamps a reply with a **smaller** timestamp than the message it answers. Which line is wrong?
+    code: |
+      def on_receive(self, msg_wall, msg_count):
+          now = wall_ms()
+          latest = max(self.wall, msg_wall, now)
+          if latest == self.wall and latest == msg_wall:
+              self.count = max(self.count, msg_count) + 1
+          elif latest == self.wall:
+              self.count += 1
+          elif latest == msg_wall:
+              self.count = 1
+          else:
+              self.count = 0
+          self.wall = latest
+          return (self.wall, self.count)
+    bug: "        self.count = 1"
+    fix: |
+      ```python
+      self.count = msg_count + 1
+      ```
+    why: |
+      This branch runs when the message is ahead of this node's clock. Take a message stamped `(5000, 7)`. The receiver sets `(5000, 1)`, which is smaller, so the effect sorts before its cause. Under load, many events share one millisecond, and counts grow above 1. That is why quiet tests pass.
+      Setting the count to 0 in the last branch is correct: the wall time is new and larger than both others, so it already wins the comparison.
+    hint: Try a message `(5000, 7)` when the local clock is at 4990.

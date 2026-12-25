@@ -1,0 +1,306 @@
+id: cloud-ai-platforms
+track: cloud
+title: Bedrock, Vertex AI and Azure AI for enterprises
+minutes: 35
+hook: |
+  Your AI assistant for a European bank works. The demo used an API key and your own account, and the business team loves it. Then the bank's
+  security office sends 140 questions. Where is each prompt processed? Who can read it? For how long? Whose key is that? The pilot does not
+  continue until they are answered. **The model was the easy part. The platform around it decides whether you ship.**
+predict:
+  q: |
+    You create the AI resource in Frankfurt and store all documents there. For capacity, the app calls the model through a **global** endpoint.
+    The bank asks: "Is our data processed only in the EU?" What is the true answer?
+  a: |
+    **No.** Data *stored* by the service stays in the place that you chose. *Processing* is a separate question: a global endpoint may send each prompt to
+    any region in the world that has free capacity. Amazon, Google and Microsoft all say so in their documentation. You need an EU-scoped option instead.
+layers:
+  child: |
+    You could phone a clever friend yourself. Or your school sets up a phone room: it checks who you are, writes down who called and when, keeps the call inside the
+    building, and pays one bill. The friend is just as clever. The school can now say yes.
+  client: |
+    You can use leading AI models inside the cloud you already trust, with your own logins, private network, audit records and contract.
+    We still check three things for each model: where it runs, how long anything is kept, and who operates it. These differ between models, even on the same cloud.
+  engineer: |
+    A model platform puts foundation models behind the cloud's IAM, private networking, audit log, quotas and billing. Storage location, processing
+    location, retention and operator are four separate properties, set per model and per endpoint. Capacity is a token quota or reserved throughput, and you design for 429s.
+diagram:
+  caption: One request through an enterprise model platform
+  nodes:
+    - { id: app, label: Bank app, sub: workload identity, x: 0, y: 1, kind: service }
+    - { id: gw, label: Your model gateway, sub: "budget, log, fallback", x: 1, y: 1, kind: service }
+    - { id: iam, label: Cloud IAM + policy, sub: which models are allowed, x: 1, y: 3, kind: store }
+    - { id: pe, label: Private endpoint, sub: no internet path, x: 2, y: 1, kind: service }
+    - { id: router, label: EU-scoped endpoint, sub: picks a region, x: 3, y: 1, kind: service }
+    - { id: r1, label: EU region 1, sub: model servers, x: 4, y: 0, kind: compute }
+    - { id: r2, label: EU region 2, sub: model servers, x: 4, y: 2, kind: compute }
+    - { id: audit, label: Audit and usage log, x: 3, y: 4, kind: store }
+  edges:
+    - { from: app, to: gw }
+    - { from: gw, to: iam, label: short-lived token }
+    - { from: gw, to: pe, label: TLS }
+    - { from: pe, to: router }
+    - { from: router, to: r1 }
+    - { from: router, to: r2 }
+    - { from: router, to: audit, dashed: true }
+  steps:
+    - { focus: [app, gw], say: "The app calls your own thin gateway. It holds the token budget, the logging rules and the fallback order." }
+    - { focus: [gw, iam], say: "There is no API key. The workload has an identity and gets a short-lived token. A policy lists the allowed models." }
+    - { focus: [gw, pe], say: "The call goes through a private endpoint, so it does not use the public internet." }
+    - { focus: [router, r1, r2], say: "The EU-scoped endpoint may choose any region **inside the EU**. You gain capacity without breaking the promise." }
+    - { focus: [router, audit], say: "The platform records who called which model and when. Storing the prompt *text* is a separate choice, and a sensitive one." }
+sections:
+  - h: The same product with three sets of names
+    md: |
+      Names move fast. These are correct in December 2026. In April 2026 Google renamed **Vertex AI** to **Gemini Enterprise Agent Platform**. Azure AI Foundry became
+      **Microsoft Foundry** in November 2025. People still say the old names, so know both.
+
+      | Need | AWS | Google Cloud | Azure |
+      |---|---|---|---|
+      | Platform | Bedrock | Agent Platform (Vertex AI) | Microsoft Foundry |
+      | Login without keys | IAM role | Service account, workload identity | Entra managed identity |
+      | Private path | PrivateLink | Private Service Connect | Private Link |
+      | Stay in one geography | Geographic inference profile | Regional or multi-region endpoint | Data Zone or regional deployment |
+      | Reserved capacity | Provisioned Throughput | Provisioned Throughput | Provisioned throughput units |
+      | Safety filter | Guardrails | Model Armor | Content Safety |
+      | Host for agents | AgentCore | Agent Runtime | Foundry Agent Service |
+
+      Models no longer decide the cloud. Claude is offered on all three. OpenAI's GPT models, once linked to Azure, have been generally available on Bedrock since June 2026.
+      Gemini is the exception: of these three clouds, it lives on Google's.
+  - h: Four questions that people mix into one
+    md: |
+      When a security team asks "where is our data?", split the question:
+
+      1. **At rest.** Where are files, indexes, logs and fine-tuned weights stored? In the region that you choose.
+      2. **Processing.** Where is the prompt turned into an answer? This depends on the *endpoint*: global, geographic or one region.
+      3. **Retention.** Is the prompt kept after the answer, for how long, and can a person read it? This depends on the *model* and on your settings or agreement.
+      4. **Operator.** Who runs the model servers, and under which contract? In Foundry, Claude comes in an Azure-hosted and an Anthropic-hosted form. Microsoft's
+         documentation says that the second may process data outside Azure.
+
+      A provider can promise "we do not train on your data" and still keep flagged prompts for 30 days to look for abuse. Both statements are true, and only the second
+      surprises a bank.
+    reveal:
+      q: "The bank turns on full logging of prompts and answers \"for the audit\". Zero retention was agreed with the provider. What have you just created?"
+      a: |
+        Your own retention problem. The provider keeps nothing, and your log now holds customer names and account details, perhaps for years. Log the metadata (who, when, which
+        model, token counts, a request id). If you must keep text, remove personal data first, encrypt it with the bank's own key, limit who can read it, and set an expiry date.
+  - h: "Capacity: why it fails on the first busy Monday"
+    md: |
+      Shared capacity comes with limits on requests and tokens per minute. Bedrock has a detail that catches many teams. When a request starts, it takes **input tokens plus `max_tokens`** from your quota.
+      At the end, it corrects this to the real use. For many Claude models, each output token then counts five times or more, so check the model's page.
+
+      Take a quota of 2,000,000 tokens a minute, prompts of 4,000 tokens and `max_tokens` of 64,000 "to be safe". Each start reserves 68,000. A burst of 29 requests uses almost the whole quota,
+      although the answers are 500 tokens long. Setting `max_tokens` near the real length is the cheapest capacity you will ever buy.
+
+      Then, in order: retry 429s with backoff and jitter, use an endpoint with a wider *allowed* geography, move batch work to a batch API, cache repeated prompt prefixes, and buy **reserved throughput** for
+      the steady base. As with servers, you pay for reserved throughput when it is idle, so size it to the floor and let the peak overflow to shared capacity.
+  - h: How to choose, and how to stay free to leave
+    md: |
+      **Choose the cloud where the data, the identities and the approved contract already are.** Moving a model call is easy. Moving two petabytes and a security approval is not. Existing spending commitments
+      often count too, so the budget may already be there.
+
+      Going **direct to the model company** wins when you need a feature on its first day, or when no cloud agreement exists. Cloud versions can differ in limits, features and release dates even when the model
+      name is the same.
+
+      Stay free to leave with three habits:
+
+      - A thin adapter of your own in front of the model call. Not a framework, one module.
+      - Prompts and tool definitions in your repository, not in a vendor's console.
+      - An **evaluation set** from the client's real tasks. Without it, "we can switch models" is only a hope. The same prompt on another model can pass 95 percent of cases and fail the 5 percent that matter.
+
+      Managed retrieval and managed agents save weeks, and they are the hardest parts to move. Use them on purpose.
+real:
+  name: "Claude Fable 5 on Bedrock, June 2026"
+  md: |
+    It is tempting to approve Bedrock once, with one sentence about privacy, and reuse it for every model. In June 2026 Claude Fable 5 arrived with a different rule. Anthropic requires data for this
+    class of model to be kept for up to 30 days for safety review. At launch AWS made customers opt in explicitly, by setting a retention mode called `provider_data_share`, before they could call the model at all. AWS
+    has since documented further modes, and its advice was to isolate such models in a separate project while production stays at `none`. An account set to `none` gets an error, not a silent
+    exception. The lesson for a security review: **approve a model with its settings, not a platform.** These rules changed several times in 2026, so read the current page before you answer a client.
+numbers:
+  - { n: "4", what: "separate questions: at rest, processing, retention, operator" }
+  - { n: "input + max_tokens", what: "taken from a Bedrock token quota when a request starts" }
+  - { n: "30 days", what: "typical upper limit where a provider keeps prompts for abuse or safety review" }
+  - { n: "April 2026", what: "Vertex AI was renamed Gemini Enterprise Agent Platform" }
+say: |
+  "I would run the model on the cloud where the client's data and identities already are, because the approval is harder to move than the model. I split the data question into four: where it is stored, where
+  the prompt is processed, how long anything is kept, and who operates the servers. For an EU bank I would use an EU-scoped endpoint, not the global one, call it over a private endpoint with a
+  workload identity instead of a key, and allow only reviewed models by policy. For capacity I set `max_tokens` close to the real answer length, retry with backoff, and reserve throughput for the steady base. I keep
+  a thin adapter and an evaluation set, so changing the model is a tested decision and not a rewrite."
+traps:
+  - "Answering \"it runs in Frankfurt\" when only the storage does. Name the processing scope of the endpoint."
+  - "Treating \"no training on your data\" as \"nothing is retained\". They are different promises."
+  - "Approving a platform once and assuming that every new model on it follows the same rules."
+  - "Leaving `max_tokens` at the maximum and asking for a bigger quota."
+cards:
+  - { q: "Which four questions hide inside \"where is our data?\"", a: "Where it is stored, where it is processed, how long it is retained, and who operates the model servers." }
+  - { q: "What does a global endpoint give, and what does it cost you?", a: "The most capacity, with no promise about which country processes the prompt." }
+  - { q: "Vertex AI is called what since April 2026?", a: "Gemini Enterprise Agent Platform." }
+  - { q: "Why can a high `max_tokens` cause throttling when answers are short?", a: "On Bedrock, input plus `max_tokens` is reserved from the quota when the request starts, and corrected only at the end." }
+  - { q: "Why does an organisation rule that allows only Frankfurt break an EU inference profile?", a: "The profile may route to other EU regions, so the policy must allow the model calls in every destination region." }
+  - { q: "What makes a change of model safe?", a: "An evaluation set from real tasks, run before the switch. An adapter alone only makes it compile." }
+links:
+  - { t: "Bedrock data retention modes", u: "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html" }
+  - { t: "Google: where your data lives and is processed", u: "https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/data-residency" }
+  - { t: "Microsoft Foundry deployment types", u: "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types" }
+  - { t: "How Bedrock counts tokens against quota", u: "https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html" }
+games:
+  - id: which-question
+    type: sort
+    title: What does this statement really answer?
+    level: 4
+    prompt: "Each line comes from a vendor answer in a security review. Which of the four questions does it answer? Put it under that one, and do not assume that it answers the others."
+    buckets: [At rest, Processing, Retention, Operator]
+    items:
+      - { t: "The vector index and uploaded documents are in eu-central-1", b: 0, why: "It says where stored data lives. It says nothing about where prompts run." }
+      - { t: "Requests may be served by any EU region in the inference profile", b: 1, why: "This is the scope of inference." }
+      - { t: "Inputs flagged by a classifier can be reviewed for up to 30 days", b: 2, why: "It describes how long prompts are kept and why." }
+      - { t: "The model company runs this service on its own infrastructure under its own data terms", b: 3, why: "It says who runs the servers and which contract applies." }
+      - { t: "We chose the Global deployment type because it has the highest quota", b: 1, why: "They told you, without noticing, that processing can happen anywhere." }
+      - { t: "Fine-tuned weights are encrypted with your key in the chosen region", b: 0, why: "Weights are a stored asset." }
+      - { t: "The account is set to a mode that discards prompts after the response", b: 2, why: "This is a zero retention setting." }
+    why: "Vendors usually answer the easiest of the four. A good forward deployed engineer notices which ones are still open and asks for them in writing."
+  - id: denied-in-europe
+    type: choice
+    title: The role is allowed, and the call is denied
+    level: 5
+    prompt: |
+      A client on AWS has a strict organisation policy: all actions outside `eu-central-1` are denied. Your app runs there, and its IAM role allows the model and the inference profile.
+      When you call the model with the **EU geographic inference profile**, you get `AccessDeniedException`, with "explicit deny in a service control policy". Calling an older model directly in
+      `eu-central-1` works. The client must keep processing inside the EU. What do you propose?
+    options:
+      - { t: "Allow the needed Bedrock inference actions in the profile's other EU regions, and keep the deny for everything else", ok: true, why: "The profile may route to any of its EU regions, so the policy must allow all of them. A narrow exception keeps processing in the EU and leaves other services blocked." }
+      - { t: "Switch to the global inference profile, so the call no longer depends on one region", why: "It breaks the one requirement that cannot move. Prompts could be processed outside the EU." }
+      - { t: "Add `bedrock:*` on all resources to the application's IAM role", why: "An explicit deny in a service control policy wins over every allow. More permissions on the role change nothing, except to weaken it." }
+      - { t: "Remove the region policy, since the profile already keeps the data in the EU", why: "The policy also stops people from creating databases and servers elsewhere. You would drop a company-wide control to fix one call." }
+      - { t: "Send a quota increase request for `eu-central-1`", why: "A quota problem gives a throttling error, not an explicit deny. You would wait days for something unrelated." }
+    why: "Read the error: *explicit deny in a service control policy*. Then remember what an inference profile is: permission to run in several regions. Bring the client the exact policy change and the list of regions, because their security team must approve it."
+  - id: max-tokens-burst
+    type: estimate
+    title: The capacity hidden in one parameter
+    level: 4
+    prompt: |
+      A Bedrock quota is 2,000,000 tokens per minute. A burst arrives at the start of a minute, so no request has finished yet. Each request has 4,000 input tokens and `max_tokens` of 16,000. Real answers are about
+      600 tokens. The platform reserves input plus `max_tokens` when a request starts. If you lower `max_tokens` to 1,000, how many **more** requests from the burst are admitted?
+    calc: "2000000/(4000+1000) - 2000000/(4000+16000)"
+    answer: 300
+    unit: requests
+    within: 1.1
+    steps:
+      - "Now: each start reserves `4,000 + 16,000 = 20,000`, so `2,000,000 / 20,000 = 100` requests."
+      - "After: each start reserves `4,000 + 1,000 = 5,000`, so `400` requests."
+      - "Difference: `400 − 100 = 300`, with no new quota and no extra cost."
+    why: "The answers were never 16,000 tokens long, but the platform had to assume they might be. Keep a margin above the longest real answer, and handle the stop reason that says the limit was reached. Otherwise you trade throttling for cut-off answers."
+  - id: leaky-fallback
+    type: bug
+    title: The fallback that left Europe
+    level: 5
+    lang: python
+    prompt: |
+      The contract says that prompts are processed only in the EU. An auditor finds that about 2 percent of requests, all between 09:00 and 10:00, were not. All tests pass. Which line causes it?
+    code: |
+      EU_PROFILE = "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+      def candidates(tenant):
+          yield EU_PROFILE
+          if tenant.batch_ok:
+              return
+          yield EU_PROFILE.replace("eu.", tenant.overflow_scope + ".", 1)
+
+      def ask(tenant, messages):
+          for model_id in candidates(tenant):
+              for attempt in range(3):
+                  try:
+                      return client.converse(modelId=model_id, messages=messages)
+                  except client.exceptions.ThrottlingException:
+                      sleep(random.uniform(0, 2 ** attempt))
+          raise Busy("no capacity in allowed scope")
+    bug: "    yield EU_PROFILE.replace(\"eu.\", tenant.overflow_scope + \".\", 1)"
+    fix: |
+      Make residency a limit on the candidates, not a preference:
+      ```python
+      for scope in tenant.allowed_scopes:        # ["eu"] for this bank
+          yield PROFILES[scope]
+      ```
+      Also deny the global profile for this account in an organisation policy, so that a future bug gives an error and not a breach.
+    why: |
+      The second candidate is used only after three throttled attempts, which happens in the morning peak. Its scope comes from a tenant setting, and nothing checks that value against the contract. With `global`, the id becomes `global.anthropic...` and any region may process the prompt. Retry and
+      fallback paths run rarely, so tests miss them, and they are where compliance promises break. For this client, "busy, try again" is the correct failure.
+    hint: "What is different about the hour between 09:00 and 10:00?"
+  - id: security-review
+    type: sim
+    title: "Client call: the bank's security office"
+    level: 5
+    role: Forward deployed engineer for an AI assistant
+    prompt: "The pilot worked. The head of security decides today whether it continues. Be exact: she writes everything down."
+    meters:
+      - { id: trust, label: Security's trust, start: 45 }
+      - { id: pace, label: Project pace, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"Simple question. Does our customers' data stay in the EU?\" The pilot stores documents in Frankfurt and calls a global endpoint."
+        choices:
+          - { t: "\"Stored data, yes. Processing, no: the pilot uses a global endpoint. I will move it to an EU-scoped one before any real customer data goes in.\"", to: s2, fx: { trust: 25, pace: -5 }, say: "She looks up. \"You are the first vendor this year to separate those two.\"" }
+          - { t: "\"Yes. Everything is in Frankfurt.\"", to: s1b, fx: { trust: -10 }, say: "She writes down the word \"everything\". Her engineer opens the configuration." }
+          - { t: "\"The cloud provider is certified for all of that.\"", to: s1b, fx: { trust: -15 }, say: "\"I did not ask about them. I asked about your design.\"" }
+      s1b:
+        text: "Her engineer reads aloud: \"The endpoint name starts with *global*.\" The room is quiet."
+        choices:
+          - { t: "\"You are right, and my answer was wrong. Storage is in Frankfurt, processing is not limited. The pilot had only test data. I will change it and send you the evidence.\"", to: s2, fx: { trust: 15, pace: -10 }, say: "A clean correction. She crosses out one word and writes another." }
+          - { t: "\"In practice it almost always uses the nearest region.\"", to: s_out, fx: { trust: -40 }, say: "\"Almost always\" is not a term in her contract." }
+      s2:
+        text: "\"Next. Does anyone keep our prompts?\" The team wants the newest model. Its page says that data may be kept for up to 30 days for safety review."
+        choices:
+          - { t: "\"It depends on the model. The newest one can keep data for up to 30 days. I suggest a model that works with zero retention, and I will show you the quality difference on your own cases.\"", to: s3, fx: { trust: 20, pace: -5 }, say: "\"Then why would we need the newest one?\" It is a fair question, and your evaluation can answer it." }
+          - { t: "\"No, they do not train on your data.\"", to: s2b, fx: { trust: -15 }, say: "\"That is not what I asked. I asked about keeping, not training.\"" }
+          - { t: "\"We will take the newest model and ask for an exception later.\"", to: s2b, fx: { trust: -20, pace: 5 }, say: "\"Later\" is the word that she likes least." }
+      s2b:
+        text: "She waits. \"I will ask once more. After the answer is sent, does a copy of the prompt exist anywhere outside our own systems?\""
+        choices:
+          - { t: "\"With the newest model, yes, for up to 30 days. With the other one, no, once we set zero retention. I recommend the second.\"", to: s3, fx: { trust: 20, pace: -10 }, say: "She nods and writes two lines." }
+          - { t: "\"I would need to check with legal.\"", to: s_wait, fx: { trust: -5, pace: -35 }, say: "It is honest, but the page was public and the meeting was in the calendar for two weeks." }
+      s3:
+        text: "\"Last. Your developer had an API key in a file. How does the live system log in, and what happens if somebody picks another model next month?\""
+        choices:
+          - { t: "\"No key at all: the service has its own identity with short-lived tokens. And a policy at organisation level denies every model that you have not approved.\"", to: s_win, fx: { trust: 20, pace: 10 }, say: "\"So the platform refuses, even if your team forgets?\" \"Yes.\" She closes the notebook." }
+          - { t: "\"The key is now in the secret manager, and we rotate it every 90 days.\"", to: s_cond, fx: { trust: -5 }, say: "It is better than a file. It is still a long-lived key that works from anywhere, and it does not answer her second question." }
+      s_win: { text: "Approved for production. You separated storage from processing, and training from retention, and you replaced promises with controls that she can test.", end: win }
+      s_cond: { text: "Approved for a limited group, with another review in six weeks. A stored key and no model policy leave two questions open.", end: partial }
+      s_wait: { text: "The decision moves to next month's meeting. Nothing was wrong with the design. The answers were not ready.", end: partial }
+      s_out: { text: "The pilot is stopped. The technical fix took one line. The trust would take a year.", end: fail }
+    why: "Security people do not expect perfection. They expect exact words, an early correction and controls that do not depend on someone remembering."
+  - id: insurer-platform
+    type: design
+    title: An assistant for a European insurer
+    level: 5
+    prompt: |
+      An insurer wants an assistant that reads claims. Steady load runs all day, with three times as much between 08:30 and 10:00. In that peak, a claim may wait up to a minute, but steady work must never be throttled.
+      Build it on whichever cloud they use. The names differ, the parts do not.
+    budget: 10
+    unit: complexity points
+    needs:
+      - Prompts are processed only in the EU
+      - One region without capacity does not stop the service
+      - Steady load is never throttled, and the peak may queue briefly
+      - No long-lived credentials
+      - A new model version cannot quietly make decisions worse
+    parts:
+      - { id: euscope, name: EU-scoped multi-region endpoint, cost: 2, note: "Routes between EU regions" }
+      - { id: oneregion, name: Single-region endpoint, cost: 1, note: "Strictest location, one pool of capacity" }
+      - { id: globalep, name: Global endpoint, cost: 1, note: "Largest pool of capacity" }
+      - { id: identity, name: Workload identity, cost: 1, note: "Short-lived tokens from the platform" }
+      - { id: vaultkey, name: API key in a secret manager, cost: 1, note: "Encrypted and rotated each quarter" }
+      - { id: base, name: Reserved throughput for the base, cost: 3, note: "Overflow goes to shared capacity" }
+      - { id: peak, name: Reserved throughput for the peak, cost: 7, note: "Never throttled at any hour" }
+      - { id: queue, name: Queue with backoff, cost: 1, note: "Holds requests when capacity is short" }
+      - { id: evals, name: Evaluation gate on real claims, cost: 2, note: "Pinned version, tested before a change" }
+      - { id: tune, name: Fine-tuned model, cost: 4, note: "Trained on past claims" }
+    checks:
+      - { label: Processing stays in the EU, any: [euscope, oneregion], none: [globalep], why: "A global endpoint gives no promise about location, and even as a fallback it would be used exactly at the busy hour." }
+      - { label: Survives one region without capacity, all: [euscope], why: "A single-region endpoint is strict about location, but it has nowhere to go." }
+      - { label: Steady load is not throttled, any: [base, peak], why: "Shared capacity can be throttled at any time. The steady part needs a reservation." }
+      - { label: The peak can wait, any: [queue, peak], why: "The peak lasts 90 minutes and a minute of delay is allowed. A queue is far cheaper than reserved capacity that sits idle for the rest of the day." }
+      - { label: No long-lived credentials, all: [identity], none: [vaultkey], why: "A key in a vault is still a long-lived key. A workload identity has nothing to steal for long." }
+      - { label: Model changes are tested, all: [evals], why: "Without a pinned version and a test set, you learn about a worse model from customers." }
+    model: [euscope, identity, base, queue, evals]
+    why: "The model costs 9. Reserving the full peak costs 7 and leaves no budget for the evaluation gate. The fine-tuned model answers a question that nobody asked, and it makes every later change harder."
+    hint: "Which need explicitly allows a delay? That is where you can save points."

@@ -1,0 +1,406 @@
+id: dsa-graphs
+track: dsa
+title: BFS, DFS, topological order and union-find
+minutes: 45
+hook: |
+  A company releases 300 services in one night. A script deploys each service after the ones it depends on. At 02:10 the script prints "circular dependency" and stops.
+  The team removes a dependency, and it stops again. After two hours someone draws the graph on paper. There is no circle. Two services simply shared one library,
+  and the script treated **"seen before"** as **"cycle"**. One wrong word in a graph search cost the night.
+predict:
+  q: |
+    A city grid has 1,000,000 cells and 1,000 charging stations. For every cell you want the walking distance to its nearest station. One breadth-first search from
+    each station costs about 1,000 × 1,000,000 steps. How can you do it with about 1,000,000 steps?
+  a: |
+    Start **one** search with all 1,000 stations in the queue at distance 0. The waves grow together, and each cell is reached first by its nearest station.
+    It is the same as adding an imaginary node connected to every station and searching from there.
+layers:
+  child: |
+    Drop a stone in a pond. The wave reaches near things first and far things later. That is one way to search. The other way is a maze: follow one path to the end,
+    come back to the last corner, and try the next path. Both ways visit everything if you mark the places where you have been.
+  client: |
+    Your services, teams and suppliers form a network. We use a few simple searches on it: how many steps apart two things are, what must happen before what, whether two things
+    wait for each other forever, and which things are connected at all. Each takes seconds, even for millions of links.
+  engineer: |
+    BFS gives shortest paths by edge count, DFS exposes structure such as back edges, and Kahn's algorithm gives a topological order or proves that a cycle exists, all in O(V + E).
+    Union-find answers connectivity while edges are only added, in nearly constant amortised time. Most hard questions are about choosing the right *node*, not the right search.
+diagram:
+  caption: A release plan as a graph, removed layer by layer (Kahn's algorithm)
+  nodes:
+    - { id: lib, label: shared-lib, sub: waits for 0, x: 0, y: 1, kind: store }
+    - { id: auth, label: auth, sub: waits for 1, x: 1, y: 0, kind: service }
+    - { id: billing, label: billing, sub: waits for 1, x: 1, y: 2, kind: service }
+    - { id: api, label: api, sub: waits for 2, x: 2, y: 1, kind: service }
+    - { id: web, label: web, sub: waits for 1, x: 3, y: 1, kind: external }
+  edges:
+    - { from: lib, to: auth }
+    - { from: lib, to: billing }
+    - { from: auth, to: api }
+    - { from: billing, to: api }
+    - { from: api, to: web }
+  steps:
+    - { focus: [lib], say: "Count how many services each one waits for. Only `shared-lib` waits for nothing, so it is the first layer." }
+    - { focus: [auth, billing], say: "Remove it. `auth` and `billing` drop to zero together, so they can deploy in parallel." }
+    - { focus: [auth, billing, api], say: "`api` is reached by two paths. That is a diamond, **not** a cycle. It must wait until its count is zero, not until it is first seen." }
+    - { focus: [api, web], say: "Then `api`, then `web`. Four layers mean four rounds, however many workers you have." }
+    - { focus: [web], say: "If services remain but none has a count of zero, those services contain a cycle or depend on one." }
+sections:
+  - h: Choose the search from the question
+    md: |
+      | Question | Tool | Why |
+      |---|---|---|
+      | Fewest steps, all steps cost the same | BFS | Reaches nodes in order of distance |
+      | Steps cost 0 or 1 | BFS with a deque | Push cost-0 moves to the front |
+      | Steps have different positive costs | Dijkstra | See the advanced track |
+      | What must come before what? | Kahn or DFS finish order | Needs a directed graph without cycles |
+      | Is there a directed cycle? | DFS with three states, or Kahn | "Seen" is not enough |
+      | Are these connected, while links are added? | Union-find | No new search for each question |
+
+      Give the cost as **O(V + E)**, and then say how large E is. A grid has about 4V edges. A graph where everybody knows everybody has V², and then E dominates.
+  - h: "BFS: mark when you push"
+    md: |
+      The queue holds nodes in order of distance, and it only ever contains two neighbouring distances. So the first time you reach a node is by a shortest path.
+
+      Mark a node **when you push it**, not when you pop it. If you mark it on pop, every neighbour pushes its own copy. On a dense graph the queue then grows towards E instead of V.
+
+      The hard step is to decide what a node is. Ask: *which facts change what I may do next?* All of them belong in the node.
+
+      - Break through at most `k` walls: the node is `(row, column, walls broken)`.
+      - Collect keys that open doors: the node is `(row, column, set of keys)`.
+
+      The same cell with fewer walls broken is a **different** node. If you mark only the cell, a short path that wasted its budget blocks a longer path that would have worked.
+    reveal:
+      q: "A 1,000 × 1,000 grid with k = 50 has 51 million states. How can you store less than one bit for each state?"
+      a: |
+        Store for each cell only the *smallest* number of walls broken so far. BFS arrives in order of distance, so a later arrival is useful only if it has broken strictly fewer walls.
+        That is one small number per cell. The worst-case time is the same, but the memory is 50 times smaller in entries.
+  - h: Three states for directed cycles
+    md: |
+      ```python
+      def has_cycle(graph):                       # graph: list of neighbour lists
+          state = [0] * len(graph)                # 0 new, 1 on the current path, 2 finished
+          def visit(v):
+              state[v] = 1
+              for w in graph[v]:
+                  if state[w] == 1 or (state[w] == 0 and visit(w)):
+                      return True
+              state[v] = 2
+              return False
+          return any(state[v] == 0 and visit(v) for v in range(len(graph)))
+      ```
+
+      An edge to a state-1 node returns to the path that you are standing on. That is a cycle. An edge to a state-2 node is only a second route to finished work. Two states can work for
+      *undirected* graphs, if you ignore the edge you just came from.
+
+      Say one more thing before you are asked: Python stops at about 1,000 nested calls by default, so a chain of 100,000 nodes needs an explicit stack, or Kahn's algorithm.
+  - h: "Topological order: more than one list"
+    md: |
+      **Kahn's algorithm** counts incoming edges, puts every node with count zero in a queue, removes them, and lowers the counts of their neighbours. If it outputs fewer than V nodes, there is a cycle.
+
+      It also answers better questions. Process the queue round by round and you get parallel layers. Carry a number along the edges and you get the earliest finish: `start[w] = max(finish of everything before w)`.
+      This is a longest path. It is hard in general graphs, but easy in a directed graph without cycles, because the order guarantees that every input is final before you use it. Run the same idea backwards and you know
+      which tasks can be late without delaying the release.
+  - h: Union-find, and when it is the wrong tool
+    md: |
+      ```python
+      def find(x):
+          while parent[x] != x:
+              parent[x] = parent[parent[x]]       # path halving
+              x = parent[x]
+          return x
+      ```
+
+      Each group is a tree, and its root is the group's name. `union(a, b)` links the root of the smaller group under the root of the larger one. With both tricks, m operations cost `O(m α(n))`, and `α(n)` is at most 4 for
+      any input that fits in the universe. Without them, a chain makes `find` O(n).
+
+      It cannot **delete** a link. If links only disappear and you know all removals in advance, go backwards: start with the final state and *add* the links in reverse. It also cannot give you
+      a path, a distance or a direction. If the question contains one of those words, go back to a search.
+    reveal:
+      q: "You add undirected links one at a time. How does union-find tell you that a link closes a cycle?"
+      a: "Both ends already have the same root, so a path between them existed. The new link is redundant. Kruskal's algorithm for a minimum spanning tree skips a link for exactly this reason."
+real:
+  name: How PostgreSQL finds a deadlock
+  md: |
+    Two transactions that wait for each other will wait forever. PostgreSQL's lock manager describes this as a "waits-for" graph: each process is a node, and an edge goes from A to B if A waits for B. Its README says that
+    there is a deadlock if and only if this graph contains a cycle. The interesting part is *when* it looks. A blocked process first goes to sleep without any check and sets a timer, one second by default (`deadlock_timeout`).
+    Only if the timer fires does it search for a cycle that includes itself. Most waits end sooner, so most waits pay nothing. The README also separates "hard" edges, from locks already held, from "soft" edges, which come only from the order of the
+    waiting queue. A cycle with a soft edge can sometimes be solved by reordering the queue, so nobody is aborted.
+numbers:
+  - { n: "O(V + E)", what: "BFS, DFS and topological sort" }
+  - { n: "1 second", what: "PostgreSQL's default wait before it searches for a deadlock cycle" }
+  - { n: "about 1,000", what: "nested calls before Python raises RecursionError by default" }
+say: |
+  "First I decide what a node is. Here the move I can make depends on the cell and on how many walls I have already broken, so the state is both. All moves cost one, so BFS gives the shortest path. I mark a state when I push it, so it enters the queue once.
+  There are rows times columns times k plus one states and four moves from each, so that is the cost. I can reduce memory by keeping only the fewest walls broken for each cell, because BFS arrives in distance order.
+  If moves had different costs, I would change to Dijkstra."
+traps:
+  - "Reporting a cycle when a directed search meets any visited node. Diamonds are normal. Only a node on the current path closes a cycle."
+  - "Using DFS for the fewest steps. It finds *a* path, not the shortest one."
+  - "Marking the cell when the state is (cell, resource left)."
+  - "Using union-find for directed dependencies. It ignores direction, so A→B, A→C, B→D, C→D looks like a cycle."
+cards:
+  - { q: "Why mark a node when you push it in BFS?", a: "So that it enters the queue only once. Marking on pop allows one copy for each incoming edge." }
+  - { q: "In a directed DFS, which edge proves a cycle?", a: "An edge to a node that is still on the current path (state 1). An edge to a finished node does not." }
+  - { q: "How does Kahn's algorithm report a cycle?", a: "It outputs fewer nodes than the graph has. The rest never reach a count of zero." }
+  - { q: "What can union-find not do?", a: "Delete links, respect direction, or give a path or distance." }
+  - { q: "Links are removed over time and you know the list. How can you use union-find?", a: "Process the removals backwards, so each one becomes an addition." }
+  - { q: "How do you find the distance to the nearest of many sources?", a: "One BFS that starts with every source in the queue at distance 0." }
+  - { q: "Why is the longest path easy in a directed graph without cycles?", a: "In topological order, every predecessor is final before you use it, so one pass with max is enough." }
+links:
+  - { t: "PostgreSQL lock manager README: deadlock detection", u: "https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/README" }
+  - { t: "Python graphlib: topological sorting with parallel layers", u: "https://docs.python.org/3/library/graphlib.html" }
+games:
+  - id: route-the-graph
+    type: sort
+    title: Which search does the ticket need?
+    level: 4
+    prompt: "Pick the leanest tool that always gives the right answer. Every stated detail matters."
+    buckets: ["Plain BFS", "BFS on an expanded state", "Topological order", "Union-find"]
+    items:
+      - { t: "Fewest introductions between two people in a social network", b: 0, why: "Every step costs one, and the person is the whole state." }
+      - { t: "Fewest flights to Lima if you may use at most one overnight flight", b: 1, why: "The node is (city, overnight already used). The city alone would hide valid routes." }
+      - { t: "Minutes until a fire that starts in 40 rooms at once reaches every room, one door per minute", b: 0, why: "Put all 40 rooms in the queue at the start. The state is still only the room." }
+      - { t: "Earliest finish of a build in which each step has a duration and prerequisites", b: 2, why: "It is a longest path in a directed graph without cycles, so process it in topological order." }
+      - { t: "After each new cable is laid, report how many separate networks remain", b: 3, why: "Links are only added, and you need only a count of groups." }
+      - { t: "Cables are cut one at a time from a known list. After each cut, report whether A still reaches B", b: 3, why: "Run the list backwards. Each cut becomes an added link." }
+      - { t: "Fewest moves for a robot in a maze where coloured keys open doors", b: 1, why: "The node is (cell, set of keys). Returning to a cell with a new key is progress." }
+      - { t: "Find an order for database migrations, or show that none exists", b: 2, why: "Kahn's algorithm gives an order, or stops early when there is a cycle." }
+    why: "First ask what a node is. Then ask whether links have a direction, whether they cost the same, and whether they are only added."
+    hint: "If the same place can be better or worse to be in, the place alone is not the state."
+  - id: union-trace
+    type: trace
+    title: Union by size, step by step
+    level: 4
+    prompt: "Follow the parent array by hand. This is a frequent whiteboard question."
+    setup: |
+      Nodes are 1 to 6, each its own root. `union(a, b)` finds both roots and links the root of the **smaller** group under the root of the **larger** one.
+      On a tie, b's root goes under a's root. `find` points every node on its path directly to the root.
+
+      Calls so far: `union(1, 2)`, `union(3, 4)`, `union(4, 5)`.
+    steps:
+      - { q: "What is parent[5]?", a: ["3"], why: "The root of 4 is 3, with size 2. Node 5 has size 1, so its root goes under 3, not under 4." }
+      - { q: "Now `union(2, 5)`. Which node is the root of the merged group?", a: ["3"], why: "The roots are 1 (size 2) and 3 (size 3). The smaller one goes under the larger one, so parent[1] = 3." }
+      - { q: "Before the next find, what is parent[2]?", a: ["1"], why: "`union` changes only a root. Node 2 still points to 1." }
+      - { q: "Now `find(2)`. What is parent[2] afterwards?", a: ["3"], why: "The path is 2 → 1 → 3. Compression points node 2 directly to 3." }
+      - { q: "How many groups are there now?", a: ["2"], why: "{1, 2, 3, 4, 5} and {6}. Six nodes minus four successful unions is two." }
+      - { q: "Now `union(1, 4)`. What does it tell you?", a: ["The link 1–4 closes a cycle"], options: ["The link 1–4 closes a cycle", "The group size becomes 6", "Node 4 becomes the root", "Nodes 1 and 4 were directly linked before"], why: "Both have root 3, so a path already existed. It does not say that there was a direct link: 1 and 4 were joined through 2 and 5." }
+      - { q: "Remove path compression but keep union by size. With 1,000,000 nodes, what is the longest possible path from a node to its root, in links?", a: ["19"], options: ["19", "1,000", "500,000", "999,999"], why: "A node gets one link deeper only when its group is linked under one that is at least as large, so the group at least doubles. A million can hold only 19 doublings, because 2^20 is more than a million. So union by size alone already gives O(log n)." }
+    why: "Only roots are linked, and only finds shorten paths. The number of groups is the number of nodes minus the number of unions that joined two different roots."
+  - id: false-cycle
+    type: bug
+    title: The cycle that was not there
+    level: 4
+    lang: python
+    prompt: |
+      This is the release script from the start of the lesson. For `web → api, web → auth, api → lib, auth → lib` it reports a cycle. It should not. Which line is at fault?
+    code: |
+      NEW, ACTIVE, DONE = 0, 1, 2
+
+      def find_cycle(graph):
+          state = {v: NEW for v in graph}
+
+          def visit(v):
+              state[v] = ACTIVE
+              for dep in graph[v]:
+                  if state[dep] != NEW:
+                      return True
+                  if visit(dep):
+                      return True
+              state[v] = DONE
+              return False
+
+          return any(state[v] == NEW and visit(v) for v in graph)
+    bug: "            if state[dep] != NEW:"
+    fix: |
+      ```python
+      if state[dep] == ACTIVE:
+          return True
+      if state[dep] == NEW and visit(dep):
+          return True
+      ```
+      With `== ACTIVE`, a finished node falls through to the next line. The extra `NEW` check there stops it from being visited again.
+    why: |
+      `lib` is reached through `api` and finishes with state `DONE`. Then `auth` reaches it again, and `!= NEW` is true. A second route is not a loop. Only an `ACTIVE` node is on the current path.
+      If you changed only this line, results would be right, but finished nodes would be searched again, which can take exponential time on a chain of diamonds.
+    hint: "What is the state of `lib` when `auth` looks at it?"
+  - id: shrinking-network
+    type: choice
+    title: Report after every cut
+    level: 5
+    prompt: |
+      A network has 200,000 nodes and 300,000 cables. You receive the full list of 250,000 cables in the order in which they will be cut. After **each** cut you must output the size of the largest connected group.
+      Which plan is correct and fast enough?
+    options:
+      - { t: "Start with the 50,000 cables that survive, then add the cut cables in reverse with union-find, tracking the largest size", ok: true, why: "Adding a link can only make the largest group bigger, so one variable is enough. Record it before each addition, then reverse the answers. The cost is close to linear." }
+      - { t: "After each cut, run a BFS from both ends of the cable and compare the sizes of the two groups found", why: "It is correct only with more bookkeeping, and each BFS can touch the whole network: about 250,000 × 500,000 steps in the worst case." }
+      - { t: "Keep union-find from the start, and at each cut set the parent of one end of the cable back to itself", why: "The parent links are not the cables. Resetting a parent separates an arbitrary part of the tree, and another cable may still connect the two sides." }
+      - { t: "Find all bridges once with DFS. A cut changes the groups only if the cable is a bridge in the original network", why: "Bridges change as cables disappear. In a ring there is no bridge at first, but after one cut every remaining cable is a bridge." }
+    why: "The words *full list* are the clue: you know the future, so you can run time backwards. If cuts arrived live, you would need a much more complex dynamic connectivity structure, and it is right to say so."
+    hint: "Union-find can only add. From which direction does a list of cuts look like additions?"
+  - id: breach-path
+    type: code
+    title: Shortest path through at most k walls
+    level: 5
+    prompt: |
+      `grid[r][c]` is `0` for open floor and `1` for a wall. A rescue robot starts at the top left and must reach the bottom right. It moves up, down, left or right, one cell per move.
+      It can break through **at most `k` walls** in total. Return the fewest moves, or `-1` if it cannot arrive. Both corners are open.
+
+      The grid may be 500 × 500 with `k` up to 100. Aim for memory of one number per cell, plus the queue.
+    fn: fewestMoves
+    starter: |
+      // grid: (0 | 1)[][], k: number
+      function fewestMoves(grid, k) {
+        return -1
+      }
+    tests:
+      - {"in": [[[0, 0, 0], [1, 1, 0], [0, 0, 0], [0, 1, 1], [0, 0, 0]], 1], "out": 6}
+      - {"in": [[[0, 1, 1], [1, 1, 1], [1, 0, 0]], 1], "out": -1}
+      - {"in": [[[0]], 0], "out": 0}
+      - {"in": [[[0, 1], [1, 0]], 0], "out": -1}
+      - {"in": [[[0, 1], [1, 0]], 1], "out": 2}
+      - {"in": [[[0, 1, 0, 1, 0], [1, 1, 0, 0, 0], [1, 0, 0, 1, 1], [0, 0, 1, 1, 1], [1, 0, 0, 1, 0]], 2], "out": 10}
+      - {"in": [[[0, 0, 1, 1, 0], [0, 1, 0, 0, 0], [0, 0, 0, 1, 0], [1, 0, 1, 1, 1], [1, 0, 1, 1, 0]], 1], "out": 10}
+      - {"in": [[[0, 1, 0, 0, 0, 0], [0, 1, 0, 1, 1, 0], [0, 0, 0, 1, 1, 0], [1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]], 1], "out": 9}
+      - {"in": [[[0, 1, 0, 0, 0, 0], [0, 1, 0, 1, 1, 0], [0, 0, 0, 1, 1, 0], [1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]], 0], "out": -1}
+      - {"in": [[[0, 1, 0, 0, 0, 0], [0, 1, 0, 1, 1, 0], [0, 0, 0, 1, 1, 0], [1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]], 2], "out": 9}
+      - {"in": [[[0, 1, 0, 0, 0], [0, 1, 0, 1, 0], [0, 0, 0, 1, 0]], 0], "out": 10}
+      - {"in": [[[0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1], [1, 0, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0], [0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1], [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0], [0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0], [0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1], [0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0], [0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0], [0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1], [0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0]], 2], "out": 24}
+      - {"in": [[[0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1], [1, 0, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0], [0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1], [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0], [0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0], [0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1], [0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0], [0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0], [0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1], [0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0]], 5], "out": 22}
+    solution: |
+      function fewestMoves(grid, k) {
+        const rows = grid.length, cols = grid[0].length
+        const least = grid.map(row => row.map(() => Infinity))     // fewest walls broken on arrival so far
+        least[0][0] = 0
+        let wave = [[0, 0, 0]]
+        for (let moves = 0; wave.length; moves++) {
+          const next = []
+          for (const [r, c, broken] of wave) {
+            if (r === rows - 1 && c === cols - 1) return moves
+            for (const [dr, dc] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+              const nr = r + dr, nc = c + dc
+              if (nr < 0 || nc < 0 || nr >= rows || nc >= cols) continue
+              const cost = broken + grid[nr][nc]
+              if (cost > k || cost >= least[nr][nc]) continue      // too expensive, or no better than before
+              least[nr][nc] = cost
+              next.push([nr, nc, cost])
+            }
+          }
+          wave = next
+        }
+        return -1
+      }
+    python: |
+      from collections import deque
+      from math import inf
+
+      def fewestMoves(grid, k):
+          rows, cols = len(grid), len(grid[0])
+          least = [[inf] * cols for _ in range(rows)]
+          least[0][0] = 0
+          queue = deque([(0, 0, 0, 0)])                 # row, column, walls broken, moves
+          while queue:
+              r, c, broken, moves = queue.popleft()
+              if r == rows - 1 and c == cols - 1:
+                  return moves
+              for nr, nc in ((r + 1, c), (r, c + 1), (r - 1, c), (r, c - 1)):
+                  if 0 <= nr < rows and 0 <= nc < cols:
+                      cost = broken + grid[nr][nc]
+                      if cost <= k and cost < least[nr][nc]:
+                          least[nr][nc] = cost
+                          queue.append((nr, nc, cost, moves + 1))
+          return -1
+    hints:
+      - "Suppose that two paths reach the same cell. One is shorter, the other has broken fewer walls. Can you throw either away?"
+      - "The state is `(row, column, walls broken)`. All moves cost one, so BFS still works."
+      - "BFS arrives in order of distance. A later arrival at a cell helps only if it has broken strictly fewer walls than every earlier arrival."
+    complexity: "O(rows × cols × k) time, O(rows × cols) for the marks plus the queue"
+    say: |
+      "Moves cost one, so this is BFS, but the cell alone is not the state. A longer route that kept its budget may be the only one that gets through the last wall. So the state is the cell and the walls broken. To save memory I keep one number per cell: the fewest walls broken so far.
+      BFS arrives in distance order, so a new arrival matters only if it beats that number."
+    why: "Marking only the cell passes most small tests and fails when an early shortcut spends the budget that a later wall needs. That is the difference between a memorised BFS and an understood one."
+  - id: critical-release
+    type: code
+    title: Which services delay the whole release?
+    level: 5
+    prompt: |
+      `durations[i] ≥ 1` is the number of minutes to deploy service `i`. `deps` holds pairs `[before, after]`: `before` must finish before `after` starts. There are unlimited workers, so everything that can run in parallel does. `durations` is not empty.
+
+      Return `[finish, critical]`. `finish` is the earliest time at which all services are deployed. `critical` lists, in increasing order, every service for which **one extra minute would make the whole release later**.
+      If the dependencies contain a cycle, return `[-1, []]`. There may be 100,000 services, 300,000 pairs, and repeated pairs.
+    fn: planRelease
+    starter: |
+      // durations: number[], deps: [before, after][]
+      function planRelease(durations, deps) {
+        return [-1, []]
+      }
+    tests:
+      - {"in": [[3, 2, 4, 1], [[0, 1], [0, 2], [1, 3], [2, 3]]], "out": [8, [0, 2, 3]]}
+      - {"in": [[2, 2, 2], [[0, 1], [1, 2], [2, 0]]], "out": [-1, []]}
+      - {"in": [[5, 3, 5], []], "out": [5, [0, 2]]}
+      - {"in": [[1], []], "out": [1, [0]]}
+      - {"in": [[2, 3, 3, 1], [[0, 1], [0, 2], [1, 3], [2, 3]]], "out": [6, [0, 1, 2, 3]]}
+      - {"in": [[4, 1, 1, 9], [[1, 2], [2, 1], [0, 3]]], "out": [-1, []]}
+      - {"in": [[1, 1, 1, 3], [[2, 1], [1, 0]]], "out": [3, [0, 1, 2, 3]]}
+      - {"in": [[2, 2], [[0, 1], [0, 1]]], "out": [4, [0, 1]]}
+      - {"in": [[3, 1, 3, 8, 3, 8, 6, 3, 3, 1, 1, 2, 3, 7], [[10, 5], [10, 0], [10, 12], [8, 1], [8, 7], [8, 11], [8, 4], [5, 6], [5, 7], [5, 9], [5, 4], [5, 12], [1, 11], [7, 9], [7, 0], [7, 3], [11, 4], [0, 12], [12, 13]]], "out": [25, [0, 5, 7, 10, 12, 13]]}
+    solution: |
+      function planRelease(durations, deps) {
+        const n = durations.length
+        const next = durations.map(() => []), waiting = new Array(n).fill(0)
+        for (const [before, after] of deps) { next[before].push(after); waiting[after]++ }
+
+        const start = new Array(n).fill(0), order = []
+        for (let v = 0; v < n; v++) if (waiting[v] === 0) order.push(v)
+        for (let i = 0; i < order.length; i++) {
+          const v = order[i]
+          for (const w of next[v]) {
+            start[w] = Math.max(start[w], start[v] + durations[v])
+            if (--waiting[w] === 0) order.push(w)
+          }
+        }
+        if (order.length < n) return [-1, []]
+
+        const tail = new Array(n).fill(0)              // longest chain that starts at v, including v
+        let finish = 0
+        for (let i = n - 1; i >= 0; i--) {
+          const v = order[i]
+          for (const w of next[v]) tail[v] = Math.max(tail[v], tail[w])
+          tail[v] += durations[v]
+          finish = Math.max(finish, start[v] + tail[v])
+        }
+        const critical = []
+        for (let v = 0; v < n; v++) if (start[v] + tail[v] === finish) critical.push(v)
+        return [finish, critical]
+      }
+    python: |
+      def planRelease(durations, deps):
+          n = len(durations)
+          nxt, waiting = [[] for _ in range(n)], [0] * n
+          for before, after in deps:
+              nxt[before].append(after)
+              waiting[after] += 1
+
+          start = [0] * n
+          order = [v for v in range(n) if waiting[v] == 0]
+          for v in order:                               # the list grows while we read it
+              for w in nxt[v]:
+                  start[w] = max(start[w], start[v] + durations[v])
+                  waiting[w] -= 1
+                  if waiting[w] == 0:
+                      order.append(w)
+          if len(order) < n:
+              return [-1, []]
+
+          tail = [0] * n                                # longest chain that starts at v, including v
+          for v in reversed(order):
+              tail[v] = durations[v] + max((tail[w] for w in nxt[v]), default=0)
+          finish = max(start[v] + tail[v] for v in range(n))
+          return [finish, [v for v in range(n) if start[v] + tail[v] == finish]]
+    hints:
+      - "The finish time is the longest chain of durations. In which order can you calculate each start time only once?"
+      - "A service is critical if it lies on at least one longest chain. How long is the longest chain that passes through service `v`?"
+      - "Split that chain at `v`: the earliest start of `v`, plus the longest chain from `v` to the end. Calculate the second part in reverse topological order."
+    complexity: "O(V + E) time and memory"
+    say: |
+      "The finish time is the longest path in a directed acyclic graph. I use Kahn's algorithm, which also detects a cycle, and push earliest start times forward. Then I go through the same order backwards to get the longest chain from each service to the end.
+      Start plus tail is the longest chain through that service. If it equals the finish time, the service has no slack. Two critical chains can exist at once, and both are reported."
+    why: "One pass forward and one pass backward give the best path *through* every node. The pattern returns in many graph and array problems. In a client meeting, it turns a graph into a sentence: speeding up anything outside this list changes nothing."

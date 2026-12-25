@@ -1,0 +1,352 @@
+id: dsa-stacks-queues
+track: dsa
+title: Monotonic stacks and deques
+minutes: 40
+hook: |
+  A monitoring screen shows the highest CPU reading in the last 10 minutes, updated for each of 2 million samples. The first version
+  scans 600 samples for each update and cannot keep up. An engineer notices something. If a sample of 71 arrives while a 64 is in the window, the 64
+  **can never be the answer again**: it is lower, and it will also leave first. Throwing it away at once makes the whole thing linear.
+predict:
+  q: |
+    For each day's temperature you want the number of days until a warmer day. Yesterday was 20 degrees, the day before was 25, and neither has seen a warmer day.
+    Today is 23. Which of them gets its answer today? Can there ever be a waiting list in which an older day is *cooler* than a newer one?
+  a: |
+    Only yesterday (20) is answered. The 25 keeps waiting. An older, cooler day can never wait behind a newer, warmer one, because that
+    newer day would have answered it. So the waiting list is always sorted, and today's value needs to look only at its end.
+layers:
+  child: |
+    Children stand in a line and look to the right. Each one waits to see somebody taller. When a tall child joins the line, all the shorter
+    ones near the end say "found you!" and sit down. Those still standing always go from tall to short.
+  client: |
+    Your live dashboard needs the peak of the last ten minutes. We keep only the readings that could still become the peak, usually a short list, instead of
+    checking all the readings again for each update. The screen stays exact, and the cost for each update stays small.
+  engineer: |
+    A monotonic stack holds indices whose question is still open, in sorted order. A new element pops all those it answers and then waits itself. Each index
+    is pushed once and popped at most once, so the total is O(n). A monotonic deque adds expiry at the front, for windows.
+diagram:
+  caption: "Deque for a window maximum: weak items leave at the back, old items at the front"
+  nodes:
+    - { id: new, label: New sample, sub: value 71, x: 4, y: 1, kind: actor }
+    - { id: back, label: Back, sub: "64, smallest", x: 3, y: 1, kind: queue }
+    - { id: midq, label: Middle, sub: "80", x: 2, y: 1, kind: queue }
+    - { id: front, label: Front, sub: "93, current max", x: 1, y: 1, kind: queue }
+    - { id: out, label: Expired, sub: left the window, x: 1, y: 3, kind: external }
+    - { id: beaten, label: Beaten, sub: older and smaller, x: 3, y: 3, kind: external }
+    - { id: ans, label: Answer, x: 0, y: 1, kind: service }
+  edges:
+    - { from: new, to: back, label: compare }
+    - { from: back, to: beaten, label: pop if ≤ new }
+    - { from: back, to: midq, dashed: true }
+    - { from: midq, to: front, dashed: true }
+    - { from: front, to: out, label: pop if too old }
+    - { from: front, to: ans, label: read }
+  steps:
+    - { focus: [front, midq, back], say: "Invariant: from front to back, indices get **newer** and values get **smaller**." }
+    - { focus: [new, back, beaten], say: "71 arrives. The 64 is older and smaller, so it can never win again. Pop it from the back." }
+    - { focus: [new, midq], say: "80 is larger than 71, so stop. Put 71 behind it. It may win after 93 and 80 have expired." }
+    - { focus: [front, out], say: "If the index at the front has left the window, pop it from the front." }
+    - { focus: [front, ans], say: "The front is the maximum. One read, no scan." }
+sections:
+  - h: The stack holds open questions
+    md: |
+      The pattern fits when each item asks about the **nearest** item that is larger or smaller. Nobody has to search. Items wait, and
+      the answer comes to them.
+
+      ```python
+      def days_until_warmer(temps):
+          answer = [0] * len(temps)
+          waiting = []                                  # indices, temperatures never rise
+          for i, t in enumerate(temps):
+              while waiting and temps[waiting[-1]] < t:
+                  j = waiting.pop()
+                  answer[j] = i - j                     # t is the first warmer day for j
+              waiting.append(i)
+          return answer
+      ```
+
+      The inner loop may pop many items in one step. But each index enters once and leaves at most once, so there are at most `2n`
+      operations in total. This is an **amortised** bound: single steps can be slow, but the sum cannot.
+
+      Store indices, not values. An index gives you both the value and the distance.
+  - h: One pop, two boundaries
+    md: |
+      When a new item pops index `j`, you learn both neighbours of `j` at the same moment:
+
+      - The new item is the first smaller (or larger) one on the **right**.
+      - The index now on top of the stack is the first one on the **left**.
+
+      That solves the largest rectangle in a histogram. Keep heights rising. When a lower bar arrives and pops height `h`, the rectangle of
+      height `h` stretches between the two boundaries: `width = i − left − 1`. Add a bar of height 0 at the end so that everything gets popped.
+    reveal:
+      q: "The histogram has two equal bars side by side. If equal bars pop each other, the first one is given a width that is too small. Why is the final answer still right?"
+      a: |
+        The last bar of an equal group is popped by a truly lower bar, and its left boundary is before the whole group. So it gets the full width. The earlier ones
+        report too little, but you take a maximum, so low reports do no harm. If you were adding up instead, this would matter.
+  - h: Count by contribution
+    md: |
+      "Add up the minimum of every subarray" looks like 20 billion subarrays for `n = 200,000`. Turn it round: for each item, **how many
+      subarrays have it as their minimum?** If the boundary on the left is `L` and on the right is `R`, the item can choose `i − L` starts and `R − i` ends. So it
+      adds `a[i] × (i − L) × (R − i)`.
+
+      Ties are the trap. If two equal items both claim the same subarray, you count it twice. If both refuse it, you miss it. Break the tie by being strict on one side only:
+
+      | Side | Stop at |
+      |---|---|
+      | Left | the nearest item **strictly smaller** |
+      | Right | the nearest item **smaller or equal** |
+
+      Now each subarray belongs to exactly one item: its last minimum.
+  - h: Add a front, and you have a window
+    md: |
+      For a window maximum, items also grow old. Use a deque of indices with falling values. New items remove weaker ones at the back. The front leaves when its index
+      is at most `i − k`. Read the front as the answer.
+
+      A heap also works, in `O(n log n)`, if you ignore expired items when they reach the top. It is a fair first answer. The deque is better because it stays linear and never
+      holds more than `k` items.
+  - h: A deque of prefix sums
+    md: |
+      The shortest run with a sum of at least K, **with negatives allowed**, breaks a sliding window. Write it with prefixes: find `i < j` with
+      `P[j] − P[i] ≥ K` and `j − i` as small as possible. Two facts shrink the list of useful starts:
+
+      1. If `P[i] ≥ P[j]` for an earlier `i`, that start is useless from now on. Start `j` is closer and removes less. Pop it from the **back**.
+      2. Once start `i` has matched end `j`, no later end can give it a shorter run. Pop it from the **front**.
+
+      What remains is a deque of rising prefix sums. The two arguments ("beaten" and "already finished") are the whole algorithm.
+real:
+  name: The sort in Java that lost its invariant
+  md: |
+    TimSort, used by Python and Java, finds sorted runs and keeps their lengths on a stack. The rule is that each length is greater than the next two added together. This keeps
+    the stack short, so Java gave it a small array of fixed size. In 2015 Stijn de Gouw and colleagues tried to prove OpenJDK's version correct with a verification tool. The proof
+    failed. After a merge, the code repaired the rule only for the top few runs, and it could stay broken deeper down. They then built an input with many short runs that made Java's
+    `sort` crash with an array index error. Their fix checks one level deeper. The comment in the code stated the invariant. The code did not keep it.
+numbers:
+  - { n: 2n operations, what: at most one push and one pop for each index }
+  - { n: "(i − L) × (R − i)", what: subarrays in which item i is the chosen minimum }
+  - { n: k, what: the most indices a window deque can hold }
+say: |
+  "Each element asks for the first larger element to its right, so I keep a stack of indices that are still waiting. Their values never rise from bottom to top, because a larger value
+  would already have answered the ones below it. When a new value arrives, I pop every index with a smaller value and record the distance, then push the new index. The while loop
+  looks quadratic, but each index is pushed once and popped at most once, so it is linear in total. Memory is linear in the worst case, when the input only falls. If this were a sliding window,
+  I would use a deque and also drop indices from the front when they expire."
+traps:
+  - "Explaining the code but not the invariant. Say what is always true about the stack."
+  - "Storing values and then finding that you need distances."
+  - "Forgetting the items that are left on the stack at the end. They need a default answer or a sentinel."
+  - "Being strict on both sides when you count contributions, which counts ties twice."
+cards:
+  - { q: "Why is a monotonic stack O(n) despite the inner loop?", a: "Each index is pushed once and popped at most once." }
+  - { q: "In a window-maximum deque, who leaves at the back and who leaves at the front?", a: "Back: older items not larger than the new one. Front: items that have left the window." }
+  - { q: "When an index is popped from a histogram stack, how do you get its width?", a: "Current index − new top of the stack − 1. Use −1 as the top if the stack is empty." }
+  - { q: "How do you avoid counting ties twice in a contribution sum?", a: "Strict comparison on one side, non-strict on the other." }
+  - { q: "Shortest run with sum ≥ K and negatives: what does the deque hold?", a: "Indices of possible starts, with rising prefix sums." }
+  - { q: "Why add a bar of height 0 at the end of a histogram?", a: "It pops every bar that remains, so no separate clean-up is needed." }
+links:
+  - { t: "Verifying OpenJDK's Sort Method for Generic Collections (de Gouw et al.)", u: "https://link.springer.com/article/10.1007/s10817-017-9426-4" }
+  - { t: "Python docs: collections.deque", u: "https://docs.python.org/3/library/collections.html#collections.deque" }
+games:
+  - id: histogram-trace
+    type: trace
+    title: Pop by pop through a histogram
+    level: 5
+    prompt: "Find the largest rectangle by hand. The equal bars are the interesting part."
+    setup: |
+      Heights: `3, 5, 4, 4, 1, 2` at indices 0 to 5. The stack holds indices. For each new bar, pop while the top bar is **higher or equal**, then push the new index.
+      Area at a pop: `height × (i − newTop − 1)`, with `newTop = −1` when the stack is empty. A bar of height 0 arrives at index 6.
+    steps:
+      - { q: "At i = 2 (height 4), index 1 is popped. What area does it report?", a: ["5"], why: "Index 0 is now on top, so the width is `2 − 0 − 1 = 1`, and `5 × 1 = 5`." }
+      - { q: "At i = 3 (height 4), the equal bar at index 2 is popped. What area does it report?", a: ["8"], why: "`4 × (3 − 0 − 1) = 8`. The true width for height 4 is 3, so this report is too small." }
+      - { q: "At i = 4 (height 1), what area does the first pop report?", a: ["12"], why: "Index 3 is popped, with index 0 below it: `4 × (4 − 0 − 1) = 12`. The last equal bar gets the full width." }
+      - { q: "Still at i = 4, index 0 is popped next. What area does it report?", a: ["12"], why: "The stack is empty, so the width is `4 − (−1) − 1 = 4`, and `3 × 4 = 12`." }
+      - { q: "Which indices are on the stack just before the final bar arrives? Write them from bottom to top, like `1,2`.", a: ["4,5", "4, 5"], why: "The bar of height 1 at index 4 and the bar of height 2 at index 5 are rising, so both wait." }
+      - { q: "What area does index 4 report at the end?", a: ["6"], why: "Height 1 stretches over all six bars: `1 × (6 − (−1) − 1) = 6`." }
+    why: "The answer is 12. The early report of 8 was too low, and it did no harm because we take a maximum. In a sum, the same tie would need care."
+  - id: who-owns-the-tie
+    type: choice
+    title: Who owns the tie?
+    level: 5
+    prompt: |
+      You add up the minimum of every subarray with `a[i] × (i − L) × (R − i)`. `L` and `R` are the nearest indices to the left and right where the search
+      stops (−1 and n if it never stops). The array contains equal values. Which stopping rules give the right sum for **every** array? Select all that apply.
+    options:
+      - { t: "Left stops at values < a[i], right stops at values ≤ a[i]", ok: true, why: "Each subarray belongs to its last minimum. Exactly one item claims it." }
+      - { t: "Left stops at values ≤ a[i], right stops at values < a[i]", ok: true, why: "The mirror image. Each subarray belongs to its first minimum." }
+      - { t: "Both sides stop at values < a[i]", why: "In `[2, 2]`, both items claim the whole array, so it is counted twice. The result is 8 instead of 6." }
+      - { t: "Both sides stop at values ≤ a[i]", why: "In `[2, 2]`, neither item claims the whole array. The result is 4 instead of 6." }
+      - { t: "Both sides stop at values < a[i], then halve the result", why: "Only some subarrays are counted twice, and with three equal minimums they are counted three times. No single factor repairs that." }
+    why: "You need exactly one owner for each subarray. Any fixed way to break the tie works, as long as it is not symmetric."
+    hint: "Test each rule on `[2, 2]`, where the right answer is 2 + 2 + 2 = 6."
+  - id: window-max-expiry
+    type: bug
+    title: The peak that lasts too long
+    level: 4
+    lang: python
+    prompt: |
+      `window_max(a, k)` returns the maximum of each window of length `k`. For `a = [9, 1, 2, 3], k = 2` it returns `[9, 9, 3]` instead of
+      `[9, 2, 3]`. Which line is wrong?
+    code: |
+      def window_max(a, k):
+          queue, out = deque(), []
+          for i, x in enumerate(a):
+              while queue and a[queue[-1]] <= x:
+                  queue.pop()
+              queue.append(i)
+              if queue[0] < i - k:
+                  queue.popleft()
+              if i >= k - 1:
+                  out.append(a[queue[0]])
+          return out
+    bug: "        if queue[0] < i - k:"
+    fix: |
+      ```python
+      if queue[0] <= i - k:
+          queue.popleft()
+      ```
+      The window that ends at `i` starts at `i − k + 1`, so index `i − k` is already outside.
+    why: |
+      At `i = 2, k = 2` the window is indices 1 and 2. The 9 at index 0 has left, but `0 < 0` is false, so it stays for one more step. Popping at most one index
+      from the front is enough, because the window moves by one and only one index can expire at a time.
+    hint: "For k = 2 and i = 2, which indices are inside the window?"
+  - id: match-the-structure
+    type: match
+    title: What waits, and in which order?
+    level: 4
+    prompt: "Match each task to the structure that solves it in linear time."
+    pairs:
+      - { l: "Next strictly larger price for each day", r: "Stack whose values never rise; pop while the top is smaller than the new item" }
+      - { l: "Maximum of each window of k samples", r: "Deque of falling values; the front also leaves when it is too old" }
+      - { l: "Shortest run with sum ≥ K, negatives allowed", r: "Deque of rising prefix sums; the front leaves after it has matched" }
+      - { l: "Delete k digits so that the number left is as small as possible", r: "Stack of rising digits; pop only while deletions remain" }
+      - { l: "Sum of the minimums of all runs", r: "Stack of rising values; each pop adds value × starts × ends" }
+      - { l: "A FIFO queue that reports its minimum, built from stacks", r: "Two stacks in which each entry also stores the minimum of itself and all below" }
+    decoys: ["Min-heap of all prefix sums, never removing any"]
+    why: "Two structures here use a deque with a front that leaves, for different reasons: age in one, and \"no better answer possible\" in the other."
+  - id: swing-sum
+    type: code
+    title: Total swing of all price windows
+    level: 5
+    prompt: |
+      The **swing** of a consecutive run of prices is its highest price minus its lowest. Return the sum of the swings of **all** consecutive runs.
+      There can be 100,000 prices, so aim for O(n). Prices may repeat and may be negative.
+      Example: `[1, 2, 3]` has swings 0, 0, 0, 1, 1 and 2, so the answer is 4.
+    fn: swingSum
+    starter: |
+      // prices: number[]
+      function swingSum(prices) {
+        return 0
+      }
+    tests: 
+      - {"in": [[1, 2, 3]], "out": 4}
+      - {"in": [[1, 3, 3]], "out": 4}
+      - {"in": [[4, -2, -3, 4, 1]], "out": 59}
+      - {"in": [[7]], "out": 0}
+      - {"in": [[5, 5, 5, 5]], "out": 0}
+      - {"in": [[]], "out": 0}
+      - {"in": [[9, 1, 9, 1]], "out": 48}
+      - {"in": [[-39, 2, 89, -42, -49, 32, 26, -9, 87, -93, -93, -29, 20, -34, -51, 77, 54, -12, 14, 85, -11, -7, -80, -44, -74, -42, 20, -50, -14, -48, 23, 59, 56, -100, 22, 67, -12, 64, -79, 69]], "out": 122556}
+    solution: |
+      function swingSum(prices) {
+        const n = prices.length
+        // Sum of the maximum of every run. Each run belongs to its last maximum.
+        const sumOfMax = (a) => {
+          const stack = []
+          let total = 0
+          for (let i = 0; i <= n; i++) {
+            while (stack.length && (i === n || a[stack[stack.length - 1]] <= a[i])) {
+              const j = stack.pop()
+              const left = stack.length ? stack[stack.length - 1] : -1
+              total += a[j] * (j - left) * (i - j)
+            }
+            stack.push(i)
+          }
+          return total
+        }
+        return sumOfMax(prices) + sumOfMax(prices.map(x => -x))   // max(-a) is -min(a)
+      }
+    python: |
+      def swingSum(prices):
+          def sum_of_max(a):
+              stack, total, n = [], 0, len(a)
+              for i in range(n + 1):
+                  while stack and (i == n or a[stack[-1]] <= a[i]):
+                      j = stack.pop()
+                      left = stack[-1] if stack else -1
+                      total += a[j] * (j - left) * (i - j)
+                  stack.append(i)
+              return total
+
+          return sum_of_max(prices) + sum_of_max([-x for x in prices])
+    hints:
+      - "The sum of (max − min) is the sum of all maximums minus the sum of all minimums. Solve one of them."
+      - "For one price, how many runs have it as their maximum? It depends on the nearest larger price on each side."
+      - "When an index is popped from the stack, you know both sides at once."
+      - "Check `[1, 3, 3]`. If you get a wrong answer only with repeats, look at how you treat ties."
+    complexity: "O(n) time, O(n) memory"
+    say: |
+      "I split the sum into all maximums minus all minimums. For the maximums, I count how many runs each price wins: starts on the left up to the previous strictly larger price, times ends on the right before
+      the next larger or equal price. A stack gives both limits when the price is popped. Being strict on one side means a run with ties has exactly one owner. For the minimums, I negate the prices
+      and use the same function."
+    why: "The quadratic solution is short and correct, so say it first. The step that counts is changing the question from \"what is the max of this run?\" to \"which runs does this item win?\""
+  - id: shortest-burst
+    type: code
+    title: Shortest burst with refunds
+    level: 5
+    prompt: |
+      `deltas` are signed account movements in time order. Return the length of the **shortest** non-empty consecutive run whose sum is at least `k` (`k ≥ 1`), or `-1`
+      if there is none. There may be 100,000 movements, and negative values are allowed. Aim for O(n).
+    fn: shortestBurst
+    starter: |
+      // deltas: number[], k: number >= 1
+      function shortestBurst(deltas, k) {
+        return 0
+      }
+    tests: 
+      - {"in": [[1], 1], "out": 1}
+      - {"in": [[1, 2], 4], "out": -1}
+      - {"in": [[2, -1, 2], 3], "out": 3}
+      - {"in": [[84, -37, 32, 40, 95], 167], "out": 3}
+      - {"in": [[5, -10, 6, 7], 13], "out": 2}
+      - {"in": [[-1, -2], 1], "out": -1}
+      - {"in": [[10, 1, 1, 1, 9], 10], "out": 1}
+      - {"in": [[-13, 4, 30, 25, 28, -8, 10, -9, 7, 30, 20, 1, -15, 26, 5, 9, 5, 27, -15, 26, -10, -10, -12, -19, -11, 17, 9, 21, -11, 19, 18, 10, 22, 2, -11, 15, 15, -12, -19, -20], 140], "out": 12}
+    solution: |
+      function shortestBurst(deltas, k) {
+        const prefix = [0]
+        for (const x of deltas) prefix.push(prefix[prefix.length - 1] + x)
+        const starts = []                 // indices with rising prefix sums
+        let front = 0, best = Infinity
+        for (let end = 0; end < prefix.length; end++) {
+          while (front < starts.length && prefix[end] - prefix[starts[front]] >= k) {
+            best = Math.min(best, end - starts[front])
+            front++
+          }
+          while (starts.length > front && prefix[starts[starts.length - 1]] >= prefix[end]) starts.pop()
+          starts.push(end)
+        }
+        return best === Infinity ? -1 : best
+      }
+    python: |
+      from collections import deque
+
+      def shortestBurst(deltas, k):
+          prefix = [0]
+          for x in deltas:
+              prefix.append(prefix[-1] + x)
+          starts, best = deque(), len(prefix)
+          for end, p in enumerate(prefix):
+              while starts and p - prefix[starts[0]] >= k:
+                  best = min(best, end - starts.popleft())
+              while starts and prefix[starts[-1]] >= p:
+                  starts.pop()
+              starts.append(end)
+          return best if best < len(prefix) else -1
+    hints:
+      - "Why does a sliding window fail on `[84, -37, 32, 40, 95]` with k = 167?"
+      - "Use prefix sums. You need `P[end] − P[start] ≥ k` with `start` as late as possible."
+      - "Compare two starts `i < j` with `P[i] ≥ P[j]`. Is `i` ever the better choice for a later end?"
+      - "When a start matches an end, can a later end give that start a shorter run?"
+    complexity: "O(n) time, O(n) memory"
+    say: |
+      "Negatives break the window, so I use prefix sums and keep only the starts that can still win. A start is beaten if a later start has a prefix that is no larger: it is closer and gives a sum at
+      least as big. So the prefixes in my deque rise. For each end, I take starts from the front while the sum reaches k, record the length, and drop them, because a later end only makes
+      that run longer. Each index enters and leaves once, so it is linear."
+    why: "Do not stop at \"use a monotonic deque\". The interviewer wants the two reasons why a start can be removed for ever, one for each end of the deque."

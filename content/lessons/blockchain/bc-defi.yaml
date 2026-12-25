@@ -1,0 +1,355 @@
+id: bc-defi
+track: blockchain
+title: "AMMs, lending, stablecoins and MEV"
+minutes: 40
+hook: |
+  On 18 April 2026 an attacker created 116,500 tokens out of nothing on a bridge. They did not try to sell them. They
+  **deposited them as collateral** in Aave, the largest lending market, and borrowed real ether against them. Aave's code did what
+  it was written to do. It was left with a debt that its risk managers modelled at 124 to 230 million dollars.
+predict:
+  q: |
+    A pool holds 100 ETH and 300,000 USDC and keeps the product of the two constant. The price is 3,000. Someone buys 50 ETH.
+    Ignoring fees, do they pay about 150,000 USDC?
+  a: |
+    No, they pay **300,000**. The product is 30 million. With 50 ETH left, the pool must hold 600,000 USDC. The buyer paid an average of
+    6,000 per ETH, and the pool's price is now 12,000. In an AMM the price moves *during* your trade, by an amount that depends on
+    your size compared with the pool.
+layers:
+  child: |
+    A robot shop has a jar of apples and a jar of coins. When you take apples, you must add coins, and each next apple costs more.
+    Nobody sets the price. The jars do. If the price gets silly, a trader comes to fix it and keeps the difference.
+  client: |
+    These are financial services that run as public software: exchange, lending and digital dollars. They are open all day and
+    settle at once. There is no help desk to reverse a mistake, and one product can fail because of another one that it accepted
+    as collateral. The question for you is which risks you take and who watches them.
+  engineer: |
+    DeFi is a set of composable state machines with public order flow. AMMs price by invariant, lending relies on oracles and on
+    liquidators who act for profit, and stablecoins depend on redemption. Whoever orders transactions can extract value from
+    any price that is about to change.
+diagram:
+  caption: How a bad token turns into bad debt
+  nodes:
+    - { id: attacker, label: Attacker, x: 0, y: 1, kind: actor }
+    - { id: bridge, label: Bridge, sub: one verifier, x: 1, y: 1, kind: external }
+    - { id: token, label: Unbacked token, x: 2, y: 1, kind: store }
+    - { id: market, label: Lending market, sub: accepts it as collateral, x: 3, y: 1, kind: service }
+    - { id: oracle, label: Price oracle, sub: still shows full value, x: 3, y: 0, kind: external }
+    - { id: lenders, label: Ether lenders, x: 4, y: 1, kind: actor }
+    - { id: liq, label: Liquidators, sub: no profit to be made, x: 3, y: 3, kind: actor }
+  edges:
+    - { from: attacker, to: bridge, label: forged message }
+    - { from: bridge, to: token, label: release }
+    - { from: token, to: market, label: deposit }
+    - { from: oracle, to: market, label: price }
+    - { from: lenders, to: market, label: supply ether }
+    - { from: market, to: liq, label: try to sell, dashed: true }
+  steps:
+    - { focus: [attacker, bridge], say: "The bridge accepts a message that a **single verifier** has approved. Trick that verifier and the message is true." }
+    - { focus: [bridge, token], say: "Tokens leave the bridge with nothing locked behind them on the other side." }
+    - { focus: [token, market, oracle], say: "The market sees the normal token at the normal price. It cannot see that the backing is gone." }
+    - { focus: [market, lenders], say: "The attacker borrows ether that belongs to lenders, and leaves." }
+    - { focus: [market, liq], say: "When the token's value falls, liquidators do not act, because the collateral is worth less than the debt. The rest is **bad debt**." }
+sections:
+  - h: AMMs quote from their own balances
+    md: |
+      A constant product pool keeps `x × y = k`. Its price is the ratio of its two balances. No order book and no market maker is needed.
+
+      - **Price impact** comes from trade size compared with the pool. **Slippage** is the change between your quote and your execution.
+        A swap carries a minimum output, and reverts below it.
+      - **Concentrated liquidity** (Uniswap v3 and later) lets a provider choose a price range. The same money gives much more depth in
+        that range. Outside it, the position holds only one asset and earns nothing.
+      - The pool does not know the world price. Arbitrage traders correct it, and the **liquidity providers pay for it**.
+
+      Compare a provider with someone who simply held both assets. If the price moves by a factor `r`, the pool position is worth
+      `2 × √r ÷ (1 + r)` of the held amount. A 4x move leaves 80 percent. This gap is called impermanent loss. Fees must exceed it.
+  - h: Lending is a race between price and liquidator
+    md: |
+      Borrowers lock more than they borrow. The key figure is the health factor:
+
+      `health = collateral value × liquidation threshold ÷ debt`
+
+      Below 1, anyone may repay part of the debt and take collateral at a discount. That profit is the only reason why anyone
+      does it. So liquidation fails in three known ways: gas is too expensive, the collateral has no deep market, or the price jumps so
+      far that collateral is already worth less than the debt.
+
+      The parameters express this. A volatile, thin token gets a low borrowing limit, a larger discount and a **supply cap**. The cap
+      answers the question: how much of this could we sell in an hour? Lending markets get into trouble through assets they
+      listed too generously far more often than through wrong interest rates.
+    reveal:
+      q: "Why does a perfect oracle not protect a lender from an unbacked bridged token?"
+      a: |
+        The oracle reports the price of the *asset*. For hours, the market may still quote the honest price, because few people know. The
+        fault is in the **claim** that this token can be redeemed. Lenders need limits per token and per bridge, and a proof-of-reserves
+        check where one exists.
+  - h: Stablecoins are promises about redemption
+    md: |
+      | Design | What holds the peg | How it breaks |
+      |---|---|---|
+      | Fiat-backed (USDT, USDC) | Issuer redeems for bank money and Treasury bills | Doubt about reserves or banking access; the issuer can freeze funds |
+      | Crypto over-collateralised (DAI's original design) | Locked crypto and liquidations | Crash faster than liquidation |
+      | Algorithmic with its own token (TerraUSD) | A promise to mint a sister token | Both fall together; TerraUSD collapsed in May 2022 |
+
+      DefiLlama showed about $279 billion of stablecoins on 12 December 2026: USDT about $172 billion and USDC about $70 billion. In the
+      United States, the GENIUS Act takes effect on 18 January 2027. The banking regulator OCC published its final rule in October 2026.
+  - h: MEV, the tax on public intentions
+    md: |
+      **Maximal extractable value** is what someone can earn by choosing the order of transactions. Some of it keeps the system working:
+      arbitrage aligns prices, and liquidation removes bad loans. Some of it takes from users. In a **sandwich**, a searcher buys
+      before your swap and sells after it, so you get the worst price that your own limit allows.
+
+      Three defences, in the order to offer them:
+
+      1. Set a tight minimum output, based on a fresh quote.
+      2. Send orders through a private channel, so that they do not appear in the public mempool.
+      3. Use batch auctions or signed intents, where solvers compete and everyone in the batch gets one price.
+
+      Each has a cost. A tight limit fails more often. A private channel means trusting its operator.
+real:
+  name: "KelpDAO and Aave, April 2026"
+  md: |
+    KelpDAO's token rsETH moved between chains through LayerZero. Its setup needed approval from **one** verifier. LayerZero called this
+    a single point of failure that it had warned about. Kelp answered that this was the default it had been given. The attacker released
+    116,500 rsETH, worth about $292 million, and used it on Aave V3 as collateral for borrowed ether. Kelp paused its contracts after
+    46 minutes, which stopped two more attempts. Aave froze the rsETH markets, and its risk report modelled bad debt of $123.7 million
+    or $230.1 million, depending on who carries the loss. Aave's contracts had no bug. The failure crossed from a bridge setting, through a
+    token, into a lender. **Ask what your collateral depends on.**
+numbers:
+  - { n: "x × y = k", what: "constant product rule; the price is the ratio of the balances" }
+  - { n: "5.7% / 20%", what: "loss compared with holding after a 2x / 4x price move, before fees" }
+  - { n: health < 1, what: "the loan may be liquidated" }
+  - { n: "$279 billion", what: "total stablecoin supply on DefiLlama, 12 December 2026" }
+say: |
+  "An AMM quotes from its own balances, so price impact depends on trade size compared with the pool, and arbitrage traders keep it
+  in line at the expense of liquidity providers. Lending works only while liquidators can sell collateral faster than its
+  price falls, so I look at market depth and caps before interest rates. A stablecoin is a redemption promise, and I ask who honours
+  it on the worst day. MEV is the value of ordering transactions. Arbitrage and liquidation are useful, sandwiches are not, and I
+  protect users with tight limits and private order flow. The largest risk is composition: in April 2026 a bridge setting at one
+  project became nine-figure bad debt at another."
+traps:
+  - "Calling the loss \"impermanent\" and stopping there. It becomes real when you withdraw at a different price, and it can exceed the fees."
+  - "Assuming liquidation always works. It is a business. Without profit, nobody comes."
+  - "Saying a flash loan is the vulnerability. It is capital. The fault is a price or a rule that one transaction can bend."
+  - "Quoting a yield without naming who pays it and which risk it pays for."
+cards:
+  - { q: "Who pays for keeping an AMM price correct?", a: "The liquidity providers. Arbitrage traders buy the underpriced asset from them." }
+  - { q: "What is the health factor?", a: "Collateral value × liquidation threshold ÷ debt. Below 1 the loan can be liquidated." }
+  - { q: "How does bad debt arise?", a: "The collateral is worth less than the debt, so no liquidator can profit and the loan is never repaid." }
+  - { q: "How does a sandwich attack work?", a: "Buy before the victim, let the victim push the price, then sell. The victim gets the worst price the limit allows." }
+  - { q: "Which kinds of MEV are useful?", a: "Arbitrage that aligns prices, and liquidation of unsafe loans." }
+  - { q: "Why did TerraUSD fail?", a: "Its peg relied on minting a sister token whose value fell at the same time. There was no outside collateral to absorb the run." }
+links:
+  - { t: "Uniswap v2 whitepaper", u: "https://uniswap.org/whitepaper.pdf" }
+  - { t: "Flash Boys 2.0 (Daian et al.)", u: "https://arxiv.org/abs/1904.05234" }
+  - { t: "OCC Bulletin 2026-50 on the GENIUS Act rule", u: "https://occ.gov/news-issuances/bulletins/2026/bulletin-2026-50.html" }
+games:
+  - id: sandwich-trace
+    type: trace
+    title: Run the sandwich, step by step
+    level: 5
+    prompt: "Calculate each trade with `x × y = k`. Ignore fees and gas."
+    setup: |
+      The pool holds **1,200 ETH** and **1,200,000 USDC**, so `k = 1.44 billion` and the price is 1,000. A victim sends a public swap of
+      **360,000 USDC** for ETH. Alone, it would receive about **276.9 ETH**. A searcher sees it and buys first with **240,000 USDC**.
+    steps:
+      - q: "How many ETH does the searcher receive?"
+        a: ["200"]
+        why: "USDC becomes 1,440,000. ETH becomes `1.44 billion ÷ 1.44 million = 1,000`. The searcher takes 200."
+      - q: "Now the victim's swap runs. How many ETH does the victim receive?"
+        a: ["200"]
+        why: "USDC becomes 1,800,000 and ETH becomes 800. The victim gets 200 instead of 276.9, which is 28 percent less."
+      - q: "The searcher sells its 200 ETH. How many USDC does it receive?"
+        a: ["360000", "360,000"]
+        why: "ETH returns to 1,000, so USDC must return to 1,440,000. The pool pays out 360,000."
+      - q: "What is the searcher's profit in USDC?"
+        a: ["120000", "120,000"]
+        why: "`360,000 − 240,000`. The searcher held the asset for less than one block."
+      - q: "The victim's wallet sets a minimum of 274 ETH (about 1 percent slippage). What happens if the searcher still sends all three trades?"
+        a: ["The victim's swap reverts and the searcher's plan fails"]
+        options: ["The victim's swap reverts and the searcher's plan fails", "The victim receives exactly 274 ETH", "The searcher's first trade is cancelled by the pool", "The victim receives 200 ETH and a refund"]
+        why: "The minimum is enforced by the contract. The searcher would now have to use a much smaller front trade. The limit caps the theft."
+    why: "The user's slippage setting is the attacker's budget. Default settings of several percent on a large trade are an invitation."
+  - id: lp-price
+    type: bug
+    title: A good oracle, a bad price
+    level: 5
+    lang: solidity
+    prompt: |
+      A lender accepts pool shares of a constant product pair as collateral. Both `oracle` prices are fresh and cannot be manipulated.
+      An attacker with a flash loan still borrows far too much. Which line is at fault?
+    code: |
+      function sharePrice() public view returns (uint256) {
+          (uint112 r0, uint112 r1, ) = pair.getReserves();
+          uint256 p0 = oracle.price(pair.token0());
+          uint256 p1 = oracle.price(pair.token1());
+          uint256 poolValue = r0 * p0 + r1 * p1;
+          return poolValue / pair.totalSupply();
+      }
+    bug: "    uint256 poolValue = r0 * p0 + r1 * p1;"
+    fix: |
+      Compute the value the pool would have **at the oracle price**. It depends on `k`, which a swap does not change:
+      ```solidity
+      uint256 poolValue = 2 * Math.sqrt(uint256(r0) * r1) * Math.sqrt(p0 * p1);
+      ```
+    why: |
+      A large swap makes the balances unequal. At the true prices, the sum of the two sides then goes **up**. With 100 and 100 tokens
+      at price 1, the value is 200. After a swap to 1,000 and 10, `k` is the same and the sum is 1,010. The attacker borrows against that,
+      then swaps back. The prices were right. The **balances** were the false input.
+    hint: "Which inputs in this function can one large swap change?"
+  - id: best-route
+    type: code
+    title: Find the best swap route
+    level: 4
+    prompt: |
+      Write `bestRoute(pools, from, to, amountIn)`. Each pool is `{a, b, ra, rb}`: two tokens and their balances. It can be used in both
+      directions. For an input `x` into a pool with balances `rin` and `rout`, the output is this, rounded **down** at every hop:
+
+      `x × 997 × rout ÷ (rin × 1000 + x × 997)`
+
+      Return the largest output of any route with **at most 3 hops** that uses each pool at most once. Return 0 if no route exists.
+      The two tokens are different.
+    fn: bestRoute
+    starter: |
+      function bestRoute(pools, from, to, amountIn) {
+        // Only looks at the first direct pool.
+        const p = pools.find(q => q.a === from && q.b === to)
+        return p ? Math.floor(amountIn * p.rb / p.ra) : 0
+      }
+    tests:
+      - { in: [[{ a: ETH, b: USD, ra: 1000, rb: 1000000 }], ETH, USD, 100], out: 90661 }
+      - { in: [[{ a: USD, b: ETH, ra: 1000000, rb: 1000 }], ETH, USD, 100], out: 90661 }
+      - { in: [[{ a: ETH, b: USD, ra: 100, rb: 100000 }, { a: ETH, b: BTC, ra: 100000, rb: 5000 }, { a: BTC, b: USD, ra: 5000, rb: 100000000 }], ETH, USD, 100], out: 79696 }
+      - { in: [[{ a: ETH, b: USD, ra: 1000, rb: 1000000 }], ETH, BTC, 100], out: 0 }
+      - { in: [[{ a: A, b: B, ra: 1000, rb: 1000 }, { a: B, b: C, ra: 1000, rb: 1000 }, { a: C, b: D, ra: 1000, rb: 1000 }, { a: D, b: E, ra: 1000, rb: 1000 }], A, E, 100], out: 0 }
+      - { in: [[{ a: A, b: B, ra: 1000, rb: 1000 }, { a: B, b: C, ra: 1000, rb: 1000 }, { a: C, b: D, ra: 1000, rb: 1000 }], A, D, 100], out: 75 }
+      - { in: [[{ a: A, b: B, ra: 1000, rb: 1000 }, { a: A, b: B, ra: 100000, rb: 90000 }], A, B, 10], out: 9 }
+      - { in: [[{ a: A, b: B, ra: 1000, rb: 1000 }, { a: A, b: B, ra: 100000, rb: 90000 }], A, B, 1000], out: 888 }
+      - { in: [[], A, B, 10], out: 0 }
+    solution: |
+      function bestRoute(pools, from, to, amountIn) {
+        const used = new Array(pools.length).fill(false)
+        const swap = (x, rin, rout) => Math.floor((x * 997 * rout) / (rin * 1000 + x * 997))
+        const visit = (token, amount, hops) => {
+          if (token === to) return amount
+          if (hops === 0 || amount === 0) return 0
+          let best = 0
+          pools.forEach((p, i) => {
+            if (used[i] || (p.a !== token && p.b !== token)) return
+            const forward = p.a === token
+            const out = forward ? swap(amount, p.ra, p.rb) : swap(amount, p.rb, p.ra)
+            used[i] = true
+            best = Math.max(best, visit(forward ? p.b : p.a, out, hops - 1))
+            used[i] = false
+          })
+          return best
+        }
+        return visit(from, amountIn, 3)
+      }
+    python: |
+      def bestRoute(pools, src, dst, amount_in):
+          used = [False] * len(pools)
+
+          def swap(x, rin, rout):
+              return x * 997 * rout // (rin * 1000 + x * 997)
+
+          def visit(token, amount, hops):
+              if token == dst:
+                  return amount
+              if hops == 0 or amount == 0:
+                  return 0
+              best = 0
+              for i, p in enumerate(pools):
+                  if used[i] or token not in (p["a"], p["b"]):
+                      continue
+                  forward = p["a"] == token
+                  out = swap(amount, p["ra"], p["rb"]) if forward else swap(amount, p["rb"], p["ra"])
+                  used[i] = True
+                  best = max(best, visit(p["b"] if forward else p["a"], out, hops - 1))
+                  used[i] = False
+              return best
+
+          return visit(src, amount_in, 3)
+    hints:
+      - "The output of a hop depends on the amount, so edge weights are not fixed. Search all short routes."
+      - "Depth-first search with a hop limit of 3 and a `used` mark per pool is enough."
+      - "Handle both directions of a pool, and round down at every hop, not only at the end."
+    complexity: "O(p^3) for p pools in the worst case, because of the 3-hop limit"
+    say: |
+      "Plain Dijkstra with fixed edge weights does not fit, because each hop's rate depends on how much arrives. With three hops I can search all routes by
+      depth-first search and mark pools as used. In production I would also split a large order over several routes, since price impact
+      grows with size, and compare the gain with the extra gas."
+    why: "A small direct pool can lose to a two-hop route through deep pools. Aggregators exist because of this."
+  - id: lp-versus-hold
+    type: estimate
+    title: What did the liquidity provider lose?
+    level: 4
+    prompt: |
+      A client puts **10 ETH and 30,000 USDC** into a constant product pool at a price of $3,000. A year later ETH is at **$12,000**.
+      Ignoring fees, how many **dollars** less does the position hold than if the client had kept both assets?
+    calc: "(10*12000+30000) - 2*Math.sqrt(10*30000*12000)"
+    answer: 30000
+    unit: dollars
+    within: 1.1
+    steps:
+      - "Holding: `10 × 12,000 + 30,000 = 150,000`."
+      - "In the pool, `k = 10 × 30,000 = 300,000`. ETH left: `√(300,000 ÷ 12,000) = 5`. USDC: `300,000 ÷ 5 = 60,000`."
+      - "Pool value: `5 × 12,000 + 60,000 = 120,000`."
+      - "Difference: `150,000 − 120,000 = 30,000`, or 20 percent of the held amount."
+    why: "The client doubled their money and still did worse than doing nothing. The pool sold ETH all the way up. The right question about a yield is whether fees were above $30,000."
+  - id: peg-design
+    type: sort
+    title: Which stablecoin design is this?
+    level: 4
+    prompt: "Each line describes stress or behaviour. Which design does it belong to?"
+    buckets: [Fiat-backed, Crypto over-collateralised, Algorithmic with its own token]
+    items:
+      - { t: "It traded near 88 cents over a weekend, because part of the reserves sat in a bank that had failed", b: 0, why: "USDC in March 2023. The issuer held $3.3 billion at Silicon Valley Bank." }
+      - { t: "The issuer blocks an address on request of the police, and the tokens stop moving", b: 0, why: "A central issuer can freeze. This helps after thefts, and it is a dependency for you." }
+      - { t: "Ether fell by over 40 percent in a day, and some collateral auctions were won with bids of zero", b: 1, why: "DAI in March 2020. Congestion kept liquidators away." }
+      - { t: "A user locks $180 of ether in order to create $100", b: 1, why: "The surplus is the buffer against price falls." }
+      - { t: "Each redemption mints more of a second token, whose price falls with every redemption", b: 2, why: "The TerraUSD spiral of May 2022." }
+      - { t: "The issuer keeps the interest on short-term government debt", b: 0, why: "This is the core business of large issuers." }
+      - { t: "Arbitrage held the peg for months: anyone could burn one coin for one dollar of the issuer's other token, while that token had buyers", b: 2, why: "The mechanism worked on normal days. It relied on demand for a token from the same system." }
+      - { t: "It has no bank account, yet it fell below a dollar with USDC in March 2023, because USDC was a large part of what borrowers had locked", b: 1, why: "DAI had accepted much USDC as collateral. The design was crypto-backed, and it inherited a bank risk through its collateral." }
+    why: "Ask what a holder receives on redemption: bank money, someone's locked collateral, or a token from the same issuer."
+  - id: bad-collateral
+    type: sim
+    title: "Incident: collateral without backing"
+    level: 5
+    role: Risk lead of a lending market
+    prompt: "14:02. A monitor reports that a bridge has released a very large amount of `xETH`, a bridged ether token you accept as collateral."
+    meters:
+      - { id: funds, label: Lender funds, start: 90 }
+      - { id: trust, label: User trust, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "One new account has deposited $80 million of xETH and is borrowing ether. The oracle still shows xETH at full price. You can act alone with the guardian role."
+        choices:
+          - { t: "Freeze new xETH deposits and borrowing against it now, then investigate", to: s2, fx: { funds: -10, trust: -5 }, say: "It takes one transaction. Honest xETH users complain. The account's next borrow fails." }
+          - { t: "Call the token team first, to avoid a false alarm", to: s1b, fx: { funds: -35 }, say: "Nobody answers for 20 minutes. The account borrows another $60 million." }
+          - { t: "Change the oracle price of xETH to zero", to: s1c, fx: { funds: -25, trust: -30 }, say: "Every honest xETH borrower falls below health 1 at once. Bots start to liquidate them." }
+      s1b:
+        text: "The attacker holds $125 million of your ether, and the token team confirms a breach. What now?"
+        choices:
+          - { t: "Freeze xETH, and lower the caps of other tokens that use the same bridge", to: s2, fx: { funds: -5, trust: -5 }, say: "The loss stops growing. You also closed the next door." }
+          - { t: "Rely on liquidators to close the position", to: drained, fx: { funds: -40 }, say: "No one buys a token with no backing. The position stays open and the market empties." }
+      s1c:
+        text: "Honest users are being liquidated because of your price change."
+        choices:
+          - { t: "Restore the oracle and freeze the xETH market instead", to: s2, fx: { trust: 5 }, say: "The damage stops. You will owe some users compensation." }
+          - { t: "Keep the zero price, because the token is worthless anyway", to: drained, fx: { funds: -20, trust: -35 }, say: "xETH on the home chain was fully backed. You destroyed the positions of people who did nothing wrong." }
+      s2:
+        text: "Frozen. Ether lenders now rush to withdraw, and utilisation is at 100 percent. Rumours say that all funds are lost. What do you publish within the hour?"
+        choices:
+          - { t: "What is frozen, the range of the possible loss, who may carry it, and the time of the next update", to: s3, fx: { trust: 20 }, say: "It is not good news, but it is a number. The rumours get weaker." }
+          - { t: "\"All user funds are safe\"", to: lied, fx: { trust: -50 }, say: "Someone posts the bad debt from public data nine minutes later." }
+      s3:
+        text: "Weeks later you rewrite the listing rules. Which change would have limited this loss the most?"
+        choices:
+          - { t: "Supply caps per token and per bridge, sized by what can be sold in an hour", to: win, fx: { funds: 10, trust: 10 }, say: "With a $15 million cap, the same attack costs at most that." }
+          - { t: "A second audit of the lending contracts", to: partial, say: "The report is clean. It was clean before the attack too." }
+      win: { text: "You stopped the growth first, told the truth with a range, and then capped the exposure that caused it.", end: win }
+      partial: { text: "You handled the day well. The next bridged token can still do the same thing.", end: partial }
+      drained: { text: "Liquidation needs buyers. Without a buyer it is only a word in the documentation.", end: fail }
+      lied: { text: "Balances are public. The false statement did more harm than the loss.", end: fail }
+    why: "Use the smallest switch that stops growth. Freezing is reversible. A false price or a false statement is not."

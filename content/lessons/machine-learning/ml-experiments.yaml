@@ -1,0 +1,328 @@
+id: ml-experiments
+track: machine-learning
+title: A/B tests, leakage and causality
+minutes: 35
+hook: |
+  A team tests a new checkout. Each morning they open the dashboard. On day 6 it shows `p = 0.04`, so they stop, ship it
+  and celebrate. Three months later, sales have not moved. **The new checkout did nothing.** Their habit of looking every
+  morning and stopping at the first good number had made a false win about three times as likely as they thought.
+predict:
+  q: |
+    Two groups see the *same* page, so there is no effect at all. You check the p-value on 10 evenly spaced days and stop as soon as it
+    is below 0.05. How often do you announce a winner: 5, 10, 19 or 40 percent of the time?
+  a: |
+    About **19 percent**. Each look is another chance for noise to cross the line. The looks share data, so it is less than the
+    40 percent that ten independent tests would give. The promise of 5 percent holds only if you look once, at a size fixed in advance.
+layers:
+  child: |
+    You flip a coin to see if it is magic. If you stop the moment you have more heads, every coin looks magic.
+    So you must say first how many times you will flip. Then you look.
+  client: |
+    To know if a change works, we show it to a random half of your customers for a fixed time, and compare. Chance decides who sees it, so
+    the groups are alike in all other ways. We agree on the measure and the end date first. If not, it is easy to
+    find a "success" that was only luck.
+  engineer: |
+    Randomisation breaks the link between treatment and every confounder, so the difference in means is causal, if units do not affect
+    each other. Fix the unit, metric, sample size and stopping rule beforehand, check the sample ratio before any metric,
+    and analyse at the unit of randomisation. Without random assignment, state the assumption that carries the claim.
+diagram:
+  caption: A trustworthy test, and the gate before the result
+  nodes:
+    - { id: user, label: User, x: 0, y: 1, kind: actor }
+    - { id: hash, label: Hash, sub: experiment id + user id, x: 1, y: 1, kind: compute }
+    - { id: a, label: Control, x: 2, y: 0, kind: service }
+    - { id: b, label: Treatment, x: 2, y: 2, kind: service }
+    - { id: log, label: Exposure log, sub: who really saw what, x: 3, y: 1, kind: store }
+    - { id: srm, label: Ratio check, sub: is 50/50 really 50/50?, x: 4, y: 1, kind: compute }
+    - { id: result, label: Result, sub: effect and interval, x: 4, y: 3, kind: service }
+  edges:
+    - { from: user, to: hash }
+    - { from: hash, to: a, label: 50% }
+    - { from: hash, to: b, label: 50% }
+    - { from: a, to: log }
+    - { from: b, to: log }
+    - { from: log, to: srm }
+    - { from: srm, to: result, label: only if it passes }
+  steps:
+    - { focus: [user, hash], say: "A hash of the experiment id **and** the user id decides the group. The user always gets the same group, and groups in different tests are unrelated." }
+    - { focus: [a, b], say: "The two groups differ only by chance and by your change. That is why the difference can be called a cause." }
+    - { focus: [a, b, log], say: "Log a user when they reach the changed part, in the **same way** for both groups. Users who never reach it only add noise." }
+    - { focus: [log, srm], say: "Before any metric, count the users. If you planned 50/50 and see 52/48 with 200,000 users, something removes users from one group." }
+    - { focus: [srm, result], say: "Only then read the effect, with its interval, once, on the planned date." }
+sections:
+  - h: Decide the size before you start
+    md: |
+      A useful rule for 80 percent power at the 5 percent level, two equal groups:
+
+      `n per group ≈ 16 × variance / effect²`
+
+      For a conversion rate `p`, the variance is `p × (1 − p)`. The effect is **absolute**: a 5 percent relative lift
+      on 4 percent is only 0.002. Because it is squared, an effect half as large needs **four times** the users.
+
+      Two ways to need fewer:
+
+      - Count only users who reach the change. Others dilute the effect.
+      - **CUPED**: use each user's behaviour *before* the test to remove differences that were already there. The variance falls by a
+        factor of `1 − ρ²`, where `ρ` is the correlation between before and after. Microsoft reported about half the
+        variance on Bing. The "before" data must come from before the test, or you may remove the effect itself.
+
+      Run whole weeks, because Sunday visitors are not Tuesday visitors.
+  - h: Looking early, looking everywhere
+    md: |
+      | Looks at the data | Chance of a false win when nothing changed |
+      |---|---|
+      | 1 | 5% |
+      | 2 | 8% |
+      | 5 | 14% |
+      | 10 | 19% |
+      | 20 | 25% |
+
+      Early stopping is fine **with a method made for it**: a group sequential design or an always-valid p-value. They
+      demand stronger evidence at early looks. Stopping early because of *harm* is always allowed, through limits
+      set in advance.
+
+      Testing 20 measures has the same problem. Choose **one** main measure, a few limits that may not get worse, and treat the rest
+      as ideas for the next test.
+    reveal:
+      q: A test ends on the planned day with p = 0.20. The product manager says "so the change has no effect". What do you answer?
+      a: |
+        Not shown is not the same as zero. Look at the interval. If it runs from −0.2 to +0.3 percent and you care about 1 percent, then it is
+        fair to say that no useful effect exists. If it runs from −3 to +8 percent, the test was too small and says almost nothing.
+  - h: When random is not independent
+    md: |
+      **Sample ratio mismatch.** A split far from the plan means that users were lost or added unequally: a redirect, a crash or a bot
+      filter. The missing users are not random, so all other numbers are suspect. Find the cause and run again. Do not
+      adjust it away.
+
+      **Wrong unit.** If you assign by user and analyse by page view, one busy user counts as 300 independent people. The
+      interval becomes too narrow. Analyse per user.
+
+      **Interference.** In a marketplace, both groups share the same drivers. If the treatment group gets them faster, control waits longer, and
+      the difference is inflated. Randomise something larger: cities, or whole time blocks in one city (a **switchback**
+      test).
+  - h: Leakage is the offline version of cheating
+    md: |
+      A leak gives the model information that it will not have when it is used. Ask for each column: **who writes this, and when,
+      compared with the moment of prediction?**
+
+      - A field filled in *because of* the outcome, such as `cancel_reason` in a churn model.
+      - The same patient, customer or document in both training and test.
+      - Scaling, feature selection or duplicate handling done on all data before the split.
+
+      A result that is too good is evidence of a leak, not a gift. Remove the strongest feature and see what is left.
+  - h: Causes without an experiment
+    md: |
+      Customers who use the assistant stay longer. Does the assistant keep them? Perhaps happy customers try new things. The
+      hidden reason is a **confounder**. A model that predicts churn well does not tell you what to change.
+
+      If you cannot randomise, **difference-in-differences** compares changes. The region with the launch went from 100 to 130, a
+      similar region from 90 to 110. The estimate is `30 − 20 = 10`, not 30. It assumes that both would have moved in *parallel*, so check
+      several earlier months. Often a better way is to randomise something gentler, such as an invitation to use the feature.
+real:
+  name: "Bing: one ignored idea, and one profitable bug"
+  md: |
+    In 2012 a Bing employee suggested longer ad headlines. Managers gave it low priority, and it waited for months. When an
+    engineer finally tested it, revenue rose 12 percent, worth more than 100 million dollars a year in the United States alone. An
+    alert for "too good to be true" results fired, and the result still held. The other lesson is stranger. A Bing ranking
+    bug once showed users very poor results. Queries per user went up by more than 10 percent and revenue per user by more than 30 percent, because people
+    had to search again and click on ads. A short-term measure had rewarded a worse product. Bing's team therefore looks at **sessions per
+    user**: do people come back?
+numbers:
+  - { n: "16 × var / effect²", what: "users per group for 80% power at the 5% level" }
+  - { n: "5% → 19%", what: "false wins with 1 look and with 10 looks" }
+  - { n: "~50%", what: "variance removed with CUPED on Bing, in Microsoft's 2013 paper" }
+  - { n: "+30%", what: "revenue per user during a Bing bug that made results worse" }
+say: |
+  "Before the test I fix four things: the unit, one main measure, the smallest effect that matters, and the end date that follows from it. At the
+  end I check the sample ratio first, because a broken split makes every other number unreliable. Then I read the effect with
+  its interval, at the unit I randomised. I do not stop at the first good p-value: ten looks turn a 5 percent error
+  into about 19 percent. If people need early answers, I use a sequential method. If users affect each other, as in a
+  marketplace, I randomise cities or time blocks. And if I cannot randomise, I say which assumption the causal claim depends
+  on."
+traps:
+  - "Reading p = 0.04 as \"96 percent sure that it works\". It is the chance of data at least this extreme if there were no effect."
+  - "Fixing a sample ratio mismatch by reweighting instead of finding out which users disappeared."
+  - "Presenting an important feature of a model as a cause: \"raise this number and churn will fall\"."
+  - "Comparing people who chose a feature with people who did not, and calling the gap its effect."
+cards:
+  - { q: "You want to detect an effect half as large. How many more users?", a: "Four times as many, because the effect is squared in the sample size." }
+  - { q: "Ten looks at 5% with no real effect: how often a false win?", a: "About 19 percent of the time." }
+  - { q: "What is a sample ratio mismatch, and what do you do?", a: "The group sizes differ from the plan by more than chance. Find the cause and rerun. Do not read the metrics." }
+  - { q: "When do you need a switchback test?", a: "When users share a resource, such as drivers, so that one group's treatment changes the other group's result." }
+  - { q: "What does CUPED do?", a: "It uses data from before the test to remove existing differences between users. Variance falls by a factor of 1 − ρ²." }
+  - { q: "What is the key assumption of difference-in-differences?", a: "Without the change, both groups would have moved in parallel." }
+  - { q: "The one question that finds most leaks?", a: "Who writes this value, and when, compared with the moment of prediction?" }
+links:
+  - { t: "Harvard Business Review: The Surprising Power of Online Experiments (2017)", u: "https://hbr.org/2017/09/the-surprising-power-of-online-experiments" }
+  - { t: "CUPED: improving sensitivity with pre-experiment data (Microsoft)", u: "https://exp-platform.com/cuped/" }
+  - { t: "Diagnosing sample ratio mismatch in A/B testing (Microsoft)", u: "https://www.microsoft.com/en-us/research/articles/diagnosing-sample-ratio-mismatch-in-a-b-testing/" }
+games:
+  - id: days-to-run
+    type: estimate
+    title: How many days must this test run?
+    level: 4
+    prompt: |
+      The payment page converts **4 percent** of its visitors. You want to detect a **5 percent relative** lift, with 80 percent power at
+      the 5 percent level, in two equal groups. The site has **60,000 new visitors a day**, and **40 percent** of them reach the payment
+      page. Each visitor comes once. How many days does it take?
+    calc: "2 * 16*0.04*0.96/Math.pow(0.04*0.05,2) / (60000*0.4)"
+    answer: 12.8
+    unit: days
+    within: 1.15
+    steps:
+      - "Absolute effect: `0.04 × 0.05 = 0.002`."
+      - "Variance: `0.04 × 0.96 = 0.0384`."
+      - "Per group: `16 × 0.0384 ÷ 0.002² = 153,600`. For two groups: `307,200`."
+      - "Useful visitors a day: `60,000 × 0.4 = 24,000`."
+      - "`307,200 ÷ 24,000 = 12.8` days."
+    why: "Plan 14 days, to cover two whole weeks. Common errors: using 5 percent as the absolute effect, forgetting the second group, and counting visitors who never reach the page. If the client asks for a 2.5 percent lift instead, the answer is about 51 days, not 26."
+  - id: wins-everywhere-loses
+    type: output
+    title: Wins in every segment, loses overall
+    level: 4
+    lang: python
+    prompt: |
+      Two versions of an onboarding flow ran on mobile and desktop. What does this print? Then ask yourself which
+      winner you would report, and what must have gone wrong.
+    code: |
+      # (conversions, users)
+      data = {
+          "mobile":  {"A": (30, 100),  "B": (315, 900)},
+          "desktop": {"A": (540, 900), "B": (65, 100)},
+      }
+
+      def winner(cells):
+          rate = {v: c / n for v, (c, n) in cells.items()}
+          return max(rate, key=rate.get)
+
+      total = {
+          v: tuple(sum(seg[v][i] for seg in data.values()) for i in (0, 1))
+          for v in "AB"
+      }
+      print(*[winner(seg) for seg in data.values()], winner(total))
+    answer: "B B A"
+    why: |
+      Mobile: A 30%, B 35%. Desktop: A 60%, B 65%. B wins both. In total, A has `570 / 1,000 = 57%` and B has `380 / 1,000 = 38%`. This is
+      **Simpson's paradox**: A received mostly desktop users, who convert well anyway. With real randomisation, both versions
+      would have a similar share of desktop users. So the total numbers, 1,000 and 1,000, hide a broken split. Report neither
+      as final. B's lead inside each segment is the better hint, but find out how users were assigned.
+    hint: "Compute the rates in each segment first. Then compare who got the desktop users."
+  - id: haunted-control
+    type: bug
+    title: The A/A test that always finds a winner
+    level: 5
+    lang: python
+    prompt: |
+      A team ends a six-week 50/50 pricing test. Next they run an A/A test, in which both groups see the same page. The
+      treatment group spends 3 percent less, with a tiny p-value. The group sizes are perfect. A new A/A test under another name
+      gives the same result. Which line is the cause?
+    code: |
+      def assign(user_id: str, experiment: str, share: float = 0.5) -> str:
+          digest = hashlib.sha256(user_id.encode()).hexdigest()
+          bucket = int(digest[:8], 16) % 10_000
+          group = "treatment" if bucket < share * 10_000 else "control"
+          log_exposure(user_id=user_id, experiment=experiment, group=group)
+          return group
+    bug: "    digest = hashlib.sha256(user_id.encode()).hexdigest()"
+    fix: |
+      Make the hash depend on the experiment:
+      ```python
+      digest = hashlib.sha256(f"{experiment}:{user_id}".encode()).hexdigest()
+      ```
+    why: |
+      The bucket depends only on the user, so the **same people** are the treatment group in every test. They saw higher prices for
+      six weeks and still spend less. This carryover now appears in every later test. Each user does get a stable group, and the split is exact, so the
+      ratio check passes. With the experiment id in the hash, each test shuffles users again, and old effects spread evenly over
+      both groups.
+    hint: "Which users are in the treatment group of the *second* test?"
+  - id: find-the-leak
+    type: sort
+    title: Which kind of leak is it?
+    level: 4
+    prompt: |
+      Each line describes how an offline test was built. Decide whether there is a leak, and which kind. Assume that nothing else
+      is wrong.
+    buckets: [A value written after the outcome, The same entity on both sides, Preparation saw the test rows, No leak]
+    items:
+      - { t: "Churn within 30 days is predicted on the 1st of the month. A feature is `support_tickets`, counted for that whole month", b: 0, why: "Tickets opened after the 1st include complaints from people who are leaving." }
+      - { t: "X-ray images are split at random. Many patients have five images each", b: 1, why: "The model can recognise the patient rather than the disease. Split by patient." }
+      - { t: "The 50 features most correlated with the label are chosen on all rows. Then the data is split", b: 2, why: "The test labels helped to choose the features. Choose inside the training part only." }
+      - { t: "Loan default is predicted at application time. The credit score is joined from a table that keeps only the latest score of each person", b: 0, why: "Today's score already reflects the default. The feature is legitimate, but this copy of it is from after the outcome." }
+      - { t: "Fraud is predicted at payment time. A feature counts the customer's earlier frauds that were already confirmed before this payment", b: 3, why: "It is built from labels, which looks suspicious, but each of them was known at that moment. The live system has them too." }
+      - { t: "A sales model uses `invoice_number is not empty` to predict whether a deal will close", b: 0, why: "The invoice is created because the deal closed." }
+      - { t: "An evaluation set for a question-answering model holds rephrased copies of questions used in fine-tuning", b: 1, why: "It is the same question in other words. Remove near-duplicates across the split, not only exact ones." }
+      - { t: "Missing incomes are filled with the average income of the whole data set, before the split", b: 2, why: "The effect is often small, but the test rows did influence the preparation. Fit it on the training part." }
+      - { t: "Demand for next week is predicted with next week's public holidays as a feature", b: 3, why: "It lies in the future, but the calendar is already known when you predict." }
+    why: "The date of the event is not the test. The question is whether the value is **known** at the moment of prediction. Holidays and confirmed old frauds are known. This month's ticket count and today's credit score are not."
+  - id: borrowed-couriers
+    type: choice
+    title: Both groups changed
+    level: 5
+    prompt: |
+      A food delivery company tests a new way to assign couriers. Orders in one city are split 50/50 at random, and both groups
+      share the same couriers. After two weeks:
+
+      - Treatment orders arrive **6 percent faster** than control orders, with a very small p-value. The split is exact.
+      - Control orders are **4 percent slower** than orders were in the weeks before. The company's other cities did not change.
+
+      What should the team do next to learn the effect of a full launch?
+    options:
+      - { t: "Launch it. The split is random and exact, and the p-value leaves no doubt", why: "The p-value is about a real difference between groups. But part of that difference is damage to control, which cannot repeat when everybody is treated." }
+      - { t: "Run a switchback test: whole time blocks in the city use one method, in random order", ok: true, why: "Inside a block, all orders use the same method, so no group can take couriers from the other. Leave out the first minutes of each block, because couriers are still busy with orders from the block before." }
+      - { t: "Run the same test for four more weeks, to make the interval narrower", why: "More data makes a biased number more precise. The shared couriers remain." }
+      - { t: "Randomise by customer instead of by order, and repeat the test", why: "This gives each customer a steady experience, but customers in both groups still compete for the same couriers." }
+      - { t: "Subtract the 4 percent, and report a true effect of 2 percent", why: "A reasonable first guess, but it relies on a before-and-after comparison, and the amount taken from control changes when everybody is treated. It does not measure a full launch." }
+    why: "Treatment improved partly by taking couriers from control. When units share a resource, the unit of randomisation must be large enough to contain the sharing: a city, or a block of time."
+    hint: "If all orders were treated, from whom would the couriers be borrowed?"
+  - id: stop-on-friday
+    type: sim
+    title: "\"It is significant. Ship it today\""
+    level: 5
+    role: Forward deployed engineer who runs a client's first A/B test
+    prompt: "Day 5 of a planned 14. The new sign-up page shows +6 percent, p = 0.03. The client's vice president wants to announce it this afternoon."
+    meters:
+      - { id: truth, label: Quality of the decision, start: 40 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "She writes: \"Great result! I tell the board at 16:00. Any objections?\" It is 11:00. What do you do first?"
+        choices:
+          - { t: "Ask for one hour, and check the group sizes before anything else", to: s2, fx: { truth: 15 }, say: "Control has 104,000 users and treatment 96,000. The plan was 50/50." }
+          - { t: "Explain that p = 0.03 on day 5 is not the same as p = 0.03 on day 14", to: s1b, fx: { trust: -5 }, say: "It is true. She answers: \"So it is probably good, only less certain? Then I will say probably.\"" }
+          - { t: "Agree, since +6 percent is large and the page can be changed back", to: s4b, fx: { truth: -25, trust: 5 }, say: "The slide is ready by noon. The page goes to all visitors at 14:00." }
+      s1b:
+        text: "You still have not looked at whether the data is sound. You have four hours."
+        choices:
+          - { t: "Check the group sizes now, and promise her a clear statement by 13:00", to: s2, fx: { truth: 15, trust: 5 }, say: "104,000 against 96,000. This is a bigger problem than an early look." }
+          - { t: "Offer the compromise: she says \"early signs are positive\"", to: s4b, fx: { truth: -15 }, say: "The board hears \"positive\". Somebody writes the 6 percent into the annual plan." }
+      s2:
+        text: "104,000 against 96,000. An engineer says: \"That is only 52 to 48. It is just noise, isn't it?\""
+        choices:
+          - { t: "\"With 200,000 users, chance gives a gap of a few hundred to a thousand. This gap is 8,000. We are losing users\"", to: s3, fx: { truth: 15, trust: 5 }, say: "The standard deviation of the gap is about √200,000 ≈ 450. A gap of 8,000 is about 18 of those. The engineer starts to look at the logs." }
+          - { t: "\"Yes. We can weight the groups so that they are equal\"", to: s2b, fx: { truth: -20 }, say: "Weights repair the count, not the people. You do not know who is missing." }
+      s2b:
+        text: "An hour later, the engineer finds that treatment has far fewer slow phones than control. What does that tell you?"
+        choices:
+          - { t: "The missing users are a special kind of user, so the comparison is unfair, whatever the weights", to: s3, fx: { truth: 15 }, say: "Slow phones convert poorly. Take them out of one group only, and that group looks better." }
+          - { t: "Remove slow phones from control as well, then report the result", to: partial, fx: { truth: -5, trust: -5 }, say: "The lead shrinks to 0.8 percent. This says something about fast phones only, on a group chosen after the fact, and it is silent about the users that the page loses." }
+      s3:
+        text: "Cause: the new page loads through a redirect, and a user is logged only after it. On slow phones, many leave during the redirect and are never counted. It is 13:00. What do you tell her?"
+        choices:
+          - { t: "\"The 6 percent is not real. We lose people before we count them. I propose a corrected test from Monday, with a result in two weeks\"", to: s4, fx: { truth: 15, trust: 10 }, say: "A pause. \"Better today than after the board meeting. What can I tell them?\"" }
+          - { t: "\"There is a logging problem, so the numbers may be slightly different\"", to: s4b, fx: { truth: -15, trust: -5 }, say: "\"Slightly\" is what she hears. The announcement stays on the agenda." }
+      s4:
+        text: "She needs something for the board at 16:00."
+        choices:
+          - { t: "\"Tell them that we now test changes before we spend on them, that the first test found a loading problem on slow phones, and the date of the next result\"", to: win, fx: { trust: 20, truth: 5 }, say: "The board asks how many users the redirect loses. For the first time, somebody can answer." }
+          - { t: "\"Tell them nothing until the new test is finished\"", to: quiet, fx: { trust: -15 }, say: "It is safe for you, and leaves her with an empty slot in front of her board." }
+      s4b:
+        text: "Two weeks after the launch, total sign-ups are 2 percent **lower**. The board asks what happened to the 6 percent."
+        choices:
+          - { t: "Say that the test was not checked, show the lost users, switch back and run it again properly", to: partial, fx: { truth: 20, trust: -10 }, say: "It is painful, but the next number you bring will be believed." }
+          - { t: "Explain that the season is weak, and that sign-ups would be even lower without the change", to: fail, fx: { trust: -35 }, say: "Nobody can check that sentence, and everybody notices it." }
+      win: { text: "You checked the split before the metric, found **who** was missing, gave a clear no, and still gave her something true to present.", end: win }
+      quiet: { text: "The statistics are right, and the relationship is weaker. A client needs a sentence for her own audience, not only a correct refusal.", end: partial }
+      partial: { text: "You ended near the truth, but later than necessary, and without a clean measure of the page.", end: partial }
+      fail: { text: "An unchecked test, then an excuse that cannot be tested. The client stops experiments completely.", end: fail }
+    why: "Order of questions: is the split sound, was the planned time reached, how large is the effect? A mismatch makes the second and third questions pointless."

@@ -1,0 +1,255 @@
+id: hft-hardware
+track: trading
+title: FPGAs, kernel bypass and co-location
+minutes: 35
+hook: |
+  A price update enters the building. The packet is still arriving, with its last bytes on the cable, and the reply order is already
+  leaving through another port. No program ran. No operating system noticed. **The fastest trading systems answer a message before
+  they have finished receiving it.** How is that possible, and when is it a waste of money?
+predict:
+  q: |
+    A frame of 1,500 bytes arrives over a 10 Gb/s link. How long is it, in time, from the first bit to the last? What does that
+    tell you about the best possible reaction time for a program that waits for the complete frame?
+  a: |
+    `1,500 × 8 ÷ 10¹⁰ = 1.2 µs`. A program that waits for the complete frame cannot react sooner than 1.2 µs after the frame
+    starts, however fast its code is. To go below that, you must read fields **while they arrive**. That is what an FPGA does.
+layers:
+  child: |
+    A normal computer is like an office. A letter arrives, a clerk opens it, passes it to the manager, and the manager
+    decides. An FPGA is like a mousetrap. It does one thing, but it needs nobody to think about it, so it is ready the moment
+    something touches it.
+  client: |
+    There are three ways to get faster: move closer, remove software between the network and your program, or put the decision
+    into the hardware. Each costs more and is harder to change than the one before. We buy only as much speed as your business can
+    turn into money.
+  engineer: |
+    Latency is propagation plus serialisation plus processing plus queueing. Co-location cuts the first. Faster links and cut-through
+    switching cut the second. Kernel bypass removes interrupts, copies and context switches. An FPGA turns parsing and simple
+    decisions into a pipeline with nearly constant delay, at the price of slow, expensive changes.
+diagram:
+  caption: Three paths from the wire to a decision
+  nodes:
+    - { id: wire, label: Wire, x: 0, y: 1, kind: external }
+    - { id: nic, label: Network card, x: 1, y: 1, kind: compute }
+    - { id: kernel, label: Linux kernel, sub: "interrupt, stack, copy", x: 2, y: 0, kind: service }
+    - { id: app, label: Trading program, sub: decides in software, x: 3, y: 1, kind: compute }
+    - { id: fpga, label: FPGA on the card, sub: decides in circuits, x: 1, y: 3, kind: compute }
+    - { id: out, label: Order to exchange, x: 4, y: 1, kind: external }
+  edges:
+    - { from: wire, to: nic }
+    - { from: nic, to: kernel, label: normal }
+    - { from: kernel, to: app, label: wake and copy }
+    - { from: nic, to: app, label: bypass }
+    - { from: wire, to: fpga, label: tap }
+    - { from: fpga, to: out, label: under 100 ns }
+    - { from: app, to: out, label: microseconds }
+    - { from: app, to: fpga, label: new parameters, dashed: true }
+  steps:
+    - { focus: [wire, nic, kernel, app], say: "The normal path. The card interrupts the CPU, the kernel runs its network stack, copies the data and wakes the program. Expect many microseconds, with a long tail." }
+    - { focus: [nic, app], say: "**Kernel bypass**: the card writes packets straight into memory that the program can see, and the program polls. Expect low single-digit microseconds." }
+    - { focus: [fpga, out], say: "**FPGA**: circuits read the packet as it arrives, compare a price with a threshold, and send a prepared order." }
+    - { focus: [app, fpga], say: "The CPU is not idle. It computes prices and limits, and loads them into the FPGA many times a second." }
+    - { focus: [app, out], say: "Everything complicated stays in software: models, new orders, risk reports. Only the simplest reaction lives in hardware." }
+sections:
+  - h: Four parts of every delay
+    md: |
+      | Part | What it is | How to reduce it |
+      |---|---|---|
+      | **Propagation** | Distance ÷ speed of the signal | Move closer, or use a straighter path |
+      | **Serialisation** | Bits ÷ link speed | Faster link, smaller messages |
+      | **Processing** | Work in switches, card and CPU | Bypass, FPGA, fewer hops |
+      | **Queueing** | Waiting behind other packets | Spare capacity, separate links |
+
+      Name the largest part before you buy anything. A firm 1,100 km from the exchange loses milliseconds to distance. A faster
+      network card saves microseconds. It would be optimising the wrong thousandth.
+  - h: What kernel bypass removes
+    md: |
+      On the normal path a packet causes an interrupt, a run through the network stack, a copy into a socket buffer, and a
+      thread wake-up. Each step costs a little, and each has a bad day.
+
+      With bypass, the network card copies packets by **DMA** (direct memory access) into a ring in the program's own memory. The program
+      spins on that ring. There is no interrupt, no system call and no wake-up. The options form a ladder:
+
+      1. **Tuned kernel**: busy polling and pinned interrupts. No code change.
+      2. **AF_XDP**: part of Linux. Early delivery to user space, with a kernel driver still in charge.
+      3. **Socket replacement**, such as Onload: ordinary socket calls, served by a library in user space. Little code change.
+      4. **Raw access**, such as DPDK or ef_vi: you receive frames and must handle the protocols yourself.
+
+      You lose things too: `tcpdump`, the firewall and normal monitoring no longer see this traffic. A core is always at 100 percent. And
+      bugs that the kernel solved years ago become yours.
+    reveal:
+      q: Why is UDP market data easier to move to raw bypass than a TCP order session?
+      a: |
+        UDP receive needs only parsing and a sequence check. TCP needs retransmission, windows, ordering and timers. A
+        user-space TCP stack can do it, but it is real protocol work, and errors there lose orders.
+  - h: What an FPGA really is
+    md: |
+      An **FPGA** (field-programmable gate array) is a chip whose circuits you define. You do not run instructions on it. You lay
+      out a pipeline: bytes 1 to 8 enter, and as they move on, the next 8 enter behind them.
+
+      This gives two benefits. It works on **partial packets**, so it can compare the price as soon as the price field
+      has passed. And its delay is almost **constant**: no cache, no scheduler, no interrupts.
+
+      The costs decide where it belongs. A full build takes hours, not seconds. Skilled people are few. On-chip memory is small. Testing
+      needs simulation of the circuits. So the split is standard: **slow thinking in software, fast reflex in hardware**. The CPU says "buy 200
+      if the ask falls to 10.02 or lower", and the FPGA waits for it. Risk limits must be in the FPGA as well, because its orders do not
+      pass through the software gate.
+  - h: Choose by how long the signal lasts
+    md: |
+      Ask one question before you talk about hardware: *how long after the event is the trade still worth making?*
+
+      | The signal lasts | Reasonable choice |
+      |---|---|
+      | Seconds or more | Ordinary servers. Spend the money on better decisions |
+      | Milliseconds | Good location, tuned kernel |
+      | Tens of microseconds | Kernel bypass and pinned cores |
+      | A few microseconds or less, against rivals | FPGA, and only for a simple rule |
+
+      The last row is a race with few winners. Being second by 50 ns can earn the same as being second by a full millisecond: nothing.
+      So a small gain in speed is worth a lot if it moves you to first place, and worth zero otherwise. Ask for the distribution of how much
+      you lose races by. It tells you which upgrade would change the result.
+  - h: Location beats code
+    md: |
+      **Co-location** means renting space for your servers in the building where the matching engine runs. It removes propagation delay that no code
+      can recover. Exchanges that offer it have to treat customers alike, so some, Cboe for example, give every cage fibre of
+      **equal length** and coil up the spare part. A closer cage gains nothing.
+
+      Between cities the question is the path. Light in glass travels at about two thirds of its speed in air, and fibre follows roads.
+      **Microwave** links go almost straight through the air. They carry little data and suffer in heavy rain, so firms send
+      only a few key prices by radio and everything else by fibre.
+real:
+  name: Chicago to New Jersey by radio
+  md: |
+    US futures trade in a data centre in Aurora, near Chicago. Stocks trade in New Jersey, about 1,180 km away. When futures move, stocks follow, so
+    the first to carry the news wins. In 2013 a new microwave link claimed **under 4.25 ms** one way, against **6.65 ms** for the fastest
+    fibre. A few years later Quincy Data reported **3.982 ms** between the racks. Light in a vacuum needs about 3.94 ms over that distance. The race for the
+    last percent is nearly over there, so competition moved to the machines at each end.
+numbers:
+  - { n: 4.9 µs/km, what: "delay in optical fibre, against 3.3 µs/km through air" }
+  - { n: 1.2 µs, what: "time for a 1,500-byte frame to pass at 10 Gb/s" }
+  - { n: "≈ 14 ns", what: "best tick-to-trade in a June 2024 STAC-T0 report, on an AMD FPGA with Exegy software, small frames" }
+  - { n: 3.982 ms, what: "reported one-way microwave time, Aurora to Carteret, about 2016" }
+say: |
+  "I split latency into propagation, serialisation, processing and queueing, and I attack the largest one first. Distance usually dominates, so
+  co-location comes first. Next is kernel bypass: the card writes packets straight into the program's memory and the program polls, so
+  interrupts, copies and wake-ups disappear, and you get to a few microseconds. An FPGA goes further, because it reads the price while the packet
+  is still arriving and sends a prepared order in tens to hundreds of nanoseconds, with almost no jitter. But it is slow to change, so I keep the
+  model in software and put only the reflex and its risk limits in hardware. If the signal lasts milliseconds, I would not buy one."
+traps:
+  - "Recommending an FPGA before asking how long the trading signal lasts."
+  - "Saying that kernel bypass makes the network faster. It removes software work on the host. The wire is the same."
+  - "Forgetting that an FPGA order path needs its own risk checks. It goes around the software gate."
+  - "Comparing latency numbers without asking where the clock starts, for what frame size, and whether it is a minimum or a p99."
+cards:
+  - { q: "What are the four parts of network latency?", a: "Propagation, serialisation, processing and queueing." }
+  - { q: "Which steps does kernel bypass remove?", a: "Interrupt, kernel network stack, copy to a socket buffer and thread wake-up." }
+  - { q: "How can an FPGA answer before the packet ends?", a: "Its pipeline handles bytes as they arrive, so it can decide as soon as the needed field has passed." }
+  - { q: "Which work stays on the CPU when you use an FPGA?", a: "Models, parameters, complex orders and reporting. The FPGA holds the simple reaction and hard limits." }
+  - { q: "Why do some exchanges coil spare fibre?", a: "To give every co-located customer the same cable length, so cage position gives no advantage." }
+  - { q: "Why keep fibre when you have microwave?", a: "Radio carries little data and fades in heavy rain. Fibre carries the full feed and is the fallback." }
+links:
+  - { t: "Cloudflare: Kernel bypass", u: "https://blog.cloudflare.com/kernel-bypass" }
+  - { t: "Cloudflare: How to achieve low latency with 10Gbps Ethernet", u: "https://blog.cloudflare.com/how-to-achieve-low-latency" }
+  - { t: "STAC-T0 results with an Exegy and AMD solution", u: "https://stacresearch.com/node/48577" }
+games:
+  - id: kernel-receive-path
+    type: order
+    title: The long way in
+    level: 3
+    prompt: "A UDP packet arrives for a program that is sleeping in a normal blocking `recv`. Order the steps."
+    items:
+      - The card writes the frame into host memory by DMA
+      - The card raises an interrupt
+      - The kernel's soft interrupt picks up the frame from the ring
+      - The IP and UDP layers check it and find the socket
+      - The packet is queued on the socket and the sleeping thread is marked ready to run
+      - The scheduler puts the thread on a core
+      - The kernel copies the data into the program's buffer
+    why: "With bypass only the first step remains, because the ring belongs to the program and it is already polling. The steps from the interrupt to the scheduler are where most of the jitter comes from."
+  - id: cut-through
+    type: trace
+    title: Add up the wire time
+    level: 4
+    prompt: "Follow one frame through the network and see which delays are physics and which are design."
+    setup: |
+      A **1,250-byte** frame goes from the exchange to your server over **three 10 Gb/s links** with **two switches** between them. Ignore cable
+      length and switch logic. 10 Gb/s moves 1.25 bytes per nanosecond.
+
+      - A **store-and-forward** switch waits for the whole frame before sending it on.
+      - A **cut-through** switch starts to send after reading the first **62.5 bytes**.
+    steps:
+      - { q: "How long does the frame take to pass one link, first bit to last bit?", a: ["1 µs"], options: ["0.1 µs", "0.8 µs", "1 µs", "10 µs"], why: "1,250 bytes ÷ 1.25 bytes per ns = 1,000 ns." }
+      - { q: "With two store-and-forward switches, when does the last bit reach the server?", a: ["3 µs"], options: ["1 µs", "2 µs", "3 µs", "4 µs"], why: "The whole frame is sent three times, one after another." }
+      - { q: "With two cut-through switches, when does the last bit arrive?", a: ["1.1 µs"], options: ["1 µs", "1.1 µs", "1.5 µs", "3 µs"], why: "The frame takes 1 µs once. Each switch adds only 50 ns, the time of 62.5 bytes." }
+      - { q: "The price ends at byte 125. With cut-through switches, how soon could an FPGA have the price?", a: ["0.2 µs"], options: ["0.1 µs", "0.2 µs", "1.1 µs", "3 µs"], why: "125 bytes take 100 ns, plus 50 ns at each of the two switches." }
+      - { q: "All links are upgraded to 25 Gb/s, still cut-through. When does the last bit arrive?", a: ["0.44 µs"], options: ["0.4 µs", "0.44 µs", "1.04 µs", "1.1 µs"], why: "Everything here is serialisation, so it shrinks 2.5 times: 1.1 ÷ 2.5." }
+    why: "Software that waits for the full frame sees 1.1 µs. Circuits that read the stream see 0.2 µs. That 0.9 µs head start exists before anyone has written a line of code."
+  - id: where-does-it-run
+    type: sort
+    title: Circuit, polling core or ordinary server?
+    level: 4
+    prompt: "A firm trades on several venues. Put each job where it belongs."
+    buckets: [FPGA, CPU with kernel bypass, Ordinary server]
+    items:
+      - { t: "Cancel all quotes in a stock when its future passes a price already loaded", b: 0, why: "One comparison, a prepared message, and a race measured in nanoseconds." }
+      - { t: "Reject any hardware-generated order above a fixed size", b: 0, why: "Those orders never pass through the CPU, so the check must be on their path." }
+      - { t: "Recompute fair prices for 400 options from a new volatility curve, needed within 20 µs", b: 1, why: "Too much arithmetic and state for a simple circuit, but too urgent for the normal kernel path." }
+      - { t: "Work a client's large order over two hours, with logic that traders change each week", b: 2, why: "A few microseconds are nothing in two hours. Easy change matters most." }
+      - { t: "Build full order books for 2,000 stocks and feed the pricing models", b: 1, why: "It needs a lot of memory and must keep up with bursts, and the logic is complex." }
+      - { t: "Compute yesterday's profit by strategy for the 07:00 report", b: 2, why: "This is batch work." }
+      - { t: "Drop market data for symbols that nobody trades, before it reaches the server", b: 0, why: "A simple filter at line rate. It protects the CPU during bursts." }
+    why: "Ask two questions: how simple is the decision, and how long does the opportunity last? Hardware needs simple and short together."
+  - id: radio-advantage
+    type: estimate
+    title: What is the radio worth?
+    level: 3
+    prompt: |
+      Two cities are **1,180 km** apart in a straight line. The fibre route is **10 percent** longer, and light in glass travels at **204,000
+      km/s**. The microwave route is **1 percent** longer than the straight line, at **299,700 km/s**. Ignore equipment. How many **milliseconds** does
+      radio save, one way?
+    calc: "(1180*1.10/204000 - 1180*1.01/299700)*1000"
+    answer: 2.39
+    unit: ms
+    within: 1.15
+    steps:
+      - "Fibre: `1,298 km ÷ 204,000 km/s = 6.36 ms`."
+      - "Microwave: `1,191.8 km ÷ 299,700 km/s = 3.98 ms`."
+      - "Difference: about `2.39 ms`."
+    why: "Most of the gain comes from the speed of light in glass, and a smaller part from the straighter path. It is roughly a thousand times larger than what kernel bypass saves, so the firms with radio win this race whatever software the others use."
+  - id: rain-fade
+    type: choice
+    title: The radio link has 0.3 percent of the bandwidth
+    level: 5
+    prompt: |
+      You trade New Jersey stocks on signals from Chicago futures. The microwave link carries **30 Mb/s**, is 2.4 ms faster than fibre, and drops out in
+      heavy rain. The full futures feed bursts to **2 Gb/s**. How do you use the two links?
+    options:
+      - { t: "Send short price updates for a few key futures by radio, and the full feed by fibre as the source of truth. On radio loss, widen or pull quotes", ok: true, why: "It gives the fast path to the few bytes that move prices. Fibre corrects and completes them. When radio fails you are 2.4 ms behind rivals, so your risk must change too." }
+      - { t: "Send the full feed over radio with compression, and use fibre only when the radio link is down", why: "No compression turns a 2 Gb/s burst into 30 Mb/s. The queue would grow far beyond 2.4 ms, so radio would be slower than fibre exactly when prices move." }
+      - { t: "Send key futures by radio and the rest by fibre, and keep quoting unchanged in rain because fibre still has all data", why: "The data is complete but late. Rivals with a working link, or another route, will take your old quotes in the meantime." }
+      - { t: "Send alternate packets over each link to combine their bandwidth", why: "Half of the packets then arrive 2.4 ms late, so an ordered stream moves at the speed of the slower link." }
+    why: "A scarce fast link is a cache-like problem: choose what deserves it. And degraded mode has two sides, data and risk. Losing an advantage in speed must change how much you are willing to quote."
+  - id: explain-no-fpga
+    type: explain
+    title: Talk a client out of an FPGA
+    level: 5
+    audience: The chief technology officer of a small asset manager
+    seconds: 90
+    prompt: |
+      They say: "Our competitor bought FPGAs. I have approved $2 million. When can you start?" You know that they rebalance portfolios twice a
+      day, and that their orders wait **40 milliseconds** in a shared message queue. Answer out loud.
+    rubric:
+      - Respects the goal behind the request before you question the solution
+      - States how much of the delay an FPGA could remove, compared with the 40 ms
+      - Explains FPGA in one plain sentence
+      - Proposes a cheaper first step with a measurable result
+      - Says under what condition an FPGA would make sense later
+    model: |
+      "I want you to get better prices too, so let me start with where your time goes. An FPGA is a chip wired to do one simple reaction in under a
+      millionth of a second. It pays off for firms that race others to the same price. Your orders wait 40 milliseconds in a
+      shared queue before they leave. The chip would save a few thousandths of a millisecond of that. So first give me two weeks: we measure one day
+      of orders from decision to exchange, and move them off the shared queue. I expect that to remove most of the 40 milliseconds, for a small part of the
+      budget. Then we compare your prices before and after. If you ever start to quote prices all day and lose races by
+      microseconds, I will bring you the FPGA plan myself."
+    why: "Turning down a sale with a number, a cheaper experiment and a clear condition for changing your mind builds more trust than the sale."
+    hint: "Compare the size of the delay with the size of the saving."

@@ -1,0 +1,334 @@
+id: sec-tls-pki
+track: security
+title: TLS, certificates and trust
+minutes: 40
+hook: |
+  At 02:00 a certificate renews itself, exactly as planned. At 02:01 every payment call to the partner bank fails. The new certificate is valid, unexpired and signed by a well-known authority.
+  Your dashboard for "days until expiry" is green. **The certificate is fine. It is no longer allowed to do the job you were using it for.** To see why, you need to know what a certificate really says.
+predict:
+  q: |
+    Your browser has never spoken to `bank.example` before. An attacker sits on the café Wi-Fi and can change every packet. The key exchange alone gives you a secret channel with *someone*.
+    What extra fact do you need, and who can give it to you?
+  a: |
+    You need to know that the public key on the other end belongs to `bank.example`. You cannot learn that from the network, because the attacker controls it. It must come from somebody you trusted **before** this connection: the root
+    certificates that came with your browser or operating system. Encryption is easy. Knowing who you are encrypting *to* is the hard part.
+layers:
+  child: |
+    Someone at the door says, "I am from your school." You do not just believe it. They show a card, and the card is signed by the head teacher, whose signature you already know. You also check the photo and the date on the card.
+  client: |
+    TLS does two jobs. It scrambles the traffic, and it proves you are talking to the real server. The proof is a certificate, a kind of ID card with an expiry date. Those dates are getting much shorter by industry rule, so renewals must be automatic. Otherwise, sooner or later, a forgotten card will stop your business for a morning.
+  engineer: |
+    TLS 1.3 runs an ephemeral key exchange, then the server signs the handshake transcript with the key in its certificate. The client builds a path from that certificate to a local trust anchor and checks name, time, usage and constraints. Confidentiality comes from the ephemeral keys.
+    Identity comes from the certificate. A stolen certificate key therefore allows impersonation, not decryption of old traffic.
+diagram:
+  caption: Trust flows down from a root you already have. The server must send everything in between
+  nodes:
+    - { id: store, label: Client trust store, sub: shipped with OS or browser, x: 0, y: 0, kind: store }
+    - { id: root, label: Root CA, sub: kept offline, x: 2, y: 0, kind: external }
+    - { id: inter, label: Intermediate CA, sub: signs daily, x: 2, y: 2, kind: external }
+    - { id: ct, label: CT logs, sub: public and append-only, x: 4, y: 2, kind: store }
+    - { id: leaf, label: Server certificate, sub: "name, key, dates, usage", x: 2, y: 4, kind: service }
+    - { id: client, label: Client, x: 0, y: 4, kind: actor }
+  edges:
+    - { from: store, to: root, label: already trusts }
+    - { from: root, to: inter, label: signs }
+    - { from: inter, to: leaf, label: signs }
+    - { from: inter, to: ct, label: logs each one }
+    - { from: leaf, to: client, label: leaf + intermediate }
+    - { from: client, to: store, label: "ends here?" }
+  steps:
+    - { focus: [client, store], say: "Trust starts on the client. Each device has its own list of roots, so the same server can work on one device and fail on another." }
+    - { focus: [root, inter], say: "The root's key stays offline. It signs a few intermediates, which can be replaced if something goes wrong." }
+    - { focus: [inter, leaf], say: "The intermediate signs your certificate after you prove that you control the domain." }
+    - { focus: [leaf, client], say: "The server must send the leaf **and** the intermediates. The client has only roots. Forgetting this is the most common setup mistake." }
+    - { focus: [inter, ct], say: "Every public certificate is written to Certificate Transparency logs. You can watch them for certificates in your name that you did not order." }
+sections:
+  - h: The TLS 1.3 handshake in one round trip
+    md: |
+      1. **ClientHello**: "I speak these ciphers, here is my half of a fresh key exchange, and I want `api.example.com`."
+      2. **ServerHello**: the server's half. Both sides can now compute shared keys, so **everything after this is encrypted**.
+      3. **Certificate** and **CertificateVerify**: the server's identity, and a signature over the whole conversation so far.
+      4. **Finished** from both sides: a check that nobody changed the handshake.
+
+      The signature in step 3 is what defeats the man in the middle. He can copy the real certificate, because it is public. He cannot sign *this* conversation without the private key.
+
+      The exchange is **ephemeral**: its keys are thrown away. Someone who records traffic today and steals the server's key next year still cannot read it. This is **forward secrecy**, and TLS 1.3 requires it for certificate-based handshakes.
+
+      A returning client can send data at once with **0-RTT**, but an attacker can replay that data. Allow it only for requests that are safe to repeat.
+  - h: What the client really checks
+    md: |
+      | Check | Typical failure |
+      |---|---|
+      | A path leads to a root in **my** store | Missing intermediate, a corporate proxy, a container with no CA bundle |
+      | The name matches a Subject Alternative Name | `*.example.com` does not cover `a.b.example.com`, nor `example.com` itself |
+      | The time is inside the validity window | Expiry, or a wrong clock on the device |
+      | Every issuer is allowed to be a CA | A leaf certificate must not sign others |
+      | The key usage fits | A server certificate used as a client certificate |
+
+      "It works in Chrome but not in my script" nearly always means a missing intermediate. Browsers often repair the gap from a cache or by downloading it. Most command-line tools and language runtimes do not. Test like a strict client:
+
+      ```bash
+      openssl s_client -connect api.example.com:443 -servername api.example.com -showcerts </dev/null
+      ```
+    reveal:
+      q: "A client's office laptop shows your site as issued by \"Acme Corp Proxy CA\". Your Python agent fails there with a verification error. What is happening, and what do you ask for?"
+      a: |
+        Their network inspects TLS: a proxy ends the connection and creates its own certificate. Laptops trust it because IT installed that root. Your agent uses its own CA bundle and does not. Ask IT for the root certificate and add it to the agent's trust store, or ask for an
+        exception for your domain. Never turn verification off: that accepts *every* attacker, not only their proxy.
+  - h: "When trust breaks: revocation and transparency"
+    md: |
+      A CA can make mistakes, and any public CA can issue for any domain. Three defences exist:
+
+      - **CAA records** in DNS say which CAs may issue for you.
+      - **Certificate Transparency** makes secret certificates visible. Chrome has required it for new public certificates since 2018. It detects. It does not prevent.
+      - **Revocation** should cancel a bad certificate, but it is weak in practice. Many clients continue if they cannot reach the revocation service. Let's Encrypt ended its OCSP service in 2025 and uses revocation lists instead.
+
+      Weak revocation is the main argument for **short lifetimes**. If you cannot cancel a card quickly, print cards that expire soon.
+  - h: Lifetimes are collapsing, so automate now
+    md: |
+      The CA/Browser Forum voted in April 2025 to cut the maximum life of public TLS certificates in steps:
+
+      | Issued from | Maximum life | Domain check reusable for |
+      |---|---|---|
+      | Before 15 March 2026 | 398 days | 398 days |
+      | 15 March 2026 | 200 days | 200 days |
+      | 15 March 2027 | 100 days | 100 days |
+      | 15 March 2029 | 47 days | 10 days |
+
+      As of December 2026 the 200-day limit applies. Automate with **ACME**, renew at about two thirds of the lifetime, and alert on *failed renewals*, not only on expiry. Then check the certificate that is **served**. A classic outage is a new file on disk with a process that never reloaded it.
+  - h: Mutual TLS, and a change that breaks it
+    md: |
+      In **mTLS** the client also presents a certificate, so both sides are identified. It suits service-to-service traffic and bank integrations. It says *which machine* is calling. It does not say which *user*, so you still need authorisation.
+
+      Many teams used ordinary public certificates as client certificates. That is ending. Browser root programs want public server certificates to carry only the `serverAuth` usage. Let's Encrypt dropped `clientAuth` from its default profile in February 2026, and other public CAs have announced
+      end dates into 2027. The durable answer is a **private CA** for client identities. You then control who gets a certificate, for how long, and how it is revoked.
+
+      One more change is already here. Hybrid **post-quantum** key exchange (X25519MLKEM768) protects against someone who records traffic now to decrypt it later. OpenSSL 3.5 and Go 1.24 offer it by default. Certificates with post-quantum signatures are at an earlier stage.
+real:
+  name: DigiNotar, 2011
+  md: |
+    DigiNotar was a small Dutch certificate authority that browsers trusted. An intruder issued at least 531 false certificates, including for Google domains. The first known one dates from 10 July 2011. Investigators at Fox-IT used logs of certificate checks to show that roughly 300,000 IP addresses, almost
+    all in Iran, had met the false Google certificate. The likely purpose was reading mail.
+
+    Browsers removed DigiNotar from their trust stores, Dutch government sites had to replace certificates in a hurry, and the company went bankrupt within weeks. The lesson shaped today's web: **any one trusted CA could vouch for any site, and nobody else could see it**. Certificate Transparency was built to make that visible.
+numbers:
+  - { n: 200 → 100 → 47 days, what: "maximum public certificate life from March 2026, 2027 and 2029" }
+  - { n: 1 RTT, what: "for a full TLS 1.3 handshake, against 2 for TLS 1.2" }
+  - { n: "73%", what: "of human connections to Cloudflare used post-quantum key exchange, as it reported in late 2026" }
+  - { n: "531", what: "false certificates known to have been issued by DigiNotar in 2011" }
+say: |
+  "TLS gives two separate things. The ephemeral key exchange gives a private channel, and the certificate says who is at the other end. The client builds a path from the server's certificate to a root it already trusts, then checks the name, the dates and the allowed usage. In TLS 1.3 this takes one round trip. Because the exchange is ephemeral, a stolen server key lets
+  someone impersonate the site, but not read recorded traffic. In practice I see four failures: a missing intermediate, a client without the right root, a wrong name, and expiry. Expiry becomes more urgent: public certificates are limited to 200 days now and to 47 days by 2029, so I automate with ACME and monitor the certificate that is actually served. For mTLS I would use a private CA, because public CAs are removing
+  client authentication from their certificates."
+traps:
+  - "Setting `verify=False` to get past an error. The connection is then encrypted to whoever answers."
+  - "Saying the certificate's key encrypts the traffic. In TLS 1.3 it only signs. Ephemeral keys encrypt."
+  - "Monitoring the file on disk instead of the certificate the server presents."
+  - "Calling mTLS authorisation. It proves the caller's identity. What the caller may do is a separate check."
+cards:
+  - { q: "What proves that the server owns the certificate it sent?", a: "CertificateVerify: a signature over the handshake transcript, made with the certificate's private key." }
+  - { q: "Works in Chrome but fails in curl or Java: what is the first suspect?", a: "The server does not send the intermediate certificate." }
+  - { q: "Does `*.example.com` cover `a.b.example.com` or `example.com`?", a: "Neither. A wildcard covers exactly one label." }
+  - { q: "What does forward secrecy protect if the server's key is stolen?", a: "Traffic recorded before and after the theft by a passive listener. It does not prevent active impersonation." }
+  - { q: "Does Certificate Transparency stop a bad certificate?", a: "No. It makes it publicly visible, so the domain owner can detect it and react." }
+  - { q: "What is the risk of TLS 1.3 0-RTT data?", a: "It can be replayed. Use it only for requests that are safe to repeat." }
+  - { q: "Maximum public certificate life in 2026, 2027 and 2029?", a: "200, 100 and 47 days, each from 15 March." }
+links:
+  - { t: "RFC 8446: TLS 1.3", u: "https://www.rfc-editor.org/rfc/rfc8446" }
+  - { t: "Let's Encrypt: ending TLS client authentication", u: "https://letsencrypt.org/2025/05/14/ending-tls-client-authentication/" }
+  - { t: "Let's Encrypt: from 90 to 45 days", u: "https://letsencrypt.org/2025/12/02/from-90-to-45" }
+games:
+  - id: ca-migration
+    type: order
+    title: Change the CA under a live mTLS connection
+    level: 4
+    prompt: "Your client certificates come from a public CA and must move to a new private CA. The partner checks them on live payment traffic. Order the steps so that no call fails and every step can be undone."
+    items:
+      - "Create the private CA and send only its root certificate to the partner"
+      - "The partner adds the new root to its trust store and keeps the old one"
+      - "Make a test handshake to the partner's live endpoint with a certificate from the new CA"
+      - "Move production clients to new certificates, a few at a time"
+      - "Confirm in the partner's logs that no connection still uses an old certificate"
+      - "The partner removes the old root from its trust store"
+    why: |
+      The rule is **trust first, use second, remove last**. The verifier must accept both roots before anyone presents a new certificate, and the old root may go only when evidence, not the plan, shows that nobody needs it.
+      The same three phases work for rotating signing keys and API secrets. Many outages come from swapping both sides "at the same time".
+    hint: "Who must be ready before the first new certificate appears on the wire?"
+  - id: failure-sort
+    type: sort
+    title: Diagnose the TLS failure from the ticket
+    level: 4
+    prompt: "Each line is from a support ticket. What is wrong?"
+    buckets: [Server sends no intermediate, Client lacks the root, Name mismatch, Expiry or clock]
+    items:
+      - { t: "Chrome is happy. Java and curl say \"unable to find a certification path\". The site uses a common public CA", b: 0, why: "Chrome often fills the gap itself. Strict clients cannot." }
+      - { t: "`openssl s_client -showcerts` prints one certificate, and its issuer is not a root", b: 0, why: "The server must also send that issuer." }
+      - { t: "A new minimal container image fails against **every** HTTPS site", b: 1, why: "The image has no CA bundle, so no root is trusted." }
+      - { t: "The agent works at home but not in the client's office, where the issuer is the client's own company", b: 1, why: "A TLS inspection proxy signs with a private root that the agent does not have." }
+      - { t: "The API moved from `api.example.com` to `api.eu.example.com`. The certificate is for `*.example.com`", b: 2, why: "The wildcard covers one label only." }
+      - { t: "A health check connects to `https://10.0.3.7/` and fails, while the hostname works", b: 2, why: "The certificate does not list that IP address." }
+      - { t: "One kiosk rejects every site as \"not yet valid\" after its battery was replaced", b: 3, why: "The clock went back to an old date." }
+      - { t: "All clients failed at exactly 23:59:59 UTC. The new certificate file was written ten days earlier", b: 3, why: "The process never reloaded, so it served the old certificate until it expired." }
+    why: "Ask who fails. All clients at one moment suggests expiry. Only strict clients suggests the chain. Only one environment suggests its trust store."
+  - id: renewal-load
+    type: estimate
+    title: What 47 days does to a manual process
+    level: 4
+    prompt: |
+      A client has 1,200 public certificates. Each renewal takes 30 minutes of someone's time. In 2029 certificates will last at most 47 days, and the team will renew at two thirds of that life.
+      How many **working hours a year** will renewals take?
+    calc: "1200*365/(47*2/3)*0.5"
+    answer: 6989
+    unit: hours a year
+    within: 1.3
+    steps:
+      - "Renewal interval: `47 × 2/3 ≈ 31.3` days."
+      - "Renewals per certificate: `365 / 31.3 ≈ 11.6` a year."
+      - "All of them: `1,200 × 11.6 ≈ 13,980` renewals."
+      - "Time: `13,980 × 0.5 ≈ 6,990` hours, about four full-time people."
+    why: "At 398 days, renewed about once a year, the same work took about 600 hours. This is the client conversation: automation has a clear payback, and the date is fixed by the industry."
+  - id: chain-builder
+    type: code
+    title: Build the chain like a strict client
+    level: 5
+    prompt: |
+      Write `verify(leaf, pool, roots, host, now)`. A certificate is
+      `{ id, subject, issuer, from, to, ca, sans }`. Treat a certificate as signed by any certificate whose `subject` equals its `issuer`. (Real clients check the signature too.)
+
+      1. If no entry in `leaf.sans` matches `host`, return `"NAME"`. An entry `*.x.y` matches exactly one extra label in front of `x.y`. Other entries must be equal.
+      2. If `now` is outside `leaf.from` to `leaf.to` (inclusive), return `"TIME"`.
+      3. Find the **shortest** path: leaf, then zero or more certificates from `pool`, then a certificate from `roots`. Every certificate after the leaf must have `ca: true` and be valid at `now`.
+         Return the list of `id`s. If there is no path, return `"PATH"`.
+
+      The pool may hold expired certificates, loops, and several certificates with the same subject (cross-signing). Tests never have two shortest paths.
+    fn: verify
+    starter: |
+      function verify(leaf, pool, roots, host, now) {
+        return "PATH"
+      }
+    tests:
+      - { in: [{ id: L, subject: shop, issuer: I1, from: 0, to: 100, ca: false, sans: [shop.example] }, [{ id: A, subject: I1, issuer: R1, from: 0, to: 900, ca: true, sans: [] }], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 50], out: [L, A, R] }
+      - { in: [{ id: L, subject: shop, issuer: I1, from: 0, to: 100, ca: false, sans: [shop.example] }, [], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 50], out: PATH }
+      - { in: [{ id: L, subject: w, issuer: R1, from: 0, to: 100, ca: false, sans: ["*.shop.example"] }, [], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], a.b.shop.example, 50], out: NAME }
+      - { in: [{ id: L, subject: w, issuer: R1, from: 0, to: 100, ca: false, sans: ["*.shop.example"] }, [], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 50], out: NAME }
+      - { in: [{ id: L, subject: w, issuer: R1, from: 0, to: 100, ca: false, sans: [shop.example, "*.shop.example"] }, [], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], api.shop.example, 100], out: [L, R] }
+      - { in: [{ id: L, subject: shop, issuer: R1, from: 0, to: 100, ca: false, sans: [shop.example] }, [], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 101], out: TIME }
+      - { in: [{ id: L, subject: shop, issuer: I1, from: 400, to: 500, ca: false, sans: [shop.example] }, [{ id: OLD, subject: I1, issuer: R0, from: 0, to: 420, ca: true, sans: [] }, { id: NEW, subject: I1, issuer: X1, from: 300, to: 900, ca: true, sans: [] }], [{ id: R0c, subject: R0, issuer: R0, from: 0, to: 999, ca: true, sans: [] }, { id: X1c, subject: X1, issuer: X1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 450], out: [L, NEW, X1c] }
+      - { in: [{ id: L, subject: bank, issuer: evil, from: 0, to: 100, ca: false, sans: [bank.example] }, [{ id: E, subject: evil, issuer: R1, from: 0, to: 100, ca: false, sans: [evil.example] }], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], bank.example, 50], out: PATH }
+      - { in: [{ id: L, subject: shop, issuer: I1, from: 0, to: 100, ca: false, sans: [shop.example] }, [{ id: A, subject: I1, issuer: I2, from: 0, to: 900, ca: true, sans: [] }, { id: B, subject: I2, issuer: I1, from: 0, to: 900, ca: true, sans: [] }], [{ id: R, subject: R1, issuer: R1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 50], out: PATH }
+      - { in: [{ id: L, subject: shop, issuer: I1, from: 0, to: 100, ca: false, sans: [shop.example] }, [{ id: A, subject: I1, issuer: X1, from: 0, to: 900, ca: true, sans: [] }, { id: Xcross, subject: X1, issuer: R0, from: 0, to: 900, ca: true, sans: [] }], [{ id: R0c, subject: R0, issuer: R0, from: 0, to: 999, ca: true, sans: [] }], shop.example, 50], out: [L, A, Xcross, R0c] }
+      - { in: [{ id: L, subject: shop, issuer: I1, from: 0, to: 100, ca: false, sans: [shop.example] }, [{ id: A, subject: I1, issuer: X1, from: 0, to: 900, ca: true, sans: [] }, { id: Xcross, subject: X1, issuer: R0, from: 0, to: 900, ca: true, sans: [] }], [{ id: R0c, subject: R0, issuer: R0, from: 0, to: 999, ca: true, sans: [] }, { id: X1c, subject: X1, issuer: X1, from: 0, to: 999, ca: true, sans: [] }], shop.example, 50], out: [L, A, X1c] }
+    solution: |
+      function verify(leaf, pool, roots, host, now) {
+        const matches = san => {
+          if (!san.startsWith('*.')) return san === host
+          const dot = host.indexOf('.')
+          return dot > 0 && host.slice(dot) === san.slice(1)
+        }
+        if (!leaf.sans.some(matches)) return 'NAME'
+        const live = c => c.from <= now && now <= c.to
+        if (!live(leaf)) return 'TIME'
+        const queue = [[leaf, [leaf.id]]], seen = new Set()
+        while (queue.length) {
+          const [cert, path] = queue.shift()
+          const root = roots.find(r => r.subject === cert.issuer && r.ca && live(r))
+          if (root) return [...path, root.id]
+          for (const c of pool)
+            if (c.subject === cert.issuer && c.ca && live(c) && !seen.has(c.id)) {
+              seen.add(c.id)
+              queue.push([c, [...path, c.id]])
+            }
+        }
+        return 'PATH'
+      }
+    python: |
+      from collections import deque
+      def verify(leaf, pool, roots, host, now):
+          def matches(san):
+              if not san.startswith("*."):
+                  return san == host
+              label, dot, rest = host.partition(".")
+              return bool(label and dot) and rest == san[2:]
+          if not any(matches(s) for s in leaf["sans"]):
+              return "NAME"
+          live = lambda c: c["from"] <= now <= c["to"]
+          if not live(leaf):
+              return "TIME"
+          queue, seen = deque([(leaf, [leaf["id"]])]), set()
+          while queue:
+              cert, path = queue.popleft()
+              for r in roots:
+                  if r["subject"] == cert["issuer"] and r["ca"] and live(r):
+                      return path + [r["id"]]
+              for c in pool:
+                  if c["subject"] == cert["issuer"] and c["ca"] and live(c) and c["id"] not in seen:
+                      seen.add(c["id"])
+                      queue.append((c, path + [c["id"]]))
+          return "PATH"
+    hints:
+      - "This is a graph search. An edge goes from a certificate to every certificate whose subject is its issuer."
+      - "Use breadth-first search, so that the first root you reach gives the shortest path. Keep a visited set for loops."
+      - "For a wildcard, remove the first label of the host and compare what is left with the entry without `*.`."
+    complexity: "O(P × (P + R)) time for P pool certificates and R roots with simple scans. An index by subject brings it close to linear."
+    say: |
+      "Path building is a graph search and not a list walk, because cross-signing gives one issuer name several certificates. I check the name and dates of the leaf first, then search breadth-first to a root in my own store and skip anything that is expired or not a CA. The CA flag matters:
+      without it, anyone with an ordinary certificate could sign one for a bank."
+    why: |
+      Test 7 is a real outage in small form. On 30 May 2020 an old cross-signed root called AddTrust expired. Clients that tried every path were fine. Older ones, including OpenSSL 1.0.2, followed the expired path, gave up, and broke. Test 8 is the missing CA check, a bug that real libraries have had.
+  - id: stolen-key
+    type: choice
+    title: The server's private key was stolen on 1 June
+    level: 5
+    prompt: |
+      Only the private key of a site's certificate was stolen. No other secret was taken, and the server uses only TLS 1.3 with full handshakes. The attacker also has recordings of traffic from May. Select all statements that are true.
+    options:
+      - { t: "The attacker can decrypt the recordings from May with the stolen key", why: "The certificate key only signed those handshakes. The traffic keys came from ephemeral shares that no longer exist." }
+      - { t: "The attacker can pose as the site to users whose traffic they can redirect", ok: true, why: "They can sign handshakes as the site. This needs an active position, such as control of DNS or Wi-Fi." }
+      - { t: "By only listening, the attacker can read new sessions with the real server in June", why: "New sessions also use ephemeral keys. A passive listener learns nothing from a signing key." }
+      - { t: "Renewing the certificate with the same key pair ends the attacker's access", why: "The stolen key still matches the new certificate. You must generate a new key pair." }
+      - { t: "After a reissue with a new key, the old certificate can still be abused until it is revoked or expires", ok: true, why: "Clients have no reason to reject it. Revocation is checked unevenly, which is why short lifetimes help." }
+    why: "Keep the two jobs apart: the certificate key gives **identity**, and the ephemeral keys give **secrecy**. Repair means a new key, a new certificate, and revocation of the old one."
+  - id: mtls-night
+    type: sim
+    title: "Incident: the renewal that worked"
+    level: 5
+    role: Forward deployed engineer at a payments client
+    prompt: "Your client's service calls a partner bank over mTLS. A job renewed the client certificate at 02:00. Every call has failed since 02:01."
+    meters:
+      - { id: pay, label: Payments flowing, start: 0 }
+      - { id: trust, label: Partner and client trust, start: 65 }
+    start: s1
+    nodes:
+      s1:
+        text: "The error is a TLS alert from the bank's side during the handshake: `unsupported certificate`. The expiry dashboard is green. What first?"
+        choices:
+          - { t: "Compare the old and the new certificate field by field", to: s2, fx: { trust: 5 }, say: "Same subject, same key type, same CA. One line differs. The old one lists `TLS Web Client Authentication` under Extended Key Usage. The new one does not." }
+          - { t: "Turn off certificate verification in your HTTP client", to: s1b, fx: { trust: -15 }, say: "Nothing changes. That setting controls how *you* check the *bank*. Here the bank is rejecting you. And the change was live for four minutes." }
+          - { t: "Run the renewal job again, in case the file was damaged", to: s1b, fx: { trust: -5 }, say: "You get a second valid certificate with the same problem." }
+      s1b:
+        text: "It is 02:25. The alert is the same. The client's duty manager joins and asks what you know for certain."
+        choices:
+          - { t: "\"The bank refuses our new certificate. The old one worked. I am comparing them now.\"", to: s2, fx: { trust: 10 }, say: "The comparison takes one minute. The new certificate has no client authentication usage." }
+          - { t: "\"The certificate is valid, so the bank must have changed something.\"", to: blame, fx: { trust: -35 }, say: "The bank's engineer joins at 03:10 and shows your new certificate on the shared screen." }
+      s2:
+        text: "Your public CA no longer issues certificates for client authentication. The old certificate and its key are still in the secret store. It is valid for 21 more days and has not been revoked. Payments are down."
+        choices:
+          - { t: "Put the old certificate back, stop the renewal job, and confirm one test payment", to: s3, fx: { pay: 90, trust: 15 }, say: "Payments flow at 02:31. You have bought 21 days, not a solution." }
+          - { t: "Ask the bank to stop checking the key usage for your connection", to: s2b, fx: { trust: -20 }, say: "The bank's engineer says no: that check is part of their security policy, and it is 02:30 at night." }
+          - { t: "Create your own CA now and send its root to the bank", to: s2b, fx: { trust: -5 }, say: "It is the right direction. But the bank adds a new CA only through a change request, and that takes five working days." }
+      s2b:
+        text: "Payments are still down. The duty manager asks if anything works *tonight*."
+        choices:
+          - { t: "Restore the old certificate, which is still valid, and stop the job", to: s3, fx: { pay: 90, trust: 5 }, say: "Working again at 02:50. The long-term change can now be made calmly." }
+          - { t: "Wait for the bank's morning team", to: morning, fx: { trust: -25 }, say: "Payments return at 09:20. The old certificate was in the store all night." }
+      s3:
+        text: "Morning. There are 21 days left. The client asks for the permanent plan."
+        choices:
+          - { t: "A private CA for client identities, both roots trusted by the bank during an overlap, and a test handshake after each renewal", to: win, fx: { pay: 10, trust: 15 }, say: "The overlap means that no switch is urgent. The test handshake would have caught last night at 02:00:05, before the old certificate was replaced." }
+          - { t: "Find another public CA that still sells client authentication certificates", to: later, fx: { trust: -5 }, say: "One exists, and it works. Its own end date for this usage is in a few months." }
+          - { t: "Add an alert 30 days before expiry, so that the team is warned next time", to: later, fx: { trust: -10 }, say: "The certificate did not expire. This alert would have been silent last night too." }
+      win: { text: "You compared before guessing, restored service with what was still valid, and removed a dependency on a public CA for a private relationship. Above all, renewal now ends with a **real handshake**, not with a file on disk.", end: win }
+      later: { text: "Payments work, and the same failure is waiting. The cause was the certificate's *usage* and a renewal with no test.", end: partial }
+      morning: { text: "Seven hours of lost payments with a working certificate in the store. Mitigate first with what is still valid.", end: partial }
+      blame: { text: "\"Valid\" was true and did not help. Valid for *what* was the question. The partner now doubts your next diagnosis.", end: fail }
+    why: "Read which side sent the alert, compare the old with the new, roll back to what is still valid, then remove the cause and test each renewal with a handshake."

@@ -1,0 +1,314 @@
+id: cloud-cost
+track: cloud
+title: "Cloud cost: finding the 60 percent waste"
+minutes: 35
+hook: |
+  A logistics company spends $100,000 a month on the cloud. Its finance director has an offer on the desk: commit for three years
+  and get 30 percent off all servers. It looks like free money, and she wants to sign on Friday. You look at the bill for two hours and
+  find that $60,000 of it does no useful work. **If she signs first, she will have promised to keep paying for the waste.**
+predict:
+  q: |
+    Servers cost $45,000 a month. With clean-up, the same work would cost $19,500 at normal prices.
+    She signs a 30 percent discount on the full $45,000 today, and you clean up next month. What is the server bill then?
+  a: |
+    About **$31,500**, because the commitment (`45,000 × 0.7`) is owed whether the servers run or not. Without the deal, the clean-up
+    alone would have brought it to $19,500. The discount made the bill $12,000 a month higher, for three years.
+    Order matters: **remove waste first, then commit to what is left.**
+layers:
+  child: |
+    You are paying for a taxi that waits outside all night, a bus for two people, and a parcel that goes round the world to reach
+    next door. First send the taxi home. Then swap the bus for a car. Then fix the route. Only then buy a monthly ticket.
+  client: |
+    Your bill has three parts: things nobody uses, things that are bigger than needed, and data that takes an expensive route. We fix
+    them in that order, measuring service quality as we go. Discounts come last, because they only make sense on the amount you truly need.
+  engineer: |
+    Cost is usage times rate. Cut usage first: delete, schedule, right-size, change data paths and architecture. Then cut the rate with
+    commitments sized to the stable base, and spot capacity for work that can be interrupted. Track cost per unit of business value.
+diagram:
+  caption: From a $100K bill to a $40K bill, in the right order
+  nodes:
+    - { id: bill, label: Bill export, sub: "$100K a month", x: 0, y: 1, kind: store }
+    - { id: owner, label: Tag and attribute, sub: who and what for, x: 1, y: 1, kind: service }
+    - { id: stop, label: 1. Stop idle, sub: dev at night, x: 2, y: 0, kind: compute }
+    - { id: size, label: 2. Right-size, sub: measure peaks, x: 3, y: 0, kind: compute }
+    - { id: path, label: 3. Fix paths, sub: "NAT, logs, copies", x: 4, y: 1, kind: compute }
+    - { id: commit, label: 4. Commit, sub: only the stable base, x: 3, y: 2, kind: external }
+    - { id: unit, label: 5. Cost per order, sub: weekly number, x: 1, y: 3, kind: actor }
+  edges:
+    - { from: bill, to: owner }
+    - { from: owner, to: stop }
+    - { from: stop, to: size }
+    - { from: size, to: path }
+    - { from: path, to: commit }
+    - { from: commit, to: unit }
+    - { from: unit, to: owner, label: repeat, dashed: true }
+  steps:
+    - { focus: [bill, owner], say: "Start from the detailed export, not the summary page. Every line needs an owner and a purpose." }
+    - { focus: [stop], say: "Delete what nobody uses, and switch off test systems at night. This has the lowest risk and the fastest result." }
+    - { focus: [size, path], say: "Shrink what is too big, using measured peaks. Then fix the expensive routes that data takes." }
+    - { focus: [commit], say: "Now the remaining usage is real. Commit to the part that never goes away." }
+    - { focus: [unit, owner], say: "Finish with a number the business understands: cost per order. If it rises, start again." }
+sections:
+  - h: "Where the $60,000 was"
+    md: |
+      This worked example is made up, but every line in it is a common one.
+
+      | Bill line | Before | Finding | After |
+      |---|---|---|---|
+      | Test servers | $15,000 | used 50 of 168 hours a week | $4,500 |
+      | Production servers | $30,000 | half the size is enough at peak | $15,000 |
+      | Commitment on production | | 30 percent off what is left | −$4,500 |
+      | Network | $18,000 | storage traffic sent through a NAT gateway | $4,000 |
+      | Storage | $15,000 | detached disks, old snapshots and versions | $8,000 |
+      | Databases | $14,000 | standby copies for test systems | $10,000 |
+      | Logs | $8,000 | debug level in production | $3,000 |
+      | **Total** | **$100,000** | | **$40,000** |
+
+      Be honest about the title. Sixty percent is what one neglected account can lose. Across companies, Flexera's 2026 State of the Cloud survey puts the
+      self-estimated waste at **29 percent** of infrastructure and platform spend, up from 27 the year before. Promise a method, not a percentage.
+  - h: Paying for size, and paying for time
+    md: |
+      **Idle.** Fifty hours out of 168 is 30 percent. A test system that sleeps at night and at weekends costs less than a third, and no
+      discount beats that. Detached disks, unused IP addresses and forgotten load balancers cost money for doing nothing.
+
+      **Oversized.** Look at the busiest hour over at least two weeks, for CPU *and* memory. On AWS, the default EC2 metrics do not include memory, so
+      a tool that sees only CPU will suggest a server that runs out of it.
+
+      **Kubernetes hides both.** The scheduler places pods by what they **request**, not what they use. If every pod requests 2 cores and uses 0.3, the
+      nodes are "full" at 15 percent load, and the cluster autoscaler keeps them all. Lower the requests, and the nodes disappear by themselves.
+
+      Leave room on purpose. A service at 40 percent CPU may be the right size if it must survive the loss of one zone out of three.
+    reveal:
+      q: "A payments service runs at 45 percent CPU at peak, spread evenly over three zones. Is it oversized?"
+      a: |
+        Not much. If one zone fails, two zones carry the load: `45 × 3 / 2 = 67.5` percent. That is a sensible level. At half the size, the same
+        failure would need 135 percent, which is an outage. The spare capacity is the price of surviving a zone failure.
+  - h: Paying for the route
+    md: |
+      Network lines are where experienced people look first, because nobody designed them.
+
+      - **NAT gateway.** A private server that reads object storage through it pays per GB: $0.045 on AWS in US East, on top of the hourly fee.
+        The free fix is a gateway endpoint for S3. On Google Cloud it is Private Google Access, and on Azure a storage service endpoint.
+      - **Across zones.** AWS charges $0.01 per GB in each direction. A chatty service with random routing pays on two calls out of three.
+      - **To the internet.** From about $0.09 per GB on AWS. A content delivery network usually lowers it.
+      - **Logs.** Billed per GB *ingested*. One debug line in a busy loop can cost more than the service that writes it.
+
+      Architecture can be the waste too. A design that writes every small step to storage, or pays per workflow step, may be right at 1,000 events and absurd
+      at a billion.
+  - h: "Commit last, and only to the floor"
+    md: |
+      | | AWS | Google Cloud | Azure |
+      |---|---|---|---|
+      | Spend commitment | Savings Plans | Flexible committed use | Savings plan for compute |
+      | Specific resource | Reserved Instances | Resource-based committed use | Reservations |
+      | Interruptible | Spot, 2-minute notice | Spot VMs, up to 30 seconds | Spot VMs, about 30 seconds |
+
+      An hourly commitment is use it or lose it. The rule fits in one line: **a commitment with discount `d` pays off only if it is used more than `1 − d` of the
+      time.** At 30 percent off, that is 70 percent. So commit to the level you exceed most of the time, not the average and never the peak.
+
+      Then make the saving last: tags required at creation, a budget alert for each team, automatic expiry for test resources, and one unit number, such as
+      **cost per order** or cost per resolved ticket for an AI agent. A bill that doubles while orders triple is good news.
+real:
+  name: "Amazon Prime Video's stream monitor, 2023"
+  md: |
+    A Prime Video team checked live streams for picture and sound faults. The first version was built from serverless steps: AWS Step Functions
+    coordinated the work, and video frames passed between components through S3. In a 2023 engineering post the team said that they paid for several state transitions
+    for every second of every stream and for a very large number of S3 calls, and that they hit a hard scaling limit at around 5 percent of the expected load.
+    They moved the steps into one process, so frames passed through memory. The team reported a cost reduction of **over 90 percent**. The lesson is not
+    "serverless is bad". It is that they paid per step and per copy, on a workload with a huge number of both.
+numbers:
+  - { n: "29%", what: "estimated waste in cloud infrastructure and platform spend, Flexera survey, 2026" }
+  - { n: "1 − d", what: "share of hours a commitment with discount d must be used to pay off" }
+  - { n: "50 / 168", what: "hours a week an office-hours test system needs, about 30 percent" }
+  - { n: "$0.045 / GB", what: "NAT gateway processing on AWS, US East, December 2026" }
+say: |
+  "I treat cost as usage times rate, and I fix usage first. I start from the detailed billing export and give each line an owner. Then I remove
+  what is idle, right-size from measured peaks while keeping room for a zone failure, and look at the network and logging lines, where
+  accidental cost hides. Traffic to object storage through a NAT gateway is a classic. Only then do I buy commitments, and only for the level we exceed
+  most of the time, because a 30 percent discount needs 70 percent use to pay off. Finally I report one number the business cares about, such as cost
+  per order, so we can tell growth from waste."
+traps:
+  - "Starting with Savings Plans or reservations. You lock in the waste, sometimes for three years."
+  - "Right-sizing from average CPU. Use peak CPU and memory, and check what happens when one zone is lost."
+  - "Calling a rising bill bad without a unit number. Cost per order may be falling."
+  - "Ignoring engineering time. Saving $200 a month with three weeks of work is a loss."
+cards:
+  - { q: "Why must commitments come after right-sizing?", a: "The commitment is owed even if the usage disappears, so an early one locks in waste." }
+  - { q: "A commitment gives 40 percent off. What use makes it break even?", a: "60 percent of the committed hours: `1 − 0.4`." }
+  - { q: "Why does a Kubernetes cluster stay large at 15 percent CPU?", a: "Nodes are filled by pod *requests*, not real use. Lower the requests and the autoscaler can remove nodes." }
+  - { q: "Private servers read terabytes from S3 in the same region. Which bill line surprises you, and what is the fix?", a: "NAT gateway data processing. Add an S3 gateway endpoint, which has no charge." }
+  - { q: "Three zones at 60 percent CPU each. One zone fails. What happens?", a: "The other two need 90 percent. It is already too tight, so do not shrink it." }
+  - { q: "Which single number tells growth from waste?", a: "Cost per unit of business value, such as cost per order or per active customer." }
+links:
+  - { t: "FinOps Framework", u: "https://www.finops.org/framework/" }
+  - { t: "NAT gateway pricing (AWS)", u: "https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html" }
+  - { t: "Flexera on the 2026 State of the Cloud report", u: "https://www.flexera.com/about-us/press-center/flexera-finds-cloud-value-is-rising-while-ai-waste-grows" }
+games:
+  - id: symptom-to-cause
+    type: match
+    title: Read the bill like a detective
+    level: 4
+    prompt: "Match each pattern in the bill to its most likely cause."
+    pairs:
+      - { l: "Network processing cost rises exactly with the number of batch jobs that read the data lake", r: "Object storage traffic goes through a NAT gateway" }
+      - { l: "The storage line grows 8 percent a month, but the listing shows the same number of files at the same size", r: "Old object versions are never expired" }
+      - { l: "Every running server is covered by a discount, yet only 61 percent of the paid commitment is used", r: "The discount was bought before the servers were shrunk" }
+      - { l: "The cluster has 40 nodes, all marked as fully allocated, at 14 percent real CPU", r: "Pod requests are far above real use" }
+      - { l: "Monitoring cost jumped fivefold on the day of a release, and traffic did not change", r: "A service was shipped with debug logging" }
+      - { l: "Zone-to-zone transfer is high between two services that each run in three zones", r: "Calls pick a random zone instead of the local one" }
+    decoys:
+      - "Test systems run at night and at weekends"
+      - "The database has too few read replicas"
+    why: "Each cost moves together with something: jobs, time, a release, a request size. Find what it moves with and you are close to the cause. Coverage and utilisation are different numbers: full coverage only says that no server pays the normal price, while 61 percent utilisation says that 39 percent of the commitment buys nothing."
+  - id: nat-bill
+    type: estimate
+    title: The price of one missing endpoint
+    level: 4
+    prompt: |
+      Jobs in private subnets read 120 MB each from S3 in the same region, and 50,000 jobs run each day. All traffic uses **one** NAT gateway. The jobs are spread evenly over
+      three zones, so two thirds of the data also crosses a zone. Use $0.045 per GB for NAT processing and $0.02 per GB in total for a zone crossing. Take a 30-day month and
+      1 GB = 1,000 MB, and ignore the hourly fee. What does the route cost **per month**?
+    calc: "50000*0.12*30*(0.045 + 0.02*2/3)"
+    answer: 10500
+    unit: dollars
+    within: 1.1
+    steps:
+      - "Data: `50,000 × 0.12 GB × 30 = 180,000` GB a month."
+      - "NAT processing: `180,000 × $0.045 = $8,100`."
+      - "Zone crossing: `180,000 × 2/3 × $0.02 = $2,400`."
+      - "Total: `$10,500`. With a gateway endpoint for S3, both parts disappear."
+    why: "The fix is a few lines of Terraform with no charge and no change to the application. In an interview, name the check as well: compare the NAT gateway's bytes with the storage traffic before you promise the number."
+  - id: full-but-idle
+    type: choice
+    title: Forty full nodes at 14 percent
+    level: 5
+    prompt: |
+      A client's Kubernetes cluster runs 40 nodes of 8 cores. The cluster autoscaler is on and healthy, yet it never removes a node. Average CPU is 14 percent, and the busiest hour
+      in the last month reached 22 percent. Every deployment looks like the one below. Memory use is low. What do you do **first**?
+    code: |
+      resources:
+        requests: { cpu: "2",    memory: "1Gi" }
+        limits:   { cpu: "4",    memory: "1Gi" }
+      # measured per pod, last 30 days
+      # cpu p50 0.25   p99 0.6   memory max 600Mi
+    lang: yaml
+    options:
+      - { t: "Lower the CPU requests towards the measured p99, a few services at a time", ok: true, why: "The scheduler reserves 2 cores for a pod that needs 0.6. At about 0.7, far fewer nodes are needed, and the autoscaler removes the rest by itself." }
+      - { t: "Buy a one-year commitment for the 40 nodes, since the load is stable", why: "The *allocation* is stable, not the need. You would get a discount on capacity that you are about to delete." }
+      - { t: "Lower the autoscaler's utilisation threshold so that it removes more nodes", why: "The autoscaler compares pod *requests* with node size, and these nodes look full. A lower threshold makes it remove even fewer. The pods would also have nowhere to go." }
+      - { t: "Lower the CPU limits from 4 cores to 1 core and keep the requests", why: "Limits do not affect where pods are placed. You would add throttling in busy moments and free no nodes." }
+      - { t: "Move to nodes with 16 cores, so that pods pack together better", why: "Packing is not the problem. The total of the requests stays the same, so you pay for the same number of cores." }
+    why: "On Kubernetes you pay for requests. Fix the requests first, watch latency at each step, and commit to what is left. A tool such as the Vertical Pod Autoscaler in recommendation mode can suggest values."
+  - id: best-commitment
+    type: code
+    title: How much should they commit to?
+    level: 5
+    prompt: |
+      Write `bestCommit(usage, onDemand, committed)`. `usage[i]` is the number of servers needed in hour `i`. A committed server costs `committed` cents **every hour, used or not**. Any server above
+      the commitment costs `onDemand` cents for that hour. Return the number of committed servers that gives the lowest total cost. If several numbers give the same cost, return the **smallest**,
+      because less commitment means less risk.
+    fn: bestCommit
+    starter: |
+      function bestCommit(usage, onDemand, committed) {
+        // return the best number of committed servers
+        return Math.max(0, ...usage)
+      }
+    tests:
+      - { in: [[10, 10, 10, 10], 100, 70], out: 10 }
+      - { in: [[4, 4, 4, 20], 100, 70], out: 4 }
+      - { in: [[0, 0, 0, 10], 100, 70], out: 0 }
+      - { in: [[5, 5, 5, 5, 5, 5, 5, 0, 0, 0], 100, 70], out: 0 }
+      - { in: [[5, 5, 5, 5, 5, 5, 5, 5, 0, 0], 100, 70], out: 5 }
+      - { in: [[], 100, 60], out: 0 }
+      - { in: [[3, 9, 7], 100, 100], out: 0 }
+      - { in: [[12, 11, 10, 10, 10, 11, 14, 20, 32, 40, 42, 41, 40, 42, 43, 41, 38, 30, 24, 20, 18, 16, 14, 13], 100, 60], out: 16 }
+    solution: |
+      function bestCommit(usage, onDemand, committed) {
+        const sorted = [...usage].sort((a, b) => b - a)
+        // The n-th server earns its place if it is used in enough hours.
+        let best = 0
+        for (let i = 0; i < sorted.length; i++) {
+          const hoursUsed = i + 1
+          if (hoursUsed * onDemand > sorted.length * committed) { best = sorted[i]; break }
+        }
+        return best
+      }
+    python: |
+      def bestCommit(usage, on_demand, committed):
+          ordered = sorted(usage, reverse=True)
+          for hours_used, level in enumerate(ordered, start=1):
+              # A server at this level is needed in at least hours_used hours.
+              if hours_used * on_demand > len(ordered) * committed:
+                  return level
+          return 0
+    hints:
+      - "Think about one server at a time. When is the 5th committed server worth its price?"
+      - "Server number n is used in every hour where usage is at least n. It pays off if those hours times the on-demand price are more than all hours times the committed price."
+      - "Sort the usage from high to low. The answer is the first level that is reached in enough hours."
+    complexity: "O(n log n) for the sort. Trying every level is O(n × max usage)"
+    say: "I decide for each extra server separately. The nth server is worth committing if the share of hours that need it is above the price ratio. So the answer is a percentile of the usage curve: with 40 percent off, the level that is exceeded 60 percent of the time. That is why committing to the average or to the peak is wrong."
+    why: "The answer is a percentile, not an average. In the last test the average is about 25 and the peak is 43, but the best commitment is 16. The tie rule matters in real life too: when the cost is equal, choose flexibility."
+  - id: friday-signature
+    type: sim
+    title: "Client call: she wants to sign on Friday"
+    level: 5
+    role: Forward deployed engineer at a logistics client
+    prompt: "The finance director wants the three-year discount. The operations lead is afraid of any change. You have 30 minutes with both."
+    meters:
+      - { id: savings, label: Savings found, start: 10 }
+      - { id: trust, label: Client trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "She opens: \"Thirty percent off for three years, on $45,000 of servers. Give me one reason not to sign today.\""
+        choices:
+          - { t: "\"May I show you one number? Your test servers run 168 hours a week and people use them for 50. If you sign, you promise to pay for the empty hours too.\"", to: s2, fx: { savings: 15, trust: 15 }, say: "She puts the pen down. You gave a reason from her own bill, not a rule from a textbook." }
+          - { t: "\"Commitments are bad practice at this stage. The FinOps framework says to optimise usage first.\"", to: s1b, fx: { trust: -15 }, say: "She says, \"I do not work for a framework.\" You were right, and she did not hear it." }
+          - { t: "\"Sign it. We can clean up later and save even more.\"", to: s_locked, fx: { trust: -10 }, say: "It is the pleasant answer. The clean-up works, and the commitment is now larger than the need." }
+      s1b:
+        text: "\"The discount is worth $13,500 a month. What is yours worth?\""
+        choices:
+          - { t: "\"Test servers alone: $10,500 a month, starting next week, with no contract. I can show you the hours.\"", to: s2, fx: { savings: 15, trust: 15 }, say: "A number, a date, no contract. You have her attention." }
+          - { t: "\"I cannot say before a full audit of six weeks.\"", to: s_slow, fx: { trust: -25 }, say: "She thanks you and signs on Friday. A real estimate with a range would have been enough." }
+      s2:
+        text: "The operations lead leans in. \"Last time somebody made servers smaller, we had an outage on the busiest day of the year. Nobody touches production.\""
+        choices:
+          - { t: "\"Which day was that, and what ran out? I want to size for that day, and for losing one zone.\"", to: s3, fx: { trust: 20 }, say: "It was memory, on the last Friday of November. Nobody had looked at memory. Now he is helping you design the test." }
+          - { t: "\"The average CPU is 11 percent. It is clearly oversized.\"", to: s2b, fx: { trust: -20 }, say: "He says, \"It was 11 percent the day before the outage too.\"" }
+          - { t: "\"Fine, we leave production alone.\"", to: s_small, fx: { savings: 5, trust: 5 }, say: "The meeting ends warmly. Production servers are your largest line, and you just left them out." }
+      s2b:
+        text: "You have lost him for a moment. He folds his arms."
+        choices:
+          - { t: "\"You are right, the average hides the day that hurt you. What ran out then?\"", to: s3, fx: { trust: 15 }, say: "\"Memory,\" he says. The conversation restarts." }
+          - { t: "Ask the finance director to overrule him", to: s_small, fx: { trust: -25 }, say: "She does not. She needs him on the busiest day of the year more than she needs you." }
+      s3:
+        text: "Both are listening. She asks: \"So what exactly happens now, and when do I sign something?\""
+        choices:
+          - { t: "\"Week 1: schedule test servers and add the storage endpoint. Weeks 2 to 4: shrink one service at a time, tested at November's peak, with a way back. Then we commit for one year, only to what is left.\"", to: s_win, fx: { savings: 50, trust: 15 }, say: "She writes down the dates. He asks to choose the first service. That is agreement." }
+          - { t: "\"We resize everything this weekend, so that you can sign on Monday.\"", to: s_risky, fx: { savings: 30, trust: -25 }, say: "The operations lead goes quiet. One service runs out of memory on Tuesday." }
+      s_win: { text: "Waste first, commitment last, and the sceptic chooses the first step. The discount will be smaller, and it will be on money that she really needs to spend.", end: win }
+      s_small: { text: "You saved the easy part. The largest line stays untouched, because a fear was avoided instead of understood.", end: partial }
+      s_risky: { text: "The savings were real, but one outage pays for the operations lead's next argument. The project is paused for a quarter.", end: partial }
+      s_slow: { text: "The contract is signed. A perfect audit after the decision is worth nothing.", end: fail }
+      s_locked: { text: "Six weeks later the servers cost far less, and the bill does not move. She pays $31,500 a month for a commitment that she cannot use.", end: fail }
+    why: "Use the client's own numbers, treat the operational fear as data, and give a sequence with dates. The order of the steps is your technical argument."
+  - id: explain-to-cfo
+    type: explain
+    title: Present the 60 percent
+    level: 4
+    audience: A finance director who has heard cloud promises before
+    seconds: 90
+    prompt: "She asks: \"You say that $60,000 of our $100,000 is waste. Why should I believe you, and what do you need from me?\" Answer aloud."
+    rubric:
+      - Starts with a result in money, not with a technology
+      - Splits the waste into at most three kinds, each with a dollar figure
+      - Explains why the discount contract must come last
+      - Names one risk and how it is controlled
+      - Asks for one specific decision or person, with a date
+    model: |
+      "By the end of next quarter I expect this bill to fall from about $100,000 a month to about $40,000, and you can check each step on the invoice. There are three kinds of waste.
+      About ten thousand is test systems that run while everyone is asleep. About twenty-six thousand is servers, databases and storage that are bigger or older than you need. About nineteen thousand is data
+      and logs taking an expensive route. The last five or so comes from a discount contract, and we sign it at the end, because it must cover only what you still need. The
+      risk is making something too small. So we change one service at a time, test it at last November's peak, and can go back in minutes. I need one thing from you: a named owner in each team by
+      Friday."
+    why: "A sceptical buyer believes numbers that she can check, a stated risk, and a small request. Percentages without a split sound like every other promise."

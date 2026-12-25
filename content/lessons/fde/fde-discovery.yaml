@@ -1,0 +1,363 @@
+id: fde-discovery
+track: fde
+title: "Discovery: finding the problem behind the request"
+minutes: 35
+hook: |
+  An insurance director says, "Our claims take 11 days. We need AI that reads the claim forms faster." You time one real
+  claim. Reading the form takes 35 minutes. Waiting for a missing photo takes 7 days. If your AI makes reading take
+  **zero** minutes, the claim still takes 11 days. The director asked for a solution, not a problem. Finding the difference is
+  the most valuable thing you will do on this project.
+predict:
+  q: |
+    You have one hour with the director and one day with the claims team. What should you ask to **see**, instead of asking
+    people what they want?
+  a: |
+    Ask to follow **one recent, real claim** from arrival to payment, with timestamps, next to the person who handled it.
+    Opinions describe the official process. A real case shows the waiting, the workarounds and the spreadsheet that nobody
+    mentions. Then check that case against the system log, so that you know it is typical.
+layers:
+  child: |
+    Your friend says, "I need a faster bike, because I am always late for school." You walk with him one morning. He spends
+    ten minutes looking for his shoes. A faster bike will not help. A box for the shoes will.
+  client: |
+    Before we build, we spend a few days watching how the work really happens and measuring where the time goes. You asked for
+    faster reading. If the days are lost somewhere else, we want to tell you now, before you pay for the wrong tool.
+  engineer: |
+    Discovery is root-cause analysis on a business process. Treat the request as a hypothesis. Trace real cases end to
+    end, separate work time from waiting time, quantify the bottleneck from event logs, and write a problem statement with a
+    baseline and a cause. Then propose the smallest change to test it.
+diagram:
+  caption: One claim, 11 days. Work is minutes, waiting is days
+  nodes:
+    - { id: arrive, label: Claim arrives, sub: by email, x: 0, y: 1, kind: actor }
+    - { id: triage, label: Triage, sub: 5 min of work, x: 1, y: 1, kind: service }
+    - { id: docs, label: Waiting for photos, sub: 7 days, x: 2, y: 1, kind: queue }
+    - { id: assess, label: Assessor, sub: 35 min of work, x: 3, y: 1, kind: service }
+    - { id: pay, label: Payment, sub: 7 min of work, x: 4, y: 1, kind: service }
+    - { id: customer, label: Customer, sub: asked on day 2, x: 2, y: 3, kind: external }
+  edges:
+    - { from: arrive, to: triage, label: waits 1 day }
+    - { from: triage, to: docs, label: photo missing }
+    - { from: docs, to: assess, label: waits 2.5 days }
+    - { from: assess, to: pay, label: waits 0.5 day }
+    - { from: docs, to: customer, label: chase by email, dashed: true }
+  steps:
+    - { focus: [assess], say: "The request was \"read forms faster\". Reading is part of these **35 minutes**." }
+    - { focus: [arrive, triage], say: "Follow the real case instead. It waits a day before anyone opens it. Triage takes 5 minutes." }
+    - { focus: [docs, customer], say: "A photo is missing. An email goes out on day 2, and the customer answers a week later. This is **7 of the 11 days**." }
+    - { focus: [docs, assess, pay], say: "Then it waits 2.5 days for an assessor and half a day for payment." }
+    - { focus: [triage, assess, pay], say: "Total work: `5 + 35 + 7 = 47` minutes. Total elapsed: 11 days. The problem is not speed of work." }
+    - { focus: [arrive, customer], say: "The real opportunity is at the start: notice the missing photo while the customer is still online." }
+sections:
+  - h: A request is a guess about a cause
+    md: |
+      Clients rarely bring you a problem. They bring a **solution they have already imagined**: a chatbot, a dashboard, "an agent".
+      Do not reject it and do not accept it. Move down one level at a time:
+
+      | Level | Question | Example |
+      |---|---|---|
+      | Request | What did they ask for? | "AI that reads claim forms" |
+      | Decision or task | Who does what differently with it? | The assessor decides faster |
+      | Workflow | What happens before and after? | The claim waits for a photo |
+      | Number | What does it cost, and who feels it? | 11 days; 28 percent of claims are incomplete |
+      | Cause | Why does that happen? | The web form does not check for photos |
+
+      The phrase that keeps this friendly is: *"That may well be the answer. Help me understand what happens today, so that I build
+      the right version of it."* You respect the idea and you still get to see the work.
+  - h: Ask about the past, not the future
+    md: |
+      People are poor at predicting their own behaviour and good at remembering last Tuesday. Rob Fitzpatrick's book *The Mom
+      Test* gives the rule: ask about specific things in the past, not opinions about the future.
+
+      - Weak: "Would you use a tool that summarises claims?" Everyone says yes. It costs nothing.
+      - Weak: "Is triage the slow part?" You have handed them the answer.
+      - Strong: "Show me the last claim that went badly. What did you do first?"
+      - Strong: "What have you already tried?" If nobody has tried anything, the pain may be small.
+
+      Then talk to three levels, because each sees a different company. The **sponsor** knows the money and the deadline. The
+      **manager** knows the official process. The **person doing the job** knows the real one. When their stories differ,
+      the difference is usually your finding.
+  - h: Check the story with the log
+    md: |
+      Watching five cases gives you a hypothesis. The system's event log tells you whether those five are typical. Most systems
+      record a case id, a step and a time. That is enough:
+
+      ```sql
+      SELECT step, next_step, count(*) AS cases,
+             sum(next_at - at) AS total_wait
+      FROM (SELECT step, at,
+                   lead(step) OVER w AS next_step,
+                   lead(at)   OVER w AS next_at
+            FROM claim_events
+            WINDOW w AS (PARTITION BY claim_id ORDER BY at)) t
+      WHERE next_step IS NOT NULL
+      GROUP BY 1, 2 ORDER BY total_wait DESC;
+      ```
+
+      Sort by **total** wait, not by average. A step that takes 30 days but happens twice a year has a frightening average and
+      a tiny total.
+
+      Logs also mislead. A step called "assessment" may start when somebody opens the screen, not when work begins. Ask the
+      person who clicks the button what the click means.
+    reveal:
+      q: "The log says that assessment takes 3 days on average. The assessor says 35 minutes. Who is right?"
+      a: |
+        Both. The log measures from *assigned* to *closed*, which includes waiting in the assessor's queue. She measures the work.
+        AI that halves the work saves about 17 minutes of those 3 days, unless assessors are the bottleneck and the queue
+        shrinks because each one finishes more. Check whether assessors are fully busy before you promise anything.
+  - h: Leave with one page
+    md: |
+      Discovery ends when you can write this, and the sponsor says "yes, that is it":
+
+      > **28 percent** of motor claims arrive without photos. Each waits a median of **7 days** while staff chase by email.
+      > This is the largest part of our 11-day average. The cause is that **the web form accepts claims with no photo**.
+      > If the form asked while the customer is present, we expect most of that wait to go. We do **not** yet know how
+      > many customers have a photo ready.
+
+      It has a number, a cause, an expected effect, and an honest unknown. The unknown becomes your first test.
+
+      Discovery also has to end. Set a limit, such as five working days. If the biggest wait is clear, ship something small and
+      learn from it. If you find that the problem is not worth solving, say so. A client remembers the engineer who saved them
+      a wasted project.
+real:
+  name: Google's eye screening tool in Thai clinics
+  md: |
+    Google Health had a deep learning model that detects diabetic eye disease from photos of the eye, with specialist-level results
+    in the lab. A research team then observed and interviewed nurses across **11 clinics in Thailand** and published the
+    findings at CHI 2020 (Beede and others).
+
+    The model was not the problem. Its strict image-quality rules met the reality of the clinic. Many rooms could not be made
+    dark, so photos were poorer and the system refused to grade some of them. Images were sent to the cloud over slow
+    connections, so patients waited. The authors describe tension between the model's thresholds for data quality and a
+    resource-constrained environment.
+
+    No accuracy metric would have shown this. Standing in the room did. A later prospective study in Thai primary care, in *The
+    Lancet Digital Health* (2022), reported 94.7 percent accuracy for vision-threatening disease.
+numbers:
+  - { n: 47 min of 11 days, what: "work inside the example claim; the rest is waiting" }
+  - { n: 5 cases, what: a sensible number to watch before checking the log (rule of thumb) }
+  - { n: 3 levels, what: "to interview: sponsor, manager, and the person doing the job" }
+  - { n: 11 clinics, what: where Google's team observed its eye screening model in use }
+say: |
+  "I treat the request as a hypothesis. If a director asks for AI to read claims faster, I would ask to follow the last few
+  real claims from arrival to payment, sitting with the people who handle them. I separate work time from waiting time, then
+  check in the event log that those cases are typical. Say it is 47 minutes of work inside 11 days, and 7 of those days are
+  waiting for a photo. Then faster reading changes almost nothing, and a check in the web form changes a lot. I would write that
+  on one page with the number, the cause and what I do not know yet, and get the sponsor to agree before I build."
+traps:
+  - "Jumping to architecture. If the case prompt is \"build us a chatbot\" and your first words are \"I would use RAG\", you have failed the discovery part."
+  - "Asking ten questions in a row with no reason given. Say what each answer would change."
+  - "Telling the sponsor that the request is wrong. Show the evidence and let them reach it."
+  - "Interviewing only managers. They describe the official process."
+  - "Endless discovery. State a time limit and what would make you start building."
+cards:
+  - { q: "What is the difference between a request and a problem?", a: "A request is a solution that somebody imagined. A problem has a cost, a person who feels it, and a cause." }
+  - { q: "What is a better question than \"Would you use this?\"", a: "\"Show me the last time this happened. What did you do?\" It asks for past behaviour, not a prediction." }
+  - { q: "Touch time or elapsed time: what is the difference?", a: "Touch time is when someone works on the case. Elapsed time is from start to finish. The gap is waiting, and is usually far larger." }
+  - { q: "Why rank steps by total wait and not by average wait?", a: "A rare step can have a huge average and little total effect. Total shows where the time really goes." }
+  - { q: "What must a one-page problem statement contain?", a: "A number, a cause, the expected effect of a change, and what is still unknown." }
+  - { q: "Which three levels do you interview, and why?", a: "Sponsor (money, deadline), manager (official process), doer (real process). The differences between their stories are findings." }
+links:
+  - { t: "Beede et al., CHI 2020: a deep learning system in Thai clinics", u: "https://doi.org/10.1145/3313831.3376718" }
+  - { t: "Google: Healthcare AI systems that put people at the center", u: "https://blog.google/technology/health/healthcare-ai-systems-put-people-center/" }
+games:
+  - id: question-types
+    type: sort
+    title: Which questions produce evidence?
+    level: 3
+    prompt: "Sort these interview questions by what kind of answer they will give you."
+    buckets: [Evidence from the past, Leads the witness, Invites a guess]
+    items:
+      - { t: "Can you open the last order that went wrong, and take me through it?", b: 0, why: "One real case, with the screen in front of you." }
+      - { t: "The approval step is what slows you down, isn't it?", b: 1, why: "Polite people will agree with you." }
+      - { t: "If the system suggested an answer, would you trust it?", b: 2, why: "Nobody knows until it happens. Test it instead." }
+      - { t: "How many times did you phone the warehouse yesterday?", b: 0, why: "Recent, specific and countable." }
+      - { t: "What did you try the last time this queue grew, and what happened?", b: 0, why: "Past effort shows how much the pain matters." }
+      - { t: "How much time do you think this tool will save you next year?", b: 2, why: "This is a guess about a tool that does not exist." }
+      - { t: "Why is the old system so much worse than a modern one?", b: 1, why: "It assumes the conclusion. The old system may be the part that works." }
+      - { t: "On a typical day, how long does one case take you?", b: 2, why: "This sounds factual, but \"typical\" is an average that people invent on the spot. Ask about yesterday's three cases." }
+      - { t: "Would your team pay for this out of its own budget?", b: 2, why: "Hypothetical money is easy to spend. Ask what they paid for last year." }
+    why: "Past and specific beats future and general, and \"typical\" is general too. If your question contains the answer, you will hear it back."
+  - id: read-the-case
+    type: trace
+    title: Read one case like a detective
+    level: 4
+    prompt: "The client asked for AI that writes the engineer's visit report, which takes 40 minutes today. Read one real case before you agree."
+    setup: |
+      A boiler repair company. Job 7731, from the system log. The scheduler tells you that Monday and Tuesday slots were free, but
+      the customer **asked** for Wednesday.
+
+      | Time | Event |
+      |---|---|
+      | Mon 09:00 | Customer calls. Job created (10 min of work) |
+      | Wed 09:00 | Engineer visits, finds that a part is needed (50 min of work) |
+      | Wed 10:00 | Part requested by text message to the office |
+      | Fri 09:00 | Office places the order (10 min of work) |
+      | Mon 09:00 | Part arrives from the supplier |
+      | Mon 13:00 | Engineer returns and fixes the boiler (60 min of work) |
+      | Mon 14:00 | Report written (40 min of work), job closed 14:40 |
+
+      The goal that the director cares about: **days until the customer has heating again**.
+    steps:
+      - { q: "At which event does the outcome the director cares about end?", a: ["Boiler fixed"], options: ["Boiler fixed", "Report written", "Part arrives", "Job closed"], why: "Heating is back when the boiler is fixed. The report comes after that." }
+      - { q: "How many minutes of work happened up to and including the fix?", a: ["130", "130 min", "130 minutes"], why: "`10 + 50 + 10 + 60 = 130`. The rest of the seven days is waiting." }
+      - { q: "How many days does the customer gain if the report takes zero minutes?", a: ["0", "zero", "none"], why: "The report starts after the heating is back. It costs the company money, but it is not on the path to this goal." }
+      - { q: "Between which two events is the longest wait that the company's **own staff** cause without any outside supplier?", a: ["Part requested to order placed"], options: ["Job created to first visit", "Part requested to order placed", "Order placed to part arrives", "Part arrives to second visit"], why: "It ran from Wednesday 10:00 to Friday 09:00, 47 hours. The first visit took 48 hours, but the customer chose that day." }
+      - { q: "What is the best first change to test for the director's goal?", a: ["Engineer orders the part from the phone during the visit"], options: ["AI writes the visit report", "Engineer orders the part from the phone during the visit", "Hire a second scheduler", "AI phone agent creates the job"], why: "It removes up to 47 hours of waiting that nobody chose, and it needs no AI." }
+    why: "Fix the goal first, then walk back along the path. Work that sits outside the path cannot improve the goal, however annoying it is."
+  - id: size-the-problem
+    type: estimate
+    title: Is this problem worth solving?
+    level: 4
+    prompt: |
+      A client handles **90,000** claims a year. **28 percent** arrive incomplete. Each incomplete claim is chased **twice**, at
+      **9 minutes** per chase. An hour of staff time costs **32 pounds** including overheads. You expect a check in the web form to
+      prevent **60 percent** of incomplete claims. What staff cost would it save per year?
+    calc: "90000*0.28*2*9/60*32*0.6"
+    answer: 145152
+    unit: pounds per year
+    within: 1.15
+    steps:
+      - "Incomplete claims: `90,000 × 0.28 = 25,200`."
+      - "Chasing time: `25,200 × 2 × 9 min = 453,600 min = 7,560 hours`."
+      - "Cost today: `7,560 × 32 = 241,920` pounds."
+      - "Saving at 60 percent: about `145,000` pounds a year."
+    why: "Say the number, then its weakest input. Here it is the 60 percent, which is a guess until you test it. Also say that saved hours become money only if the client uses those hours for something else."
+  - id: conflicting-evidence
+    type: choice
+    title: Four pieces of evidence, one week
+    level: 5
+    prompt: |
+      A bank's fraud team must close every case within **10 working days** by law. Last quarter 9 percent of cases were late.
+      The goal is **fewer late cases**. You have found all of the following. What do you test first?
+
+      - In a survey, 70 percent of investigators named "too many false alerts" as their biggest frustration.
+      - False alerts are closed in 20 seconds each, about 15 minutes per person per day.
+      - 71 percent of late cases spent more than 6 days waiting for a letter from another bank. Requests go out on day 4 on average.
+      - The sponsor has already told the board that the project is "an AI investigator".
+    options:
+      - { t: "Prepare and send the letter to the other bank on day 1, for case types that usually need one", ok: true, why: "It acts on the wait inside 71 percent of the late cases, and gives back up to 3 days. AI can help by drafting the letter and predicting which cases need it." }
+      - { t: "A model that filters false alerts, because most of the investigators name it as their main problem", why: "It is real frustration, but it is 15 minutes a day and it does not make cases late. Offer it later as a kindness, not as the answer to this goal." }
+      - { t: "An AI investigator that summarises each case, because the board has already heard that promise", why: "A summary shortens the reading. The late cases are waiting for another bank. The promise can be kept in a form that moves the number." }
+      - { t: "A dashboard that shows cases close to day 10, so that managers can chase investigators in time", why: "It makes lateness visible on the day it is too late to fix. The other bank still needs its 6 days." }
+    why: "Rank evidence by its link to the goal, not by how loudly it was said. Then tell the sponsor how the result fits the story they have already told."
+    hint: "For each finding, ask: if this were fully solved, how many late cases would disappear?"
+  - id: find-the-wait
+    type: code
+    title: Find the hand-off that costs the most time
+    level: 4
+    prompt: |
+      You exported an event log. Each event is `[caseId, step, minute]`. Events are **not** in order, and some rows were exported
+      twice. For each case, put the events in time order. Every pair of neighbouring events is a hand-off, named `"A -> B"`.
+
+      Return the hand-off with the largest **total** minutes over all cases, as `[name, totalMinutes, averageMinutes]`. Round the
+      average **down**. If totals are equal, return the name that comes first alphabetically. If there are no hand-offs, return `null`.
+      Identical rows (same case, step and minute) count once. Two different events of one case never share a minute.
+    fn: worstHandoff
+    starter: |
+      function worstHandoff(events) {
+        // events: [caseId, step, minute][]
+        return null
+      }
+    tests:
+      - { in: [[["c1", "open", 0], ["c1", "assess", 100], ["c1", "pay", 130]]], out: ["open -> assess", 100, 100] }
+      - { in: [[["c1", "pay", 130], ["c1", "open", 0], ["c1", "assess", 100]]], out: ["open -> assess", 100, 100] }
+      - { in: [[["a", "open", 0], ["a", "assess", 60], ["b", "open", 5], ["b", "assess", 75], ["c", "open", 0], ["c", "appeal", 120]]], out: ["open -> assess", 130, 65] }
+      - { in: [[["a", "open", 0], ["a", "open", 0], ["a", "close", 50], ["a", "close", 50]]], out: ["open -> close", 50, 50] }
+      - { in: [[["a", "x", 0], ["a", "y", 10], ["a", "z", 20]]], out: ["x -> y", 10, 10] }
+      - { in: [[["a", "open", 7]]], out: null }
+      - { in: [[]], out: null }
+      - { in: [[["a", "review", 0], ["a", "docs", 40], ["a", "review", 90], ["a", "docs", 100], ["b", "review", 3], ["b", "docs", 14]]], out: ["review -> docs", 61, 20] }
+    solution: |
+      function worstHandoff(events) {
+        const cases = new Map(), seen = new Set()
+        for (const [id, step, t] of events) {
+          const key = JSON.stringify([id, step, t])
+          if (seen.has(key)) continue
+          seen.add(key)
+          if (!cases.has(id)) cases.set(id, [])
+          cases.get(id).push([t, step])
+        }
+        const totals = new Map()
+        for (const list of cases.values()) {
+          list.sort((a, b) => a[0] - b[0])
+          for (let i = 1; i < list.length; i++) {
+            const name = `${list[i - 1][1]} -> ${list[i][1]}`
+            const cur = totals.get(name) || [0, 0]
+            totals.set(name, [cur[0] + list[i][0] - list[i - 1][0], cur[1] + 1])
+          }
+        }
+        let best = null
+        for (const [name, [sum, n]] of totals)
+          if (!best || sum > best[1] || (sum === best[1] && name < best[0])) best = [name, sum, Math.floor(sum / n)]
+        return best
+      }
+    python: |
+      from collections import defaultdict
+
+      def worstHandoff(events):
+          cases = defaultdict(list)
+          for case_id, step, t in {tuple(e) for e in events}:
+              cases[case_id].append((t, step))
+          totals = defaultdict(lambda: [0, 0])
+          for items in cases.values():
+              items.sort()
+              for (t1, a), (t2, b) in zip(items, items[1:]):
+                  totals[f"{a} -> {b}"][0] += t2 - t1
+                  totals[f"{a} -> {b}"][1] += 1
+          if not totals:
+              return None
+          name = min(totals, key=lambda k: (-totals[k][0], k))
+          total, n = totals[name]
+          return [name, total, total // n]
+    hints:
+      - "Group the events by case first. A hand-off never crosses two cases."
+      - "Remove duplicates before you sort, or you will create hand-offs such as `open -> open` that take 0 minutes."
+      - "Keep a sum and a count per hand-off name. Pick the maximum by sum and break ties by name."
+    complexity: "O(n log n) time for sorting inside cases, O(n) space"
+    say: "I group events by case, remove duplicates, sort by time, and add up the gap for each pair of neighbouring steps. I rank by total time and not by average, because a rare step can have a huge average and still not matter. In the third test, the appeal takes 120 minutes once, but open to assess costs 130 in total."
+    why: "This is the core of process mining: case id, step and time are enough to show where a business loses its days."
+  - id: discovery-call
+    type: sim
+    title: Thirty minutes with the operations director
+    level: 5
+    role: FDE on a first call
+    prompt: "Marta runs claims operations. Her email says: \"We need a chatbot for our assessors. Can you quote by Friday?\" You have one call."
+    meters:
+      - { id: insight, label: Understanding of the problem, start: 10 }
+      - { id: trust, label: Marta's trust, start: 50 }
+    start: a
+    nodes:
+      a:
+        text: "Marta: \"So, a chatbot. It should answer questions about our policies. How long will it take?\""
+        choices:
+          - { t: "\"It may be the right tool. What happened recently that made you want it?\"", to: b, fx: { insight: 20, trust: 10 }, say: "She pauses. \"A complaint reached the board. A family waited 26 days for a claim.\"" }
+          - { t: "\"About six weeks. Which documents should it read?\"", to: a2, fx: { trust: 5 }, say: "She starts listing folders. Ten minutes pass, and you know nothing about the reason." }
+          - { t: "\"Honestly, chatbots rarely work for this. Let me show you a better idea.\"", to: a2, fx: { trust: -25 }, say: "\"You have not seen our operation yet,\" she says. She is right." }
+      a2:
+        text: "Eighteen minutes are left. Marta looks at the clock. \"Is there anything else you need for the quote?\""
+        choices:
+          - { t: "\"Yes. If this works perfectly, which number on your desk changes?\"", to: b, fx: { insight: 15, trust: 10 }, say: "\"Days to settle a claim. We had one take 26 days, and it went to the board.\"" }
+          - { t: "\"No, I can quote from this.\"", to: quote, fx: { trust: -5 }, say: "You leave with a feature list." }
+      b:
+        text: "Now you know the reason: slow claims and a board complaint. Marta believes that assessors are slow because they search for policy rules. What do you ask?"
+        choices:
+          - { t: "\"Could we open that 26-day claim, and go through it date by date?\"", to: c, fx: { insight: 30, trust: 5 }, say: "She shares her screen. The photos were requested on day 3 and arrived on day 17. The assessor took one hour." }
+          - { t: "\"So searching for rules is the main cause of the delay?\"", to: b2, fx: { insight: 5 }, say: "\"Yes, exactly,\" she says. You have only heard her opinion for a second time." }
+          - { t: "\"What percentage of time do your assessors spend searching?\"", to: b2, fx: { insight: 5 }, say: "\"Maybe 40 percent?\" It is a guess, and now it sounds like data." }
+      b2:
+        text: "Eight minutes are left. You have an opinion and a guess, but no case."
+        choices:
+          - { t: "\"To test that, can we look at the 26-day claim together now?\"", to: c, fx: { insight: 25 }, say: "Two minutes later you both see 14 days of waiting for photos. She says, \"Oh.\"" }
+          - { t: "\"Great, I will send a quote for the search assistant.\"", to: quote, fx: { trust: 0 }, say: "She is pleased today." }
+      c:
+        text: "Marta is quiet. \"So the assessors were not the problem. I told the board that they were.\" How do you continue?"
+        choices:
+          - { t: "\"This is one case. Give me the event log and two days with your team, and I will tell you whether it is typical.\"", to: win, fx: { insight: 20, trust: 25 }, say: "\"You can have both by Monday.\" She adds, \"And please bring me something I can show the board.\"" }
+          - { t: "\"Then we should build photo capture instead. I will quote for that by Friday.\"", to: jump, fx: { trust: 5 }, say: "One claim has replaced one opinion. You are about to scope a project from a sample of one." }
+          - { t: "\"The process design was wrong from the beginning. It is a common mistake.\"", to: blame, fx: { trust: -40 }, say: "She designed it." }
+      win: { text: "You left with a real case, access to data and people, and a sponsor who found the answer herself. Next: is that case typical?", end: win }
+      jump: { text: "Your guess is better than hers was, but it is still a guess. If most late claims have another cause, you will own this project's failure.", end: partial }
+      quote: { text: "You will build exactly what was asked. Claims will still wait two weeks for photos, and the board will ask why.", end: fail }
+      blame: { text: "You were correct and you lost your sponsor. She now needs to defend the process against you.", end: fail }
+    why: "Ask why now, find the number, open one real case, then ask for the data to test it. The client should see the answer before you say it."

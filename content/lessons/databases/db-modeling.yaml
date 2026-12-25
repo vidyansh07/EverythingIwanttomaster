@@ -1,0 +1,276 @@
+id: db-modeling
+track: databases
+title: "Data modelling: relational, document, wide-column, graph"
+minutes: 40
+hook: |
+  A startup stores each product as one document, with its reviews inside. It is lovely: one read, one page. Two years later a phone case has 41,000 reviews. Every new review rewrites
+  a 12 MB document, the product page takes four seconds, and next month the document reaches MongoDB's limit of 16 MB and writes will simply fail.
+  **The database did what it was told. The model said that a list with no end belongs inside its parent.**
+predict:
+  q: |
+    An order shows the customer's name, delivery address, product names and prices. Which of these would you *copy into* the order, and which would you *look up* by id each time? Think about what
+    should happen when a price changes next week.
+  a: |
+    Copy the **price, the product name as sold, and the delivery address**. They are facts about that sale, and must not change later. Look up the customer's current name or email by id, since the latest value is wanted.
+    Copying is not always duplication. Sometimes the copy is a different fact: "the price then" is not "the price now".
+layers:
+  child: |
+    You can keep a toy car in one box with all its parts, or keep all wheels in one box and all doors in another. The first is quick when you want to play with that car. The second is better when you want to count wheels.
+    Before you choose boxes, ask how you will play.
+  client: |
+    We first list the questions your system must answer every day, and how often. Then we arrange the data so that the common questions are cheap. Storing it another way is not wrong, but each way makes some questions quick and others
+    slow, and changing later costs real work.
+  engineer: |
+    Model from access patterns. Relational keeps each fact once and answers unplanned questions with joins. Document stores an aggregate that is read and written as a unit. Wide-column stores precomputed, sorted answers by partition key. Graph makes
+    each hop a pointer walk. Any copy of a fact needs an owner, a refresh path, and an accepted age.
+diagram:
+  caption: One source of truth, several shapes for reading
+  nodes:
+    - { id: app, label: Application, x: 0, y: 1, kind: actor }
+    - { id: truth, label: Relational tables, sub: each fact once, x: 1, y: 1, kind: store }
+    - { id: stream, label: Change stream, x: 2, y: 1, kind: queue }
+    - { id: doc, label: Product page document, sub: one read per page, x: 3, y: 0, kind: store }
+    - { id: wide, label: Activity by user, sub: sorted by time, x: 3, y: 1, kind: store }
+    - { id: edges, label: Edge table, sub: who shares a device, x: 3, y: 2, kind: store }
+  edges:
+    - { from: app, to: truth, label: writes }
+    - { from: truth, to: stream }
+    - { from: stream, to: doc }
+    - { from: stream, to: wide }
+    - { from: stream, to: edges }
+  steps:
+    - { focus: [app, truth], say: "Writes go to normalised tables. Each fact is stored once, and constraints keep it valid." }
+    - { focus: [truth, stream], say: "Committed changes flow out in order. Nothing else is allowed to write to the read shapes." }
+    - { focus: [doc], say: "The product page is one document: title, price, first ten reviews. One read builds the page." }
+    - { focus: [wide], say: "\"What did this user do last week?\" is one partition, already sorted by time." }
+    - { focus: [edges], say: "\"Which accounts share a device?\" needs only pairs of ids, indexed in both directions." }
+    - { focus: [truth, doc, wide, edges], say: "Each copy can be a little behind, and each can be **deleted and rebuilt** from the truth. If you cannot rebuild it, it is not a copy. It is a second truth." }
+sections:
+  - h: Start with questions, not with entities
+    md: |
+      In an interview, do not draw tables first. Write down the questions with numbers next to them:
+
+      | Question | Rate | May be how old? |
+      |---|---|---|
+      | Show one order with its lines | 4,000/s | 0 s for the buyer |
+      | Last 50 orders of a customer | 900/s | 1 s |
+      | Revenue by region last quarter | 20/day | 1 h |
+      | Is there stock left? | 700/s | 0 s, it decides a sale |
+
+      Now the shape follows. The first two want data grouped by order and by customer. The third belongs in an analytics store. The last is a guarded update on one row.
+
+      **Relational is the default**, for a practical reason: you do not know next year's questions. Normalised tables can answer a question that nobody planned. Every other model is an optimisation for questions that you *do* know.
+  - h: "Documents: embed or reference"
+    md: |
+      A document store saves an **aggregate**: a group of data that is read and changed together. An update to one document is atomic, so many tasks need no multi-document transaction. Embed a child only if all three are true:
+
+      1. It is **read with** the parent nearly every time.
+      2. It is **bounded**. "At most five addresses" is bounded. "Reviews" is not.
+      3. It has **no life of its own**. Nobody lists it or edits it without the parent.
+
+      If one is false, store it separately and keep a reference. A useful middle way is the **subset pattern**: embed the newest ten reviews and keep all of them in their own collection.
+
+      "Schemaless" is a misleading word. The schema still exists, but it lives in every version of every program that reads the data. Put a `schema_version` in the document, or validate on write, or you will meet five shapes of address in year three.
+    reveal:
+      q: "PostgreSQL has jsonb with indexes. When is that enough, instead of a document database?"
+      a: |
+        Often. Use normal columns for what you filter, join and constrain, and one `jsonb` column for attributes that vary by category. The limits: an update rewrites the entire row version even when one field changes, and large values are stored
+        outside the row and must be fetched again. If big documents change many times a second, or you need built-in sharding, a document database starts to earn its place.
+  - h: "Wide-column: the answer is the table"
+    md: |
+      In Cassandra, ScyllaDB and similar stores, the primary key has two parts. The **partition key** decides which nodes hold the rows. The **clustering key** sorts the rows inside the partition.
+
+      ```sql
+      PRIMARY KEY ((channel_id, bucket), message_id)
+      ```
+
+      One query should read one partition, or a few that you can name. There are no joins. So you create **one table per question** and write the same message to `messages_by_channel` and `messages_by_author`. Writes are cheap in these stores, and that is what you are spending.
+
+      Two dangers follow. A partition with no limit grows until reads and repairs hurt, so add a **time bucket** to the key. And two tables can disagree if one write fails, so retry until both succeed, or feed the second from a change stream.
+
+      DynamoDB uses the same idea with other names: partition key, sort key, and secondary indexes for the other questions.
+  - h: "Graphs: count the hops"
+    md: |
+      A graph database stores each node with direct links to its neighbours, so following a link does not need a search in one large index. That helps when the path is **long or its length is unknown**: ownership chains, attack paths, "how are these two people connected?".
+
+      For one or two hops, an ordinary table does the job:
+
+      ```sql
+      CREATE TABLE shares_device (a bigint, b bigint, PRIMARY KEY (a, b));
+      CREATE INDEX ON shares_device (b, a);
+      ```
+
+      What hurts in both worlds is **fan-out**. With 50 neighbours each, three hops touch `50³ = 125,000` paths. One *supernode*, such as a device id shared by a whole call centre, ruins the average. Limit the degree, or exclude such nodes, before you buy a new database.
+  - h: What every copy costs
+    md: |
+      Denormalising moves work from reads to writes. It is worth it when you read much more often than you change. If a category name sits in 80,000 product documents, one rename is 80,000 updates, and for a while half of them are wrong.
+
+      For each copied field, be able to say: who owns the truth, how the copy is refreshed, and how old it may be. If it must be frozen on purpose, like a price on an invoice, say that too. An interviewer listens for this sentence more than for the name of a database.
+real:
+  name: Discord's messages table
+  md: |
+    Discord stores messages with the key `((channel_id, bucket), message_id)`, where a bucket is a fixed window of time. Message ids contain their creation time, so sorting by id is sorting by time, and the bucket can be computed from the id. Loading a channel reads one
+    partition backwards. The weak point was popularity: a message to everyone in a huge server sent a crowd to one partition, and that slowed other queries on the same nodes. In its 2023 article, Discord described going from **177 Cassandra nodes to 72 ScyllaDB nodes**, with a service in front
+    that merges identical concurrent reads into one query. The data model stayed almost the same. A good key solved storage and ordering. It could not solve everyone reading the same thing at once.
+numbers:
+  - { n: 16 MB, what: maximum size of one MongoDB document }
+  - { n: 400 KB, what: maximum size of one DynamoDB item }
+  - { n: 177 → 72, what: "nodes, when Discord moved from Cassandra to ScyllaDB" }
+  - { n: degree ^ hops, what: paths touched by a graph query }
+say: |
+  "I start from the questions the system must answer, with rates and how fresh each answer must be. My default is relational, because each fact lives once and I can answer questions that I did not plan. I use a document when a group of data is read and written
+  as a unit and is bounded, and never for lists that grow forever. For very high write rates with known questions, I use a wide-column store: the partition key matches the query, the clustering key gives the order, and a time bucket limits the size.
+  I use a graph database for long paths or paths of unknown length; two hops are fine in SQL. Every copy I create has an owner, a refresh path and an allowed age, and I can rebuild it from the source."
+traps:
+  - "Naming a database before naming the queries. The interviewer cannot judge a choice without them."
+  - "Saying \"NoSQL because we need scale\". Say which operation, at what rate, and what you give up."
+  - "Embedding a list with no upper limit."
+  - "Choosing a graph database because the data \"is a network\". Almost all data is. Count the hops."
+  - "Calling every copy denormalisation. A price on an old invoice is its own fact and must never be refreshed."
+cards:
+  - { q: "Three tests before you embed a child in a document?", a: "Read with the parent, bounded in number, and no life of its own." }
+  - { q: "Partition key or clustering key: what does each decide?", a: "The partition key decides which nodes hold the rows. The clustering key decides their order inside the partition." }
+  - { q: "Why add a time bucket to a wide-column partition key?", a: "Without it, a busy partition grows forever. The bucket limits its size." }
+  - { q: "What is the subset pattern?", a: "Embed the few newest children that the page shows, and keep the full list in its own collection." }
+  - { q: "When does a graph database beat SQL?", a: "For long paths or paths of unknown length. One or two hops work well on an indexed edge table." }
+  - { q: "Which three things must you state for every copied field?", a: "Who owns the truth, how the copy is refreshed, and how old it may be." }
+  - { q: "Is a price copied onto an order a duplicate?", a: "No. It is the price at the time of sale, a separate fact that must not change." }
+links:
+  - { t: "Discord: How Discord stores trillions of messages", u: "https://discord.com/blog/how-discord-stores-trillions-of-messages" }
+  - { t: "DynamoDB: designing partition keys", u: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html" }
+games:
+  - id: embed-or-not
+    type: sort
+    title: Embed, reference or freeze?
+    level: 3
+    prompt: "An online shop uses a document store. Decide how each piece of data relates to the document in the sentence."
+    buckets: [Embed it in the parent, Reference it by id, Copy it once and never refresh]
+    items:
+      - { t: "The unit price on an order line", b: 2, why: "It is the price at the moment of sale. If you look it up later, old invoices change." }
+      - { t: "Every review of a product, on the product", b: 1, why: "It has no upper limit. You may embed the newest ten as well, but the full list lives apart." }
+      - { t: "A user's four notification switches, on the user", b: 0, why: "Bounded, always read with the user, and meaningless alone." }
+      - { t: "The delivery address of an order that has already shipped, when the customer later moves house", b: 2, why: "The parcel went to the old address. That is history, not a stale copy." }
+      - { t: "The name of a category, on 80,000 products. Marketing renames it several times a year", b: 1, why: "One rename would become 80,000 updates. Read it by id and cache it." }
+      - { t: "The opening hours for the seven weekdays, on a shop branch", b: 0, why: "Exactly seven entries, edited and shown with the branch." }
+      - { t: "The current stock level, on the product description page. Sales and returns change it all day", b: 1, why: "It has its own life and its own writers. Embedding it makes every sale rewrite the product document." }
+      - { t: "The VAT rate used on an invoice", b: 2, why: "A new law must not change invoices that were already sent." }
+    why: "Ask three questions: is it bounded, does it live and die with the parent, and should it follow later changes? If it must *not* follow later changes, a copy is the correct model."
+  - id: fleet-schema
+    type: fill
+    title: Model a fleet's positions
+    level: 5
+    lang: sql
+    prompt: |
+      Complete this Cassandra schema for delivery vans. Each van has **two GPS sensors**, and both may report in the same millisecond. In Cassandra, inserting a row with an existing primary key silently **overwrites** it.
+
+      1. Replay the full route of one van on one day, from morning to evening.
+      2. Show the *current* position of all vans of a depot, with one row for each van.
+
+      Each query must read a single partition.
+    text: |
+      CREATE TABLE route_by_van (
+        van_id uuid, day date, recorded_at timestamp, sensor_no int, lat double, lon double,
+        PRIMARY KEY ((van_id, ___1___), recorded_at, ___2___)
+      ) WITH CLUSTERING ORDER BY (recorded_at ___3___, sensor_no ASC);
+
+      SELECT * FROM route_by_van WHERE van_id = ? AND day ___4___ ?;
+
+      CREATE TABLE current_by_depot (
+        depot_id uuid, van_id uuid, recorded_at timestamp, lat double, lon double,
+        PRIMARY KEY ((___5___), ___6___)
+      );
+    blanks: [[day], [sensor_no], [ASC, asc], ["="], [depot_id], [van_id]]
+    bank: [DESC, ">=", lat, recorded_at]
+    why: |
+      `sensor_no` in the key keeps two readings from the same millisecond apart. Without it, one replaces the other and no error appears. In the second table, overwriting is what you *want*: with `(depot_id, van_id)` as the key, each new position replaces the last. Adding `recorded_at` to that key would store the complete history again.
+      Both parts of a partition key need `=`, because they are hashed together to find the node.
+    hint: "Ask for each table: which two rows must never overwrite each other, and which must?"
+  - id: bucket-length
+    type: estimate
+    title: How long is a bucket?
+    level: 4
+    prompt: |
+      Your busiest channel, a live event, averages **40 messages a second** and each stored message takes **1,200 bytes**. You want no partition above **100 MB** (100,000,000 bytes).
+
+      What is the longest bucket, in **minutes**, that keeps this channel under the limit?
+    calc: "100e6 / (40 * 1200) / 60"
+    answer: 34.7
+    unit: minutes
+    within: 1.2
+    steps:
+      - "Bytes a second into one partition: `40 × 1,200 = 48,000`."
+      - "Seconds until 100 MB: `100,000,000 ÷ 48,000 ≈ 2,083`."
+      - "In minutes: `2,083 ÷ 60 ≈ 35`."
+      - "Compare with a 10-day bucket: `48,000 × 864,000 ≈ 41 GB` in one partition."
+    why: |
+      A 35-minute bucket would be terrible for a quiet channel: 50 messages could be spread over hundreds of partitions. One fixed length cannot suit both. Real options are a bucket length stored per channel, or a longer bucket and a separate treatment for
+      the few giants. Saying that out loud is worth more than the number.
+  - id: count-partitions
+    type: trace
+    title: Count the partitions each screen reads
+    level: 4
+    prompt: "Good wide-column models read one partition, or a few. Work out how many each request touches."
+    setup: |
+      Table key: `((channel_id, bucket), message_id)`, newest first. One bucket is 10 days. `message_id` contains its creation time. The app loads messages by reading the current bucket, then the one before, until it has 50.
+
+      Messages per bucket (current, previous, the one before that, ...):
+      - `#busy`: 9,000 / 8,700 / 9,100
+      - `#team`: 20 / 10 / 40 / 35
+      - `#old`: nothing for the last 365 days, then 200 in one bucket
+    steps:
+      - { q: "Load the newest 50 messages of `#busy`. How many partitions?", a: ["1"], why: "The current bucket holds far more than 50, already sorted. This is the case the model was built for." }
+      - { q: "Load the newest 50 messages of `#team`. How many partitions?", a: ["3"], why: "20 + 10 = 30, still short. The third bucket gives the last 20. That is fine if they are read in parallel." }
+      - { q: "Load the newest 50 messages of `#old`. About how many partitions?", a: ["About 37"], options: ["1", "About 4", "About 37", "About 365"], why: "365 ÷ 10 means 36 or 37 empty or nearly empty buckets before the first message. A quiet channel is slower than the busiest one." }
+      - { q: "What is the cheapest fix for `#old`?", a: ["Store each channel's newest message id"], options: ["Store each channel's newest message id", "Add more nodes", "Make buckets one day long", "Cache empty results for an hour"], why: "One small row tells the app where to start. Shorter buckets make it ten times worse. A cached empty result could hide a new message." }
+      - { q: "A user edits a message. You have only the channel id and message id. How many partitions must you read to find it?", a: ["1"], why: "The id contains the creation time, so the app computes the bucket. A random UUID would force a search through every bucket." }
+      - { q: "\"Show everything Maria wrote, in all channels.\" What does this table need?", a: ["A second table keyed by author"], options: ["A second table keyed by author", "Only a larger LIMIT", "A different clustering order", "Nothing, it is one partition"], why: "Maria's messages are scattered over every channel partition. In this model a new question means a new table, plus a backfill for the old data." }
+    why: "The model is excellent for the planned question, weak for sparse data, and helpless for an unplanned question. Check all three before you commit to a key."
+  - id: fraud-hops
+    type: choice
+    title: "\"Fraud is a network, so we need a graph database\""
+    level: 5
+    prompt: |
+      A payments client has 8 million accounts in PostgreSQL. For each payment they want to know: **does this account share a card or device with a blocked account, directly or through one other account?** The answer must arrive within 100 ms, inside the payment flow, and must
+      include links created seconds ago. Their architect wants to buy a graph database. One device id, a kiosk in a call centre, is linked to 60,000 accounts. What do you recommend?
+    options:
+      - { t: "An edge table in PostgreSQL, indexed both ways, written in the same transaction. Two joins, with devices above a set number of accounts excluded and flagged", ok: true, why: "Two hops are two index lookups per path. Links are current because they commit with the payment. The real danger is the 60,000-way device, and this handles it openly." }
+      - { t: "A graph database fed from PostgreSQL by a change stream, because link traversal is its main strength and the query becomes much shorter to write", why: "Traversal is its strength, but the path is only two hops. You add a second system to run, and the stream's lag can miss a link made seconds ago. The kiosk is a supernode there too." }
+      - { t: "A recursive CTE in PostgreSQL that follows shared cards and devices until no new accounts are found, so that no hidden link can be missed", why: "It answers a larger question than was asked. Through the kiosk, one payment would pull in 60,000 accounts and all their links. The time has no limit." }
+      - { t: "A document per account with all linked account ids embedded, so that each payment check needs a single read by primary key", why: "Linking one new account to the kiosk would have to update 60,000 documents. The lists have no limit, and two hops still need many reads." }
+    why: |
+      Count the hops, check the freshness, then look for the supernode. If the client later needs paths of unknown length, such as tracing money through many accounts for an investigation, a graph engine becomes a fair choice, and it can be fed offline, because investigators do not need the answer in
+      100 ms.
+    hint: "How long is the path, and which single node makes it expensive?"
+  - id: lift-company
+    type: design
+    title: One company, four shapes of data
+    level: 5
+    prompt: |
+      A company sells and services lifts. A small team will run whatever you choose, and every extra system costs them nights. Sensors send **50,000 readings a second**, about 4.3 billion rows a day, kept for a year.
+      They are read by device and time range. Choose the parts.
+    budget: 10
+    unit: team effort points
+    needs:
+      - "Orders and payments: never charge twice, never sell a part that is out of stock"
+      - "Part catalogue: 300 categories, each with different attributes. Pages load by part id"
+      - "Sensor history: 50,000 writes a second, read by device and time"
+      - "\"Parts often bought together\": one hop through shared orders, refreshed each night"
+    parts:
+      - { id: pg, name: PostgreSQL with normal tables, cost: 3, note: "Transactions, constraints, joins" }
+      - { id: jsonb, name: A jsonb attributes column, cost: 1, note: "Lives in PostgreSQL, can be indexed" }
+      - { id: docdb, name: Document database, cost: 4, note: "Flexible documents, built-in sharding" }
+      - { id: wide, name: Wide-column cluster, cost: 4, note: "Key: device and day, sorted by time" }
+      - { id: pgpart, name: Sensor table partitioned by day, cost: 2, note: "In the same PostgreSQL server" }
+      - { id: graph, name: Graph database, cost: 4, note: "Fast traversal over many hops" }
+      - { id: pairs, name: Nightly part-pairs table, cost: 1, note: "Computed in SQL, read by part id" }
+      - { id: cache, name: Redis cache, cost: 2, note: "Hot catalogue pages" }
+    checks:
+      - { label: Orders and stock are always correct, all: [pg], why: "Charging once and guarding stock need a transaction over several rows, with constraints." }
+      - { label: Parts can have different attributes, any: [jsonb, docdb], why: "Hundreds of nullable columns do not work. Either `jsonb` or a document store handles attributes that vary." }
+      - { label: Sensor writes have room, all: [wide], why: "A year is about 1.5 trillion rows. Daily partitions make deletion cheap, but one server must still absorb every write, next to the payments." }
+      - { label: Sensor load cannot slow the payments, none: [pgpart], why: "50,000 inserts a second would share the log, memory and vacuum with the orders." }
+      - { label: Bought-together works, any: [pairs, graph], why: "One hop, once a night, is a self-join on order lines. The result is a small lookup table." }
+    model: [pg, jsonb, wide, pairs]
+    why: |
+      This costs 9 and leaves two systems to run. The "right tool for each job" answer, with a document store and a graph store as well, costs 15 and gives a small team four systems to back up, upgrade and repair. Only the sensor data differs enough from the rest to deserve its own store.
+    hint: "Which of the four needs is truly impossible on one ordinary server?"

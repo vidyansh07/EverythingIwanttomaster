@@ -1,0 +1,253 @@
+id: ops-cicd
+track: reliability
+title: CI/CD, canaries and rollback
+minutes: 35
+hook: |
+  A release passes 4,312 tests. Then it runs on 2 of 100 servers for ten minutes, and every graph stays green. The pipeline
+  sends it to the other 98. Four minutes later the database refuses all new connections, for every version of every service.
+  **The canary was healthy. It was also unable to show this failure.**
+predict:
+  q: |
+    The new version opens 60 database connections per server instead of 20. The database accepts 3,000. Why did 2 canary servers out of 100 not show the
+    problem, and at how many servers does it start?
+  a: |
+    Before: `100 × 20 = 2,000`. With 2 canaries: `98 × 20 + 2 × 60 = 2,080`, which is fine. Each further server adds 40, so the limit of 3,000 is passed at the **26th** new server: `1,000 ÷ 40 = 25`.
+    A small canary tests the *code*. It does not test the *total load on something shared*.
+layers:
+  child: |
+    You cooked a new soup. You do not give it to 100 guests at once. Two guests taste it first. If they make a face, you still have the old soup on the stove.
+  client: |
+    We release small changes often, first to a few users, with an automatic comparison against the old version. If the new one is worse, the
+    system goes back by itself in minutes. Small steps are easier to check and easier to undo than one large release each quarter.
+  engineer: |
+    Build one immutable artifact and promote the same digest through every stage. Separate *deploy* (code is running) from *release* (users see it). Gate each step on a comparison between canary and baseline with enough
+    traffic to mean something. Keep rollback possible by making data changes compatible in both directions. Treat config and data files as deployments.
+diagram:
+  caption: One artifact, several gates, one way back
+  nodes:
+    - { id: commit, label: Commit, x: 0, y: 1, kind: actor }
+    - { id: ci, label: Build and test, sub: once, x: 1, y: 1, kind: compute }
+    - { id: registry, label: Registry, sub: "image@sha256 digest", x: 1, y: 2, kind: store }
+    - { id: canary, label: Canary, sub: 2% of traffic, x: 2, y: 1, kind: service }
+    - { id: gate, label: Gate, sub: canary against baseline, x: 3, y: 1, kind: compute }
+    - { id: baseline, label: Baseline, sub: "old version, new pods", x: 3, y: 0, kind: service }
+    - { id: fleet, label: All servers, x: 4, y: 1, kind: service }
+    - { id: old, label: Previous digest, x: 3, y: 2, kind: store }
+  edges:
+    - { from: commit, to: ci }
+    - { from: ci, to: registry, label: push once }
+    - { from: ci, to: canary }
+    - { from: canary, to: gate, label: metrics }
+    - { from: baseline, to: gate, label: metrics }
+    - { from: gate, to: fleet, label: "10%, 50%, 100%" }
+    - { from: gate, to: old, label: worse, dashed: true }
+  steps:
+    - { focus: [commit, ci, registry], say: "Build **once**. The digest names exactly these bytes. A tag such as `latest` can point to something else tomorrow." }
+    - { focus: [ci, canary], say: "The tested digest goes to a few servers with real traffic." }
+    - { focus: [canary, baseline, gate], say: "Compare with fresh pods of the *old* version, not with the old fleet. Old pods have warm caches, so they would win unfairly." }
+    - { focus: [gate, old], say: "If the canary is worse, go back to the previous digest. Nobody has to build anything." }
+    - { focus: [gate, fleet], say: "If it is healthy, increase in steps, and wait at each step. Some failures appear only at 50 percent." }
+sections:
+  - h: Build once, promote the same bytes
+    md: |
+      A pipeline that builds again for each environment does not deploy what it tested. A dependency may have a new version between the two builds. So:
+
+      - Build one image, and refer to it by **digest** (`api@sha256:…`), not by a tag that can move.
+      - Keep config outside the image. The same image runs in staging and in production.
+      - Run quick checks first: types and unit tests in minutes, slow end-to-end tests later. If the main branch is red, repairing it is everybody's first job.
+      - Give the pipeline short-lived credentials. It can change production, so it is an attractive target.
+
+      Small changes are the real safety feature. If a release holds three commits, you know where to look. If it holds 300, you do not. The DORA research programme has measured this for years: teams can be fast *and* stable. Its core measures are how often you deploy, how long a change takes to reach production,
+      how many changes fail, and how quickly you recover from a failed one.
+  - h: Deploying is not releasing
+    md: |
+      | Method | Way back | Main cost | Watch out for |
+      |---|---|---|---|
+      | **Rolling** | Roll back, in minutes | Almost none | Two versions run side by side |
+      | **Blue-green** | Switch traffic, in seconds | Double capacity for a while | Both use the same database |
+      | **Canary** | Stop at 2 percent | Needs good metrics | Few requests, so weak evidence |
+      | **Feature flag** | Switch off, in seconds | Old flags stay in the code | Untested combinations of flags |
+
+      With a flag, the code arrives switched off on Tuesday, and you turn it on for one client on Thursday. For enterprise clients this matters: they want to choose *when* their users see a change. Delete each flag when it is fully on. An old flag that nobody understands is a trap.
+  - h: What makes a canary honest
+    md: |
+      1. **Enough events.** With 6 requests a second and 0.1 percent errors, you see one error in about three minutes. "No errors in five minutes" proves nothing.
+      2. **A fair comparison.** Same hours, same kind of traffic, pods of the same age.
+      3. **Rates, not counts.** The canary has fewer errors because it has fewer requests.
+      4. **No data is not good news.** If the canary received no traffic, the answer is "I do not know".
+      5. **Slices.** A bug for one browser or one large tenant disappears in the total.
+
+      Some failures never show in a small canary: total connections, load on a shared cache, memory leaks that need six hours, and jobs that run at night. For these, use larger steps with waiting time, load tests, and alerts that stay active after 100 percent.
+  - h: Can you really go back?
+    md: |
+      Code goes back easily. Data does not. If the new version writes a value that the old one cannot read, a rollback turns a small problem into a large one.
+
+      The rule: **version N must be able to run with the data that N+1 has written.** So change data in two releases. First release code that can *read* the new format. When it is everywhere, release the code that *writes* it. Then each step can be undone. The same is true for messages in queues and for cached objects.
+
+      Practise it. A rollback that nobody has run in six months is a theory.
+    reveal:
+      q: Your release renames a column, and the code uses the new name. The canary is at 5 percent. What do the other 95 percent do?
+      a: |
+        They fail at once, because the old code still asks for the old name. Both versions share one database during *every* rolling or canary release. Add the new column, write both, move the readers, and drop the old column in a later release.
+  - h: Config is code that skipped the tests
+    md: |
+      Many of the largest outages did not start with a code deploy, but with a rule, a flag, a data file or a permission. These often reach all servers within seconds, because speed is their purpose. Give them the same treatment: validate, send to a few servers first, check health, and continue. If a server cannot read a new file, it should **keep the last good one** and raise an alert, not crash.
+real:
+  name: CrowdStrike, 19 July 2024
+  md: |
+    CrowdStrike's sensor protects Windows computers and runs deep inside the system. New *sensor versions* were tested step by step, and clients could choose to stay one version behind. But detection rules came as "Rapid Response Content", a data file that went to **all** computers at once.
+
+    At 04:09 UTC, such a file was sent out. Its rule type defined 21 input fields, but the sensor code supplied only 20. The new file was the first to really use field 21, so the sensor read outside its memory, and Windows crashed. The validator had passed the file, because it also assumed that all 21 values would arrive.
+
+    The file was withdrawn at 05:27 UTC, **78 minutes** later. That did not repair computers which crashed at each start before they could download anything. Many needed a person at the keyboard. Microsoft estimated 8.5 million affected devices. Afterwards, CrowdStrike added staged rollout for these files, and control for clients.
+numbers:
+  - { n: "78 min", what: "time until CrowdStrike withdrew the faulty file, 19 July 2024" }
+  - { n: "8.5 million", what: "affected Windows devices, Microsoft's estimate" }
+  - { n: "N and N+1", what: "both versions must work with the same data, during each release" }
+  - { n: "25% / 25%", what: "Kubernetes defaults for maxSurge and maxUnavailable" }
+say: |
+  "I build one image, and I promote the same digest from test to production. I separate deploying from releasing, with flags. A release starts as a canary, and a gate compares its error rate and latency with fresh pods of the old version. It waits until there is enough traffic, and no data counts as a stop. Then it grows in steps, because problems such as total database connections do not
+  show at 2 percent. Rollback has to be automatic and possible, so I never let new code write data that the previous version cannot read. And I treat config like code, because the CrowdStrike outage in 2024 was a data file that went to everyone at once."
+traps:
+  - "\"We have a canary, so we are safe.\" Say which failures a 2 percent canary cannot show."
+  - "Planning a rollback and forgetting the database. The interviewer's next question is about the migration."
+  - "Comparing the canary with yesterday, or with old pods that have warm caches."
+  - "Treating flags, rules and permissions as harmless because they are \"not code\"."
+cards:
+  - { q: "What is the difference between deploying and releasing?", a: "Deploying means the code runs in production. Releasing means users get the behaviour. A flag separates them." }
+  - { q: "Why promote a digest and not a tag?", a: "A digest always names the same bytes. A tag can be moved, so you might run something that was never tested." }
+  - { q: "What must a canary gate do if there is no traffic?", a: "Not pass. It should wait, and then stop or ask a person." }
+  - { q: "Which failures does a small canary miss?", a: "Load on shared resources, slow leaks, scheduled jobs, and bugs in small groups of users." }
+  - { q: "When is a rollback unsafe?", a: "When the new version has written data that the old version cannot read." }
+  - { q: "How do you change a data format so that every step can be undone?", a: "First deploy code that reads both formats everywhere. Later deploy code that writes the new one." }
+links:
+  - { t: "CrowdStrike: Root Cause Analysis of Channel File 291", u: "https://www.crowdstrike.com/en-us/blog/channel-file-291-rca-available/" }
+  - { t: "Google SRE Workbook: Canarying Releases", u: "https://sre.google/workbook/canarying-releases/" }
+  - { t: "Kubernetes: Deployments", u: "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/" }
+games:
+  - id: canary-patience
+    type: estimate
+    title: How long must the canary wait?
+    level: 4
+    prompt: |
+      Your service gets 600 requests a second and normally fails 0.1 percent of them. The new version has a bug and fails 0.3 percent. The canary gets 1 percent of the traffic. You want about 20 *extra* errors, more than the normal ones, before you trust the difference. How many minutes must the canary run?
+    calc: "20/(600*0.01*(0.003-0.001))/60"
+    answer: 27.8
+    unit: minutes
+    within: 1.3
+    steps:
+      - "Canary traffic: `600 × 0.01 = 6` requests a second."
+      - "Extra errors: `6 × 0.002 = 0.012` a second."
+      - "`20 ÷ 0.012 ≈ 1,667` seconds, or about 28 minutes."
+    why: "A ten-minute canary would show about 7 extra errors on top of about 4 normal ones, which is easy to dismiss. To be faster, give the canary more traffic: at 5 percent it takes under 6 minutes. A bug that triples your error rate is small in the graph and large in the error budget."
+  - id: silent-gate
+    type: bug
+    title: The gate that approved a dead version
+    level: 5
+    lang: python
+    prompt: "A release crashed at start on every canary pod, and never answered a single request. The gate approved it, and it went to the whole fleet. (`metrics` returns 0 when it has no data.) Which line let it through?"
+    code: |
+      def canary_passes(metrics, canary, baseline):
+          total = metrics.requests(canary, window="10m")
+          errors = metrics.errors(canary, window="10m")
+          canary_rate = errors / total if total else 0.0
+          baseline_rate = metrics.error_rate(baseline, window="10m")
+          p99_ok = metrics.p99(canary) <= 1.2 * metrics.p99(baseline)
+          errors_ok = canary_rate <= max(0.005, 2 * baseline_rate)
+          return errors_ok and p99_ok
+    bug: "    canary_rate = errors / total if total else 0.0"
+    fix: |
+      Refuse to judge without evidence:
+      ```python
+      if total < MIN_REQUESTS:
+          return False          # or "wait", with a limit after which it rolls back
+      canary_rate = errors / total
+      ```
+    why: |
+      The guard against division by zero silently turns "no information" into "zero errors", the best possible result. A pod that never starts has no requests, no errors and no slow answers. The same mistake makes alerts go quiet when a service dies: always add an alert for *missing* data.
+    hint: What does each variable hold when the pod never becomes ready?
+  - id: rolling-arithmetic
+    type: trace
+    title: The rolling update that gets stuck
+    level: 4
+    prompt: "Work out what Kubernetes does, with its default settings, when the new version never becomes ready."
+    setup: |
+      ```yaml
+      replicas: 10
+      strategy:
+        rollingUpdate:
+          maxSurge: 25%          # rounded up
+          maxUnavailable: 25%    # rounded down
+      ```
+      Each pod can serve 100 requests a second. The new image starts, but its readiness check always fails.
+    steps:
+      - { q: "How many pods may exist at the same time, at most?", a: ["13"], why: "25 percent of 10 is 2.5, rounded up to 3. `10 + 3 = 13`." }
+      - { q: "How many pods must stay available, at least?", a: ["8"], why: "2.5 is rounded down to 2. `10 − 2 = 8`." }
+      - { q: "The update is stuck. How many *new* pods exist?", a: ["5"], why: "8 old pods stay, because the new ones never become available. The limit is 13, so there are `13 − 8 = 5` new ones, and none gets traffic." }
+      - { q: "Users now send 900 requests a second. What do they notice?", a: ["Overload, because only 800 requests a second can be served"], options: ["Overload, because only 800 requests a second can be served", "Nothing, because the old pods are protected", "Errors from the 5 new pods that receive traffic"], why: "The default allows two pods to be missing. Even a *successful* update could go through this low point. With no spare capacity, use `maxUnavailable: 0`." }
+      - { q: "After ten minutes (the default progress deadline), what does Kubernetes do by itself?", a: ["It marks the rollout as failed, and changes nothing else"], options: ["It marks the rollout as failed, and changes nothing else", "It rolls back to the previous version", "It deletes the new pods and tries once more"], why: "A Deployment does not roll back by itself. Your pipeline must watch the status and run `kubectl rollout undo`, or you use a tool such as Argo Rollouts or Flagger." }
+    why: "Interviewers like this one because \"Kubernetes will handle it\" is half true. It stops the damage from spreading. It does not repair anything, and it may have taken 20 percent of your capacity."
+  - id: urgent-blocklist
+    type: choice
+    title: The rule that must be everywhere in minutes
+    level: 5
+    prompt: |
+      Your firewall product runs on 3,000 servers. Security staff publish new blocking rules several times a day, and a rule must be active everywhere **within 10 minutes**, because attacks move quickly.
+      Last month, a broken rule file made every server crash within 20 seconds. How do you change the process?
+    options:
+      - { t: "Send to 1 percent, check health for 60 seconds, then widen; servers keep the last good file if a new one fails to load", ok: true, why: "Three or four short stages fit into 10 minutes. The damage is limited to 1 percent, and the servers survive a bad file even if the gate misses it." }
+      - { t: "Put rules into the normal release train: full test suite, two-hour canary, and approval by two people", why: "It would be safe, and it breaks the ten-minute requirement. Security staff will build a way around it within a week." }
+      - { t: "Keep sending to all servers at once, but validate each file against a strict schema beforehand", why: "Validation helps, but it only finds the mistakes that you imagined. CrowdStrike had a validator, and it shared the wrong assumption that the crash came from." }
+      - { t: "Keep sending to all servers at once, and prepare an automatic withdrawal if many servers report errors", why: "Servers that crash at start may not be able to receive the withdrawal. After 20 seconds there is nobody left to talk to." }
+    why: "Speed and stages do not exclude each other. The stages must be as short as the danger is quick: this file kills in 20 seconds, so 60 seconds of watching is enough for this kind of failure."
+  - id: canary-blind-spots
+    type: match
+    title: What would have caught it?
+    level: 4
+    prompt: "Each problem passed a 2 percent canary that ran for 15 minutes. Match it with the measure that would have caught it."
+    pairs:
+      - { l: "Each pod opens three times more database connections", r: "Widen in steps, and watch the total at the shared database" }
+      - { l: "Memory grows by 1 percent an hour", r: "Let the new version run for a day or longer before the last step" }
+      - { l: "The 03:00 billing job crashes on the new code", r: "Run scheduled work against the new version before the release" }
+      - { l: "Only one large client, with its own login system, cannot sign in", r: "Compare metrics for each important tenant, not only the total" }
+      - { l: "The new pods looked slower than old ones, so the team ignored the latency warning", r: "Start fresh pods of the old version as the comparison group" }
+    decoys: ["Increase unit test coverage to 95 percent", "Keep the canary at 2 percent, but collect 100 times more requests"]
+    why: "A canary can only show failures that happen at small scale, in a short time, with today's traffic, and in a metric that you compare. Each line breaks one of these conditions, or the comparison itself is unfair. More requests at 2 percent would only make you more certain about the wrong question."
+  - id: back-or-forward
+    type: sim
+    title: "Incident: the rollback with a hook in it"
+    level: 5
+    role: Release engineer
+    prompt: "Release 42 added partial refunds. It went to 100 percent at 10:00. At 10:20, the refund page shows errors for 8 percent of requests, but payments work."
+    meters:
+      - { id: users, label: Service health, start: 75 }
+      - { id: data, label: Data safety, start: 80 }
+    start: s1
+    nodes:
+      s1:
+        text: "The rollback button is one click away. Your colleague says: \"Always roll back first, think later.\" What do you do?"
+        choices:
+          - { t: "Ask one question first: \"Has 42 written anything that 41 cannot read?\"", to: s2, fx: { data: 5 }, say: "It takes 40 seconds. The answer: 312 orders now have the status `partially_refunded`. Release 41 does not know this value." }
+          - { t: "Click rollback. It is the standard first step", to: s1b, fx: { users: -45 }, say: "Release 41 crashes on each list that holds one of the 312 orders. The order page and checkout history now fail for every shop that has one." }
+          - { t: "Start to debug the refund page in release 42", to: s2, fx: { users: -10 }, say: "After 15 minutes you see that the errors come only from partial refunds. The number of such orders has grown to 312." }
+      s1b:
+        text: "Now two things are broken, and the error rate is higher than before. Release 42 is still in the registry."
+        choices:
+          - { t: "Go forward to 42 again, then switch off only the partial refunds", to: s3, fx: { users: 40 }, say: "Order pages recover in four minutes. You are back where you were, but wiser." }
+          - { t: "Set the 312 orders to `refunded` so that release 41 can read them", to: corrupt, fx: { users: 25, data: -70 }, say: "The pages load again. The records now say that 312 customers got all their money back." }
+      s2:
+        text: "Release 42 has a flag, `partial_refunds`. What next?"
+        choices:
+          - { t: "Turn the flag off and keep release 42 running, because it can read the 312 orders", to: s3, fx: { users: 20, data: 5 }, say: "The errors stop within seconds. No new orders get the new status. Existing ones still display correctly." }
+          - { t: "Roll back, and quickly write a patch so that 41 ignores the unknown status", to: slow, fx: { users: -20 }, say: "It works in the end, after 50 minutes with two hurried builds. The flag was there the whole time." }
+          - { t: "Change the 312 orders to `refunded`, then roll back safely", to: corrupt, fx: { data: -70 }, say: "The rollback is clean. The accounts are not." }
+      s3:
+        text: "Stable. The bug is found: the page divides by the amount left, which can be zero. Before you turn the flag on again, what do you change in the *process*?"
+        choices:
+          - { t: "Fix and test the bug, turn the flag on for 1 percent, and add the rule: readers of a new value ship one release before its writers", to: win, fx: { users: 5, data: 10 }, say: "Next time, version N can read what N+1 writes. The rollback button becomes safe again." }
+          - { t: "Fix the bug and turn the flag on for everyone, because the cause is known", to: partial, fx: { users: -5 }, say: "It works this time. The next new status value will have the same trap." }
+      win: { text: "You asked about data before you pressed the button, used the smallest switch, and made future rollbacks safe.", end: win }
+      partial: { text: "The bug is gone, and the trap is still there. Rollbacks remain a gamble whenever a release writes a new value.", end: partial }
+      slow: { text: "You reached a safe state by the longest road. Look for the smallest switch first.", end: partial }
+      corrupt: { text: "You made the software happy by changing the truth. Finance finds it at the end of the month, and the original values are not stored anywhere.", end: fail }
+    why: "\"Roll back first\" is a good habit with one exception: the new version has written data that the old one cannot read. One question of 40 seconds covers it. A flag is often the smaller and safer switch."

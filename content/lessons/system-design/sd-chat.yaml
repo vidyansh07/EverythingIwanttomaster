@@ -1,0 +1,256 @@
+id: sd-chat
+track: system-design
+title: Design WhatsApp-scale chat with presence and receipts
+minutes: 40
+hook: |
+  You are on a train. You press send as the train enters a tunnel. The phone does not know whether the message left. When the signal returns, it sends again. Your friend should see the
+  message **once**, in the right place, although his phone was off and has since been replaced by a new laptop session. Two small grey ticks have to be true through all of this, for billions of messages a day.
+predict:
+  q: |
+    A server writes a message to a phone's TCP connection, and the write succeeds. May the server now delete its copy and show "delivered" to the sender?
+  a: |
+    **No.** A successful write only means that the bytes are in the server's own send buffer. The phone may have entered a tunnel a minute ago. The server must keep the message until the *app on the phone* says "I have stored message 57". Without that acknowledgement, a
+    message can vanish and the tick is a lie.
+layers:
+  child: |
+    You give a letter to the post office. They keep it safe until your friend signs for it. If your friend is out, they try again later. You get one tick when the post office has it, and two when your friend has signed.
+  client: |
+    Your message is stored safely the moment the first tick appears. We hold it until the other person's phone confirms that it arrived, even if that takes days. The second tick is a real confirmation from their phone, not a guess.
+  engineer: |
+    Devices keep long-lived connections to gateways. Messages go into a durable per-device inbox, get a per-conversation sequence number, and are removed only after an application-level acknowledgement. Clients create ids and retry, so servers remove duplicates. Presence
+    is temporary and best effort, and only people who are looking receive it.
+diagram:
+  caption: Store first, then deliver, then wait for the device
+  nodes:
+    - { id: a, label: Ana's phone, x: 0, y: 1, kind: actor }
+    - { id: ga, label: Gateway 1, sub: holds Ana's socket, x: 1, y: 1, kind: service }
+    - { id: chat, label: Chat service, sub: orders and dedupes, x: 2, y: 1, kind: service }
+    - { id: box, label: Device inboxes, sub: durable until acked, x: 2, y: 0, kind: store }
+    - { id: reg, label: Session registry, sub: "device to gateway", x: 2, y: 2, kind: store }
+    - { id: gb, label: Gateway 7, sub: holds Ben's socket, x: 3, y: 1, kind: service }
+    - { id: b, label: Ben's phone, x: 4, y: 1, kind: actor }
+    - { id: push, label: Push service, sub: Apple or Google, x: 3, y: 2, kind: external }
+  edges:
+    - { from: a, to: ga, label: "id 9f, text" }
+    - { from: ga, to: chat }
+    - { from: chat, to: box, label: store }
+    - { from: chat, to: reg, label: where is Ben? }
+    - { from: chat, to: gb, label: deliver }
+    - { from: gb, to: b }
+    - { from: chat, to: push, label: if offline, dashed: true }
+  steps:
+    - { focus: [a, ga], say: "Ana's phone creates a random message id, **9f**, saves the message locally and sends it. It will resend the same id until it gets an answer." }
+    - { focus: [chat, box], say: "The chat service gives it the next sequence number in this conversation and stores it in the inbox of each of Ben's devices." }
+    - { focus: [a, chat], say: "Only now does Ana get **one tick**: the server has it. If the server dies before this, her phone sends 9f again." }
+    - { focus: [reg, gb], say: "The registry says that Ben is on gateway 7. If the entry is out of date, nothing is lost, because the message is in the inbox." }
+    - { focus: [push], say: "If Ben is offline, a push notification wakes his phone. It is a doorbell, not the delivery." }
+    - { focus: [gb, b], say: "Ben's phone stores the message and answers \"stored 9f\"." }
+    - { focus: [box, a], say: "Now the inbox copy can go, and Ana gets **two ticks**. Reading it later sends a third kind of receipt." }
+sections:
+  - h: The numbers
+    md: |
+      Scope: one-to-one and group messages, receipts, presence, several devices. Leave out calls and payments. WhatsApp passed 3 billion monthly users in 2025. For practice, assume **100 billion messages a day** and **500 million connections open at the same time**.
+
+      - Messages: `100 billion / 86,400` is about 1.2 million a second, perhaps 3 million at peak.
+      - Connections: at 1 million per gateway, 500 gateways, plus spares. WhatsApp planned around 1 million per server in 2014, after showing 2 million in 2012.
+      - Text is small. At 200 bytes, that is 20 TB a day before copies. If messages are deleted after delivery, the store stays small.
+
+      The conclusion: the hard part is not storage. It is keeping half a billion connections open, and telling the truth about each message.
+  - h: "Delivery: at least once, shown once"
+    md: |
+      Networks force a choice. Either you might lose a message, or you might send it twice. Chat chooses twice, and hides the copies.
+
+      1. The **sender** creates the id and retries until the server confirms.
+      2. The **server** remembers recent ids per sender. A repeat gets the same confirmation, and creates nothing new.
+      3. The server keeps each message in an **inbox per device**, not per user. Ben's laptop may be two weeks behind his phone.
+      4. The **receiver** ignores ids it already has, and acknowledges them again, because the first acknowledgement may have been lost.
+
+      An acknowledgement always means "I have made this durable", never "I have received some bytes".
+    reveal:
+      q: Ben's phone stores the message and acknowledges it, but the acknowledgement is lost. What happens, and what does each person see?
+      a: |
+        The server still has the message, so it sends it again at the next connection. Ben's phone knows the id, shows nothing new and acknowledges again. Ana sees her second tick a little late. Nobody sees a duplicate. **Late is acceptable. False is not.**
+  - h: Order inside a conversation
+    md: |
+      Do not sort by the phones' clocks. They can be minutes wrong, and a wrong clock would put an answer before its question. Do not build one global order either, because nobody needs it and it would be a bottleneck.
+
+      Give each **conversation** its own counter. Route all writes for a conversation to one owner (a partition by conversation id), so that numbers are handed out one at a time. The numbers also reveal gaps: a device that has 41 and 43 knows that it must ask for 42.
+
+      The sender sees their own message at once, before it has a number. When the number arrives, the message may move by a line. That is a small cost for a screen that never waits.
+  - h: Presence and typing are a different kind of data
+    md: |
+      A lost message is a failure. A lost "typing..." is nothing. So do not send them through the same durable path.
+
+      The danger in presence is multiplication. If each person's change goes to all their contacts, a user with 150 contacts who opens the app 20 times a day causes thousands of pushes, and most go to phones that nobody is looking at. Two rules fix it:
+
+      - **Subscribe on view.** Send Ben's status only to people who have a chat with Ben open now.
+      - **Expire instead of announcing.** The device sends a heartbeat, for example every 30 seconds, and the entry expires if two are missed. A phone in a tunnel never says goodbye, so never depend on a goodbye.
+
+      Last-seen settings are enforced on the server. If Ben hides his status, it must not be sent at all, not merely hidden by the app.
+  - h: Groups, several devices and encryption
+    md: |
+      With end-to-end encryption, the server cannot read messages. It only carries them. That limits you: no server-side search, no content preview, and spam detection must use behaviour.
+
+      For groups, encrypting each message separately for 1,000 members would be slow on a phone. WhatsApp's whitepaper describes **sender keys**. The sender gives each member device a key once, then encrypts each group message once, and the server copies it to all members. When somebody
+      leaves, the members throw their sender keys away and start again, so the person who left cannot read what follows.
+
+      Receipts also multiply. One message in a group of 1,000 can cause 1,000 "delivered" and 1,000 "read" events. Combine them on the server and send the sender a summary, with details only when they open the info screen.
+real:
+  name: WhatsApp in 2014
+  md: |
+    In 2012 WhatsApp wrote that a single server had held more than **2 million** TCP connections, using Erlang on FreeBSD. Rick Reed's 2014 talk, as summarised by High Scalability, described nearly 500 million monthly users, 19 billion messages in and 40 billion out a day, and about
+    150 million connections at peak, on roughly 550 servers. Around 150 of them were chat servers with about **1 million phones each**. They had *reduced* the connections per server, partly because users had become more active, so each connection cost more. The limit was work per user, not the number of sockets.
+    For group size, reports in November 2026 say that the limit is rising from 1,024 to 1,500 members.
+numbers:
+  - { n: "~1M", what: "phones per chat server at WhatsApp in 2014, after 2M had been shown in 2012" }
+  - { n: 1.2M/s, what: average rate for 100 billion messages a day }
+  - { n: ">3B", what: "WhatsApp monthly users, stated by Meta in 2025" }
+  - { n: 1 tick / 2 ticks, what: the server has stored it / the recipient's device has stored it }
+say: |
+  "Each device holds a connection to a gateway, and a registry maps devices to gateways. The sender's phone creates the message id. The chat service numbers the message inside its conversation and stores it in an inbox for each recipient device, and only then confirms. That is
+  one tick. Delivery is at least once: the inbox copy is deleted only when the device says it has stored the message, and that is the second tick. Devices ignore ids they already have, so users see each message once. I order by a counter per conversation, not by phone clocks. If the person is
+  offline, a push notification wakes the phone, and it then fetches the inbox. Presence is separate, best effort, and sent only to people who are viewing that chat, because broadcasting it to all contacts would cost more than the messages."
+traps:
+  - "Treating a successful socket write as delivery."
+  - "Using the push notification as the delivery path. Apple and Google may delay, merge or drop it."
+  - "One inbox per user. The first device to acknowledge would delete the message for the others."
+  - "Broadcasting presence to every contact, then sizing the system for messages only."
+  - "Promising server-side search and end-to-end encryption in the same design, without noticing the conflict."
+cards:
+  - { q: "What do one tick and two ticks prove?", a: "One: the server has stored it. Two: the recipient's device has stored it and said so." }
+  - { q: "Who creates the message id, and why?", a: "The sender's device. Then a retry carries the same id, and the server can recognise it." }
+  - { q: "Why an inbox per device, not per user?", a: "Devices are behind by different amounts. One device's acknowledgement must not delete another's copy." }
+  - { q: "How are messages ordered?", a: "By a counter per conversation, given out by one owner. Phone clocks are not reliable." }
+  - { q: "How do you stop presence from flooding the system?", a: "Send it only to people viewing that chat, and let it expire when heartbeats stop." }
+  - { q: "What are sender keys?", a: "Each sender shares a key with the group members once, then encrypts each group message once. The keys are replaced when someone leaves." }
+  - { q: "What is a push notification in this design?", a: "A doorbell that wakes the app. The message itself waits in the inbox." }
+links:
+  - { t: "WhatsApp: 1 million is so 2011", u: "https://blog.whatsapp.com/1-million-is-so-2011" }
+  - { t: "WhatsApp encryption whitepaper", u: "https://www.whatsapp.com/security/WhatsApp-Security-Whitepaper.pdf" }
+  - { t: "High Scalability: how WhatsApp grew (2014)", u: "https://highscalability.com/how-whatsapp-grew-to-nearly-500-million-users-11000-cores-an/" }
+games:
+  - id: message-path
+    type: order
+    title: From send to two ticks
+    level: 3
+    prompt: "Ben's phone is offline when Ana presses send. This server confirms to Ana before it tries to wake Ben. Put the events in the only order that keeps both ticks truthful."
+    items:
+      - "Ana's phone creates a message id and saves the message locally"
+      - "The chat service assigns the next number in this conversation"
+      - "The numbered message is stored in the inbox of Ben's device"
+      - "Ana's phone shows one tick"
+      - "A push notification wakes Ben's phone, and the app opens a connection"
+      - "Ben's app downloads the waiting message and writes it to its own database"
+      - "Ben's app acknowledges the message id"
+      - "The server removes the inbox copy and tells Ana's phone to show two ticks"
+    why: "Each tick follows something durable. One tick comes after the inbox write, and two ticks come after Ben's local write and acknowledgement. Waking Ben only after the message is stored means that no notification ever refers to a message that could still be lost."
+  - id: reconnect-trace
+    type: trace
+    title: Reconnect after the tunnel
+    level: 5
+    prompt: "Follow Ben's phone, the server and one lost acknowledgement."
+    setup: |
+      One conversation. The server has given out numbers up to **57**. Ben's phone acknowledges **the highest number below which it has everything**, so "ack 53" means 1 to 53 are all stored. The server deletes up to that number and, after a reconnect, sends again everything above it.
+
+      Ben has stored 1 to 53, and the server has received ack 53. The server sends 54, 55, 56, 57. **55 is lost** when the connection moves from Wi-Fi to mobile. The other three arrive and are stored.
+    steps:
+      - { q: "Which number does Ben's phone acknowledge now?", a: ["54"], why: "55 is missing, so the complete part ends at 54. An \"ack 57\" would tell the server to delete 55, and it would be lost for ever." }
+      - { q: "That ack is lost as well. After the reconnect, which is the first message the server sends?", a: ["54"], why: "The last ack the server knows is 53, so it starts from 54." }
+      - { q: "The server sends 54 to 57 again. How many new messages appear on Ben's screen?", a: ["1"], why: "Only 55 is new. The phone knows the ids of 54, 56 and 57 and ignores the copies." }
+      - { q: "Which number does the phone acknowledge after that?", a: ["57"], why: "There is no gap any more." }
+      - { q: "While offline, Ana had sent a message with id 9f. The server stored it as 58, but her phone never got the confirmation. She sends 9f again. What number should it get?", a: ["58"], options: ["58", "59", "none, reject it"], why: "The server recognises the id and repeats the first answer. A new number would create a duplicate. An error would make her phone show a failure for a message that Ben has." }
+      - { q: "The server remembers ids for only 1 hour. Ana's phone was offline for 3 hours before it retried. What happens?", a: ["Ben sees the message twice"], options: ["Ben sees the message twice", "The message is lost", "Nothing, 58 is reused"], why: "The server has forgotten 9f, gives it number 59, and delivers it. Keep ids for as long as clients may retry, or let Ben's phone compare the sender's id as well as the number." }
+    why: "A cumulative ack can only move forward over complete data. And a memory of past ids is only as good as the time you keep it."
+  - id: vanishing-message
+    type: bug
+    title: The message that was delivered to nobody
+    level: 5
+    lang: python
+    prompt: |
+      Some users on trains never receive a message. The sender saw one tick and never a second one. The server has no record of the message any more. Which line loses it?
+    code: |
+      async def drain_inbox(ws, device_id):
+          async for msg in inbox.read_from(device_id, after=await acks.last(device_id)):
+              await ws.send(encode(msg))
+              await inbox.delete(device_id, msg.seq)
+
+      async def on_frame(ws, device_id, frame):
+          if frame.kind == "ack":
+              await acks.save(device_id, frame.seq)
+              await receipts.publish(frame.msg_id, "delivered")
+          elif frame.kind == "send":
+              seq = await inbox.append(frame.to_devices, frame.msg_id, frame.body)
+              await ws.send(encode_accepted(frame.msg_id, seq))
+    bug: "        await inbox.delete(device_id, msg.seq)"
+    fix: |
+      Delete only when the device confirms. Remove the line, and extend the `ack` branch:
+      ```python
+      if frame.kind == "ack":
+          await acks.save(device_id, frame.seq)
+          await inbox.delete_up_to(device_id, frame.seq)
+          await receipts.publish(frame.msg_id, "delivered")
+      ```
+    why: |
+      `ws.send` finishes when the bytes are handed to the operating system. If the phone is in a tunnel, they sit in a buffer until the connection times out, and then they are thrown away. The inbox copy is already gone. The missing second tick was *correct*, and it is the clue: the server knew that the device
+      had never confirmed, and deleted the message anyway. After the fix, the message is sent again at the next connection, because reading starts after the last ack.
+    hint: "What does the server really know at the moment that `ws.send` returns?"
+  - id: presence-flood
+    type: estimate
+    title: What does "online" cost?
+    level: 4
+    prompt: |
+      One billion daily users each change status **20 times a day** (open or close the app). Each has **150 contacts**. The simple design sends each change to all contacts. How many presence messages a second is that, on average?
+    calc: "1e9*20*150/86400"
+    answer: 34722222
+    unit: messages/s
+    within: 1.5
+    steps:
+      - "Changes: `1 billion × 20 = 20 billion` a day."
+      - "Messages: `20 billion × 150 = 3 trillion` a day."
+      - "Per second: `3 trillion / 86,400 ≈ 35 million`."
+    why: "That is about 30 times the rate of real messages (100 billion a day is 1.2 million a second), for a small green dot. If only the people with that chat open are told, say 1 person on average, it falls to about 230,000 a second. The design changed. The feature did not."
+  - id: build-chat
+    type: design
+    title: Build the message path
+    level: 5
+    prompt: "A hospital group wants staff chat for 200,000 people with phones and ward laptops. Choose the parts."
+    budget: 12
+    unit: complexity points
+    needs:
+      - "A message with one tick is never lost, even if a server dies"
+      - "A nurse's phone and laptop each get every message, although they are online at different times"
+      - Messages in one conversation have the same order on all devices
+      - Phones that are locked or offline learn quickly that something has arrived
+      - "\"Online\" status may be wrong for up to a minute"
+    parts:
+      - { id: devinbox, name: Durable inbox per device, cost: 3, note: Kept until that device acknowledges }
+      - { id: userinbox, name: Durable inbox per user, cost: 2, note: Kept until any device acknowledges }
+      - { id: pubsub, name: In-memory publish and subscribe, cost: 1, note: Reaches connected devices only }
+      - { id: gw, name: WebSocket gateways and session registry, cost: 3, note: Live delivery to connected devices }
+      - { id: seq, name: Counter per conversation, cost: 2, note: One owner gives out numbers }
+      - { id: global, name: One global order for all messages, cost: 5, note: Total order across the hospital }
+      - { id: push, name: Mobile push notifications, cost: 1, note: "Wakes the app, no guarantee" }
+      - { id: ttl, name: Presence with heartbeat and expiry, cost: 1, note: "In memory, 60-second expiry" }
+      - { id: durpres, name: Presence history in the database, cost: 3, note: Every change is stored }
+    checks:
+      - { label: Nothing is lost after one tick, any: [devinbox, userinbox], why: "In-memory publish and subscribe forgets a message as soon as nobody is connected." }
+      - { label: Phone and laptop both get every message, all: [devinbox], why: "With one inbox per user, the phone's acknowledgement deletes the message before the laptop comes online." }
+      - { label: Live delivery, all: [gw], why: "Without open connections, devices would have to poll." }
+      - { label: Same order everywhere, any: [seq, global], why: "Phone clocks disagree. Someone must hand out numbers. A global order does it too, but costs far more than is needed." }
+      - { label: Locked phones wake up, all: [push], why: "Phone systems suspend apps in the background. Only the platform's push service can wake them." }
+      - { label: Status within a minute, any: [ttl, durpres], why: "An expiring heartbeat is enough. It also handles phones that disappear without a goodbye." }
+    model: [devinbox, gw, seq, push, ttl]
+    why: "These five cost 10. The global order and the presence history are the tempting extras. They solve problems that nobody in the hospital has. For a real hospital you would also ask about audit and retention rules before you delete anything after delivery."
+    hint: "Follow one message to a laptop that was switched off when the phone acknowledged it."
+  - id: gateway-order
+    type: choice
+    title: The answer that came before the question
+    level: 4
+    prompt: |
+      In a busy group, some users see "Yes, 3 p.m. works" **above** "Can we meet at 3 p.m.?". Messages are sorted by the time on the sender's phone. Two engineers disagree about the fix. Which change is right?
+    options:
+      - { t: "Send all messages of a conversation through one owner that gives each the next number, and sort by it", ok: true, why: "The reply was written after its author had received the question. So the question already had a number, and the reply must get a higher one." }
+      - { t: "Use the time of the gateway that receives the message, because servers run NTP and phones often do not", why: "It is better than phone time, but two gateways can differ by some milliseconds, and equal or reversed times still happen in a fast chat." }
+      - { t: "Hold each message for two seconds on the receiving phone, so that late ones can be sorted into place", why: "The timestamps themselves are wrong, so waiting only delays the wrong order. It also makes the chat feel slow." }
+      - { t: "Give every message in the system one global number, so that no two devices can ever disagree on order", why: "It would fix the order, but every message on the platform would pass through one point. No user can see order across different chats." }
+    why: "Choose the smallest scope in which order is visible: one conversation. One owner per conversation is easy to spread over many machines, because conversations are independent."

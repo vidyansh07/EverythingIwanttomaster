@@ -1,0 +1,322 @@
+id: dist-consistent-hashing
+track: distributed
+title: Consistent hashing and rendezvous hashing
+minutes: 35
+hook: |
+  A team runs ten cache servers and picks one with `hash(key) % 10`. Traffic grows, so on Tuesday afternoon they add an
+  eleventh. The code now says `% 11`. Within a second, nine keys out of ten point at a server that has never seen them.
+  The hit rate falls from 95 percent to under 9 percent, and the database receives eighteen times its normal load.
+  **They added capacity and caused an outage.**
+predict:
+  q: |
+    With `hash(key) % N`, you go from 10 servers to 11. What fraction of keys change server?
+    What is the smallest fraction that *could* move if the new server is to receive a fair share?
+  a: |
+    About **91 percent** move. A key stays only if `h % 10` equals `h % 11`, which is true for 10 of every 110 hash values,
+    or 1 in 11. The smallest possible move is **9 percent**: the new server needs 1/11 of the keys, and nobody else has to
+    change. Modulo moves ten times more than it needs to. Consistent hashing moves only the minimum.
+layers:
+  child: |
+    Children sit around a round table and each looks after the toys between them and the next child. When a new child sits
+    down, only one neighbour hands over some toys. Everyone else keeps what they have.
+  client: |
+    We split your data over many machines. The simple way to split it reshuffles nearly everything whenever we add or lose a
+    machine, and that slows your site. We use a method where adding one machine to ten moves about a tenth of the data and
+    leaves the rest alone.
+  engineer: |
+    Consistent hashing maps keys to nodes so that a membership change remaps only about `1/N` of keys. A ring with virtual
+    nodes does it with a sorted token table. Rendezvous hashing does it by scoring every node for each key and taking the
+    highest. Both balance *keys*, not *traffic*, so a hot key still needs its own treatment.
+diagram:
+  caption: A ring where node N joins between a key and its old owner
+  nodes:
+    - { id: a, label: Node A, sub: token 10, x: 1, y: 0, kind: store }
+    - { id: k1, label: Key k1, sub: hash 25, x: 3, y: 0, kind: actor }
+    - { id: n, label: Node N (new), sub: token 40, x: 4, y: 1, kind: compute }
+    - { id: b, label: Node B, sub: token 55, x: 4, y: 3, kind: store }
+    - { id: k2, label: Key k2, sub: hash 70, x: 3, y: 4, kind: actor }
+    - { id: c, label: Node C, sub: token 85, x: 1, y: 4, kind: store }
+  edges:
+    - { from: a, to: k1, dashed: true }
+    - { from: k1, to: n, label: owner now }
+    - { from: n, to: b, label: next replica }
+    - { from: b, to: k2, dashed: true }
+    - { from: k2, to: c, label: owner }
+    - { from: c, to: a, label: wraps at 100, dashed: true }
+  steps:
+    - { focus: [a, b, c], say: "Hash each node's name to a point on a circle of 0 to 99. A is at 10, B at 55 and C at 85." }
+    - { focus: [k1, b], say: "Hash the key to the same circle and walk clockwise. Before N exists, `k1` at 25 meets **B** first, so B owns it." }
+    - { focus: [n, k1], say: "N joins at 40. It takes only the keys from 11 to 40, and all of them come from B. `k1` moves." }
+    - { focus: [k2, c], say: "`k2` at 70 still meets C first. Nothing about it changed. That is the whole benefit." }
+    - { focus: [n, b], say: "For two copies, keep walking to the next *different* machine. `k1` is stored on N and B." }
+    - { focus: [b, c], say: "If B dies, everything B owned falls on C, and only on C. This is why real rings give each machine many tokens." }
+sections:
+  - h: Why modulo breaks and what we want instead
+    md: |
+      `hash(key) % N` spreads keys well while `N` is fixed. The trouble is that `N` appears in the formula for *every* key.
+      When you go from `N` to `N + 1`, only about `1/(N+1)` of keys stay. The bigger the fleet, the worse it gets.
+
+      We want two properties:
+
+      1. **Balance**: each node owns about `1/N` of the keys.
+      2. **Minimal disruption**: when a node joins or leaves, only the keys that must move do.
+
+      In a cache, a moved key is a miss. In a database, it is data that must be copied over the network *before* the new
+      node may answer for it. The same algorithm therefore has very different costs in the two systems.
+  - h: The ring and why it needs virtual nodes
+    md: |
+      The ring places nodes and keys on one circle of hash values. A key belongs to the first node clockwise from it. Lookup is
+      a binary search in a sorted array of tokens.
+
+      With **one token per node**, two things go wrong:
+
+      - **Uneven arcs.** Random points do not cut a circle evenly. With 10 nodes, the largest arc is on average 2.9 times
+        the fair share.
+      - **Failure lands on one neighbour.** When a node dies, its successor takes its whole load. If that doubles the
+        successor's traffic, it dies too, and the failure walks around the ring.
+
+      **Virtual nodes** fix both. Each machine takes many tokens. With `V` tokens each, load typically varies by about
+      `1/sqrt(V)`: 100 tokens gives roughly 10 percent. A dead machine's many small arcs are spread over many survivors. A
+      machine with twice the memory gets twice the tokens.
+
+      More tokens are not free. In a replicated store they mean that almost every pair of machines shares some range, so
+      losing *any* two at once is likely to hurt some data. Cassandra lowered its default from 256 tokens to 16 in version
+      4.0, and pairs that with an allocator that picks tokens carefully instead of at random.
+    reveal:
+      q: You store three replicas on the next three tokens clockwise. Why can you lose all three copies with one power cable?
+      a: |
+        Consecutive *tokens* can belong to the same machine, or to machines in one rack. Replica placement must skip tokens
+        until it finds different machines, and preferably different racks or zones.
+  - h: Rendezvous hashing, the version with no ring
+    md: |
+      Rendezvous hashing, also called highest random weight, needs no token table. Score every node for this key and take the top score:
+
+      ```python
+      def owner(key: str, nodes: list[str]) -> str:
+          return max(nodes, key=lambda n: stable_hash(f"{n}:{key}"))
+      ```
+
+      If a node leaves, only keys for which it was the winner move, and each goes to its own runner-up. So the load of a dead
+      node spreads evenly with no virtual nodes. For `R` replicas, take the top `R`. For weights, score with `-w / ln(u)`,
+      where `u` is the hash scaled to between 0 and 1.
+
+      | | Lookup | State | Remove any node? | Weights |
+      |---|---|---|---|---|
+      | Ring with vnodes | O(log(N·V)) | N·V tokens | Yes | Token count |
+      | Rendezvous | O(N) | Node list | Yes | Exact |
+      | Jump hash | O(log N) | None | Only the highest-numbered | Not built in |
+
+      For 50 nodes, 50 hashes cost very little next to a network call, so rendezvous is often the better default. For
+      thousands of nodes or a packet-rate load balancer, use a precomputed table.
+  - h: What neither of them can fix
+    md: |
+      **Hot keys.** Balance is about the number of keys. If one key gets 30 percent of traffic, its owner gets 30 percent.
+      **Consistent hashing with bounded loads** sets a cap per node, for example 1.25 times the average. A request whose node
+      is full walks on to the next one with room. You trade some cache locality for a guarantee on the worst node.
+
+      **Different views.** Every client must use the same hash function *and* the same node list. If half the fleet has not
+      heard that node 7 left, two groups send one key to two places. In a cache this wastes memory and can serve stale data.
+      In a database it is split ownership, so the list itself must come from consensus.
+
+      **Moves you want to control.** Redis Cluster uses neither method. It hashes keys into 16,384 fixed slots and keeps an
+      explicit slot-to-node map. An operator can move one hot slot to a bigger machine. A pure hash function has no place to
+      write that decision down.
+real:
+  name: Vimeo and bounded loads in HAProxy
+  md: |
+    Vimeo's video packager, Skyfire, benefits when requests for one video reach the same server, because that server
+    already holds the video's index in memory. Plain consistent hashing gave locality but overloaded the servers with popular videos.
+    Least-connections balancing spread the load but lost the locality. In 2016, Google researchers published *Consistent Hashing
+    with Bounded Loads*. Andrew Rodland at Vimeo added the idea to HAProxy, where it is the `hash-balance-factor` setting. A value of
+    125 means that no server may go beyond 125 percent of the average load.
+numbers:
+  - { n: N / (N+1), what: fraction of keys that move when modulo hashing grows from N to N+1 nodes }
+  - { n: 1 / (N+1), what: fraction that moves with consistent or rendezvous hashing }
+  - { n: 1 / sqrt(V), what: rough relative spread of load with V virtual nodes per machine }
+  - { n: "16,384", what: fixed hash slots in Redis Cluster }
+say: |
+  "With modulo hashing, changing the number of nodes remaps almost every key: about 91 percent when ten nodes become eleven.
+  Consistent hashing puts nodes and keys on a ring, and a key belongs to the next node clockwise, so a new node takes only
+  its fair share. I would use virtual nodes, because one token per node gives uneven arcs and dumps a dead node's load on
+  one neighbour. For a few dozen nodes I would rather use rendezvous hashing: score every node for the key and take the highest. It needs
+  no token table and spreads a failure evenly. Neither fixes a hot key, since both balance keys and not traffic. For that I
+  would add bounded loads or a small local cache. And all clients must agree on the node list."
+traps:
+  - "Saying that consistent hashing solves hot keys. One key still has one owner."
+  - "Describing the ring without virtual nodes, then having no answer to \"what happens to the neighbour when a node dies?\""
+  - "Placing replicas on the next tokens instead of the next different machines and racks."
+  - "Saying that Redis Cluster uses consistent hashing. It uses fixed slots and an explicit map."
+cards:
+  - { q: "Going from 10 to 11 nodes, what share of keys moves with modulo and with consistent hashing?", a: "About 91 percent with modulo and about 9 percent with consistent hashing." }
+  - { q: "Name two problems of a ring with one token per node.", a: "Arcs are uneven, and a dead node's whole load lands on one successor." }
+  - { q: "How does rendezvous hashing choose an owner?", a: "It hashes the key together with every node name and picks the node with the highest score." }
+  - { q: "When does jump hash not fit?", a: "When any node can leave. Buckets are numbered, and only the highest-numbered can be removed cheaply." }
+  - { q: "What do bounded loads trade away?", a: "Some locality. An overloaded node's extra requests go to the next node, which may not have the data cached." }
+  - { q: "Why might a store prefer fewer tokens per machine?", a: "With many tokens, nearly every pair of machines shares data, so any two failures at once can affect some range." }
+links:
+  - { t: "Consistent Hashing with Bounded Loads (2016)", u: "https://arxiv.org/abs/1608.01350" }
+  - { t: "A Fast, Minimal Memory, Consistent Hash Algorithm (jump hash)", u: "https://arxiv.org/abs/1406.2294" }
+  - { t: "Dynamo: Amazon's Highly Available Key-value Store", u: "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf" }
+games:
+  - id: eleventh-server
+    type: estimate
+    title: The eleventh server
+    level: 4
+    prompt: |
+      A cache fleet serves 200,000 reads a second at a 95 percent hit rate, so the database sees 10,000 a second. You go from
+      10 to 11 servers with `hash(key) % N`. Traffic is spread evenly over keys, and a moved key always misses at first.
+      How many reads a second reach the database **right after** the change?
+    calc: "200000 * (1 - 0.95/11)"
+    answer: 182727
+    unit: reads/s
+    within: 1.1
+    steps:
+      - "A key keeps its server only if `h % 10 == h % 11`. That holds for 10 of every 110 values, or `1/11`."
+      - "Only those keys can still hit, and 95 percent of their reads do: `0.95 / 11 = 8.6%`."
+      - "Misses: `200,000 × (1 − 0.0864) ≈ 182,700` a second, about 18 times normal."
+      - "With consistent hashing, `10/11` of keys stay. Hit rate is about 86 percent and the database sees about 27,000."
+    why: "The common mistake is to think one new server means one eleventh of keys move. With modulo, one eleventh of keys *stay*. Even with a good ring, load nearly triples for a while, so add nodes at a quiet hour or warm them first."
+    hint: For which hash values does the key land on the same server before and after?
+  - id: replica-walk
+    type: code
+    title: Place replicas across racks
+    level: 5
+    prompt: |
+      Implement `owners(ring, h, r)`. `ring` is an unsorted list of `[token, node, rack]`. A node may have several tokens.
+
+      Start at the first token `>= h`, wrapping around. Walk the whole ring once and pick nodes, **at most one per rack**. If that gives
+      fewer than `r` nodes, fill up with the nodes you skipped, in the order you first met them. Never return a node twice.
+      If there are fewer than `r` nodes, return them all.
+    fn: owners
+    starter: |
+      function owners(ring, h, r) {
+        const sorted = [...ring].sort((a, b) => a[0] - b[0])
+        // walk clockwise from h
+        return sorted.slice(0, r).map(t => t[1])
+      }
+    tests:
+      - { in: [[[10, a1, r1], [20, a2, r1], [30, b1, r2], [40, a1, r1], [50, c1, r3]], 15, 3], out: [a2, b1, c1] }
+      - { in: [[[10, a1, r1], [20, a2, r1], [30, b1, r2], [40, a1, r1], [50, c1, r3]], 20, 1], out: [a2] }
+      - { in: [[[10, a1, r1], [20, a2, r1], [30, b1, r2], [40, a1, r1], [50, c1, r3]], 51, 2], out: [a1, b1] }
+      - { in: [[[10, a1, r1], [20, a2, r1], [30, b1, r2], [40, a1, r1], [50, c1, r3]], 15, 4], out: [a2, b1, c1, a1] }
+      - { in: [[[10, a1, r1], [20, a2, r1], [30, b1, r2], [40, a1, r1], [50, c1, r3]], 15, 9], out: [a2, b1, c1, a1] }
+      - { in: [[[5, x, r1], [9, y, r1], [7, z, r1]], 6, 2], out: [z, y] }
+      - { in: [[], 6, 2], out: [] }
+      - { in: [[[90, d, r4], [12, a, r1], [33, b, r1], [47, c, r2], [58, b, r1], [61, e, r2], [75, a, r1], [81, f, r3]], 55, 4], out: [b, e, f, d] }
+    solution: |
+      function owners(ring, h, r) {
+        const s = [...ring].sort((a, b) => a[0] - b[0])
+        let start = s.findIndex(t => t[0] >= h)
+        if (start < 0) start = 0
+        const picked = [], skipped = [], racks = new Set(), seen = new Set()
+        for (let k = 0; k < s.length; k++) {
+          const [, node, rack] = s[(start + k) % s.length]
+          if (seen.has(node)) continue
+          seen.add(node)
+          if (racks.has(rack)) skipped.push(node)
+          else { racks.add(rack); picked.push(node) }
+        }
+        return [...picked, ...skipped].slice(0, r)
+      }
+    python: |
+      from bisect import bisect_left
+
+      def owners(ring, h, r):
+          s = sorted(ring, key=lambda t: t[0])
+          start = bisect_left([t[0] for t in s], h)
+          picked, skipped, racks, seen = [], [], set(), set()
+          for k in range(len(s)):
+              _, node, rack = s[(start + k) % len(s)]
+              if node in seen:
+                  continue
+              seen.add(node)
+              if rack in racks:
+                  skipped.append(node)
+              else:
+                  racks.add(rack)
+                  picked.append(node)
+          return (picked + skipped)[:r]
+    hints:
+      - "Keep two lists while you walk: nodes in a new rack, and nodes you passed over."
+      - "A node with several tokens must be handled only the first time you meet it."
+      - "If no token is `>= h`, start again at index 0."
+    complexity: "O(T log T) with the sort, for T tokens. In production the ring stays sorted, so finding the start is O(log T)."
+    say: "I sort tokens once, binary-search the first token at or after the key's hash, and walk clockwise. I keep one node per rack first, because replicas in one rack share a power feed and a switch. If there are not enough racks, I would rather have a copy in the same rack than one copy fewer."
+    why: "The naive version takes the next three tokens. They may be the same machine three times, which looks like three replicas and is one."
+  - id: twenty-owners
+    type: bug
+    title: One key, twenty owners
+    level: 4
+    lang: python
+    prompt: "Twenty API servers share a cache fleet and all have the same node list. Every unit test passes. In production, the same key is found on many cache nodes and the hit rate is poor. Which line is responsible?"
+    code: |
+      def pick_node(key: str, nodes: list[str]) -> str:
+          best_node, best_score = None, None
+          for node in sorted(nodes):
+              score = hash(f"{node}:{key}")
+              if best_score is None or score > best_score:
+                  best_node, best_score = node, score
+          return best_node
+
+      def cached_get(key: str):
+          node = pick_node(key, membership.current())
+          return clients[node].get(key)
+    bug: "        score = hash(f\"{node}:{key}\")"
+    fix: |
+      Use a hash that is the same in every process and every language:
+      ```python
+      digest = hashlib.blake2b(f"{node}:{key}".encode(), digest_size=8).digest()
+      score = int.from_bytes(digest, "big")
+      ```
+    why: |
+      Python adds a random seed to `hash()` for strings in each process. Inside one process the choice is stable, so tests pass. Across twenty
+      processes, each has its own idea of the owner. The rule: a placement hash is a *protocol*. Fix the algorithm, byte encoding and
+      number format, and test it with known values in every client.
+    hint: The function gives the same answer all day on one server. What about on two servers?
+  - id: bounded-walk
+    type: trace
+    title: Walk a hot key through bounded loads
+    level: 5
+    prompt: "Follow one very popular key as its requests spill over."
+    setup: |
+      Nodes sit clockwise as **A, B, C, D**. The balance factor is `c = 1.25`. For each new request:
+
+      `cap = ceil(1.25 × (requests in flight, including this one) / 4)`
+
+      A request goes to the first node clockwise from its hash whose load is **below** the cap. The hot key hashes to **A**.
+      No request finishes during this trace. Loads now: A = 3, B = 3, C = 1, D = 0.
+    steps:
+      - { q: "A request for the hot key arrives. What is the cap?", a: ["3"], why: "There are 7 in flight plus this one, so 8. `1.25 × 8 / 4 = 2.5`, rounded up to 3." }
+      - { q: "Which node serves it?", a: [C], options: [A, B, C, D], why: "A and B are both at 3, so they are full. C has 1. C probably does not have the key cached: that is the price." }
+      - { q: "Another request for the same key. Loads are A3, B3, C2, D0. Which node?", a: [C], options: [A, B, C, D], why: "`1.25 × 9 / 4 = 2.8`, so the cap is still 3. C is the first with room. D is emptier but further along, and the rule keeps the key on few nodes." }
+      - { q: "One more. Loads are A3, B3, C3, D0. Which node?", a: [A], options: [A, B, C, D], why: "Now there are 10. `1.25 × 10 / 4 = 3.125`, so the cap rises to **4** and A has room again. The cap follows the average, so it is not a fixed limit." }
+      - { q: "With `c = 1.0` instead, which node would that last request get?", a: [D], options: [A, B, C, D], why: "`ceil(10 / 4) = 3`, so A, B and C are full. Load is almost perfectly even, but the key now lives on more nodes and locality is worse." }
+    why: "A small factor means even load and many misses. A large factor means good locality and hot nodes. The factor is a dial between the two, and it bounds load without knowing which key is hot."
+  - id: pick-the-scheme
+    type: choice
+    title: Choose a scheme for a mixed fleet
+    level: 4
+    prompt: |
+      You are placing cache keys on 40 nodes. Half have 64 GB of memory and half have 128 GB. Spot instances can disappear at any moment, in any
+      order. The Python and TypeScript clients both compute the owner themselves, and you want no shared table beyond the node list and
+      its weights. When a node vanishes, its load must spread over all survivors. Which do you choose?
+    options:
+      - { t: "Rendezvous hashing with `-w / ln(u)` scores, using one agreed hash function", ok: true, why: "It handles any removal, honours weights exactly, spreads a lost node over all runners-up and needs only the list. Forty hashes take microseconds." }
+      - { t: "Jump consistent hash over node numbers 0 to 39, with big nodes listed twice", why: "Jump hash can only drop the highest number cheaply. If node 12 disappears, you must renumber, and many unrelated keys move." }
+      - { t: "A ring with one token per small node and two per big node, to keep the table tiny", why: "One or two tokens give very uneven arcs, and a lost node's load falls on just one or two neighbours." }
+      - { t: "`hash(key) % 60` over a list in which each big node appears twice, sorted by name", why: "The weights work until the list changes length. Then nearly every key moves." }
+    why: "Match the scheme to how nodes leave. Random departures rule out jump hash. The need to spread load rules out a ring with few tokens. A ring with a few hundred weighted tokens would also be sound, but it is more to build and keep identical in two languages."
+  - id: symptom-to-cause
+    type: match
+    title: Read the ring from its symptoms
+    level: 4
+    prompt: "Match each observation to its most direct cause."
+    pairs:
+      - { l: "One node dies, then its successor dies a minute later, then the next", r: "One token per node, so load falls on a single neighbour" }
+      - { l: "Key counts are even, but one node has 5 times the CPU of the rest", r: "A single key draws much of the traffic" }
+      - { l: "For ten minutes after a scale-up, some servers read old values that others have replaced", r: "Clients held different node lists" }
+      - { l: "A replicated range vanished when one machine died", r: "Replicas were placed by token and not by machine" }
+      - { l: "With 60 machines and 256 random tokens each, any two machines failing together blocks quorum writes on some keys", r: "Nearly every pair of machines shares a replicated range" }
+      - { l: "A new store node answers \"not found\" for keys that exist", r: "It took ownership before the data was copied" }
+    decoys: ["The hash ring is not sorted by node name"]
+    why: "Balance, disruption, agreement and placement are four separate properties. Name the one that failed before you propose a fix."

@@ -1,0 +1,321 @@
+id: db-transactions
+track: databases
+title: Isolation levels, MVCC and the anomalies between them
+minutes: 45
+hook: |
+  A gift card holds 50 euros. Two checkout requests arrive in the same 20 milliseconds. Each one reads the balance, sees 50, and
+  approves a 50 euro order. Each one runs in a proper transaction. No error appears in any log. **The shop has sold
+  100 euros of goods for 50, and the database did exactly what its default setting promises.**
+predict:
+  q: |
+    A hospital rule says at least one doctor must be on call. Ana and Ben are both on call. At the same moment, each opens a transaction, counts two
+    doctors on call, and sets *their own* row to off. Both transactions read from a stable, consistent snapshot. Does that prevent the problem?
+  a: |
+    **No.** Each snapshot is consistent, and each count is correct in it. They write *different rows*, so the database sees no write conflict. Both commit and nobody is
+    on call. This is **write skew**. A consistent view of the past does not protect a rule about the future.
+layers:
+  child: |
+    Two children see one cookie left in the jar. Each looks, sees one, and says "I will take it". Looking was not enough. One of them
+    must hold the jar while deciding.
+  client: |
+    When two customers act in the same instant, the system can approve both, because each check was correct on its own. We make the check and the change
+    one single step, so the second customer gets a clear "no longer available" instead of a wrong confirmation.
+  engineer: |
+    An isolation level is a list of anomalies that the database promises to prevent. Multi-version concurrency control gives readers a snapshot without blocking writers. Snapshots stop dirty
+    and non-repeatable reads, but not write skew. For rules across rows, use a constraint, an explicit lock, or serializable isolation with retries.
+diagram:
+  caption: Write skew. Two correct transactions, one broken rule
+  nodes:
+    - { id: ana, label: Ana's transaction, x: 0, y: 0, kind: actor }
+    - { id: ben, label: Ben's transaction, x: 0, y: 3, kind: actor }
+    - { id: snapa, label: Snapshot A, sub: 2 on call, x: 1, y: 0, kind: compute }
+    - { id: snapb, label: Snapshot B, sub: 2 on call, x: 1, y: 3, kind: compute }
+    - { id: rowa, label: "Row: Ana", sub: on → off, x: 3, y: 0, kind: store }
+    - { id: rowb, label: "Row: Ben", sub: on → off, x: 3, y: 3, kind: store }
+    - { id: rule, label: "Rule: at least one", sub: nobody checks it, x: 4, y: 1, kind: external }
+  edges:
+    - { from: ana, to: snapa, label: count }
+    - { from: ben, to: snapb, label: count }
+    - { from: snapa, to: rowa, label: update own row }
+    - { from: snapb, to: rowb, label: update own row }
+    - { from: rowa, to: rule, dashed: true }
+    - { from: rowb, to: rule, dashed: true }
+  steps:
+    - { focus: [ana, snapa], say: "Ana's transaction counts the doctors on call in its snapshot. It finds two, so she may leave." }
+    - { focus: [ben, snapb], say: "Ben's transaction does the same a moment later. Ana has not committed, so he also sees two." }
+    - { focus: [rowa, rowb], say: "Each updates **its own** row. No row is written twice, so there is no write conflict to detect." }
+    - { focus: [rule], say: "Both commit, and nobody is on call. The rule covers a *set* of rows, and no row lock covers a set." }
+    - { focus: [snapa, rowb], say: "The hidden fact: Ana *read* a row that Ben *wrote*, and Ben read a row that Ana wrote. Serializable isolation watches for such cycles." }
+sections:
+  - h: The anomalies, by what they cost you
+    md: |
+      - **Dirty read**: you see a change that is later rolled back.
+      - **Non-repeatable read**: you read a row twice and get two values.
+      - **Phantom**: you run a *condition* twice and new rows match.
+      - **Read skew**: you read account A before a transfer and account B after it. The total never existed.
+      - **Lost update**: two transactions read 100, both write 110. One addition vanishes.
+      - **Write skew**: two transactions read the same set and write *different* rows. Together they break a rule.
+
+      The SQL standard names only the first three. Most real money bugs are among the last two, so learn to describe those with an example.
+  - h: "How MVCC works: versions and a snapshot"
+    md: |
+      With **multi-version concurrency control**, an update does not overwrite. PostgreSQL writes a new version of the row. Each
+      version has `xmin`, the transaction that created it, and `xmax`, the one that deleted or replaced it.
+
+      A **snapshot** records which transactions had finished at one moment. A version is visible if its `xmin` was committed in the snapshot and
+      its `xmax` was not. So readers do not block writers, and writers do not block readers. Two *writers* of the same row still wait for each other.
+
+      The price is old versions. **VACUUM** may remove one only when no open snapshot could still need it. A forgotten transaction that has written something, or that holds a
+      Repeatable Read snapshot, can keep six hours of dead versions in every busy table.
+  - h: The same name, different promises
+    md: |
+      | | PostgreSQL | MySQL InnoDB |
+      |---|---|---|
+      | Default level | Read Committed | Repeatable Read |
+      | Read Committed | New snapshot for each *statement* | The same |
+      | Repeatable Read | One snapshot for the *transaction*. Writing a row that has changed since then fails | Plain reads use a snapshot, but writes and locking reads see the latest data. Lost updates are possible |
+      | Serializable | Snapshot plus detection of dangerous read-write patterns. May abort | Plain reads take shared locks. May wait or deadlock |
+
+      In December 2023 a Jepsen report on MySQL 8.0.34 showed lost updates and non-repeatable reads at its Repeatable Read level. **Never answer with
+      a level's name alone. Name the database and the anomaly.**
+    reveal:
+      q: "At PostgreSQL's Read Committed, two sessions run `UPDATE stock SET n = n - 1 WHERE id = 7 AND n > 0` with one item left. Can stock reach -1?"
+      a: |
+        No. The second update waits for the row lock. After the first commits, PostgreSQL re-reads the newest version and checks the `WHERE` again. Now `n > 0` is false,
+        so it updates 0 rows. The application must check that count.
+  - h: Choose the smallest tool that protects the rule
+    md: |
+      1. **One atomic statement**, with the condition in the `WHERE`. Best for counters, stock and balances.
+      2. **A constraint**: `UNIQUE`, `CHECK`, or a PostgreSQL exclusion constraint for "no overlapping bookings". The database enforces it for every code path.
+      3. **A version column** for edits by people. `... WHERE id = 5 AND version = 12`. Zero rows means that somebody else saved first.
+      4. **`SELECT ... FOR UPDATE`** when you must decide in code. Lock the rows that the decision depends on, always in the same order. It cannot lock rows that do not exist yet.
+      5. **Serializable** when rules span many rows and code paths. You must retry on SQLSTATE `40001`.
+  - h: How Serializable notices write skew
+    md: |
+      PostgreSQL's Serializable level still runs on snapshots. In addition, it remembers what each transaction **read**, including ranges of an index, not only what it wrote. If A read something that B then
+      changed, there is a *read-write dependency* from A to B. When one transaction has such a dependency both coming in and going out, the pattern could be a cycle, and
+      PostgreSQL aborts one of the transactions.
+
+      This has practical results. It may abort a transaction that was in fact harmless. A query that scans a whole table "reads" everything, so missing indexes cause more aborts. And
+      it protects only against other transactions that also run at Serializable.
+
+      Locks have a different failure: **deadlock**. A holds row 1 and wants row 2, while B holds row 2 and wants row 1. The database detects it and aborts one. Prevent it by
+      locking rows in one fixed order, for example `ORDER BY id FOR UPDATE`.
+  - h: Retries are part of the design
+    md: |
+      A serialization failure is not a bug. It is the database saying "run it again". Retry the **whole transaction**, including its reads, because
+      the old reads are the reason it failed. Limit the attempts and add a random wait.
+
+      Keep outside effects out of the retried block. An email or a card charge does not roll back. And keep transactions short: never wait for a
+      person, or a slow API, while holding locks.
+real:
+  name: ACIDRain, attacks that only need good timing
+  md: |
+    In a 2017 SIGMOD paper, *ACIDRain*, Todd Warszawski and Peter Bailis tested 12 self-hosted shop applications, together used by more than two million
+    websites. They found 22 critical vulnerabilities by sending ordinary requests at the same time. Attackers could spend one gift card more than once or get items without paying. Some
+    faults came from weak default isolation. Others came from code that never put the check and the change in one transaction, and there a stronger level would not
+    help.
+numbers:
+  - { n: "40001", what: "SQLSTATE for a serialization failure: retry the whole transaction" }
+  - { n: "40P01", what: "SQLSTATE for a deadlock in PostgreSQL" }
+  - { n: "22 in 12", what: "critical vulnerabilities found in 12 shop applications, ACIDRain 2017" }
+  - { n: about 2 billion, what: "transactions before old PostgreSQL row versions must be frozen by vacuum" }
+say: |
+  "Isolation levels are promises about anomalies, and the same name differs between databases, so I name both. PostgreSQL's default is Read Committed, where
+  each statement gets a new snapshot. Repeatable Read keeps one snapshot and stops lost updates by raising an error, but it still allows write skew:
+  two transactions read the same set, write different rows and together break a rule. My order of choice is one atomic update, then a constraint,
+  then an explicit row lock, then Serializable with retries on 40001. I use the smallest tool that protects the rule. I also watch for long open transactions, because
+  they stop vacuum from removing old row versions."
+traps:
+  - "Saying \"I put it in a transaction\" as proof of safety. At Read Committed, read-then-write in a transaction still loses updates."
+  - "Retrying only the statement that failed. The transaction is aborted, and its reads are out of date."
+  - "Using `SELECT ... FOR UPDATE` to stop a new row from appearing. There is no row to lock."
+  - "Assuming that Repeatable Read means the same thing in MySQL and PostgreSQL."
+cards:
+  - { q: "Lost update or write skew: what is the difference?", a: "Lost update: both write the same row. Write skew: both read the same set but write different rows." }
+  - { q: "When does PostgreSQL take a snapshot at Read Committed and at Repeatable Read?", a: "For each statement at Read Committed. Once, at the first query, at Repeatable Read." }
+  - { q: "When is a row version visible to a snapshot?", a: "Its creator had committed in the snapshot, and its deleter had not." }
+  - { q: "What must you do after SQLSTATE 40001?", a: "Retry the whole transaction from the start, including its reads, with a limit and a random wait." }
+  - { q: "How can one long open transaction bloat every busy table?", a: "Its old snapshot may still need old row versions, so vacuum cannot remove them." }
+  - { q: "What stops overlapping bookings for one room in PostgreSQL?", a: "An exclusion constraint on room equality and time-range overlap." }
+links:
+  - { t: "PostgreSQL: Transaction isolation", u: "https://www.postgresql.org/docs/current/transaction-iso.html" }
+  - { t: "Jepsen: MySQL 8.0.34", u: "https://jepsen.io/analyses/mysql-8.0.34" }
+  - { t: "A Critique of ANSI SQL Isolation Levels (1995)", u: "https://arxiv.org/abs/cs/0701157" }
+games:
+  - id: weakest-level
+    type: sort
+    title: The weakest level that prevents it
+    level: 4
+    prompt: "All cases run on **PostgreSQL**. Choose the weakest level at which the bad result cannot happen. Raising an error counts as prevention."
+    buckets: [Read Committed, Repeatable Read, Serializable]
+    items:
+      - { t: "A report reads account A in one statement and account B in the next. A transfer commits in between, so the total is wrong", b: 1, why: "Read skew. One snapshot for the whole transaction stops it." }
+      - { t: "You see an order that is rolled back one second later", b: 0, why: "PostgreSQL never shows uncommitted data to other transactions, at any level." }
+      - { t: "Two doctors each check that two are on call, then each removes themselves", b: 2, why: "Write skew. They write different rows, so snapshot isolation sees no conflict." }
+      - { t: "Two sessions run `SET n = n - 1 WHERE id = 7 AND n > 0` on the last item, and stock becomes -1", b: 0, why: "The second one waits, then checks the condition again on the newest version." }
+      - { t: "The app reads balance 100, computes 110 in Python and writes 110. Another session does the same, and one deposit is lost", b: 1, why: "Repeatable Read rejects a write to a row that changed after the snapshot." }
+      - { t: "Two requests each find no booking for the room at 14:00, and each inserts one. There is no constraint", b: 2, why: "Neither writes a row that the other wrote. Only Serializable sees the cycle of reads and writes." }
+      - { t: "The same COUNT runs twice in one transaction and returns 40, then 41", b: 1, why: "A phantom. The SQL standard allows it at this level, but PostgreSQL's snapshot prevents it." }
+    why: "Ask two questions. Is the damage visible in a single snapshot? Then Repeatable Read is enough. Do the two transactions write different rows? Then only Serializable, a lock or a constraint helps."
+  - id: mvcc-visible
+    type: trace
+    title: Which row version do you see?
+    level: 5
+    prompt: "You are transaction **107** at Repeatable Read in PostgreSQL. Decide what your snapshot shows."
+    setup: |
+      When your snapshot was taken, 102 and 105 were still running. 103 had aborted. All other transactions below 107 had committed. Numbers of 108 and above had not started.
+
+      ```
+      row    xmin  xmax  value
+      seat1  90    102   free
+      seat1  102   -     Ana
+      seat2  101   103   free
+      seat3  104   109   Ben
+      seat4  90    104   free
+      seat4  104   107   Cem
+      seat4  107   -     Dia
+      ```
+      Since then, 102 and 109 have committed.
+    steps:
+      - { q: "What value do you see for seat1?", a: ["free"], options: ["free", "Ana", "both", "nothing"], why: "102 was running in your snapshot. Its later commit does not matter, so the version it created is invisible, and the one it replaced is still alive for you." }
+      - { q: "What value do you see for seat2?", a: ["free"], options: ["free", "nothing"], why: "103 aborted, so its delete never happened. A non-empty `xmax` does not prove that a row is dead." }
+      - { q: "What value do you see for seat3?", a: ["Ben"], options: ["Ben", "nothing"], why: "104 had committed before your snapshot, and 109 started after it. The delete is in your future." }
+      - { q: "What value do you see for seat4?", a: ["Dia"], options: ["free", "Cem", "Dia", "nothing"], why: "You always see your own earlier changes. You replaced `Cem` with `Dia` yourself." }
+      - { q: "You now run UPDATE on seat1. What happens?", a: ["Error: could not serialize access"], options: ["Error: could not serialize access", "It changes the value Ana", "It waits for 102", "It changes the value free"], why: "102 changed the row after your snapshot and has committed. At Repeatable Read, going on would silently overwrite Ana, so PostgreSQL aborts you." }
+      - { q: "At Read Committed, what would the same UPDATE (matching by seat id only) do?", a: ["Change the version that holds Ana"], options: ["Change the version that holds Ana", "Error: could not serialize access", "Change the version that holds free", "Update 0 rows"], why: "A new statement gets a new snapshot. It overwrites Ana without any warning, which is how lost updates happen." }
+    why: "Visibility needs two facts from the snapshot: was the creator committed, and was the deleter not? Everything about MVCC follows from those two."
+    hint: "\"Committed now\" and \"committed in my snapshot\" are different questions."
+  - id: stale-version
+    type: bug
+    title: The version check that checks nothing
+    level: 5
+    lang: python
+    prompt: "Two editors open the same document. The second save silently erases the first. There is a version column, and conflicts are almost never raised. Which line is wrong?"
+    code: |
+      def save(conn, doc_id, new_body, form_version, user_id):
+          with conn.transaction():
+              doc = conn.execute(
+                  "SELECT version, archived FROM docs WHERE id = %s", (doc_id,)
+              ).fetchone()
+              if doc is None or doc.archived:
+                  raise NotEditable(doc_id)
+              expected = doc.version
+              cur = conn.execute(
+                  "UPDATE docs SET body = %s, version = version + 1, edited_by = %s"
+                  " WHERE id = %s AND version = %s",
+                  (new_body, user_id, doc_id, expected),
+              )
+              if cur.rowcount == 0:
+                  raise Conflict(doc_id)
+    bug: "        expected = doc.version"
+    fix: |
+      Compare with the version that the *person* was looking at:
+      ```python
+      expected = form_version
+      ```
+    why: |
+      The code reads the newest version a moment before the update, so the check covers only the milliseconds between the two statements. The real race lasts minutes: from the moment
+      the editor opened the form until they pressed save. The version must travel to the browser and back. Raising the isolation level would not help either, because the first
+      read happened in a different transaction, minutes earlier.
+    hint: "Which version did the user see on the screen? Follow that value through the function."
+  - id: room-overlap
+    type: choice
+    title: No double bookings, ever
+    level: 5
+    prompt: |
+      Meeting rooms on PostgreSQL. Bookings have any start and end time. Three services write to the table, and one belongs to another team whose code you cannot change.
+      Two overlapping bookings for one room must be impossible. What do you add?
+    options:
+      - { t: "An exclusion constraint: same room, and overlapping time ranges", ok: true, why: "The database rejects the second insert, whichever service sends it, and at any isolation level." }
+      - { t: "SELECT ... FOR UPDATE on conflicting bookings before each insert", why: "When the room is free there are no conflicting rows, so nothing is locked. Both requests then insert." }
+      - { t: "A unique index on room and start time", why: "It stops two bookings that start at 14:00. It allows 14:00-15:00 together with 14:30-15:30." }
+      - { t: "SERIALIZABLE isolation in the two services that your team owns", why: "PostgreSQL detects such conflicts only between transactions that are all Serializable. The third service still gets through." }
+      - { t: "A distributed lock for each room in Redis, held during the booking", why: "The third service never asks for the lock. It would also add a second system that can expire or fail." }
+    why: "When writers are outside your control, the rule must live in the data. `EXCLUDE USING gist (room_id WITH =, during WITH &&)` does that, with the `btree_gist` extension."
+  - id: serial-check
+    type: code
+    title: Is this schedule serializable?
+    level: 5
+    prompt: |
+      Implement `isSerializable(ops)`. `ops` is the order in which operations ran: `[tx, "r" or "w", key]`. All transactions commit.
+
+      Two operations **conflict** if they are from different transactions, touch the same key, and at least one is a write. The schedule is conflict-serializable when the graph
+      "the earlier transaction must come first" has no cycle. Return `true` or `false`.
+    fn: isSerializable
+    starter: |
+      function isSerializable(ops) {
+        // build the precedence graph, then look for a cycle
+        return true
+      }
+    tests:
+      - { in: [[["T1", "r", "x"], ["T1", "w", "x"], ["T2", "r", "x"], ["T2", "w", "x"]]], out: true }
+      - { in: [[["T1", "r", "x"], ["T2", "r", "x"], ["T1", "w", "x"], ["T2", "w", "x"]]], out: false }
+      - { in: [[["A", "r", "ana"], ["A", "r", "ben"], ["B", "r", "ana"], ["B", "r", "ben"], ["A", "w", "ana"], ["B", "w", "ben"]]], out: false }
+      - { in: [[["T1", "r", "x"], ["T2", "r", "x"], ["T3", "r", "x"]]], out: true }
+      - { in: [[["T1", "w", "x"], ["T2", "w", "x"], ["T2", "w", "y"], ["T3", "w", "y"], ["T3", "w", "z"], ["T1", "w", "z"]]], out: false }
+      - { in: [[["T1", "w", "a"], ["T2", "w", "b"], ["T1", "r", "c"], ["T2", "r", "d"]]], out: true }
+      - { in: [[]], out: true }
+      - { in: [[["T2", "r", "y"], ["T1", "w", "x"], ["T3", "r", "x"], ["T2", "w", "x"], ["T1", "r", "z"], ["T3", "w", "q"]]], out: true }
+    solution: |
+      function isSerializable(ops) {
+        const next = new Map(ops.map(([t]) => [t, new Set()]))
+        for (let i = 0; i < ops.length; i++)
+          for (let j = i + 1; j < ops.length; j++) {
+            const [a, x, k] = ops[i], [b, y, l] = ops[j]
+            if (a !== b && k === l && (x === 'w' || y === 'w')) next.get(a).add(b)
+          }
+        const state = new Map()
+        const cyclic = t => {
+          if (state.get(t) === 1) return true
+          if (state.get(t) === 2) return false
+          state.set(t, 1)
+          for (const n of next.get(t)) if (cyclic(n)) return true
+          state.set(t, 2)
+          return false
+        }
+        return ![...next.keys()].some(cyclic)
+      }
+    python: |
+      def isSerializable(ops):
+          after = {t: set() for t, _, _ in ops}
+          for i, (a, x, k) in enumerate(ops):
+              for b, y, l in ops[i + 1:]:
+                  if a != b and k == l and "w" in (x, y):
+                      after[a].add(b)
+          # remove transactions that nothing must precede, until none are left
+          while after:
+              blocked = set().union(*after.values())
+              free = [t for t in after if t not in blocked]
+              if not free:
+                  return False
+              for t in free:
+                  del after[t]
+          return True
+    hints:
+      - "Compare each pair of operations. If they conflict, draw an edge from the earlier transaction to the later one."
+      - "Two reads never conflict. Two operations of the same transaction never create an edge."
+      - "Find a cycle with a depth-first search and three states, or remove transactions with no incoming edge until you are stuck."
+    complexity: "O(n²) for n operations, plus the cycle check. Grouping by key reduces the pairs in practice"
+    say: "I turn the schedule into a graph. Each conflicting pair says that one transaction must come before the other. If the graph has a cycle, no serial order explains the result. Write skew is a cycle made only of read-then-write edges, which is why checking for two writes to one row misses it."
+    why: "Test 2 is a lost update and test 3 is the on-call doctors. PostgreSQL does not build this full graph. It watches for a dangerous pair of read-write edges, which is cheaper, and sometimes aborts a transaction that was harmless."
+  - id: explain-levels
+    type: explain
+    title: "Would Repeatable Read fix it?"
+    level: 4
+    audience: A senior backend interviewer
+    seconds: 90
+    prompt: "They say: \"Our gift card balance goes negative sometimes. A colleague wants to switch the whole database to Repeatable Read. What do you say?\" Answer aloud."
+    rubric:
+      - Asks which database it is, or says that the level means different things in each
+      - Describes the race as two requests that read the same balance before either writes
+      - Offers a narrow fix first, such as one conditional UPDATE and a check of the row count
+      - Adds a CHECK constraint or similar as a last line of defence
+      - Says what the wider change costs, such as errors that every code path must retry
+    model: |
+      "First I would ask which database. In PostgreSQL, Repeatable Read would turn this race into an error, so every code path needs a retry. In MySQL that is
+      already the default, and a plain read followed by a write can still lose an update. The race itself is simple: two requests read 50, both decide yes,
+      both write. I would fix that one place: a single UPDATE that subtracts the amount only where the balance is large enough, and treat zero updated rows as 'declined'.
+      I would add a CHECK that the balance is never negative, so that any other path fails loudly. Then I would run 50 parallel requests against one card to
+      prove it. Changing the level for everything is a larger risk than the bug."
+    why: "The interviewer listens for a narrow fix, a safety net and a test, not for a recital of the four levels."

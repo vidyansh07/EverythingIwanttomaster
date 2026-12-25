@@ -1,0 +1,202 @@
+id: ai-support-agent
+title: Design a support agent that can refund money
+round: ai
+level: 4
+minutes: 60
+brief: |
+  An online furniture marketplace (made up for this round) gets 40,000 support conversations a day in chat and email. About half ask where an order is, a quarter want
+  a return or refund, and the rest is everything else: damage, sellers who do not answer, fraud, legal threats. 600 human agents handle them today.
+
+  The company wants an AI agent that **solves** conversations, including refunds. It has an order API, a payment provider, a help centre with 900 articles, and a ticket system.
+  You have a whiteboard. Talk through your decisions as you make them.
+interviewer: "Head of AI engineering. Built two support agents, one of which was withdrawn. Friendly, but interrupts vague answers with \"how, exactly?\""
+stages:
+  - minutes: 6
+    ask: "The COO has told the board that we will automate 60 percent of support. You are the engineer who has to build it. Before you draw anything, what do you want to know?"
+    nudges:
+      - "How will we know that a conversation was really solved?"
+      - "Which conversations should the agent never handle alone?"
+      - "Which of your questions would change the design, and which are only nice to know?"
+    listen:
+      - Defines a solved conversation by what happens afterwards, such as no repeat contact, and not by the chat being closed
+      - Splits the traffic by request type and risk, and does not treat 40,000 conversations as one problem
+      - Asks who owns the refund policy, and whether it exists in a form that code can check
+      - Asks for today's baseline, including human error rate, cost and handling time
+      - Names cases that must go to a person, such as injury, fraud, legal threats or a direct request
+      - Proposes a small first release and says what it leaves out
+    strong: |
+      "I have four questions, and each one changes the design.
+
+      First, what counts as solved? If it means that the chat closed, a rude bot wins. I would define it as: the customer does not come back about the same issue within seven days, and any action we took was correct.
+
+      Second, what is in the 60 percent? Order status is half the volume and needs only read access. Refunds are a quarter and move money. I would treat these as two products with different launch dates.
+
+      Third, where does the refund policy live? If it is in a help article and in people's heads, someone must turn it into rules before I can automate it. Who can sign off those rules?
+
+      Fourth, what is today's baseline? I need solve rate, cost, and how often human agents refund wrongly. Without that, nobody can say whether the agent is better.
+
+      I would also agree now on what always goes to a person: injuries, fraud, legal threats, and anyone who asks for one.
+
+      My proposal is to launch order status first, to 5 percent of chat. Refunds then run in shadow mode, where the agent proposes and a person decides. I would not repeat the 60 percent as a promise.
+      I would replace it with a number per request type after we have read a few hundred real conversations."
+    redflags:
+      - Starts with a model or a vector database before asking what success means
+      - Accepts 60 percent as a target without asking what it counts
+      - Plans to let the agent refund on the first day
+  - minutes: 14
+    ask: "Good. Take the first two request types, order status and refunds. Draw me the system. Follow one message, 'my table arrived broken, I want my money back', from the customer to the answer."
+    nudges:
+      - "Which parts are the model, and which parts are ordinary code?"
+      - "The customer types somebody else's order number. What happens?"
+      - "What does the human see when the agent hands over?"
+      - "Where does the state of the conversation live between messages?"
+    listen:
+      - Walks one message through the whole path in order, and does not only list components
+      - Keeps identity and authorization outside the model, so tools receive the customer id from the session
+      - Gives a small set of narrow tools with typed arguments, and separates reading from writing
+      - Puts eligibility and amounts in code, and uses the model to understand and to explain
+      - Stores conversation state and tool results outside the process, so another server can continue
+      - Describes a handoff that carries a summary, the facts found and the actions already taken
+      - Logs a trace of prompts, tool calls and versions that can be replayed
+    strong: |
+      "The message arrives at a gateway, which already knows who is signed in. It loads the conversation from PostgreSQL. A cheap classifier first looks for the things we never automate. A broken table is allowed, but if the text mentions
+      an injury, it goes to a person now.
+
+      Then the agent loop starts. The model gets fixed instructions, the last messages, and five tools: list my orders, get order, search help, propose refund, and hand over. No tool takes a customer id. The server adds it from the session. So if someone types
+      another person's order number, the order service returns 'not found', whatever the model believes.
+
+      The model calls get order, sees two tables, and asks which one and for a photo. That is what models are good at: finding out what a person means. Then it calls propose refund with the order line and a reason code. **Code** checks the
+      policy: delivery date, category, amount already refunded. It returns eligible, not eligible, or needs a person, with the rule that decided. The model never calculates the amount. It explains the result, and the customer confirms with a button.
+
+      Every step is written to a trace with the prompt, model and policy versions. Handoff uses the same record: a short summary, the facts found, what we promised and what we already did. The customer should never have to repeat the story."
+    redflags:
+      - Lets the model pass a customer id or decide what the user may see
+      - Puts the refund policy only in the prompt
+      - Draws six agents with job titles for a flow that one loop can handle
+      - Treats handoff as "create a ticket", with no context
+  - minutes: 10
+    ask: "Let us attack the refund. The customer presses confirm. Our payment provider takes 30 seconds and the call times out. The customer writes 'did it work?', and the agent helpfully tries again. Tell me exactly why we do not pay twice."
+    nudges:
+      - "Where does the idempotency key come from? What if the model generates it?"
+      - "The customer opens the same request in chat and by email at the same time. Now what?"
+      - "What does the agent say to the customer while we do not know the result?"
+    listen:
+      - Says that a timeout means unknown, not failed
+      - Creates a durable refund record before calling the provider, with a key that the server generates
+      - Reuses the same key on every retry, and does not take it from the model
+      - Protects against two different requests with a limit in one transaction, refunded plus pending never above paid
+      - Gives the retry to a worker or workflow, and gives the agent only a status to read
+      - Finds the truth by webhook or by asking the provider, and has a reconciliation job
+    strong: |
+      "A timeout tells us nothing about whether the money moved. So the agent never calls the provider at all.
+
+      When the customer confirms, our refund service opens a transaction. It locks the order line and checks that refunded plus pending plus this amount is not more than the customer paid. Then it inserts a refund row with status pending and an id that **we** generate,
+      and commits. A worker takes the row and calls the provider, with that id as the idempotency key. If the call times out, the worker retries with the same key, so the provider returns the first result and does not pay again. Provider keys expire, so for an old row I would look the refund up before
+      sending anything.
+
+      Now the customer asks 'did it work?' If the model proposes a refund again, the service finds the open row and returns its status. That also covers chat and email at the same moment: they are two requests with two ids, so the idempotency key would not help. The lock and the limit do.
+
+      The model does not generate the key, because it could write a different one the second time.
+
+      While the state is unknown, the agent says: 'Your refund of 240 euros is being processed. I will email you when the bank confirms it.' It must not say 'done'. The email is sent by the state change, not by the model. Each night, a job compares our rows with the provider's report and raises
+      an alert for any difference."
+    redflags:
+      - "Says \"we tell the model not to retry\""
+      - Relies on an idempotency key for two separately created requests
+      - Marks the refund as failed after a timeout and starts a new one
+  - minutes: 10
+    ask: |
+      "You are live. After six weeks, the dashboard says the agent solves 62 percent of its conversations without a person. The version before solved 48. The COO is delighted. But repeat contact within 72 hours, on conversations that the agent closed, went from 8 percent to 21 percent. What is going on, and what do you do this week?"
+    nudges:
+      - "Can you put the two numbers together into one?"
+      - "What changed between the two versions? Give me your top suspects."
+      - "Would you roll back?"
+    listen:
+      - Combines the numbers and gets roughly 44 percent before and 49 percent now
+      - Says that most of the reported 14 point gain disappears
+      - Suggests that the agent closes conversations early or makes handoff harder to reach
+      - Reads a sample of repeat contacts by hand and splits them by request type and cause
+      - Decides about a rollback by harm and by segment, not by the average
+      - Adds the new measure to the release gate, and turns failures into eval cases
+    strong: |
+      "Let me join the numbers first. Before, 48 percent closed and 92 percent of those stayed closed, so about 44 percent were truly solved. Now it is 62 times 79 percent, about 49. So we gained around 5 points, not 14. And for every 100 conversations, 13 people now come back,
+      where it used to be about 4. Those customers were told that they were finished.
+
+      My first suspect is that we made the agent more eager to close, or that asking for a person got harder. My second is that the traffic mix changed. My third is that the agent promises things that never happen, such as 'the seller will contact you'.
+
+      I would not guess for long. Today I take 100 repeat contacts at random, read both conversations, and write down the first thing that went wrong. I also split the 21 percent by request type. It may be 6 percent for order status and 45 for damage.
+
+      If wrong promises or wrong refunds appear, I roll back that request type today. If only some types got worse, I send those to people and keep the rest, because a full rollback would also remove a real gain.
+
+      Then I change the metric. The dashboard shows solved and not reopened, with a delay of three days, and that number gates releases. The bad cases go into the eval set. And I tell the COO myself, before someone else finds it."
+    redflags:
+      - Defends the 62 percent, or explains the 21 percent as normal
+      - Starts by editing the prompt before reading any conversation
+      - Gives only one hypothesis
+  - minutes: 12
+    ask: "Black Friday. We expect 12,000 conversations in the peak hour, about five model calls each, and roughly 9,000 input tokens per call. Size it for me. Then tell me what happens when our model provider starts failing at 6 pm."
+    nudges:
+      - "How many calls per second? How many tokens per minute?"
+      - "How much of that input is the same in every call?"
+      - "The provider is slow, not down. How do you notice, and who gets served first?"
+    listen:
+      - Gets about 17 calls a second and about 9 million input tokens a minute
+      - Adds headroom for spikes inside the hour, and checks the provider's limits before the day
+      - Uses a stable prompt prefix for caching, and knows to check whether cached tokens count towards the limit
+      - Has a fallback model that has passed the same evals, with its own tested prompt
+      - Degrades in steps, with order status answered by plain code and templates
+      - Uses time limits, a circuit breaker and limited retries, so the outage is not made worse
+      - Protects the human queue, for example with a call-back or honest waiting times
+    strong: |
+      "12,000 conversations times five calls is 60,000 calls an hour, so about 17 a second. At 9,000 tokens each, that is 9 million input tokens a minute. If a call takes 3 seconds, about 50 are in flight. The number of connections is easy. The token limit is the problem.
+
+      The hour is not flat, so I would plan for three times the average: 27 million a minute. Perhaps 6,000 of the 9,000 tokens are fixed instructions and tools. I put them first, so prompt caching works. With some providers and models, cached tokens do not count towards the limit. I would check that in
+      the contract, and buy reserved capacity weeks before.
+
+      Now 6 pm. Slow is worse than down, because slow calls pile up. I set a limit on the time to first token. When, say, 20 percent of calls in 30 seconds miss it, a circuit breaker opens. One retry at most, in one layer only.
+
+      Then we degrade in steps. Step one: a fallback model at another provider, which has already passed our eval set with its own prompt. Step two: order status without a model. A button, an API call, a template. That is half of our traffic. Step three: refund requests are accepted through a
+      form and processed later. Only the urgent types go to people, because 600 agents cannot absorb 12,000 conversations an hour.
+
+      I would rehearse this in October by switching the provider off for an hour."
+    redflags:
+      - Cannot get from conversations per hour to calls per second
+      - Names a second provider as the fallback, but has never tested the prompts on it
+      - Sends all failed traffic to human agents
+      - Adds retries everywhere during an overload
+  - minutes: 8
+    ask: "Last one. I am the COO, not an engineer. My lawyer sent me the Air Canada chatbot case. Why should I let this thing talk about money at all? You have two minutes, and I do not want to hear the word 'token'."
+    nudges:
+      - "So can it make a mistake, yes or no?"
+      - "What does it cost me if you are wrong?"
+      - "What do you need from me?"
+    listen:
+      - Admits plainly that it can be wrong, and that the company is responsible for what it says
+      - Separates wrong words from wrong payments, and gives a control for each
+      - Gives a limit in money or volume that the COO can choose
+      - Compares with human performance through measurement, without inventing a number
+      - Ends with one clear decision for the COO
+      - Uses no technical words and stays near two minutes
+    strong: |
+      "Your lawyer is right to send it. In 2024, a tribunal in Canada held the airline responsible for wrong advice from its chatbot. The payment was small, under a thousand dollars. The principle is not: what our assistant says, we said. So yes, it can make mistakes, and they are ours.
+
+      So we planned for two kinds of mistake. The first is saying something wrong. It answers policy questions only from text that your policy team approved, and it shows the customer that text. We check a random sample every day. The second is paying something wrong. Here the assistant has no power. It fills in a request, and fixed rules that your
+      finance team signed decide whether it is paid. Above a limit that you choose, a person decides. I suggest 150 euros to start.
+
+      How good is it compared with our people? For four weeks, it would only suggest, and your agents would decide. Then you see both error rates side by side, on our customers.
+
+      If it goes wrong anyway, one switch sends everything to people. We can test that switch together.
+
+      I need one decision from you: the refund limit, and the name of the person who can change it. If you give me that today, the four-week trial can start on Monday."
+    redflags:
+      - "Promises that it will not make mistakes"
+      - Blames the airline or the lawyer, or says that a disclaimer solves it
+      - Explains the architecture again
+debrief: |
+  The round tests one idea from six sides: **the model understands and explains, and ordinary code decides and pays.** Strong candidates say this early and keep it when the interviewer adds pressure.
+
+  The two places where people lose the round are stage 3 and stage 4. In stage 3, many know the words "idempotency key" but do not notice that two *separate* requests have two keys. In stage 4, many celebrate or panic, and few multiply `0.62 × 0.79`.
+
+  If the interviewer adds Europe: since 2 August 2026, Article 50 of the EU AI Act requires that people are told when they are talking to an AI system, unless it is obvious. Say it in one sentence and move on.
+
+  Practise again with a different money action, such as changing a delivery address. It costs nothing to call and can still be used to steal a sofa.

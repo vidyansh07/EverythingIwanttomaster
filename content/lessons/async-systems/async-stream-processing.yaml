@@ -1,0 +1,344 @@
+id: async-stream-processing
+track: async-systems
+title: Windows, watermarks and late events
+minutes: 40
+hook: |
+  An ad company bills by clicks per minute. A train enters a tunnel at 09:58 with 300 passengers who are tapping ads. Their
+  phones send the clicks at 10:07, when the train comes out. The 09:58 bill has already been sent.
+  Do those clicks count for 09:58, for 10:07, or not at all? **Every answer costs somebody money, and your
+  code already chose one.**
+predict:
+  q: |
+    You want the number of clicks between 10:00 and 10:01, counted by when people *tapped*. Events arrive late and out of
+    order. When is it safe to say that the count is final?
+  a: |
+    Never with certainty, because some phone may still be offline. So you make a **guess with a limit**: "we have
+    probably seen everything up to 10:01". That guess is a watermark. You must also decide what to do when it is wrong.
+layers:
+  child: |
+    You count the birthday cards that were *posted* on Monday. Some arrive on Tuesday, and one arrives next week. You choose
+    a day to stop waiting and say the number. If another Monday card comes later, you either correct the number or put the card
+    in a special box.
+  client: |
+    Your live numbers count when something happened, not when we heard about it. We publish a fast figure after a short wait,
+    and correct it if late data arrives. You choose the balance: a longer wait gives fewer corrections. For invoices, we use the
+    corrected figure.
+  engineer: |
+    Assign events to windows by event time. A watermark with value T claims that no more events with timestamps at or below T are
+    expected. It is a heuristic, usually the highest timestamp seen minus a delay, and an operator takes the minimum over its inputs.
+    When it passes the end of a window, the window fires. Allowed lateness keeps state for corrections, and anything later goes to
+    a side output.
+diagram:
+  caption: Event time decides the window, the watermark decides when to speak
+  nodes:
+    - { id: phones, label: Phones, sub: tap time in the event, x: 0, y: 1, kind: actor }
+    - { id: p0, label: Partition 0, sub: watermark 10:01:05, x: 1, y: 0, kind: queue }
+    - { id: p1, label: Partition 1, sub: watermark 10:00:40, x: 1, y: 2, kind: queue }
+    - { id: op, label: Window operator, sub: takes the minimum, x: 2, y: 1, kind: compute }
+    - { id: state, label: Window state, x: 2, y: 3, kind: store }
+    - { id: sink, label: Results table, sub: "key: ad + minute", x: 4, y: 1, kind: store }
+    - { id: late, label: Late events topic, x: 3, y: 3, kind: queue }
+  edges:
+    - { from: phones, to: p0 }
+    - { from: phones, to: p1 }
+    - { from: p0, to: op }
+    - { from: p1, to: op }
+    - { from: op, to: state, label: count so far }
+    - { from: op, to: sink, label: upsert }
+    - { from: op, to: late, label: too late, dashed: true }
+  steps:
+    - { focus: [phones, p0, p1], say: "Each click carries the time of the tap, its **event time**. The clicks spread over partitions that move at different speeds." }
+    - { focus: [p0, p1, op], say: "Each partition has a watermark. The operator can trust only the slowest, so its clock says **10:00:40**." }
+    - { focus: [op, state], say: "The window 10:00 to 10:01 stays open. Its count waits in state." }
+    - { focus: [p1, op, sink], say: "Partition 1 reaches 10:01:02. The minimum passes 10:01, so the window **fires** and writes its count." }
+    - { focus: [op, state, sink], say: "A click from 10:00:30 arrives within the allowed lateness. State is still there, so the operator writes a corrected count to the same key." }
+    - { focus: [op, late], say: "A click that is even later finds no state. It goes to a side topic, not into the bin." }
+sections:
+  - h: Two clocks
+    md: |
+      **Event time** is when it happened. **Processing time** is when your machine saw it. In a healthy moment they differ by a second.
+      In a tunnel, an outage or a replay, they differ by hours.
+
+      Processing time is simple and fast, and it is right for questions about *your system*, such as "how many requests hit us in the last minute?".
+      It is wrong for questions about *the world*. Replay yesterday's topic through a processing-time window, and all of
+      yesterday lands in the ten minutes the replay took. With event time, the same events go to the same windows on every run.
+
+      Three common windows:
+
+      | Window | Shape | Watch out for |
+      |---|---|---|
+      | **Tumbling** | 10:00-10:01, 10:01-10:02 | A burst across the edge is cut in two |
+      | **Sliding** | Last hour, updated each minute | Each event belongs to 60 windows |
+      | **Session** | Ends after 30 quiet minutes | One late event can join two sessions into one |
+  - h: A watermark is a promise you might break
+    md: |
+      The usual rule is `watermark = highest event time seen - delay`. A window fires when the watermark reaches its end.
+
+      The delay is a business decision, not a technical one. With 5 seconds, results are fast and some are corrected. With 10
+      minutes, results are nearly always right and always late. Measure it: record `arrival time - event time`, look at
+      the 99th percentile, and ask what one missed percent costs.
+
+      An operator with many inputs uses the **minimum** of their watermarks. That is correct, and it creates two classic
+      incidents:
+
+      - **An idle partition freezes everything.** One partition gets no traffic, so its watermark never moves. No window fires. Consumer lag
+        is zero, and every graph about Kafka looks healthy. Mark quiet inputs as idle after a timeout.
+      - **One bad clock jumps everything forward.** A device says that it is 2031. The highest timestamp seen is now 2031, the
+        watermark passes every window, and all real events are "late". Reject or clamp timestamps far in the future *before* you compute the watermark.
+    reveal:
+      q: Two partitions feed one operator. One is replaying from yesterday, and one is live. What happens to memory?
+      a: |
+        The watermark follows yesterday. Windows from the live partition open and cannot close, so state grows for as long
+        as the replay lasts. The fix is to hold back the faster input (Flink calls it watermark alignment), or to
+        run the replay as a separate job.
+  - h: When late events come anyway
+    md: |
+      You have three choices, and a good answer names the reason:
+
+      1. **Drop.** In Flink, allowed lateness is 0 by default, so events behind the watermark are dropped in silence. This is fine for a trend chart.
+      2. **Correct.** Keep window state for an extra time, the *allowed lateness*, and send an updated result. State grows with every
+         extra minute.
+      3. **Set aside.** Send very late events to a side topic, and let a daily job correct the invoice.
+
+      Corrections change the contract with whatever reads your results. If the window said 100 and then says 101, does 101
+      *replace* 100 or *add* to it? A sink that upserts on `(ad, minute)` is right. A sink that adds has just reported 201.
+      If the results feed another aggregation, that step needs to subtract the old value first. This is a **retraction**.
+  - h: Exactly once, with small print
+    md: |
+      Flink takes **checkpoints**: consistent snapshots of all state together with the input positions. After a crash it returns
+      to the last snapshot and reads the input again. So every event affects the *state* once, although it may be *processed* twice.
+
+      The outside world is not in the snapshot. For the output you need one of two things: an idempotent sink, such as an upsert by key, or a
+      transactional sink that commits only when the checkpoint completes. The second choice has a visible cost. With a
+      checkpoint every 2 minutes, readers who accept only committed data wait up to about 2 minutes more.
+real:
+  name: Uber's exactly-once ad events
+  md: |
+    Uber's 2021 engineering post describes how ad clicks and impressions become billing data with Kafka, Flink and
+    Pinot. Flink counts events in **one-minute tumbling windows**. Results go to Kafka inside a transaction, which commits at each
+    checkpoint, every **2 minutes**. Downstream readers use `read_committed`, so they never see the output of a failed attempt.
+
+    They add a second protection. Each result has a unique id, used for deduplication in Hive and for upserts in Pinot. The team
+    trusted transactions inside the stream, and ids at the edges.
+numbers:
+  - { n: 1 min / 2 min, what: "window size and checkpoint interval in Uber's ad pipeline (2021 post)" }
+  - { n: "size ÷ slide", what: "windows that each event belongs to when windows slide" }
+  - { n: "min(inputs)", what: "an operator's watermark" }
+  - { n: "0", what: "Flink's default allowed lateness" }
+say: |
+  "I count by event time, because then a replay gives the same answer as the live run. A watermark tells me when a window is probably
+  complete. I set its delay from the measured arrival delay, for example the 99th percentile. If the business needs both fast and correct
+  numbers, I fire early and send corrections, and the sink upserts by key and window so that a correction replaces the old value.
+  Very late events go to a side topic for a daily fix. I watch two failures. An idle partition stops the watermark
+  while lag looks fine, and a device with a clock in the future pushes it too far. For exactly once, checkpoints cover
+  the state, and the sink must be idempotent or transactional. A transactional sink adds up to one checkpoint interval of delay."
+traps:
+  - "Saying that a watermark guarantees completeness. It is an estimate, and you must say what happens to events that come after it."
+  - "Checking only consumer lag when a dashboard stops. Lag can be zero while the watermark is stuck."
+  - "Turning on late updates while the sink adds instead of replaces. Every correction is then counted twice."
+  - "Setting allowed lateness to several days without calculating the state for every key and window."
+cards:
+  - { q: "Event time or processing time: which one makes a replay repeatable?", a: "Event time. The timestamp is in the data, so each event goes to the same window on every run." }
+  - { q: "What does a watermark of 10:01 claim?", a: "Events with timestamps up to 10:01 have probably all arrived." }
+  - { q: "Consumer lag is zero, but no window has fired for an hour. What is your first suspect?", a: "An input with no events holds back the minimum watermark." }
+  - { q: "What is the difference between watermark delay and allowed lateness?", a: "Delay postpones the first result. Allowed lateness keeps state after the first result, so that it can be corrected." }
+  - { q: "What must a sink do if windows can be corrected?", a: "Replace the value for the key and window, not add to it. Downstream aggregates need a retraction." }
+  - { q: "What do Flink checkpoints not protect by themselves?", a: "Effects outside the job. Use an idempotent or transactional sink." }
+links:
+  - { t: "Uber: Real-Time Exactly-Once Ad Event Processing", u: "https://www.uber.com/blog/real-time-exactly-once-ad-event-processing/" }
+  - { t: "The Dataflow Model (VLDB 2015)", u: "https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf" }
+  - { t: "Apache Flink: Windows", u: "https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/" }
+games:
+  - id: two-partitions
+    type: trace
+    title: Be the window operator
+    level: 5
+    prompt: "Follow the watermark through seven moments. Times are seconds of event time."
+    setup: |
+      One operator reads partitions **A** and **B**. It counts events in 60-second tumbling windows, such as [0, 60).
+
+      - Partition watermark = highest event time seen in that partition − 10.
+      - Operator watermark = the minimum of the partition watermarks.
+      - A window fires when the operator watermark reaches its end.
+      - Allowed lateness is 30 seconds: state is removed when the operator watermark reaches window end + 30.
+      - Each late event that is accepted sends a new full count at once.
+    steps:
+      - { q: "A has delivered 5, 48 and 71. B has delivered 30 and 52. What is the operator watermark?", a: ["42"], why: "A is at 71 − 10 = 61. B is at 52 − 10 = 42. The minimum is 42, so [0, 60) stays open although A is past it." }
+      - { q: "B delivers 65, then 74. The window [0, 60) fires. What count does it send?", a: ["4"], why: "B is now at 64 and A at 61, so the operator is at 61. The window holds 5, 48, 30 and 52. The events 65, 71 and 74 belong to [60, 120)." }
+      - { q: "A delivers an event with time 40. What happens?", a: ["The window sends 5"], options: ["The window sends 5", "The window sends 1", "The event is dropped", "The event is counted in [60, 120)"], why: "The operator watermark is 61, and state for [0, 60) lives until 90. The late event updates it, and the full new count is sent." }
+      - { q: "A delivers 130 and B delivers 99. Then B delivers an event with time 12. What count does [0, 60) send now?", a: ["6"], why: "A is at 120 and B at 89, so the operator is at 89. That is one second before 90, so the state still exists." }
+      - { q: "B goes silent. A continues up to 400. What is the operator watermark?", a: ["89"], why: "B's last watermark still holds the minimum. The window [60, 120) should have fired long ago, but it cannot." }
+      - { q: "After a timeout, B is marked idle and is ignored. What is the operator watermark now?", a: ["390"], why: "Only A counts, at 400 − 10. The windows that were held back fire, and [0, 60) loses its state." }
+      - { q: "B wakes up and delivers an event with time 58. What happens to it?", a: ["It is dropped or sent to the side output"], options: ["It is dropped or sent to the side output", "The window sends 7", "The watermark goes back to 48", "A new window [0, 60) opens with count 1"], why: "Watermarks never go backwards, and the state is gone. Idle detection keeps results flowing, and the price is data from an input that was only slow, not empty." }
+    why: "Three clocks matter: each partition, their minimum, and the end of the window plus lateness. Most stream incidents are a surprise in the second one."
+  - id: window-engine
+    type: code
+    title: Build a window operator with late updates
+    level: 5
+    prompt: |
+      `events` is a list of event times (whole numbers ≥ 0) in **arrival** order. Count them in tumbling windows `[k·size, (k+1)·size)`.
+
+      For each event, in this order:
+
+      1. If the current watermark is at or past `window end + lateness`, the event is **dropped**.
+      2. Otherwise add 1 to its window. If the watermark is at or past `window end`, send `[window start, count]` at once.
+      3. Raise the watermark to `event time − delay` if that is higher. It never goes down.
+      4. Send every window whose end is above the old watermark and at or below the new one, in order of start. Skip empty windows.
+
+      The watermark starts at minus infinity. Return `{ "sent": [...], "dropped": n }`. Windows that never fire are not sent.
+    fn: runWindows
+    starter: |
+      // events: number[], size > 0, delay >= 0, lateness >= 0
+      function runWindows(events, size, delay, lateness) {
+        return { sent: [], dropped: 0 }
+      }
+    tests:
+      - { in: [[1, 5, 12, 25], 10, 0, 0], out: { sent: [[0, 2], [10, 1]], dropped: 0 } }
+      - { in: [[1, 12, 5], 10, 0, 0], out: { sent: [[0, 1]], dropped: 1 } }
+      - { in: [[1, 12, 5], 10, 5, 0], out: { sent: [], dropped: 0 } }
+      - { in: [[1, 12, 5, 6], 10, 0, 5], out: { sent: [[0, 1], [0, 2], [0, 3]], dropped: 0 } }
+      - { in: [[1, 15, 5], 10, 0, 5], out: { sent: [[0, 1]], dropped: 1 } }
+      - { in: [[3, 13, 100, 14], 10, 5, 200], out: { sent: [[0, 1], [10, 1], [10, 2]], dropped: 0 } }
+      - { in: [[], 10, 0, 0], out: { sent: [], dropped: 0 } }
+      - { in: [[10, 9, 20, 9, 31, 19, 45, 22], 10, 2, 10], out: { sent: [[0, 1], [0, 2], [10, 1], [10, 2], [20, 1], [30, 1]], dropped: 1 } }
+    solution: |
+      function runWindows(events, size, delay, lateness) {
+        const open = new Map(), sent = []
+        let watermark = -Infinity, dropped = 0
+        for (const t of events) {
+          const start = Math.floor(t / size) * size, end = start + size
+          if (watermark >= end + lateness) { dropped++; continue }
+          open.set(start, (open.get(start) ?? 0) + 1)
+          if (watermark >= end) sent.push([start, open.get(start)])
+          const next = Math.max(watermark, t - delay)
+          const ready = [...open.keys()].filter(s => s + size > watermark && s + size <= next).sort((a, b) => a - b)
+          for (const s of ready) sent.push([s, open.get(s)])
+          watermark = next
+          for (const s of open.keys()) if (s + size + lateness <= watermark) open.delete(s)
+        }
+        return { sent, dropped }
+      }
+    python: |
+      def runWindows(events, size, delay, lateness):
+          open_, sent, dropped = {}, [], 0
+          watermark = float("-inf")
+          for t in events:
+              start = t // size * size
+              end = start + size
+              if watermark >= end + lateness:
+                  dropped += 1
+                  continue
+              open_[start] = open_.get(start, 0) + 1
+              if watermark >= end:
+                  sent.append([start, open_[start]])
+              new = max(watermark, t - delay)
+              for s in sorted(open_):
+                  if watermark < s + size <= new:
+                      sent.append([s, open_[s]])
+              watermark = new
+              for s in [s for s in open_ if s + size + lateness <= watermark]:
+                  del open_[s]
+          return {"sent": sent, "dropped": dropped}
+    hints:
+      - Keep a map from window start to count, and one watermark number.
+      - A window fires for the first time only when the watermark crosses its end. Compare with both the old and the new watermark.
+      - Delete a window's state only when the watermark reaches its end plus the lateness. Until then, late events need the old count.
+    complexity: "O(n · w log w) as written, for w open windows. A heap ordered by window end makes the first firing O(log w)."
+    say: |
+      "Each event does three things: it joins a window if the state still exists, it may correct a result that was already sent, and it may
+      move the watermark, which fires other windows. The first firing happens when the watermark crosses the end, so I compare the old and
+      new values. I remove state at end plus lateness, and that is what limits memory."
+    why: "The usual errors are sending a window again each time the watermark moves, and removing state at the first firing, which makes a late update say 1 instead of the full count."
+  - id: sliding-cost
+    type: estimate
+    title: The price of a smooth graph
+    level: 4
+    prompt: |
+      A fraud rule needs "payments per card in the last hour, updated every 20 seconds". Traffic is 25,000 payments a second. A simple sliding
+      window operator updates one counter in **every** window that an event belongs to. How many counter updates a second is that?
+    calc: "25000*3600/20"
+    answer: 4500000
+    unit: updates per second
+    within: 1.1
+    steps:
+      - "Each event belongs to `size ÷ slide = 3,600 ÷ 20 = 180` windows."
+      - "`25,000 × 180 = 4,500,000` updates a second."
+      - "With 20-second buckets instead, each event updates one bucket: 25,000 a second. Reading then adds up 180 buckets."
+    why: "Halving the slide doubles the work. Splitting time into small buckets and adding them up when needed moves the cost from every write to each read. That is the answer interviewers hope for."
+  - id: stream-symptoms
+    type: match
+    title: Diagnose the pipeline
+    level: 4
+    prompt: "Match each symptom to its most likely cause."
+    pairs:
+      - { l: "No results since 02:00. Consumer lag is zero on every partition", r: "One quiet input holds back the minimum watermark" }
+      - { l: "At 14:12 the share of late events jumped from 0.1% to 100% and stayed there", r: "One event had a timestamp far in the future" }
+      - { l: "Reprocessing last month's topic gives one huge spike today", r: "Windows use processing time" }
+      - { l: "Yesterday's data is replayed into the live job. State grows until the replay ends", r: "Inputs are a day apart, and the slowest one sets the clock" }
+      - { l: "Totals are a little too high, and only in minutes that had late data", r: "The sink adds corrected counts to the old ones" }
+      - { l: "Results are right, but readers of the output see them in groups every 2 minutes", r: "The sink commits only when a checkpoint completes" }
+    decoys: ["There are more consumers than partitions", "The watermark delay is longer than a checkpoint"]
+    why: "Look at the watermark first: stuck, jumped, or fine. If it is fine, look at state, then at what the sink does with a second result for the same window."
+  - id: adding-sink
+    type: bug
+    title: The invoice that is slightly too high
+    level: 4
+    lang: python
+    prompt: |
+      A Flink job counts clicks per ad and minute, with 10 minutes of allowed lateness. When a late click arrives, the window sends its **full new count** again.
+      Invoices are 0.8 percent too high. Which line causes it?
+    code: |
+      UPSERT = """
+      INSERT INTO ad_minute (ad_id, minute, clicks)
+      VALUES (%(ad_id)s, %(minute)s, %(clicks)s)
+      ON CONFLICT (ad_id, minute)
+      DO UPDATE SET clicks = ad_minute.clicks + EXCLUDED.clicks
+      """
+
+      def on_window_result(db, r):
+          with db.transaction():
+              db.execute(UPSERT, {"ad_id": r.ad_id, "minute": r.window_start, "clicks": r.count})
+    bug: "DO UPDATE SET clicks = ad_minute.clicks + EXCLUDED.clicks"
+    fix: |
+      Replace the value. The key already names the window:
+      ```sql
+      DO UPDATE SET clicks = EXCLUDED.clicks
+      ```
+    why: |
+      The window first sends 100. One late click makes it send 101, and the table then says 201. The error exists only where late data exists, so it is
+      small and hard to see. Replacing also makes the write idempotent, so a replay after a crash is harmless. The adding version would be right only if the window sent
+      *differences*, and even then a replay would count twice.
+    hint: Work through one window that sends 100 and then 101.
+  - id: billing-pipeline
+    type: design
+    title: Bill the clicks from the tunnel
+    level: 5
+    prompt: |
+      Build the click pipeline for an ad platform. Phones may deliver clicks up to **2 days** late. The app resends a click, with the same click id, if it
+      gets no answer within a few minutes. Invoices go out on the 5th of the next month.
+    budget: 10
+    unit: complexity points
+    needs:
+      - Live spend per ad and minute, about 2 minutes behind
+      - Invoices include clicks that arrive up to 2 days late
+      - A click that is sent twice is charged once
+      - A job restart does not change any total
+      - Reprocessing a day gives the same result as the live run
+    parts:
+      - { id: log, name: "Kafka topic, kept 7 days", cost: 2, note: "Keyed by ad id, can be read again" }
+      - { id: event, name: Event-time windows, cost: 2, note: "One minute, with a watermark" }
+      - { id: proc, name: Processing-time windows, cost: 1, note: "One minute, by arrival" }
+      - { id: long, name: 48 hours of allowed lateness, cost: 4, note: "State for every ad and minute for 2 days" }
+      - { id: side, name: Late topic and daily correction, cost: 2, note: "Late clicks update old minutes once a day" }
+      - { id: dedupe, name: Click id filter before windows, cost: 2, note: "Remembers ids for 1 hour after arrival" }
+      - { id: upsert, name: "Sink that upserts by ad, minute", cost: 2, note: "A new count replaces the old" }
+      - { id: adder, name: Sink that adds to a running total, cost: 1, note: "One row per ad" }
+      - { id: batch, name: Second full batch pipeline, cost: 5, note: "Recounts everything each night" }
+    checks:
+      - { label: Late clicks reach the invoice, any: [side, long, batch], why: "Something must handle clicks that come after the watermark. A daily correction is the cheapest, because the invoice is weeks away." }
+      - { label: A resent click is charged once, all: [dedupe], why: "Checkpoints protect the job, not the phone. Two copies of a click are two real events to Flink." }
+      - { label: A restart changes nothing, all: [upsert], none: [adder], why: "After a restart, some results are sent again. Replacing is safe. Adding is not." }
+      - { label: Reprocessing gives the same answer, all: [log, event], none: [proc], why: "You need the old events, and windows that depend on the data and not on the clock of the machine." }
+    model: [log, event, side, dedupe, upsert]
+    why: "The model costs exactly 10. The tempting part is 48 hours of lateness: it is correct, but it costs twice as much as the side topic and holds two days of windows in memory to serve an invoice that is weeks away."
+    hint: "Which need really requires a fast correction?"

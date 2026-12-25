@@ -1,0 +1,274 @@
+id: sd-scaling-reads-writes
+track: system-design
+title: Scaling reads and writes without lying to users
+minutes: 35
+hook: |
+  A user changes her delivery address, presses save and sees "Saved". The page reloads and shows the **old** address. She changes it again, and again. Then she
+  phones support: "Your site is broken." Nothing was lost. Your write went to the primary, and your read came from a replica that was 800 milliseconds
+  behind. You scaled the reads and, in passing, started lying.
+predict:
+  q: |
+    You have one primary and four replicas, all serving reads. Writes reach the limit of the primary. You add four more replicas. How much more write capacity do you
+    get, and why?
+  a: |
+    **None.** Every replica must apply every write, so each one spends the same effort on writes as before. The primary must now also send the log to more
+    machines. Replicas multiply reads only. For more writes, you must make writes cheaper, put fewer of them on one row, or split the data.
+layers:
+  child: |
+    One teacher writes on the big board, and helpers copy it onto small boards so everybody can see. If you ask a helper too soon, you see the old
+    words. So if *you* wrote something, look at the big board, or at a helper who has copied your line.
+  client: |
+    To serve more people we keep several copies of your data. A copy can be a second behind. Most of the time nobody minds, but a customer must
+    always see their own change at once. We design that promise in, screen by screen, instead of paying for every copy to be perfect.
+  engineer: |
+    Decide the consistency that each read needs, then route it. Session guarantees (read your writes, monotonic reads) need a version token, not a stronger
+    database. Scale writes in order: remove work, batch it, defer it, then partition. When you defer it, tell the user it was *accepted*, not *done*.
+diagram:
+  caption: A version token lets old copies serve reads honestly
+  nodes:
+    - { id: user, label: User session, sub: remembers position, x: 0, y: 1, kind: actor }
+    - { id: api, label: API, x: 1, y: 1, kind: service }
+    - { id: cache, label: Cache, sub: "value + position", x: 2, y: 0, kind: store }
+    - { id: prim, label: Primary, sub: position 510, x: 3, y: 1, kind: store }
+    - { id: r1, label: Replica 1, sub: position 495, x: 4, y: 0, kind: store }
+    - { id: r2, label: Replica 2, sub: position 512, x: 4, y: 2, kind: store }
+    - { id: q, label: Job queue, sub: work that can wait, x: 2, y: 2, kind: queue }
+  edges:
+    - { from: user, to: api }
+    - { from: api, to: prim, label: write }
+    - { from: api, to: cache, label: read }
+    - { from: api, to: q, label: accepted }
+    - { from: prim, to: r1, label: log, dashed: true }
+    - { from: prim, to: r2, label: log, dashed: true }
+    - { from: q, to: prim, label: batched writes }
+  steps:
+    - { focus: [user, api, prim], say: "The user saves. The primary commits at log **position 510**. The API returns this number and the session remembers it." }
+    - { focus: [user, api], say: "The next read says: \"I need data at least as new as 510.\"" }
+    - { focus: [cache], say: "The cached copy was tagged 480 when it was stored. Too old **for this user**, but fine for a stranger with no such need." }
+    - { focus: [r1], say: "Replica 1 has applied the log up to 495. Skip it for this read." }
+    - { focus: [r2], say: "By now the log has moved on, and replica 2 is at 512. It contains 510, so it can answer." }
+    - { focus: [prim], say: "If no copy is new enough, wait a few milliseconds or ask the primary. This is rare, so the primary stays cool." }
+    - { focus: [q], say: "Work that nobody is waiting for goes to a queue. The user is told \"accepted\", and can see its progress." }
+sections:
+  - h: Climb the read ladder one step at a time
+    md: |
+      Each step costs more than the last and adds a new way to be wrong. Stop at the first step that is enough.
+
+      1. **Do less work.** Add the missing index, stop reading 40 columns to show two, remove the query inside the loop. This often buys ten times.
+      2. **Cache** answers that many people share. New risk: old values.
+      3. **Add replicas.** New risk: replication lag. Capacity for reads grows with each machine.
+      4. **Build a read model**, a second table or index shaped for one screen. New risk: it is updated later, and it can drift from the truth.
+      5. **Partition**, so that each machine holds less. New risk: queries that need every partition.
+
+      In an interview, say which step you stop at and why. Jumping to step five for 3,000 reads a second shows that you skipped the arithmetic.
+  - h: Four promises, and what each one costs
+    md: |
+      "Eventually consistent" is too vague to design with. Ask which promise this screen needs.
+
+      | Promise | What breaks without it | How to keep it |
+      |---|---|---|
+      | **Read your writes** | I save, and my change vanishes | Send my last write position with my reads |
+      | **Monotonic reads** | I refresh, and a comment disappears again | Never read from a copy older than the last one I saw |
+      | **Causal order** | I see the reply but not the question | Carry the position of what I had read when I replied |
+      | **Latest value** | I buy the last item, and it was already sold | Decide on the primary, inside the write |
+
+      The first three are cheap, because they concern **one session**. Only the last needs one authority. So the rule is: *replicas for showing, primary
+      for deciding.* Showing "3 left" from a replica is fine. Selling one because a replica said "3 left" is a bug.
+    reveal:
+      q: A common shortcut is "after a write, read from the primary for 5 seconds". When does it fail?
+      a: |
+        When lag passes 5 seconds, which happens during bulk jobs and incidents, exactly when users are already nervous. It also fails if the user saves on a laptop and looks
+        at the phone, when the timer lives in a browser cookie. A position token adapts to the real lag, and it can be stored per user on the server.
+  - h: Making writes cheaper
+    md: |
+      **Batch.** Most of the cost of a small write is the round trip and the flush to disk. Sending 500 rows in one statement usually beats 500 statements by a wide
+      margin. The price is that a crash can lose the rows still waiting in your buffer, so buffer only data you can lose or replay.
+
+      **Split a hot row.** A like counter for a live event is one row. Each update locks it until commit, so updates run one after another. If a commit
+      takes 1 ms, that row takes about 1,000 updates a second, however large the machine. Use N counter rows, add to a random one, and sum them when reading.
+
+      **Defer.** Put the work on a queue and answer at once. The queue smooths a burst, but does not add capacity. If arrivals stay above what the workers can do, the backlog
+      grows until something breaks.
+
+      **Partition** when one machine cannot hold the writes or the data. Choose the key by the question you ask most often, and check the biggest customer against
+      the limit of one partition.
+  - h: Honest answers when work happens later
+    md: |
+      Once a write is deferred, "Saved" is false. HTTP has a word for this: **202 Accepted**, with a URL where the client can check progress.
+
+      ```http
+      HTTP/1.1 202 Accepted
+      Location: /imports/8f2c
+
+      { "status": "queued", "rows_received": 48210 }
+      ```
+
+      Three rules keep the interface honest. **Name the state**: queued, processing, done, failed. **Show the user their own pending item** next to the finished ones, marked as pending. **Design the
+      failure**: if row 31,007 is invalid an hour later, someone must be told, and must be able to fix it.
+
+      Showing the result before the server confirms, called an optimistic update, is fine for a like. It is wrong for a bank transfer. The test: *if we must take it back, is the user
+      surprised or harmed?*
+real:
+  name: GitHub and replication lag
+  md: |
+    GitHub runs MySQL with one primary and many replicas per cluster. In 2017 it described **freno**, a service that watches replication lag all the time. Heavy background jobs ask freno before each
+    small batch of writes, and pause while the replicas are behind. So the *writers* adapt to protect the *readers*. GitHub then used the same lag data for reads. If a row was
+    written some time ago, and the replicas are known to be less far behind than that, a replica can safely serve it. If not, the read goes to the primary. That
+    moved reads off the primary without showing users old data.
+numbers:
+  - { n: "0", what: extra write capacity from adding replicas }
+  - { n: 1 / commit time, what: "most updates a second on one row, since each waits for the lock. 1 ms gives about 1,000" }
+  - { n: "202", what: "HTTP status for \"accepted, not finished\"" }
+say: |
+  "I scale reads and writes separately. For reads I fix the queries first, then cache, then add replicas, and I decide per screen how old the data may be. The promise I always keep is that users see their own changes. I do that with a
+  version token: the write returns its log position, and a cache or replica may answer only if it is at least that new. Otherwise the read goes to the primary. Replicas do not help writes,
+  because each one applies every write. So for writes I batch, split hot rows such as counters, move slow work to a queue, and partition last. When work is queued I return 202 and show it as
+  pending, because saying 'saved' would be a lie. And decisions, like selling the last item, happen on the primary inside the write."
+traps:
+  - "\"Add replicas\" as the answer to a write bottleneck."
+  - "Checking stock or a balance on a replica and then writing to the primary. The check is about the past."
+  - "Refilling a cache from a lagging replica straight after invalidating it. You have just cached the old value again."
+  - "Calling a queue extra capacity. It buys time, and only if a quieter period follows."
+cards:
+  - { q: "Why do replicas not scale writes?", a: "Every replica applies every write. Only reads are divided between them." }
+  - { q: "How does a version token give read-your-writes?", a: "The write returns its log position. A copy may answer only if it has applied at least that position." }
+  - { q: "What are monotonic reads?", a: "Once you have seen a value, you never see an older one. Without it, a refresh can go back in time." }
+  - { q: "Replicas for showing, primary for what?", a: "For deciding. Checks such as stock or balance belong inside the write." }
+  - { q: "What limits updates to one hot row?", a: "The row lock is held until commit, so updates run one at a time. Split the row and sum on read." }
+  - { q: "What should an API return when work was only queued?", a: "202 Accepted, with a place to check the status." }
+links:
+  - { t: "GitHub: mitigating replication lag with freno", u: "https://github.blog/engineering/infrastructure/mitigating-replication-lag-and-reducing-read-load-with-freno/" }
+  - { t: "PostgreSQL: streaming replication and hot standby", u: "https://www.postgresql.org/docs/current/warm-standby.html" }
+games:
+  - id: broken-promise
+    type: sort
+    title: Which promise did we break?
+    level: 4
+    prompt: "Each line is a support ticket. Name the guarantee that was missing."
+    buckets: [Read your writes, Monotonic reads, Causal order, Decision on old data]
+    items:
+      - { t: "\"I renamed my project, pressed save, and the list still shows the old name\"", b: 0, why: "Her own write was not visible to her next read." }
+      - { t: "\"The new comment by Ana was there. I pressed refresh and it was gone. I refreshed again and it was back\"", b: 1, why: "Different replicas answered. He went back in time, and it was not his own write." }
+      - { t: "\"I see a reply that says 'agreed!', but the message it answers is missing\"", b: 2, why: "The effect arrived before its cause." }
+      - { t: "\"Two of us got a confirmation for the last hotel room\"", b: 3, why: "Both bookings trusted a read that was already out of date. The check must be part of the write." }
+      - { t: "\"I deleted a photo on my laptop. A second later I opened my phone and it was still there\"", b: 0, why: "Still his own write. A token kept only in the laptop's browser cannot help the phone." }
+      - { t: "\"The dashboard said 1,204 orders, then 1,198, then 1,204\"", b: 1, why: "A count that only grows went down, because a slower replica answered." }
+      - { t: "\"I blocked my ex and then posted a photo. They saw the photo\"", b: 2, why: "The post depended on the block. A reader's copy applied the post without the block that came before it." }
+      - { t: "\"I withdrew 80 twice in one second. My balance was 100\"", b: 3, why: "Each withdrawal checked an old balance. No display guarantee can fix that." }
+    why: "Ask whose write it was, and whether anyone acted on it. Your own write: read your writes. Going back in time: monotonic. Effect without cause: causal. Money or stock: decide inside the write."
+  - id: token-trace
+    type: trace
+    title: Route six reads with a position token
+    level: 4
+    prompt: "Decide who may answer each request."
+    setup: |
+      The router tries **cache, replica A, replica B, primary**, in that order. A copy may answer only if its position is **at least** the session's minimum. After each read or write, the session's minimum becomes the larger of its
+      old value and the position of the data it just saw.
+
+      Start: primary at **700**, replica A at **690**, replica B at **698**. The cached profile has position **650**. The cache is not refilled in this exercise. Mia and Tom both start with minimum 0.
+    steps:
+      - { q: "Tom, who has written nothing, opens Mia's profile. Who answers?", a: [cache], options: [cache, replica A, replica B, primary], why: "His minimum is 0, so any copy is acceptable. His minimum becomes 650." }
+      - { q: "Mia edits her profile. The primary commits it at position 701. What is her minimum now?", a: ["701"], why: "The session remembers the position of its own write." }
+      - { q: "Mia reloads at once. Nobody else has written, and the replicas have not moved. Who answers?", a: [primary], options: [cache, replica A, replica B, primary], why: "650, 690 and 698 are all below 701." }
+      - { q: "One second later A is at 699 and B is at 705. Mia reloads. Who answers?", a: [replica B], options: [cache, replica A, replica B, primary], why: "A is still too old. B includes 701. Her minimum becomes 705." }
+      - { q: "Now B crashes and A reaches 702. A does contain her edit. Mia reloads. Who answers?", a: [primary], options: [cache, replica A, primary], why: "Her minimum is 705, not 701. A holds her edit, but may lack something she saw on B between 702 and 705. This is monotonic reads at work." }
+      - { q: "If the router tracked only her own writes (minimum stays 701), who would answer that last read?", a: [replica A], options: [cache, replica A, primary], why: "Then A is acceptable. You keep read-your-writes, lose monotonic reads, and take load off the primary. That is a real trade-off." }
+    why: "One number per session gives two promises. The strictness depends on when you raise it: only on writes, or on reads too."
+  - id: version-tag
+    type: bug
+    title: The cache that claims to be newer than it is
+    level: 5
+    lang: typescript
+    prompt: |
+      Cached profiles carry a version (the replica's log position), so that readers know whether a copy is new enough. Very rarely, under heavy writes, a user still sees the old value after saving, even
+      though the cached version is higher than their write. Which line causes it?
+    code: |
+      async function readProfile(id: string, session: Session) {
+        const hit = await cache.get(id)
+        if (hit && hit.version >= session.minVersion) return hit.profile
+
+        const position = await replica.replayPosition()
+        if (position < session.minVersion) return primary.getProfile(id)
+
+        const profile = await replica.getProfile(id)
+        const version = await replica.replayPosition()
+        await cache.set(id, { profile, version }, { ttlSeconds: 60 })
+        return profile
+      }
+    bug: "  const version = await replica.replayPosition()"
+    fix: |
+      Tag the value with a position taken **before** the data was read. The function already has one:
+      ```typescript
+      const version = position
+      ```
+    why: |
+      The replica keeps applying the log. It reads the profile at position 500, then applies the user's new address at 501, then reports 501 as its position. The cache now holds the *old* profile
+      with the label 501. The user's token is 501, so the check passes and they see the old address for up to 60 seconds. A position taken first can only be too low, which costs an extra refresh. Too high breaks the promise.
+      **When you must be wrong about a version, be wrong on the low side.**
+    hint: The replica does not stop applying changes between two awaits.
+  - id: hot-counter
+    type: estimate
+    title: Split the like counter
+    level: 4
+    prompt: |
+      A live final gets **45,000 likes a second**, all on one counter. Each update locks its row for **1.2 ms**. You want each counter row to be busy at most **50 percent** of the time. How many counter rows do you need, if likes are
+      spread evenly?
+    calc: "45000*0.0012/0.5"
+    answer: 108
+    unit: rows
+    within: 1.3
+    steps:
+      - "Lock time needed per second: `45,000 × 0.0012 = 54` seconds."
+      - "One row offers 1 second of lock time per second, so 54 rows would be 100 percent busy."
+      - "At 50 percent: `54 / 0.5 = 108`."
+    why: "It works, but 45,000 commits a second is still a large load on the primary. Better: let each API server add up likes in memory and write one total each second. With 100 servers, that is 100 updates a second. The cost is losing up to a second of likes if a server crashes. For likes that is fine. For money it is not."
+    hint: "How many seconds of locking arrive each second?"
+  - id: listing-platform
+    type: design
+    title: 60,000 reads a second, and nobody is lied to
+    level: 5
+    prompt: |
+      A property site needs **60,000 listing reads** and **400 edits** a second at peak. Your one primary handles 15,000 reads a second in total. A cache with a 5-second expiry would answer 90 percent of reads.
+    budget: 8
+    unit: complexity points
+    needs:
+      - "60,000 reads and 400 writes a second"
+      - Visitors may see a listing up to 5 seconds old
+      - "An owner sees their own edit at once, on every device they use"
+      - No confirmed edit is lost if the primary machine dies
+    parts:
+      - { id: cache, name: Shared cache with 5-second expiry, cost: 2, note: Answers 90% of reads }
+      - { id: sync, name: Synchronous standby with failover, cost: 3, note: Commit waits until the standby has it }
+      - { id: async, name: Two asynchronous replicas with failover, cost: 3, note: "15,000 reads/s each, lag at times minutes" }
+      - { id: token, name: Version token per user on the server, cost: 2, note: Checked on every cache and database read }
+      - { id: pin, name: Skip the cache for 30 s after an edit, cost: 1, note: A cookie in the browser that made the edit }
+      - { id: shard, name: Partition listings over 16 primaries, cost: 6, note: Splits reads and writes }
+      - { id: big, name: Primary with twice the CPU, cost: 3, note: "About 30,000 reads a second" }
+      - { id: queue, name: Queue for edits, cost: 2, note: Confirms before the database has the edit }
+    checks:
+      - { label: "60,000 reads a second", any: [cache, shard], why: "The cache leaves 6,000 reads a second for the primary, well under 15,000. Twice the CPU stops at 30,000, and two more replicas bring the total to only 45,000." }
+      - { label: Owner sees the edit on every device, all: [token], why: "A cookie helps only the browser that made the edit. The phone gets the cached copy." }
+      - { label: No confirmed edit is lost, all: [sync], why: "An asynchronous replica can miss the last edits when the primary dies. A synchronous standby has every confirmed commit." }
+      - { label: Confirmed means stored, none: [queue], why: "At 400 writes a second there is no write problem to solve. The queue only makes \"saved\" untrue." }
+    model: [cache, sync, token]
+    why: "Cache, synchronous standby and token cost 7. Partitioning solves a write problem that you do not have: 400 a second is small. If you chose asynchronous replicas for safety, notice that reads did not need them and safety did not get them."
+    hint: "What is left for the database after the cache? Which of the four needs is about durability, not speed?"
+  - id: explain-pending
+    type: explain
+    title: Tell a product manager why "Saved" is wrong
+    level: 4
+    audience: A product manager who wants the import button to say "Done" immediately
+    seconds: 90
+    prompt: |
+      Customers upload files with 50,000 rows. You now process them in the background, which takes about two minutes. The product manager says: "Just show Done. Two minutes is nothing." Answer them.
+    rubric:
+      - Says what a customer experiences if the import fails after the screen said Done
+      - Explains accepted against finished in plain words
+      - Offers a concrete screen or wording instead
+      - Says how the customer learns about bad rows, and can fix them
+      - Agrees with the goal of a fast screen, and does not lecture
+    model: |
+      "I agree that nobody should stare at a spinner for two minutes, so the screen will come back in under a second. My worry is the word Done. If row 31,000 has a bad date, we find out a minute later. By then the customer has
+      closed the tab and told their boss it is finished. So let us say what is true: 'We have your file, 50,000 rows, processing.' It appears in their list straight away with a progress bar, and they can leave. When it ends, they get a
+      message: '49,988 imported, 12 need a fix', with a link to those 12. It feels as fast, and we never have to take back a promise. Can we try it with one customer this week?"
+    why: "Agree with the goal, show the harm in one concrete story, offer the replacement. Saying \"eventual consistency\" would have lost the room."

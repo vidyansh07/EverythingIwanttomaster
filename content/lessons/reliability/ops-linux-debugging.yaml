@@ -1,0 +1,271 @@
+id: ops-linux-debugging
+track: reliability
+title: Debugging a sick Linux server
+minutes: 35
+hook: |
+  A client's server is "down". It takes you 40 seconds to log in. The load average is 95 on a machine with 8 cores. Everybody on the call says that it needs more CPU.
+  You type one more command: the CPU is **4 percent busy**. The machine is not working hard. It is waiting, and no number of extra cores will help.
+predict:
+  q: |
+    How can a Linux machine have a load average of 95 while its CPU does almost nothing?
+  a: |
+    On Linux, the load average counts tasks that run or want to run, and *also* tasks in **uninterruptible sleep** (state `D`), usually waiting for a disk or a network file system. Ninety processes that wait for a dead NFS server give a load of 90. Load says "many tasks are stuck or queued". It does not say on what.
+layers:
+  child: |
+    A kitchen has many cooks standing around. Are they too busy? No, they all wait for one slow oven. Another cook does not help. Look at what they are waiting for.
+  client: |
+    When a server is sick, we check four things in a fixed order: computing power, memory, disk and network. It takes about a minute, and it tells us which one is the bottleneck. We save the evidence before we restart anything. Otherwise the
+    problem comes back next week and we know nothing more about it.
+  engineer: |
+    For each resource, check utilisation, saturation and errors. Separate running tasks from blocked ones (`vmstat` columns `r` and `b`). In containers, look at the cgroup's own limits, not at the host's totals. Collect volatile state first, change one thing, and check the result.
+diagram:
+  caption: From one symptom to the resource that is short
+  nodes:
+    - { id: sick, label: Server is slow, x: 0, y: 2, kind: actor }
+    - { id: first, label: uptime and dmesg, sub: "since when, any errors?", x: 1, y: 2, kind: service }
+    - { id: vm, label: vmstat 1, sub: "r, b, si/so, wa, st", x: 2, y: 2, kind: compute }
+    - { id: cpu, label: CPU, sub: "r above core count", x: 3, y: 0, kind: compute }
+    - { id: mem, label: Memory, sub: "si/so above 0, OOM", x: 3, y: 1, kind: store }
+    - { id: disk, label: Disk, sub: "b and wa high", x: 3, y: 3, kind: store }
+    - { id: net, label: Network, sub: "ss, retransmits", x: 3, y: 4, kind: queue }
+    - { id: proc, label: One process, sub: "pidstat, lsof, strace", x: 4, y: 2, kind: service }
+  edges:
+    - { from: sick, to: first }
+    - { from: first, to: vm }
+    - { from: vm, to: cpu }
+    - { from: vm, to: mem }
+    - { from: vm, to: disk }
+    - { from: vm, to: net, label: all quiet, dashed: true }
+    - { from: cpu, to: proc }
+    - { from: mem, to: proc }
+    - { from: disk, to: proc }
+    - { from: net, to: proc }
+  steps:
+    - { focus: [sick, first], say: "`uptime` compares 1, 5 and 15 minutes: is it getting worse or already better? `dmesg -T` shows killed processes, disk errors and dropped connections." }
+    - { focus: [vm], say: "`vmstat 1` separates the cases in one line. Ignore its first row, which is an average since the machine started." }
+    - { focus: [cpu], say: "`r` stays above the number of cores: tasks are waiting for CPU." }
+    - { focus: [mem], say: "`si` and `so` above zero: memory is moving to and from the disk. This is swapping, and everything becomes slow." }
+    - { focus: [disk], say: "`b` and `wa` are high without swapping: tasks wait for storage." }
+    - { focus: [net], say: "Everything is quiet, and it is still slow: the process waits for another machine. Look at the sockets." }
+    - { focus: [proc], say: "Only now look for the process. First the resource, then who uses it." }
+sections:
+  - h: The first sixty seconds
+    md: |
+      Netflix published a well-known list of ten commands for the first minute. The idea matters more than the list: go from the whole machine to one process, and look for *errors* and *waiting* before *usage*.
+
+      | Command | Question |
+      |---|---|
+      | `uptime` | Is the load rising or falling? |
+      | `dmesg -T \| tail` | Did the kernel kill something or report a disk error? |
+      | `vmstat 1` | Running, blocked, swapping, or stolen? |
+      | `mpstat -P ALL 1` | Is one core at 100 percent and the rest idle? |
+      | `iostat -xz 1` | How long does the disk take (`await`), and is there a queue? |
+      | `free -m` | How much is **available** (not "free")? |
+      | `ss -s` and `ss -tan` | How many sockets, in which states? |
+      | `pidstat 1` | Which process? |
+
+      Newer kernels also have **pressure stall information**. `/proc/pressure/cpu`, `memory` and `io` tell you what share of the time tasks were stuck because of that resource. It is the most direct answer to "are we short of it?".
+  - h: Memory, the number that frightens people
+    md: |
+      "Free memory" near zero is normal. Linux uses spare memory as a file cache and gives it back when needed. Look at `available`.
+
+      When memory really runs out, there are two bad endings. With swap, the machine becomes extremely slow, because it moves pages in and out all the time. Without swap, the **OOM killer** ends a process. In the shell or in Kubernetes you see exit code **137**, which is 128 + 9, killed by signal 9. It
+      often kills the largest process, and not always the guilty one.
+
+      A container has its own limit. It can be killed while the host has 200 GB free. Look in `memory.events` of its cgroup, or at `OOMKilled` in `kubectl describe pod`.
+  - h: Disk full, three ways
+    md: |
+      1. **Really full.** `df -h` says 100 percent, and `du -xsh /*` finds the large directory.
+      2. **Deleted but still open.** `df` says 100 percent, but `du` finds only 40. Somebody deleted a large log while a process was writing to it. The name is gone, and the space is not, until the process closes the file. `lsof +L1` finds it.
+      3. **No inodes left.** Writes fail with "No space left on device", but `df -h` shows space. Millions of tiny files used all the entries. `df -i` shows it.
+    reveal:
+      q: "In the second case, how do you get the space back without restarting the process?"
+      a: |
+        Empty the file through the open descriptor: `: > /proc/<pid>/fd/<n>`. The space returns at once, but the content is lost, so copy out what you need first. Next time, empty the log file instead of deleting it, or set up `logrotate` properly.
+  - h: Sockets that tell a story
+    md: |
+      - **Many `CLOSE-WAIT`**: the other side has closed the connection, and *your* program never called `close()`. It is a bug in your code. Waiting does not help, because this state has no time limit.
+      - **Many `TIME-WAIT`**: normal for the side that closed first. It lasts 60 seconds on Linux. It becomes a problem only if you open thousands of new connections a second to one address and run out of local ports.
+      - **Many `SYN-SENT`**: nobody answers. Think of a firewall that drops packets, or a wrong address.
+      - **A listening socket with a high `Recv-Q`** (in `ss -tln`): the program does not accept connections quickly enough.
+  - h: What containers hide
+    md: |
+      Inside a container, `free` and `top` often show the whole host. And a CPU *limit* does not make the CPU slower. It is an allowance for each period of 100 ms. If you use it up in 20 ms, all your threads stand still for 80 ms. CPU usage looks low, and p99 is terrible. Look at `nr_throttled` in the cgroup's `cpu.stat`.
+
+      One rule for all cases: **evidence before restart.** Take 60 seconds to save `ps`, `ss`, `dmesg` and a stack dump. Take care with `strace` in production: it stops the process at each system call and can make a busy service many times slower.
+real:
+  name: Cloudflare and the sockets that never closed, 2016
+  md: |
+    In 2016, a Cloudflare engineer described a strange case. Some connections timed out, although the server and its program were running.
+
+    `ss` showed hundreds of sockets in `CLOSE-WAIT`. The program had a leak: when the other side hung up, it forgot to close its own end. The surprise was on the other side. There, the kernel gives up the half-closed connection after about a minute and may use the same port number again. When such a new connection met an old
+    `CLOSE-WAIT` socket with the same numbers, the handshake did not work, and the client waited until its timeout.
+
+    So a small leak caused *random* timeouts for a few unlucky connections. One look at the socket states showed what no CPU chart could.
+numbers:
+  - { n: "137 = 128 + 9", what: "exit code of a process that was killed with SIGKILL, often by the OOM killer" }
+  - { n: "60 s", what: "how long a socket stays in TIME-WAIT on Linux" }
+  - { n: "28,232", what: "default number of local ports for outgoing connections on Linux (32768 to 60999)" }
+  - { n: "100 ms", what: "default period for a container's CPU limit" }
+say: |
+  "I start wide. `uptime` tells me whether it is getting worse, and `dmesg` whether the kernel killed something or saw a disk error. Then `vmstat 1`: a high `r` means a queue for the CPU, a high `b` with `wa` means waiting for storage, and `si` and `so` mean swapping. A high load alone does not prove a CPU problem, because Linux also counts tasks that are blocked on disk. If all of this is quiet, the process is probably waiting for
+  another machine, so I look at socket states with `ss`. In a container I also check throttling and the memory limit of the cgroup. Only then do I look at a single process. And before I restart anything, I save the state, because a restart destroys the evidence."
+traps:
+  - "\"Load is 95, so we need more CPU.\" Check `r` and `b` first."
+  - "\"Only 200 MB free, so we have a memory leak.\" The rest may be file cache. Look at `available`."
+  - "Restarting first. It may help the users, but take one minute to save the evidence."
+  - "Changing kernel settings for TIME-WAIT when the program simply does not reuse connections."
+cards:
+  - { q: "What does the Linux load average count?", a: "Tasks that run or wait for a CPU, plus tasks in uninterruptible sleep (state D), usually waiting for storage." }
+  - { q: "df shows 100% and du shows 40%. What happened?", a: "A deleted file is still held open by a process. Find it with `lsof +L1`." }
+  - { q: "Which side has the bug if you see many CLOSE-WAIT sockets?", a: "Your own program: the other side closed, and yours never called close()." }
+  - { q: "What does exit code 137 mean?", a: "Killed by signal 9. Check for the OOM killer or a container memory limit." }
+  - { q: "How can a container be slow while its CPU usage looks low?", a: "CPU throttling: it uses its allowance early in each 100 ms period and then stands still. See `nr_throttled`." }
+  - { q: "\"No space left on device\", but df -h shows free space. What next?", a: "`df -i`. The file system may have no inodes left." }
+links:
+  - { t: "Cloudflare: This is strictly a violation of the TCP specification", u: "https://blog.cloudflare.com/this-is-strictly-a-violation-of-the-tcp-specification/" }
+  - { t: "Brendan Gregg: Linux Performance", u: "https://www.brendangregg.com/linuxperf.html" }
+  - { t: "Linux kernel: Pressure Stall Information", u: "https://docs.kernel.org/accounting/psi.html" }
+games:
+  - id: read-vmstat
+    type: choice
+    title: One line that explains the server
+    level: 4
+    prompt: |
+      An 8-core database server became very slow ten minutes ago. The load average is 44. This is a typical line of `vmstat 1`. (`si` and `so` are KB per second from and to swap, `wa` is waiting for I/O.) What do you do?
+    lang: text
+    code: |
+       r  b    swpd   free  cache     si     so     bi     bo  us sy id wa st
+       2 41 7340032  98304 204800  92160  81920  96256  86016   4  9  5 82  0
+    options:
+      - { t: "Find which process grew in the last ten minutes, and stop or limit it, because the server is swapping", ok: true, why: "Almost all disk traffic is swap traffic: 92 of 96 MB read and 82 of 86 MB written each second. The disk is busy *because* memory is short." }
+      - { t: "Move the data to a faster disk, because 41 tasks are blocked and 82 percent of the time is I/O wait", why: "The waiting is real, but only about 4 MB a second is normal work. A faster disk makes the swapping less slow, and the shortage stays." }
+      - { t: "Move to a machine with 16 cores, because a load of 44 on 8 cores means more than five tasks for each core", why: "Only 2 tasks want the CPU (`r`), and there are 8 cores. The other 41 are blocked, and they count in the load too." }
+      - { t: "Empty the file cache with `drop_caches`, so that the memory goes back to the processes", why: "The cache holds only 200 MB, because the kernel has already taken back what it could. The next reads would even become slower." }
+    why: "`wa` is a symptom. Always ask what the disk is reading and writing: files, or memory pages?"
+    hint: Compare `si` with `bi`, and `so` with `bo`.
+  - id: symptom-to-cause
+    type: match
+    title: Seven sick servers
+    level: 4
+    prompt: "Match each finding with its most direct explanation."
+    pairs:
+      - { l: "`df -h` says 100%, but `du -xsh /` finds only 40% of the space", r: "A process still holds a large deleted file open" }
+      - { l: "\"No space left on device\", while `df -h` shows 45% used", r: "Millions of small files used all inodes" }
+      - { l: "Exit code 137, while the host has 180 GB of memory available", r: "The container reached its own memory limit" }
+      - { l: "3,000 sockets in CLOSE-WAIT, and the number only grows", r: "Our program does not close connections that the other side has closed" }
+      - { l: "Load 60, CPU 3% busy, and many processes in state D", r: "The storage or network file system does not answer" }
+      - { l: "`st` is at 35% in `vmstat` on a virtual machine", r: "The physical host gives CPU time to other machines" }
+      - { l: "p99 jumps in a container that uses 40% of its CPU limit on average", r: "Short bursts use up the CPU allowance, and the threads are paused" }
+    why: "Every line has a tempting wrong answer: buy disk, add memory, add CPU, blame the network. In each case one more command separates the cases, and knowing that command is what the interviewer tests."
+  - id: throttled-request
+    type: estimate
+    title: The request that used half its limit and still waited
+    level: 5
+    prompt: |
+      A container has a limit of 2 CPUs on a machine with 16 cores. In each period of 100 ms, it may therefore use 200 ms of CPU time. A request arrives at the start of a period and needs 400 ms of CPU work, split evenly over 16 threads that run at the same time. Nothing else runs in the container. After how many ms is the request finished?
+    calc: "100 + (400-200)/16"
+    answer: 112.5
+    unit: ms
+    within: 1.06
+    steps:
+      - "16 threads together use 16 ms of CPU time in each millisecond."
+      - "The allowance of 200 ms is gone after `200 ÷ 16 = 12.5` ms. All threads stop until the next period."
+      - "At 100 ms there is a new allowance. The remaining 200 ms of work take another 12.5 ms."
+      - "Finished at `100 + 12.5 = 112.5` ms. Without the limit, it would take 25 ms."
+    why: "The threads stood still for 87.5 of the 112.5 ms. A chart with one point per minute shows low CPU usage. The usual cause: a runtime sees 16 cores and starts 16 threads, although the limit is 2. Set the thread count to match the limit, or raise the limit."
+  - id: out-of-ports
+    type: trace
+    title: "\"Cannot assign requested address\""
+    level: 5
+    prompt: "A proxy fails for some requests, with low CPU and lots of free memory. Find the limit that it has reached."
+    setup: |
+      ```
+      $ ss -tan state time-wait dst 10.0.0.7:443 | wc -l
+      28190
+      $ sysctl net.ipv4.ip_local_port_range
+      net.ipv4.ip_local_port_range = 32768   60999
+      ```
+      The proxy has one IP address. It opens a **new** connection to `10.0.0.7:443` for each request, and closes it afterwards. A closed connection stays in TIME-WAIT for 60 seconds. Port reuse (`tcp_tw_reuse`) is not active for this address.
+    steps:
+      - { q: "How many local ports can the proxy use for outgoing connections?", a: ["28232", "28,232"], why: "`60,999 − 32,768 + 1 = 28,232`. Almost all of them are in TIME-WAIT." }
+      - { q: "About how many new connections a second can it hold up in the long run?", a: ["470"], options: ["47", "470", "4,700", "28,232"], why: "Each port is blocked for 60 seconds after use: `28,232 ÷ 60 ≈ 470`." }
+      - { q: "At the same time, the proxy connects to `10.0.0.8:443` without any problem. Why?", a: ["A connection is identified by both addresses and both ports, so the same local port can be used for another target"], options: ["A connection is identified by both addresses and both ports, so the same local port can be used for another target", "The second server closes its connections more quickly", "TIME-WAIT applies only to the first target that was used"], why: "The limit is for each combination of source address, target address and target port." }
+      - { q: "Which side closed the connections first?", a: ["The proxy"], options: ["The proxy", "The server 10.0.0.7", "It cannot be known"], why: "TIME-WAIT belongs to the side that closes first. That is why the proxy has them, and not the server." }
+      - { q: "What is the best repair?", a: ["Keep connections open and reuse them for many requests"], options: ["Keep connections open and reuse them for many requests", "Raise the limit on open files", "Shorten the timeout of the requests", "Restart the proxy every hour"], why: "With a pool, 50 connections can carry thousands of requests a second. It also saves a TCP and TLS handshake for each request. More ports or more addresses only move the limit." }
+    why: "The error text is confusing, because it seems to be about an IP address. It means that there is no free local port for this target. The deeper cause is a client that does not reuse connections."
+  - id: evidence-kit
+    type: fill
+    title: Save the evidence before the restart
+    level: 3
+    lang: bash
+    prompt: "Users are waiting, and you have one minute before the restart. The service is in a container with a CPU limit. Complete the script that saves what the restart would destroy."
+    text: |
+      mkdir -p /var/tmp/case && cd /var/tmp/case
+      ___1___ -T > kernel.txt              # OOM kills, disk errors, with readable times
+      ___2___ -tanp > sockets.txt          # connection states and their processes
+      lsof ___3___ > deleted-open.txt      # files without a name that still use space
+      ps -eLo pid,tid,___4___,wchan:32,comm > threads.txt   # state of each thread: R, S, D
+      cat /proc/pressure/___5___ > pressure-io.txt          # share of time lost waiting for disk
+      grep ___6___ /sys/fs/cgroup/app/cpu.stat > throttle.txt # was the CPU allowance used up?
+    blanks: [[dmesg], [ss], ["+L1"], [stat, state, s], [io], [nr_throttled, throttled]]
+    bank: [uptime, df, "-i", nice, swap, oom_kill]
+    why: "All six disappear or change with a restart. `wchan` shows the kernel function in which a thread sleeps, which often names the guilty subsystem. After this, you can restart with a clear conscience."
+  - id: disk-full-night
+    type: sim
+    title: "Incident: disk full on the database server"
+    level: 5
+    role: On-call engineer at a client site
+    prompt: "02:40. The client's PostgreSQL server has refused all writes since 02:31. An export program runs on the same machine. You have root access, and the client's administrator is on the line."
+    meters:
+      - { id: service, label: Service health, start: 20 }
+      - { id: data, label: Data safety, start: 90 }
+    start: s1
+    nodes:
+      s1:
+        text: "`df -h` shows `/` at 100 percent, 500 GB. The administrator says: \"`pg_wal` has 30 GB of old log files. I can delete them right now.\""
+        choices:
+          - { t: "\"Please do not touch that directory. Let us compare `du` with `df` first.\"", to: s2, fx: { data: 5 }, say: "`du` finds only 190 GB. So 310 GB are used by something without a name." }
+          - { t: "\"Yes, delete the oldest half. We need space quickly.\"", to: wal, fx: { service: -20, data: -80 }, say: "It frees 15 GB. PostgreSQL stops a minute later, and will not start: it needs those files for recovery." }
+          - { t: "\"Restart the server. That frees temporary files.\"", to: s1b, fx: { service: -5 }, say: "It takes nine minutes. PostgreSQL recovers from its log, and the disk is at 38 percent." }
+      s1b:
+        text: "02:55. Everything works, and nobody knows why. The administrator wants to go to bed."
+        choices:
+          - { t: "Compare the 310 GB that vanished with what the restart ended, and look at the export program", to: s4, fx: { service: 50 }, say: "The export's log was deleted by a cleanup job at midnight, and the program kept writing to it. The space came back when the process ended." }
+          - { t: "Agree, and write \"solved by restart\" in the ticket", to: again, fx: { service: 40 }, say: "The cleanup job runs again the next night." }
+      s2:
+        text: "310 GB are missing between `df` and `du`. What next?"
+        choices:
+          - { t: "`lsof +L1`, to find deleted files that are still open", to: s3, fx: { data: 0 }, say: "One line: the export program, descriptor 3, a deleted `export.log` with 310 GB." }
+          - { t: "`df -i`, to check whether the inodes are used up", to: s2b, say: "3 percent. That was a fair question, but inodes would not explain `df -h` at 100 percent." }
+          - { t: "Extend the disk by 100 GB in the cloud console", to: s3b, fx: { service: 45 }, say: "Writes work again after six minutes. The free space falls by 1 GB every minute." }
+      s2b:
+        text: "Two minutes gone. Still 310 GB without a name."
+        choices:
+          - { t: "`lsof +L1`", to: s3, say: "The export program holds a deleted `export.log` with 310 GB." }
+          - { t: "Delete old backups to get some space", to: s3b, fx: { service: 40, data: -30 }, say: "You gain 60 GB and lose the backups. The free space falls by 1 GB every minute." }
+      s3b:
+        text: "You have bought about an hour. Something is still writing, and `du` does not show it."
+        choices:
+          - { t: "Use the time to look for deleted open files", to: s3, say: "The export program holds a deleted `export.log`, and it is still growing." }
+          - { t: "Go to sleep and plan a larger disk for tomorrow", to: again, say: "The database stops again before four." }
+      s3:
+        text: "You know the file: `/proc/8812/fd/3`. The administrator says that the export is important for the morning, and that it takes five hours."
+        choices:
+          - { t: "Save the last megabytes of the log, then empty the file through `/proc/8812/fd/3`", to: s4, fx: { service: 75 }, say: "310 GB are free in a second. The export continues, and PostgreSQL accepts writes again." }
+          - { t: "Kill the export program with `kill -9 8812`", to: s4b, fx: { service: 70 }, say: "The space is free at once, and the database works. The morning report will be five hours late." }
+      s4b:
+        text: "The database is healthy. The administrator is not happy about the export."
+        choices:
+          - { t: "Start the export again with a proper log setup, and tell the business side about the delay now", to: s4, fx: { service: 5 }, say: "They can plan around 09:00. A known delay is much better than a surprise." }
+          - { t: "Leave it. The database was more important", to: late, say: "True. But nobody was told, and the finance team finds out at 08:00." }
+      s4:
+        text: "Stable. What do you leave behind for the client?"
+        choices:
+          - { t: "`logrotate` for the export, no deleting by the cleanup job, an alert at 80 percent, and the logs on a disk of their own", to: win, fx: { service: 10, data: 5 }, say: "Each point removes one step of the chain. The separate disk protects the database even against the next unknown program." }
+          - { t: "A note that the administrator should watch the disk", to: again, say: "He watches it for four days." }
+      win: { text: "You did not trust the first idea, followed the gap between two numbers, freed the space without harm, and made sure that a log can never stop the database again.", end: win }
+      late: { text: "The technical part was good. The silence was not.", end: partial }
+      again: { text: "The cause is still running. The next call comes soon, and this time you are the one who said that it was solved.", end: partial }
+      wal: { text: "The write-ahead log looked like old logs. It was the only record of changes that were not yet in the data files. You now restore from last night's backup.", end: fail }
+    why: "`df` counts blocks in use, `du` counts files with a name. The difference is the clue. And never delete a file only because its directory name contains something like \"log\"."

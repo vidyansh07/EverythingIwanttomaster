@@ -1,0 +1,353 @@
+id: sec-web
+track: security
+title: Injection, XSS, CSRF, SSRF and broken access control
+minutes: 45
+hook: |
+  Your client's portal passed a scanner with zero findings. A bored customer changes `/invoices/8841` to `/invoices/8842` in the address bar
+  and reads another company's bill. There was no special tool and no malformed input. The query was parameterised, the page was escaped, and the
+  session was valid. **Every line of code did its job. The line that should have asked "is this yours?" does not exist.**
+predict:
+  q: |
+    A server can fetch any URL a user gives it, so it can show link previews. It only sends GET requests and returns the page title. Why could this
+    give an outsider your cloud credentials?
+  a: |
+    The request comes from *inside* your network. The server can reach addresses that the user cannot, such as admin pages, databases and the cloud
+    metadata address `169.254.169.254`, which can hand out the server's own temporary credentials. The user borrows the server's position. That is SSRF.
+layers:
+  child: |
+    A shop helper does whatever is written on a note. If a customer's note says "and also give me the till", a careless helper obeys. Good helpers
+    treat the note as a wish list, not as orders. They also check that the parcel you want is really yours.
+  client: |
+    Most break-ins to web systems need no genius. The system mistakes text for an instruction, or forgets to check who owns a record. We remove the first kind
+    by design, and we test the second kind on every page: customer A tries to open everything that belongs to customer B, automatically, before every release.
+  engineer: |
+    Two families. In injection (SQL, XSS, command) untrusted data reaches an interpreter as code, and the fix is separation at that interpreter. In authority
+    confusion (CSRF, SSRF, IDOR) a component with rights acts on a request without checking whose intent or whose object it is, and the fix is
+    an explicit check at the point where the authority is used.
+diagram:
+  caption: Each attack abuses a different kind of trust
+  nodes:
+    - { id: evil, label: Attacker site, x: 0, y: 0, kind: external }
+    - { id: browser, label: Victim's browser, sub: holds the cookie, x: 0, y: 2, kind: actor }
+    - { id: api, label: App server, sub: holds cloud rights, x: 2, y: 2, kind: service }
+    - { id: db, label: SQL database, sub: parses text, x: 4, y: 1, kind: store }
+    - { id: meta, label: Metadata service, sub: 169.254.169.254, x: 4, y: 3, kind: service }
+    - { id: other, label: Other tenant's rows, x: 4, y: 0, kind: store }
+  edges:
+    - { from: evil, to: browser, label: lures }
+    - { from: browser, to: api, label: request + cookie }
+    - { from: api, to: db, label: query }
+    - { from: api, to: meta, label: server-side fetch }
+    - { from: api, to: other, label: missing check, dashed: true }
+  steps:
+    - { focus: [api, db], say: "**Injection.** The database trusts the SQL text. If user data is part of that text, the user writes your query." }
+    - { focus: [api, browser], say: "**XSS.** The browser trusts scripts from your origin. If user data lands in the page as markup, the attacker's script runs as your site." }
+    - { focus: [evil, browser, api], say: "**CSRF.** The server trusts the cookie. The browser attaches it even when another site caused the request." }
+    - { focus: [api, meta], say: "**SSRF.** The internal network trusts the server. A user who picks the URL borrows the server's position." }
+    - { focus: [api, other], say: "**Broken access control.** The database gives the server any row it asks for. Only your code knows whose row it is." }
+sections:
+  - h: Broken access control comes first
+    md: |
+      It is number one in the OWASP Top 10 for 2025, as it was in 2021. The 2025 list also folds SSRF into the same category. Tools find it badly, because only you know the rules.
+
+      - **IDOR** (insecure direct object reference): change an id and read someone else's object.
+      - **Missing function check**: the UI hides the admin button, but the route still answers.
+      - **Mass assignment**: the user adds `"role": "admin"` to a profile update, and the ORM saves it.
+
+      Put the owner in the query, so that a missing check cannot return data:
+
+      ```python
+      row = db.one("SELECT * FROM invoices WHERE id = %s AND tenant_id = %s",
+                   [invoice_id, session.tenant_id])
+      if row is None:
+          raise NotFound()          # same answer for "absent" and "not yours"
+      ```
+
+      Answer 404 for other tenants' objects. A 403 confirms that the object exists. Then make it systematic: deny by default, one policy
+      function, and a test that calls **every route** with another tenant's ids. Random UUIDs slow guessing, but they are not a check.
+  - h: Injection is a parsing problem
+    md: |
+      SQL injection happens because data and code travel in one string. A **parameterised query** sends the query shape first and the values
+      separately, so a value can never become syntax. Escaping by hand tries to win the parsing game. Parameters refuse to play it.
+
+      There is a limit that interviewers like: you can bind **values**, not table names, column names or `ASC`/`DESC`. For a sortable table, look the
+      name up in an allowlist:
+
+      ```python
+      COLS = {"date": "created_at", "total": "amount_cents"}
+      order = COLS.get(request.args.get("sort"), "created_at")
+      ```
+
+      The same idea covers shells (`subprocess.run([...])` with a list, no `shell=True`). Stored data counts too: a name saved safely
+      today is dangerous if tomorrow's report builds SQL from it. That is **second-order injection**.
+  - h: XSS, and why the token's home is a side issue
+    md: |
+      Cross-site scripting means the attacker's JavaScript runs in your origin. It can then do anything the user can. React and similar frameworks
+      escape text by default, so look at the exits: `dangerouslySetInnerHTML`, `href="javascript:..."`, markdown renderers, and HTML from a rich text editor.
+
+      | Layer | What it does | What it does not do |
+      |---|---|---|
+      | Escape for the context | Stops the injection | Nothing if you turn it off |
+      | Sanitise rich HTML (DOMPurify) | Allows only safe tags | Must run after the last change to the HTML |
+      | Content Security Policy with nonces | Blocks scripts you did not mark | Does not fix the bug |
+      | `HttpOnly` cookie | Script cannot *read* the session | Script can still *use* it from the page |
+    reveal:
+      q: "\"We moved the token from localStorage to an HttpOnly cookie, so XSS is solved.\" What is still true?"
+      a: |
+        The injected script can call your API from the victim's own page, and the browser attaches the cookie. The attacker cannot carry the session away,
+        so the damage ends when the tab closes. That is a real gain, but they can still change the email address or create an API key first.
+        You also now need CSRF protection, because cookies are sent automatically.
+  - h: CSRF is about who meant it
+    md: |
+      The browser adds cookies to requests by destination. A hidden form on another site can therefore submit to yours *as the user*.
+
+      1. `SameSite=Lax` stops cookies on cross-site POSTs. It still sends them on **top-level GET navigation**, so never change state on GET.
+      2. `SameSite` compares **sites**, not origins. `blog.example.com` and `app.example.com` are the same site, so one weak subdomain can attack the other.
+      3. Therefore also check the `Origin` header, or use a CSRF token, on every request that changes state.
+
+      An API that uses `Authorization: Bearer` is not open to classic CSRF, because browsers do not attach that header by themselves. **CORS does not stop CSRF**: it controls who may *read a response*.
+      A simple form POST is sent without asking first.
+  - h: SSRF turns your server into a tunnel
+    md: |
+      URL previews, webhooks, PDF renderers and "import from URL" all fetch what a user names. So do AI agents with a browse tool. Blocklists fail against redirects, IPv6 forms, odd
+      encodings, and **DNS rebinding**, where a name resolves to a public address when you check it and to a private one when you connect.
+
+      What holds, in order of strength:
+
+      1. An **allowlist** of hosts, if the product permits it.
+      2. All outbound fetches go through an **egress proxy** in a network with no route to internal addresses. It checks the address it *actually connects to*, on every redirect.
+      3. The fetcher has a role with **no useful permissions**, and IMDSv2 is required on AWS.
+
+      The first two block the request. The third decides how much a miss costs.
+real:
+  name: Capital One, 2019
+  md: |
+    A former cloud engineer got temporary credentials for a role used by Capital One's web application firewall. Published analyses describe the likely route as SSRF through that misconfigured firewall to the EC2 metadata service. The
+    role could list and read S3. The criminal complaint describes a list of more than 700 buckets, and the bank said about 106 million people in the US and Canada were affected. In 2020 the US bank regulator, the OCC, fined it 80 million dollars.
+
+    Two separate failures were needed. The firewall could be made to send a request on a stranger's behalf, **and** a firewall's role could read customer data. In November 2019 AWS released
+    IMDSv2, which asks for a session token through a PUT request before it answers.
+numbers:
+  - { n: A01, what: "broken access control, first in the OWASP Top 10 in both 2021 and 2025" }
+  - { n: 169.254.169.254, what: the link-local metadata address on AWS and several other clouds }
+  - { n: "106M", what: "people affected in the Capital One breach, as announced by the bank" }
+say: |
+  "I group web attacks into two families. In injection, data is parsed as code, so I separate them at the interpreter: parameters for SQL, contextual escaping for HTML. In the second family, something
+  with authority acts without checking intent or ownership. The browser sends a cookie for the wrong site, the server fetches an internal URL for a stranger, or an endpoint returns a row without asking whose
+  it is. That last one, broken access control, is the most common and scanners miss it. So I put the tenant id in every query, return 404 for other tenants, and run a CI test that calls every route with another tenant's ids. For SSRF
+  I send outbound fetches through a proxy that has no route inside, and I give the fetcher a role that is worthless to steal."
+traps:
+  - "Saying \"CORS protects us from CSRF\". CORS limits who reads the response. The state change has already happened."
+  - "Fixing IDOR with UUIDs. Ids leak through URLs, logs and shared links. The server must check ownership."
+  - "Checking a URL's IP and then handing the hostname to an HTTP client, which resolves it again."
+  - "Claiming an ORM makes SQL injection impossible. Raw fragments, order-by clauses and stored values still build strings."
+cards:
+  - { q: "Why does a parameterised query stop SQL injection?", a: "The query is parsed before the values arrive, so a value can never become syntax." }
+  - { q: "What can you not bind as a SQL parameter?", a: "Identifiers and keywords: table names, column names, ASC or DESC. Use an allowlist." }
+  - { q: "Does SameSite=Lax stop a cross-site link to a GET route?", a: "No. Cookies are sent on top-level GET navigation, so GET must never change state." }
+  - { q: "Why does CORS not prevent CSRF?", a: "CORS controls who can read a response. A simple form POST is sent without a preflight." }
+  - { q: "What does HttpOnly do against XSS?", a: "Script cannot read and steal the cookie, but it can still act as the user from inside the page." }
+  - { q: "What is DNS rebinding in an SSRF filter?", a: "The name resolves to a safe address during the check and to an internal one when the client connects." }
+  - { q: "Why return 404, not 403, for another tenant's object?", a: "A 403 confirms that the object exists." }
+links:
+  - { t: "OWASP Top 10:2025", u: "https://owasp.org/Top10/2025/" }
+  - { t: "OWASP SSRF Prevention Cheat Sheet", u: "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html" }
+  - { t: "OWASP CSRF Prevention Cheat Sheet", u: "https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" }
+games:
+  - id: lax-gaps
+    type: choice
+    title: What still gets past SameSite=Lax?
+    level: 5
+    prompt: |
+      `app.example.com` keeps its session in a cookie set with `Secure; HttpOnly; SameSite=Lax`. The email-change route accepts **both** GET and form POST, and does **not** check `Origin` or a CSRF token.
+      The victim is logged in and uses a modern browser. Select all attacks that change the victim's email.
+    options:
+      - { t: "`evil.com` has a hidden form that auto-submits a POST to the route", why: "This is a cross-site POST, so a Lax cookie is not attached. The request arrives without a session." }
+      - { t: "`evil.com` sends the victim's tab to `/email/change?to=...` with a normal link", ok: true, why: "Lax allows cookies on top-level GET navigation. The route changes state on GET, so one click is enough." }
+      - { t: "An abandoned `promo.example.com` is taken over and submits a POST form to the route", ok: true, why: "Both hosts belong to the site `example.com`, so the request is same-site and the cookie goes with it. SameSite does not separate subdomains." }
+      - { t: "`evil.com` loads the GET route as an image: `<img src=\"https://app.example.com/email/change?to=...\">`", why: "This is a cross-site subresource request, not a top-level navigation. Lax does not attach the cookie." }
+      - { t: "A stored XSS in a comment on `app.example.com` calls the route with `fetch`", ok: true, why: "The script runs in your own origin. The cookie is attached, and even a CSRF token would not help, because the script can read it from the page." }
+    why: "Two repairs close the first two gaps: change state only on POST, and check `Origin` or a token. XSS defeats every CSRF defence, so fix it at its own source."
+    hint: "Ask two questions for each: is the request same-site, and is it a top-level GET?"
+  - id: toctou-fetch
+    type: bug
+    title: The URL preview that checks carefully and still leaks
+    level: 5
+    lang: python
+    prompt: |
+      This preview service runs in your VPC. Reviewers liked it: it checks the scheme, checks every address, and refuses redirects. A tester still made it fetch an internal admin page,
+      using a domain that they own. Which line lets them in?
+    code: |
+      def fetch_preview(url: str) -> str:
+          parts = urlsplit(url)
+          if parts.scheme not in ("http", "https") or not parts.hostname:
+              raise Rejected("scheme not allowed")
+          infos = socket.getaddrinfo(parts.hostname, None, family=socket.AF_INET)
+          for info in infos:
+              addr = ipaddress.ip_address(info[4][0])
+              if not addr.is_global:
+                  raise Rejected("private address")
+          resp = requests.get(url, timeout=5, allow_redirects=False, stream=True)
+          return extract_title(resp.raw.read(200_000, decode_content=True))
+    bug: "    resp = requests.get(url, timeout=5, allow_redirects=False, stream=True)"
+    fix: |
+      Connect to the address you checked, and keep the original name for the `Host` header, SNI and certificate check. Better, send all such fetches through an egress proxy that checks the address of the
+      connection it opens and has no route to internal networks:
+      ```python
+      resp = egress_session.get(url, timeout=5, allow_redirects=False, stream=True)
+      # egress_session.proxies = {"http": EGRESS_PROXY, "https": EGRESS_PROXY}
+      ```
+    why: |
+      `requests` resolves the hostname **again**. The tester's DNS server answers with a public address first and `10.0.0.5` a moment later, with a TTL of zero. The check and the use look at two different answers: a time-of-check to time-of-use bug.
+      Allowing only `https` would help, because the internal host has no certificate for the tester's domain. But it is a side effect, not a network control.
+    hint: "How many times is the hostname turned into an address?"
+  - id: bind-surprise
+    type: output
+    title: Three queries, one hostile string
+    level: 4
+    lang: python
+    prompt: "The table has three products. What does each line print? Think carefully about the third query."
+    code: |
+      import sqlite3
+      db = sqlite3.connect(":memory:")
+      db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, price INT)")
+      db.executemany("INSERT INTO p VALUES (?,?,?)",
+                     [(1, "lamp", 30), (2, "desk", 90), (3, "chair", 10)])
+
+      q = "x' OR '1'='1"
+      print(len(db.execute(f"SELECT id FROM p WHERE name = '{q}'").fetchall()))
+      print(len(db.execute("SELECT id FROM p WHERE name = ?", [q]).fetchall()))
+
+      rows = db.execute("SELECT id FROM p ORDER BY ?", ["price"]).fetchall()
+      print([r[0] for r in rows])
+    answer: |
+      3
+      0
+      [1, 2, 3]
+    why: |
+      In the first query the quote closes the string, and `OR '1'='1'` is true for every row. In the second, the whole text is one value and matches nothing. In the third, the parameter is the **constant string** `'price'`, not the column. Every row
+      has the same sort key, so the order does not change; by price it would be `[3, 1, 2]`. This is why developers go back to string building for sorting. Use an allowlist of column names instead.
+    hint: "A bound parameter is always a value. What does it mean to sort by the same value for every row?"
+  - id: imds-walk
+    type: trace
+    title: Follow an SSRF to the metadata service
+    level: 5
+    prompt: "Decide what the attacker gets at each step."
+    setup: |
+      An image proxy on an EC2 instance fetches user-supplied URLs with GET and returns the body. The instance has a role called `img-proxy`. IMDSv1 answers a plain GET.
+      IMDSv2 first needs `PUT /latest/api/token` with the header `X-aws-ec2-metadata-token-ttl-seconds`, and then needs that token as a header on every GET.
+    steps:
+      - q: "IMDSv1 is still enabled. The attacker asks the proxy for the role's credentials path on `169.254.169.254`. What comes back?"
+        a: [Temporary keys for the role]
+        options: [Temporary keys for the role, The permanent access key of the role, A 403 because the caller is outside the VPC, A 401 that asks for a token]
+        why: "The metadata service sees a request from the instance itself. With v1, that is all it checks."
+      - q: "What decides how bad this is?"
+        a: [The permissions of the img-proxy role]
+        options: [The permissions of the img-proxy role, The strength of the TLS cipher, Whether the bucket is encrypted with SSE-S3, The size of the instance]
+        why: "The attacker becomes the role. SSE-S3 decrypts for any caller who is allowed to read, so it does not help here."
+      - q: "The team now requires IMDSv2. The attacker still controls only the URL of a GET. What happens?"
+        a: [It fails because no token can be obtained]
+        options: [It fails because no token can be obtained, It works because the request still comes from the instance, It works if the attacker's site redirects to the metadata address, It fails because v2 checks the end user's identity]
+        why: "Getting a token needs a PUT and a custom header. A URL-only SSRF can send neither, and a redirect to the metadata address arrives as another plain GET."
+      - q: "Another feature lets users choose the **method and headers** of a request (a webhook tester). Is IMDSv2 enough there?"
+        a: [No, the attacker can request a token first]
+        options: [No, the attacker can request a token first, Yes, IMDSv2 checks who the user is, Yes, tokens work only over TLS]
+        why: "IMDSv2 raises the bar for simple SSRF. If the attacker controls the method and headers, they can follow the whole protocol. You still need egress control."
+      - q: "The webhook tester moves into a container on a bridge network. The instance's IMDSv2 hop limit is 1. Why does the token request now get no answer?"
+        a: [The reply runs out of hops before the container]
+        options: [The reply runs out of hops before the container, Containers cannot send PUT, The container has no DNS, The token is encrypted for the host]
+        why: "The bridge counts as one more network hop, and the PUT response may travel only one. It is a useful second layer, not a reason to skip the first."
+    why: "Each layer removes one attacker ability: v2 removes URL-only SSRF, the hop limit removes most containers, least privilege reduces what is left, and egress control stops the request."
+  - id: patch-authz
+    type: code
+    title: Write the check that scanners cannot find
+    level: 5
+    prompt: |
+      Users update expense claims with a JSON patch. Write `applyPatch(user, doc, patch)` that returns `{ status, doc }`.
+
+      `user` is `{ id, tenant, role }` with role `viewer`, `member` or `approver`. `doc` is `{ id, tenant, owner, amount, status }`. Apply the rules in this order and stop at the first that fails:
+
+      1. If the tenants differ, return status `404`.
+      2. A `viewer` may change nothing: `403`.
+      3. If the patch has **any** key other than `amount` or `status`: `400`.
+      4. `amount` may be changed only by the owner, and only while the claim's current status is `draft`: otherwise `403`.
+      5. `status` may be set to `submitted` only by the owner, from `draft`. It may be set to `approved` only by an `approver` who is **not** the owner, from `submitted`. Any other status change is `403`.
+
+      On success return `200` and the updated document. On failure return the **original** document unchanged, or `null` for a 404. Do not modify the input. Rules 4 and 5 use the document as it was before the patch.
+    fn: applyPatch
+    starter: |
+      function applyPatch(user, doc, patch) {
+        return { status: 200, doc: { ...doc, ...patch } }
+      }
+    tests:
+      - { in: [{ id: u1, tenant: t1, role: member }, { id: d1, tenant: t1, owner: u1, amount: 50, status: draft }, { amount: 70 }], out: { status: 200, doc: { id: d1, tenant: t1, owner: u1, amount: 70, status: draft } } }
+      - { in: [{ id: u1, tenant: t2, role: approver }, { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted }, { status: approved }], out: { status: 404, doc: null } }
+      - { in: [{ id: u1, tenant: t1, role: viewer }, { id: d1, tenant: t1, owner: u1, amount: 50, status: draft }, { tenant: t2 }], out: { status: 403, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: draft } } }
+      - { in: [{ id: u1, tenant: t1, role: member }, { id: d1, tenant: t1, owner: u1, amount: 50, status: draft }, { amount: 60, owner: u2 }], out: { status: 400, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: draft } } }
+      - { in: [{ id: u2, tenant: t1, role: approver }, { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted }, { status: approved }], out: { status: 200, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: approved } } }
+      - { in: [{ id: u1, tenant: t1, role: approver }, { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted }, { status: approved }], out: { status: 403, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted } } }
+      - { in: [{ id: u2, tenant: t1, role: approver }, { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted }, { status: approved, amount: 9000 }], out: { status: 403, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted } } }
+      - { in: [{ id: u1, tenant: t1, role: member }, { id: d1, tenant: t1, owner: u1, amount: 50, status: draft }, { amount: 80, status: submitted }], out: { status: 200, doc: { id: d1, tenant: t1, owner: u1, amount: 80, status: submitted } } }
+      - { in: [{ id: u1, tenant: t1, role: member }, { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted }, { status: draft }], out: { status: 403, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: submitted } } }
+      - { in: [{ id: u3, tenant: t1, role: member }, { id: d1, tenant: t1, owner: u1, amount: 50, status: draft }, { amount: 0 }], out: { status: 403, doc: { id: d1, tenant: t1, owner: u1, amount: 50, status: draft } } }
+    solution: |
+      function applyPatch(user, doc, patch) {
+        if (user.tenant !== doc.tenant) return { status: 404, doc: null }
+        const deny = status => ({ status, doc })
+        if (user.role === 'viewer') return deny(403)
+        const allowed = new Set(['amount', 'status'])
+        if (!Object.keys(patch).every(k => allowed.has(k))) return deny(400)
+        const owner = user.id === doc.owner
+        if ('amount' in patch && !(owner && doc.status === 'draft')) return deny(403)
+        if ('status' in patch) {
+          const submit = patch.status === 'submitted' && owner && doc.status === 'draft'
+          const approve = patch.status === 'approved' && user.role === 'approver' && !owner && doc.status === 'submitted'
+          if (!submit && !approve) return deny(403)
+        }
+        return { status: 200, doc: { ...doc, ...patch } }
+      }
+    python: |
+      def applyPatch(user, doc, patch):
+          if user["tenant"] != doc["tenant"]:
+              return {"status": 404, "doc": None}
+          def deny(status):
+              return {"status": status, "doc": doc}
+          if user["role"] == "viewer":
+              return deny(403)
+          if not set(patch) <= {"amount", "status"}:
+              return deny(400)
+          owner = user["id"] == doc["owner"]
+          if "amount" in patch and not (owner and doc["status"] == "draft"):
+              return deny(403)
+          if "status" in patch:
+              submit = patch["status"] == "submitted" and owner and doc["status"] == "draft"
+              approve = (patch["status"] == "approved" and user["role"] == "approver"
+                         and not owner and doc["status"] == "submitted")
+              if not (submit or approve):
+                  return deny(403)
+          return {"status": 200, "doc": {**doc, **patch}}
+    hints:
+      - "Check whether a key is **present**, not whether its value is truthy. An amount of 0 is still a change."
+      - "Write the two allowed status changes as named booleans, and refuse everything else."
+      - "Validate the whole patch before you build the new document, so that a failure never applies half of it."
+    complexity: "O(k) time for k keys in the patch."
+    say: |
+      "Tenant first, and it answers 404 so I do not confirm that the object exists. Then an allowlist of fields, which stops mass assignment. Then rules for each field, against the state before the patch. The allowed
+      transitions are listed and everything else is denied. An approver cannot approve their own claim, and cannot change the amount while approving."
+    why: "The hard cases are combinations: approving your own claim, and approving while raising the amount. A role check alone passes both. Authorisation is a function of user, object, field and current state."
+  - id: right-control
+    type: sort
+    title: Which control removes the cause?
+    level: 4
+    prompt: "Each finding has one control that removes its **cause**. Other controls may reduce the damage. Choose the cause."
+    buckets: [Bind parameters, Encode or sanitise output, Ownership or role check, Origin check or CSRF token, Egress control]
+    items:
+      - { t: "`GET /payslips/311` returns a colleague's payslip when the id is changed", b: 2, why: "The object is served without asking whose it is." }
+      - { t: "A search box value of `%' UNION SELECT ...` returns rows from the users table", b: 0, why: "Data was parsed as SQL." }
+      - { t: "A markdown comment renders `<img src=x onerror=...>` for every reader", b: 1, why: "Stored XSS. The renderer let raw HTML through." }
+      - { t: "A PDF exporter renders user HTML, and an `<iframe>` in it shows the internal Grafana page", b: 4, why: "The exporter fetches from inside the network. This is SSRF through a renderer." }
+      - { t: "A page on a taken-over sibling subdomain adds an attacker's SSH key to a logged-in user's account", b: 3, why: "The cookie is valid and same-site. The server never checked where the request came from." }
+      - { t: "A user sets `is_staff: true` in a profile update, and it is saved", b: 2, why: "Mass assignment. The server did not check who may change that field." }
+      - { t: "A nightly report breaks because a customer's stored company name contains a quote and SQL keywords", b: 0, why: "Second-order injection. The insert was safe, but the report built a string." }
+      - { t: "An AI agent's browse tool reads `http://localhost:8080/admin` because a web page told it to", b: 4, why: "Whatever persuaded the agent, the request must not be able to reach internal addresses." }
+    why: "Ask what was confused. The parser, the browser's renderer, the owner of the object, the origin of the request, or the network position?"

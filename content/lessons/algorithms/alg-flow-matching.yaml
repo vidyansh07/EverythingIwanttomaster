@@ -1,0 +1,356 @@
+id: alg-flow-matching
+track: algorithms
+title: Network flow, minimum cuts and matching
+minutes: 45
+hook: |
+  At 06:40 a boiler repair company has 12 technicians and 12 jobs. The planning tool fills 10. The operations director says
+  the tool is broken and wants two more people by Friday. You look closer. Four jobs need a gas licence, and only two
+  technicians hold one. **No planner on earth can fill more than 10**, and hiring two people without the licence would
+  change nothing. The same theory that finds the best plan also gives you that one-sentence proof.
+predict:
+  q: |
+    Ana can do job 1 or job 2. Ben can do only job 1. Your program goes through the list and gives job 1 to Ana.
+    Now Ben has nothing. How can the program repair this without starting again, and how would it know when to stop trying?
+  a: |
+    Give Ben job 1, and move Ana to job 2. That chain, Ben → job 1 → Ana → job 2, is an **augmenting path**: it undoes one old
+    choice and ends with one more job filled. You stop when no such chain exists. The theory proves that at that moment the
+    plan is the largest possible, not only "hard to improve".
+layers:
+  child: |
+    Children are choosing seats. Mia took the only seat that Tom can reach. We do not send everyone out and start again. We ask
+    Mia to move to another free seat, and Tom sits down. If nobody can move to make space, the room is as full as it can be.
+  client: |
+    We can tell you the largest number of jobs your team can cover tomorrow, and also exactly what stops it from being higher.
+    Often it is one skill, one depot or one road. That tells you where the next pound helps, and where it would be wasted.
+  engineer: |
+    Max flow pushes units from a source to a sink under edge capacities. Reverse residual edges let later paths undo earlier
+    choices. When the sink is unreachable in the residual graph, the reachable set defines a minimum cut of equal value, which
+    is a certificate of optimality. Bipartite matching is max flow with unit capacities.
+diagram:
+  caption: "Three technicians, three jobs, and why the answer is 2"
+  nodes:
+    - { id: s, label: Source, x: 0, y: 1, kind: external }
+    - { id: ana, label: Ana, sub: "jobs 1, 2 and 3", x: 1, y: 0, kind: actor }
+    - { id: ben, label: Ben, sub: job 1 only, x: 1, y: 1, kind: actor }
+    - { id: chi, label: Chi, sub: job 1 only, x: 1, y: 2, kind: actor }
+    - { id: j2, label: Job 2, x: 2, y: 0, kind: service }
+    - { id: j1, label: Job 1, x: 2, y: 1, kind: service }
+    - { id: j3, label: Job 3, x: 2, y: 2, kind: service }
+    - { id: t, label: Sink, x: 3, y: 1, kind: external }
+  edges:
+    - { from: s, to: ana, label: "1" }
+    - { from: s, to: ben, label: "1" }
+    - { from: s, to: chi, label: "1" }
+    - { from: ana, to: j1 }
+    - { from: ana, to: j2 }
+    - { from: ana, to: j3 }
+    - { from: ben, to: j1 }
+    - { from: chi, to: j1 }
+    - { from: j1, to: t, label: "1" }
+    - { from: j2, to: t, label: "1" }
+    - { from: j3, to: t, label: "1" }
+  steps:
+    - { focus: [s, ana, j1, t], say: "Every link carries at most 1. The first path gives job 1 to Ana. One job is filled." }
+    - { focus: [s, ben, j1], say: "Ben can do only job 1, and it is full. A greedy program stops here." }
+    - { focus: [ben, j1, ana, j2, t], say: "The search goes **backwards** along Ana → job 1, which means \"cancel that choice\". Ana moves to job 2. Two jobs are filled. (Job 3 would do as well.)" }
+    - { focus: [chi, j1, ben], say: "Chi reaches job 1, and through it Ben. Ben has nothing else to do. The search is stuck, so 2 is the maximum." }
+    - { focus: [s, ana, j1, t], say: "The proof: two links leave the set that the search could reach, source → Ana and job 1 → sink. Each carries 1. Everything must cross them, so nothing can beat 2." }
+sections:
+  - h: One idea, and the edge that people forget
+    md: |
+      A **flow network** has links with a capacity, a source and a sink. What enters a middle node must leave it. **Max flow**
+      asks how much can travel from source to sink.
+
+      The algorithm is short. Find any path with spare room. Push as much as its smallest link allows. Repeat. The important
+      part is what "spare room" means. After pushing `f` units along `u → v`, the **residual graph** has two facts:
+
+      - `u → v` has `capacity − f` left.
+      - `v → u` now has `f` available. Using it *cancels* earlier flow.
+
+      ```python
+      room[e]     -= push      # less space forwards
+      room[e ^ 1] += push      # more space to undo
+      ```
+
+      Without the second line you have a greedy algorithm that gets stuck. It is the most common way to fail this question in
+      an interview, and small tests often do not reveal it.
+  - h: The cut is the proof
+    md: |
+      A **cut** splits the nodes in two groups, with the source on one side and the sink on the other. Its size is the total
+      capacity of links that go from the source side to the sink side. All flow has to cross, so *every* flow is at most *every* cut.
+
+      When the search can no longer reach the sink, take the nodes it did reach. Each link leaving that set is full (or the search
+      would have crossed it), and each link entering it is empty (or the search could have undone it). So the flow equals this cut.
+      One number is both a flow and a cut, so the flow is maximal and the cut is minimal. That is the **max-flow min-cut theorem**.
+
+      Reading the cut costs one more search. Add up only links from reached to not reached. Links that go the other way do not count.
+    reveal:
+      q: A client doubles every link in the minimum cut you found, but the total rises only a little. Was your cut wrong?
+      a: |
+        No. There can be several minimum cuts, and other cuts that are only slightly larger. After the upgrade the next one
+        limits you. Before you spend money, change the capacities in the model and solve it again.
+  - h: Turning a story into a network
+    md: |
+      Interviewers rarely say "flow". They describe a story, and these are the usual translations.
+
+      | The story says | The network does |
+      |---|---|
+      | Each technician takes up to 5 jobs | Capacity 5 from source to technician |
+      | Several depots, several shops | One super source and one super sink |
+      | A machine handles 100 units, whichever way they arrive | Split it: `in → out` with capacity 100 |
+      | This dependency must never be broken | Infinite capacity, so no minimum cut uses it |
+      | How many routes share no link? | Capacity 1 on every link |
+      | Choose projects, each needs shared equipment | Minimum cut: profit you give up plus costs you pay |
+
+      The last row is called **project selection**. Source → project has the revenue. Equipment → sink has the cost. Project →
+      equipment is infinite. The best profit is *all revenue minus the minimum cut*.
+  - h: Which algorithm to name
+    md: |
+      - **Ford-Fulkerson** (any path): `O(E × F)`, where `F` is the answer. With large capacities and unlucky paths, this can be terrible.
+      - **Edmonds-Karp** (shortest path by BFS): `O(V × E²)`, whatever the capacities. It is easy to write under pressure.
+      - **Dinic** (many shortest paths per round): `O(V² × E)`, and usually far faster in practice.
+      - **Hopcroft-Karp**: `O(E × √V)` for bipartite matching.
+      - **Min-cost flow**, or the **Hungarian** algorithm in `O(n³)`: when each pair has its own cost.
+
+      In 2022, Chen and co-authors published an algorithm that is almost linear in the number of edges. It is a landmark in theory. In production you would
+      still take a library, such as Google OR-Tools.
+  - h: Where the model breaks
+    md: |
+      - **Two people in one team, any with any.** That graph is not bipartite. Matching is still polynomial, but it needs Edmonds'
+        blossom algorithm, because odd cycles break the simple search.
+      - **Three-way fits**, such as technician, van and job chosen together. That is three-dimensional matching, which is NP-hard.
+      - **An order cannot be split over routes.** Unsplittable flow is NP-hard too.
+      - **Jobs arrive one by one.** You cannot undo a choice already sent to a customer. Any greedy rule that never leaves a possible job
+        unassigned gets at least half of the best plan. Batching for a few seconds buys back some of the difference.
+real:
+  name: "The Soviet railway report, 1955"
+  md: |
+    T. E. Harris and F. S. Ross wrote a secret US report about the railways of the western Soviet Union and Eastern Europe. Their
+    diagram has a maximum flow of **163,000 tons**. The historian of optimisation Alexander Schrijver studied the report after it was
+    declassified. He points out that the authors were less interested in the flow than in the **minimum cut**: the cheapest place to interrupt the network.
+    Harris also gave the problem to Ford and Fulkerson, whose work made it a standard tool. The lesson for client work is the
+    same today. "How much can we move?" is the question people ask. "What limits it?" is often the one worth paying for.
+numbers:
+  - { n: O(V × E²), what: "Edmonds-Karp, independent of the capacities" }
+  - { n: O(E × √V), what: Hopcroft-Karp for bipartite matching }
+  - { n: 1/2, what: "worst-case share of the best matching that a greedy one still reaches" }
+  - { n: 163000 tons, what: "maximum flow in the Harris and Ross railway diagram of 1955" }
+say: |
+  "I see two sides, technicians and jobs, with a limit on each, so this is bipartite matching, which is max flow with unit capacities.
+  I connect a source to each technician with their daily limit, technicians to jobs they are allowed to do, and jobs to a sink with
+  capacity one. I run Edmonds-Karp, or Hopcroft-Karp if it is large. The key detail is the reverse edge, which lets a later path undo
+  an earlier assignment. When no path is left, the nodes I can still reach give me a minimum cut. That proves the plan is the
+  largest possible, and it names the bottleneck. If pairs have different costs I switch to min-cost flow. If a job
+  needs three things chosen together, it becomes NP-hard and I would use a solver."
+traps:
+  - "Leaving out reverse edges. The code passes simple tests and gives answers that are too small on others."
+  - "Reading every full link as a bottleneck. A full link may not be in any minimum cut."
+  - "Counting links that point back into the source side when you add up a cut."
+  - "Quoting `O(E × F)` as polynomial. `F` is a value in the input, so it can be exponential in the input's length."
+cards:
+  - { q: "What does a reverse edge in the residual graph mean?", a: "Flow already sent that way, which a later path may cancel." }
+  - { q: "How do you read a minimum cut after max flow?", a: "Search the residual graph from the source. The cut is every original link from a reached node to an unreached one." }
+  - { q: "How do you limit the flow through a node?", a: "Split it into an in-node and an out-node, joined by a link with that capacity." }
+  - { q: "In project selection, what is the best profit?", a: "Sum of all revenues minus the minimum cut." }
+  - { q: "Why is Edmonds-Karp safer than plain Ford-Fulkerson?", a: "Its number of rounds depends on V and E, not on the size of the capacities." }
+  - { q: "When do you need min-cost flow and not max flow?", a: "When assignments have different costs, and you want the cheapest plan among those that move the same amount." }
+  - { q: "Which small change makes matching NP-hard?", a: "Matching triples, such as driver, van and job, in place of pairs." }
+links:
+  - { t: "Schrijver: On the history of the transportation and maximum flow problems", u: "https://homepages.cwi.nl/~lex/files/histtrpclean.pdf" }
+  - { t: "Google OR-Tools: network flow and assignment", u: "https://developers.google.com/optimization/flow" }
+games:
+  - id: undo-the-path
+    type: trace
+    title: Push, get stuck, undo
+    level: 4
+    prompt: "Work through max flow by hand. The first path is a poor choice on purpose. Keep a note of the room left on each link."
+    setup: |
+      Links and capacities: `s→a 5`, `s→b 4`, `a→b 4`, `a→t 3`, `b→t 6`.
+
+      The search happens to choose the path `s→a→b→t` first.
+    steps:
+      - { q: "How many units does this first path carry?", a: ["4"], why: "The smallest link is `a→b` with 4. Now `s→a` has 1 left, `a→b` has 0, and `b→t` has 2." }
+      - { q: "Next path: `s→a→t`. How many units?", a: ["1"], why: "`s→a` has only 1 left, although `a→t` had room for 3." }
+      - { q: "Next path: `s→b→t`. How many units?", a: ["2"], why: "`b→t` has 6 − 4 = 2 left. Total so far: 4 + 1 + 2 = 7." }
+      - { q: "`b→t` is full and `s→b` still has 2 left. What can the search do from `b`?", a: ["Go back along a→b, then a→t"], options: ["Go back along a→b, then a→t", "Nothing, 7 is the maximum", "Go back to s and take s→a", "Restart with a different first path"], why: "Four units went `a→b`, so 4 can be cancelled. Two units that used to go through `b` now go directly `a→t`, and the units from `s→b` take their place on `b→t`." }
+      - { q: "After that push of 2, how much really flows on `a→b`?", a: ["2"], why: "4 were sent and 2 were cancelled. Net flow is 2." }
+      - { q: "The total is now 9. The client doubles `s→a` from 5 to 10 and changes nothing else. What is the new maximum?", a: ["9"], why: "There are two minimum cuts. The links into `t` also add up to 3 + 6 = 9, and they did not change." }
+    why: "The undo step is what makes the algorithm correct from any first path. The last step shows that one minimum cut is not the whole story: widen it, and another one of equal size still holds."
+    hint: "Write the room left on every link after each step, and also how much could be cancelled."
+  - id: bottleneck-links
+    type: code
+    title: Find the links that limit the region
+    level: 5
+    prompt: |
+      Write `bottleneck(n, links, s, t)`. Nodes are `0` to `n − 1`. Each link is `[from, to, capacity]` and is one-way.
+
+      Return `[maxFlow, cut]`. `cut` holds the **indexes** of the links in the minimum cut *nearest to the source*, in ascending order:
+      the links that go from a node you can still reach from `s` in the final residual graph to a node you cannot.
+
+      Two links may join the same nodes, in the same or opposite directions. Capacities can be a billion, so an algorithm that adds one unit at a time will not finish.
+    fn: bottleneck
+    starter: |
+      function bottleneck(n, links, s, t) {
+        // return [maxFlow, indexes of the cut links]
+        return [0, []];
+      }
+    tests:
+      - { in: [2,[[0,1,5]],0,1], out: [5,[0]] }
+      - { in: [4,[[0,1,3],[0,2,3],[1,2,3],[1,3,3],[2,3,3]],0,3], out: [6,[0,1]] }
+      - { in: [4,[[0,1,10],[1,2,4],[2,3,9]],0,3], out: [4,[1]] }
+      - { in: [4,[[0,1,4],[1,2,4],[2,3,4]],0,3], out: [4,[0]] }
+      - { in: [3,[[0,1,2],[0,1,3],[1,2,9]],0,2], out: [5,[0,1]] }
+      - { in: [4,[[0,1,8],[1,2,3],[2,1,5],[2,3,8]],0,3], out: [3,[1]] }
+      - { in: [4,[[0,1,5],[3,2,5]],0,2], out: [0,[]] }
+      - { in: [4,[[0,1,1000000000],[0,2,1000000000],[1,2,1],[1,3,1000000000],[2,3,1000000000]],0,3], out: [2000000000,[0,1]] }
+      - { in: [8,[[0,1,1],[0,2,1],[0,3,1],[1,4,1],[1,5,1],[1,6,1],[2,4,1],[3,4,1],[4,7,1],[5,7,1],[6,7,1]],0,7], out: [2,[0,8]] }
+      - { in: [12,[[1,3,9],[5,8,1],[6,5,9],[10,3,14],[2,1,18],[1,3,5],[2,1,4],[5,9,1],[4,5,12],[7,9,7],[3,9,20],[9,10,17],[6,2,4],[6,1,6],[6,9,16],[6,3,16],[5,11,6],[5,3,14],[1,2,15],[0,11,7],[6,5,17],[3,11,17],[0,3,6]],0,11], out: [13,[19,22]] }
+    solution: |
+      function bottleneck(n, links, s, t) {
+        // edge i runs forward, edge i ^ 1 is its undo edge
+        const to = [], room = [], out = Array.from({ length: n }, () => []);
+        for (const [u, v, cap] of links) {
+          out[u].push(to.length); to.push(v); room.push(cap);
+          out[v].push(to.length); to.push(u); room.push(0);
+        }
+        const search = () => {
+          const via = Array(n).fill(-1), seen = Array(n).fill(false), queue = [s];
+          seen[s] = true;
+          for (let i = 0; i < queue.length; i++) {
+            for (const e of out[queue[i]]) {
+              if (room[e] > 0 && !seen[to[e]]) { seen[to[e]] = true; via[to[e]] = e; queue.push(to[e]); }
+            }
+          }
+          return { via, seen };
+        };
+        let flow = 0;
+        while (true) {
+          const { via, seen } = search();
+          if (!seen[t]) {
+            const cut = [];
+            links.forEach(([u, v], i) => { if (seen[u] && !seen[v]) cut.push(i); });
+            return [flow, cut];
+          }
+          let push = Infinity;
+          for (let v = t; v !== s; v = to[via[v] ^ 1]) push = Math.min(push, room[via[v]]);
+          for (let v = t; v !== s; v = to[via[v] ^ 1]) { room[via[v]] -= push; room[via[v] ^ 1] += push; }
+          flow += push;
+        }
+      }
+    python: |
+      from collections import deque
+
+      def bottleneck(n, links, s, t):
+          to, room, out = [], [], [[] for _ in range(n)]
+          for u, v, cap in links:
+              out[u].append(len(to)); to.append(v); room.append(cap)
+              out[v].append(len(to)); to.append(u); room.append(0)   # undo edge
+          flow = 0
+          while True:
+              via, seen, queue = {}, {s}, deque([s])
+              while queue:
+                  u = queue.popleft()
+                  for e in out[u]:
+                      if room[e] > 0 and to[e] not in seen:
+                          seen.add(to[e]); via[to[e]] = e; queue.append(to[e])
+              if t not in seen:
+                  return [flow, [i for i, (u, v, _) in enumerate(links) if u in seen and v not in seen]]
+              path, v = [], t
+              while v != s:
+                  path.append(via[v]); v = to[via[v] ^ 1]
+              push = min(room[e] for e in path)
+              for e in path:
+                  room[e] -= push; room[e ^ 1] += push
+              flow += push
+    hints:
+      - "Store each link as two edges, at positions `2i` and `2i + 1`. Then `e ^ 1` is always the partner of `e`."
+      - "Use BFS, not DFS. The shortest path rule makes the number of rounds independent of the capacities."
+      - "The last BFS, the one that fails to reach `t`, already contains the cut."
+      - "Go through the original links: keep `i` when `from` was reached and `to` was not. Links in the other direction do not count."
+    complexity: "O(V × E²) time for Edmonds-Karp, O(V + E) space."
+    say: |
+      "I keep each link and its undo edge next to each other, so XOR with one gives the partner. BFS finds a shortest path with room, I push the
+      smallest room on it, and repeat. When BFS cannot reach the sink, the set it did reach is the source side of a minimum cut, so I return the links
+      that leave that set. BFS matters: with a billion of capacity and a bad path order, DFS could need two billion rounds."
+    why: "This is max flow, plus the part that clients pay for: which links to talk about. The eighth test punishes DFS or unit steps, and the ninth is the technician story, where the cut names one person and one job."
+  - id: which-link-to-buy
+    type: choice
+    title: Which single upgrade is worth money?
+    level: 5
+    prompt: |
+      A logistics client can afford to widen **one** road. You have computed a maximum flow of 40 trucks an hour from factory to port.
+      For a road `u → v`, which test tells you that widening this road alone will raise the maximum?
+    options:
+      - { t: "In the final residual graph, the factory still reaches `u`, and `v` still reaches the port", ok: true, why: "Then new room on `u → v` immediately completes a path with spare room. If either half fails, there is another minimum cut that does not contain this road." }
+      - { t: "The road is full in the maximum flow you computed, and its neighbours have spare room", why: "A full road can have a free detour, or sit behind another full road. Being full is needed but it is not enough." }
+      - { t: "The road belongs to the minimum cut that is nearest to the factory", why: "This gives only half: the factory reaches `u`. A second cut nearer to the port may have the same size, and it would still hold you at 40." }
+      - { t: "The road carries more trucks than any other road in the maximum flow", why: "Load does not show scarcity. The busiest road can have plenty of room left. Also, the maximum flow is not unique, so this changes with the solution." }
+      - { t: "Removing the road from the network lowers the maximum flow", why: "This finds roads that are important to keep. Halve any road that carries flow without a detour and you lose trucks, but widening it may still add none." }
+    why: "A road is worth widening alone exactly when it is in **every** minimum cut. Two searches answer this for all roads at once: one forwards from the factory and one backwards from the port, both in the residual graph."
+    hint: "What must exist on both sides of the road for one extra truck to get through?"
+  - id: flow-or-not
+    type: sort
+    title: Which model fits the story?
+    level: 4
+    prompt: "Choose the simplest model that solves each problem exactly. The inputs are large."
+    buckets: [Max flow or matching, Min-cost flow, NP-hard in general]
+    items:
+      - { t: "Each engineer takes up to 5 tickets and lists the products they know. Assign as many tickets as possible", b: 0, why: "Limits on both sides and a yes/no list of pairs. Capacity 5 per engineer." }
+      - { t: "All tickets must be assigned, and each engineer and ticket pair has its own travel time. Minimise the total", b: 1, why: "Now pairs have different costs, so counting is not enough." }
+      - { t: "What is the smallest number of cables whose failure separates two data centres?", b: 0, why: "Capacity 1 on each cable. The minimum cut is the answer." }
+      - { t: "Every job needs one technician and one van. Only certain (technician, van, job) triples work, and nothing is used twice. Fill the most jobs", b: 2, why: "Three-dimensional matching. Allowed triples cannot be written as allowed pairs." }
+      - { t: "Split 40 jobs of different lengths over 5 identical machines so that the last one finishes early", b: 2, why: "Balancing totals is a form of partition. A flow would cut jobs into pieces." }
+      - { t: "Each order must travel whole along one route, and orders of different sizes share the links", b: 2, why: "Unsplittable flow. The flow model is free to split an order." }
+      - { t: "Each paper needs 3 reviewers, each reviewer takes at most 6, and conflicts of interest are forbidden. Is it possible?", b: 0, why: "Leave out forbidden pairs. It is possible if the maximum flow is three times the number of papers." }
+      - { t: "Match couriers with parcels, one each, to earn the highest total fee", b: 1, why: "Maximum total weight is minimum cost with the sign changed." }
+    why: "Ask three questions. Is it pairs or triples? May the amounts be split? Do pairs have different prices? The answers lead you to the bucket."
+  - id: project-selection
+    type: fill
+    title: Choose features with a minimum cut
+    level: 5
+    prompt: |
+      Each feature earns money, but needs some shared systems. A system is paid for once, however many features use it. Complete the network that finds the most profitable set.
+    lang: python
+    text: |
+      g = FlowNetwork()
+      for feature, revenue in features.items():
+          g.add_link("source", feature, ___1___)
+      for system, cost in systems.items():
+          g.add_link(system, ___2___, cost)
+      for feature, system in needs:
+          g.add_link(___3___, ___4___, ___5___)
+
+      best_profit = sum(features.values()) ___6___ g.min_cut("source", "sink")
+      side = g.reachable_in_residual("source")
+      build = [f for f in features if f in side]
+    blanks: [[revenue], ["\"sink\"", "'sink'"], [feature], [system], [INFINITY], ["-"]]
+    bank: [cost, "\"source\"", "1", "+", "revenue - cost", "0"]
+    why: |
+      Cutting `source → feature` means you give up its revenue. Cutting `system → sink` means you pay for the system. An infinite link can never be cut, so
+      if you keep a feature, you must pay for all its systems. The cut is therefore *lost revenue + paid costs*, and making it as small as possible makes the profit as large as possible.
+      The direction of the infinite link matters: from the system to the feature, it would never leave the source side, and features would look free.
+      Features on the source side are the ones you build.
+    hint: "Say what it costs you to cut each kind of link."
+  - id: tell-the-director
+    type: explain
+    title: "\"Your tool is broken. Hire two people.\""
+    level: 4
+    audience: The operations director of the repair company, who is annoyed and not technical
+    seconds: 75
+    prompt: |
+      Tomorrow has 12 jobs and 12 technicians. Your tool fills 10. Four jobs need a gas licence, and two technicians hold one. Each technician does one job a day.
+      The director wants to hire two general technicians. Answer out loud.
+    rubric:
+      - "Says early that 10 is the most that any plan could fill, not only this tool"
+      - "Gives the proof in plain words: 4 gas jobs, 2 people allowed to do them"
+      - "Says that two hires without the licence would leave the number at 10"
+      - "Offers at least one option that does help: license two current people, hire licensed ones, or move two gas jobs"
+      - "Uses no words such as flow, cut, graph or algorithm"
+      - "Ends with a clear next step or a question for the director"
+    model: |
+      "Ten is the most anybody could fill tomorrow, with any tool, and I can show you why in one line. You have four gas jobs, and two people
+      who are allowed to do gas work. So two gas jobs must wait. The other eight are all covered. If you hire two general technicians, you will still be at ten,
+      because the missing thing is the licence and not hands. Two things would help. For tomorrow, we can ask two gas customers to move to Thursday. For next month,
+      paying for the licence for two of your current people fixes it without new salaries. Shall I check how many days last month had this same problem, so you can
+      see whether the course pays for itself?"
+    why: "You turned a minimum cut into a sentence that a director can repeat. The proof defends the tool, and the bottleneck gives a better decision than the one on the table."

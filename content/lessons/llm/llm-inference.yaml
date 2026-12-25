@@ -1,0 +1,386 @@
+id: llm-inference
+track: llm
+title: KV cache, batching and serving latency
+minutes: 45
+hook: |
+  Your self-hosted assistant was instant in the demo, with one user. On Monday 60 analysts log in. The first word now takes 14 seconds,
+  and text freezes in mid-sentence whenever someone uploads a contract. The GPU dashboard says **100 percent busy**, so the client offers
+  to buy a second machine. Before they sign, you need to know: busy doing *what*?
+predict:
+  q: |
+    A model has 8 billion weights at 2 bytes each, so 16 GB. The GPU can read its memory at 3.35 TB per second. To write one
+    token for one user, it must read every weight once. How many tokens per second can one user get at most, even if the arithmetic were free?
+  a: |
+    About **209**: `3,350 GB/s ÷ 16 GB`. For one user, *memory bandwidth* is the limit and the arithmetic units are mostly idle. So
+    serving 30 users from the same pass over the weights costs little more than serving one. This is the whole case for batching.
+layers:
+  child: |
+    A bus is slow to drive around town, but it can carry one child or fifty. So we fill the bus. And we let children get on and off at every stop,
+    not only at the end of the line.
+  client: |
+    Each answer has two parts: reading your question and then writing the reply. Long documents make the first part slow. Many users at once
+    compete for the machine's memory. We tune both separately, so more hardware is not always the first answer.
+  engineer: |
+    Prefill processes the prompt in parallel and is usually limited by compute. Decode emits one token per step and is limited by memory
+    bandwidth. The KV cache avoids recomputing the past, but it takes memory for every live token, so memory sets concurrency. Continuous batching,
+    paged KV memory and chunked prefill keep the GPU full without freezing anyone's stream.
+diagram:
+  caption: The scheduler decides again at every step
+  nodes:
+    - { id: users, label: Requests, x: 0, y: 1, kind: actor }
+    - { id: queue, label: Waiting queue, x: 1, y: 1, kind: queue }
+    - { id: sched, label: Scheduler, sub: runs every step, x: 2, y: 1, kind: service }
+    - { id: prefill, label: Prefill, sub: reads the prompt, x: 3, y: 0, kind: compute }
+    - { id: decode, label: Decode, sub: one token per user, x: 3, y: 2, kind: compute }
+    - { id: kv, label: KV cache blocks, sub: GPU memory, x: 4, y: 1, kind: store }
+    - { id: out, label: Token stream, x: 3, y: 4, kind: actor }
+  edges:
+    - { from: users, to: queue }
+    - { from: queue, to: sched, label: admit if memory }
+    - { from: sched, to: prefill }
+    - { from: sched, to: decode }
+    - { from: prefill, to: kv, label: write }
+    - { from: kv, to: decode, label: read and append }
+    - { from: decode, to: out }
+  steps:
+    - { focus: [users, queue], say: "A request waits until the scheduler lets it in. Waiting time is part of the **time to first token**." }
+    - { focus: [queue, sched, kv], say: "The scheduler admits a request only if there are free KV blocks for it. Memory is usually the gate, not arithmetic." }
+    - { focus: [prefill, kv], say: "**Prefill** pushes the whole prompt through in parallel and stores a key and a value per token, per layer. The first output token comes from here." }
+    - { focus: [decode, kv], say: "**Decode** then runs one step per token. Each step reads all the weights and every running user's cache, and appends one entry per user." }
+    - { focus: [sched, decode], say: "After **every** step, finished users leave and waiting users join. This is continuous batching." }
+    - { focus: [prefill, decode], say: "The conflict: a 60,000-token prefill in one piece blocks every decode. Split it into chunks and each step carries a bit of both." }
+sections:
+  - h: Two phases, two bottlenecks
+    md: |
+      | | Prefill | Decode |
+      |---|---|---|
+      | Work | The whole prompt at once | One token per step |
+      | Usual limit | Compute | Memory bandwidth |
+      | The user feels it as | **TTFT**, time to first token | **TPOT**, time per output token |
+      | Gets worse with | Long prompts, queues | Large models, very large batches |
+
+      `total time ≈ TTFT + (output tokens − 1) × TPOT`
+
+      Always report the two separately. An average "latency of 6 seconds" could be a slow start or a slow stream, and the fixes are different.
+
+      "GPU utilisation 100 percent" tells you only that *something* was running. A decode with one user also shows 100 percent while it does about
+      one thirtieth of the useful work.
+  - h: "The KV cache: speed paid for in memory"
+    md: |
+      Without a cache, writing token 1,000 means computing keys and values for the 999 tokens before it, again. The cache keeps them. The price is memory:
+
+      `bytes per token = 2 × layers × KV heads × head size × bytes per number`
+
+      For Llama 3 8B in 16-bit: `2 × 32 × 8 × 128 × 2 = 131,072`, so 128 KiB per token. A conversation of 8,192 tokens holds
+      **1 GiB**. For the 70B model it is 320 KiB per token.
+
+      So the number of users at once is roughly `free GPU memory ÷ (live tokens per user × bytes per token)`. The *context window* on the product page is what one user may
+      use. The memory decides how many can use it together.
+    reveal:
+      q: Does the KV cache remove the quadratic cost of attention?
+      a: |
+        No. It removes *repeated* work on keys, values and earlier outputs. Each new token must still be compared with all earlier ones. A decode step costs more as
+        the context grows, and the total over a long answer is still quadratic, with a much smaller constant.
+  - h: Batching without making anyone wait
+    md: |
+      **Static batching** collects requests, runs them together, and returns when the longest is finished. Someone who needs 10 tokens waits for
+      someone who needs 1,000, and finished slots sit empty.
+
+      **Continuous batching** (first described as *iteration-level scheduling* in the Orca paper, 2022) decides again after every step. For GPT-3 175B, Orca
+      reported 36.9 times the throughput of NVIDIA FasterTransformer at the same latency.
+
+      But memory must also be flexible. If you reserve the maximum length for each user, most of it stays empty. **PagedAttention** splits each cache into small blocks
+      with a lookup table, like virtual memory in an operating system. Blocks are allocated when needed and can be shared by requests with the same prefix.
+
+      There is a cost to this optimism. If all running answers grow at once, the blocks run out. The server then **preempts** a request: it drops the request's cache and
+      later computes it again. A rising preemption count means you admitted too many users.
+  - h: Stop long prompts from freezing short ones
+    md: |
+      A long prefill can take more than a second. If it runs as one step, every other user's stream stops. Three answers, in order of effort:
+
+      1. **Chunked prefill.** Cut the prompt into pieces of, say, 512 tokens and mix one piece into each step. Streams stay smooth. The long prompt itself finishes a little later.
+      2. **Prefix caching.** If requests share the same opening tokens, reuse their blocks. It works only on an *exact* match from the first token. A timestamp at the top destroys it.
+      3. **Disaggregation.** Run prefill and decode on different GPUs and send the cache across the network. Each side is tuned for its own limit. It needs
+         enough traffic to fill both pools and a fast link between them.
+  - h: Spend idle compute to go faster
+    md: |
+      Decode leaves arithmetic units idle, and **speculative decoding** uses them. A small draft model guesses, say, 4 tokens. The large model checks all 4 in *one* pass, accepts the matching start, and
+      replaces the first miss. With the right acceptance rule, the output distribution is **exactly** that of the large model. It is not a quality trade-off. The 2022 paper from Google reported
+      2 to 3 times faster decoding for an 11-billion-parameter T5.
+
+      It helps when the batch is small and the text is predictable, such as code edits. At high load the compute is no longer idle, and rejected guesses take capacity from other users.
+
+      The last idea is about measurement. **Goodput** counts only requests that met their latency target. A server can show record throughput while every user waits 12 seconds. Raise the load until p95 TTFT or
+      TPOT breaks its limit. *That* is your capacity.
+real:
+  name: "vLLM: borrowing virtual memory from operating systems"
+  md: |
+    In 2023 a team led from UC Berkeley measured how well serving systems used their KV memory. In the worst case only **20.4 percent** held real tokens. The rest was reserved for answers that might
+    become long, or lost to fragments. Their fix, PagedAttention, stores each cache in fixed-size blocks that need not be next to each other. The paper reports 2 to 4 times the
+    throughput of earlier systems, including Orca, at the same latency. The model and the arithmetic did not change. Better *memory allocation* gave the gain, and vLLM became one of the most used
+    open-source serving engines.
+numbers:
+  - { n: "128 KiB", what: "KV cache per token for Llama 3 8B in 16-bit, so 8K tokens take 1 GiB" }
+  - { n: "320 KiB", what: KV cache per token for Llama 3 70B in 16-bit }
+  - { n: "3.35 TB/s", what: "memory bandwidth of an NVIDIA H100 SXM, which has 80 GB" }
+  - { n: "2 to 4×", what: throughput gain in the vLLM paper from better memory management }
+  - { n: "bandwidth ÷ weights", what: upper limit on decode steps per second }
+say: |
+  "I split latency into time to first token and time per output token. The first is queueing plus prefill, which is limited by compute. The second is decode, which is limited by
+  memory bandwidth, because each step reads all the weights. The KV cache avoids recomputing the past, but it costs memory for every live token, 128 kilobytes for Llama 3 8B, so memory
+  sets how many users fit. I would use continuous batching with paged KV memory, chunk long prefills so that they do not freeze other streams, and reuse shared prefixes. Then I
+  would raise the load until p95 breaks the target, and call that the capacity. If first tokens are slow, I check the queue, KV usage and prompt length before I ask for GPUs."
+traps:
+  - "Quoting GPU utilisation as proof that you need more GPUs. Look at KV usage, queue length and tokens per second."
+  - "Saying that a bigger batch is always better. Throughput rises, but past a point each user's stream slows down and p95 breaks."
+  - "Calling speculative decoding a quality trade-off. With correct acceptance the distribution is unchanged. The trade-off is compute."
+  - "Sizing for the context window in the model card instead of for live tokens per user."
+cards:
+  - { q: "Which phase sets TTFT, and which sets TPOT?", a: "Queueing and prefill set TTFT. Decode sets TPOT." }
+  - { q: "Give the KV cache size per token.", a: "`2 × layers × KV heads × head size × bytes per number`. The 2 is for key and value." }
+  - { q: "What does continuous batching change compared with static batching?", a: "The batch is chosen again after every step, so short answers leave early and waiting requests join at once." }
+  - { q: "What does a rising preemption count mean?", a: "Running requests outgrew the KV memory. Some caches are dropped and recomputed. Admit fewer or shorter requests." }
+  - { q: "Why does batching help decode so much?", a: "One pass over the weights serves every user in the batch, and reading the weights is the expensive part." }
+  - { q: "When does speculative decoding stop helping?", a: "At high load, when compute is no longer idle, or when the draft is often rejected." }
+  - { q: "What is goodput?", a: "The rate of requests that meet their latency targets, not simply the rate completed." }
+links:
+  - { t: "vLLM: Memory Management with PagedAttention", u: "https://arxiv.org/abs/2309.06180" }
+  - { t: "Orca (OSDI 2022)", u: "https://www.usenix.org/conference/osdi22/presentation/yu" }
+  - { t: "Sarathi-Serve: chunked prefill", u: "https://arxiv.org/abs/2403.02310" }
+  - { t: "Fast Inference via Speculative Decoding", u: "https://arxiv.org/abs/2211.17192" }
+games:
+  - id: how-many-users
+    type: estimate
+    title: How many conversations fit?
+    level: 5
+    prompt: |
+      You serve Llama 3 8B in 16-bit on one 80 GB GPU. Use decimal units (1 GB = 10⁹ bytes).
+
+      - The server may use 90 percent of the memory. Weights take 16 GB, and other working memory takes 2 GB.
+      - The model has 32 layers, 8 KV heads and a head size of 128, and stores 2 bytes per number.
+      - Each active conversation holds 6,000 live tokens on average. The first 2,000 are the **same instructions for everyone**, and prefix caching is on, so they are stored once.
+      - Blocks are paged, so waste is close to zero.
+
+      About how many conversations can be active at once?
+    calc: "(80e9*0.9 - 16e9 - 2e9 - 2000*2*32*8*128*2) / (4000 * 2*32*8*128*2)"
+    answer: 102.5
+    unit: conversations
+    within: 1.2
+    steps:
+      - "Memory for the cache: `72 − 16 − 2 = 54 GB`."
+      - "Per token: `2 × 32 × 8 × 128 × 2 = 131,072 bytes`."
+      - "Shared instructions, stored once: `2,000 × 131,072 = 0.26 GB`."
+      - "Per conversation, private part only: `4,000 × 131,072 = 0.524 GB`."
+      - "`(54 − 0.26) / 0.524 ≈ 102`."
+    why: "Without sharing, the answer is about 69. So one setting gives half as many users again, on the same GPU. It works only while the opening tokens are identical. These are averages, so admit fewer than 102, or a burst of long conversations will cause preemptions."
+    hint: "Count the shared tokens once for the server, not once for each user."
+  - id: symptom-to-cause
+    type: match
+    title: Read the serving dashboard
+    level: 4
+    prompt: "Each row comes from a different deployment. Match the pattern to its most likely cause."
+    pairs:
+      - { l: "TTFT rose from 0.4 s to 5 s, the queue is empty, TPOT is normal. Average prompt length went from 2K to 40K", r: Prefill compute for the longer prompts }
+      - { l: "TTFT is high only at peak. KV usage is 99% and 40 requests are waiting", r: No free cache memory to admit new requests }
+      - { l: "One user on an idle server gets slow but steady tokens, and the arithmetic units are mostly idle", r: Memory bandwidth limits how fast the weights can be read }
+      - { l: "Every stream pauses for about a second whenever somebody uploads a document", r: A long prefill runs as one unbroken step }
+      - { l: "Token throughput falls while the preemption counter climbs, and the same prompts are processed twice", r: Too many requests were admitted and outgrew the cache }
+      - { l: "After a release, prefix reuse fell from 85% to 2%. Prompt length did not change", r: A changing value was placed near the start of the prompt }
+    why: "Start with one split: is it TTFT or TPOT? Then for TTFT ask whether requests are *waiting* or being *read*. Those two questions separate most serving incidents."
+  - id: speculative-round
+    type: trace
+    title: One round of speculative decoding
+    level: 5
+    prompt: "The system samples at temperature 1. Follow one round and show that quality is preserved."
+    setup: |
+      A draft model proposes four tokens. `q` is the draft's probability for its token, `p` is the large model's probability for the same token, and `u` is a random number between 0 and 1.
+
+      | Position | 1 | 2 | 3 | 4 |
+      |---|---|---|---|---|
+      | q (draft) | 0.6 | 0.8 | 0.5 | 0.7 |
+      | p (large) | 0.9 | 0.6 | 0.2 | 0.7 |
+      | u | 0.95 | 0.70 | 0.55 | 0.01 |
+
+      Rule: accept if `u < min(1, p / q)`. Stop at the first rejection.
+    steps:
+      - q: "What is the probability of accepting the token at position 1?"
+        a: ["1", "1.0", "100%"]
+        why: "The large model likes it even more than the draft does, so `min(1, 0.9 / 0.6) = 1`."
+      - q: "What is the probability of accepting the token at position 2?"
+        a: ["0.75", ".75", "75%"]
+        why: "`0.6 / 0.8 = 0.75`. Here `u = 0.70`, so it is accepted."
+      - q: "What happens to the token at position 3?"
+        a: ["Rejected and replaced"]
+        options: ["Accepted", "Rejected and replaced", "Kept but marked for review"]
+        why: "`0.2 / 0.5 = 0.4`, and `u = 0.55` is higher."
+      - q: "What happens to the token at position 4, where p equals q?"
+        a: ["Thrown away"]
+        options: ["Accepted", "Thrown away", "Moved to position 3"]
+        why: "It was guessed on the assumption that position 3 was right. That context no longer exists."
+      - q: |
+          The replacement for position 3 is drawn from `max(0, p − q)`, rescaled to add up to 1. There, over the tokens X, Y, Z, the draft had `0.5, 0.3, 0.2` and the large model has `0.2, 0.4, 0.4`.
+          What is the probability of Z, to two decimals?
+        a: ["0.67", ".67", "2/3", "67%"]
+        why: "`max(0, p − q)` gives `0, 0.1, 0.2`. Rescaled, Z has `0.2 / 0.3 = 0.67`. X was the draft's guess and was over-proposed, so it cannot be drawn again here."
+      - q: "How many output tokens did this round produce with one pass of the large model?"
+        a: ["3", "three"]
+        why: "Two accepted and one replacement. The minimum is always one, so the large model never makes less progress than normal decoding."
+      - q: "The server now runs at full load with large batches. What is the most likely effect of speculation?"
+        a: ["Throughput may fall"]
+        options: ["Throughput may fall", "Answers become less accurate", "KV cache per user halves"]
+        why: "The compute is no longer idle. Rejected guesses use capacity that other users needed."
+    why: "Accepting with probability `p / q` and filling the gap from `p − q` together reproduce `p` exactly. So you pay in compute, never in quality."
+  - id: continuous-batching
+    type: code
+    title: Simulate the scheduler
+    level: 5
+    prompt: |
+      Write the core of a continuous-batching scheduler. Each job is `[arrival, promptTokens, outputTokens]`, and the jobs are sorted by arrival.
+      `capacity` is the number of tokens that the KV cache can hold.
+
+      - A job reserves `promptTokens + outputTokens` from the step it starts until the step it emits its last token, including that step.
+      - Jobs start in order. If the next job does not fit, **later jobs must wait too**, even if they would fit.
+      - A job can start in any step at or after its arrival. It emits one token per step, beginning in the step it starts.
+      - A job that is larger than the whole capacity is rejected at once. It gets `-1` and blocks nobody.
+
+      Return, for each job, the step in which it emits its last token. Steps start at 0.
+    fn: finishSteps
+    starter: |
+      function finishSteps(jobs, capacity) {
+        return jobs.map(([arrival, prompt, output]) => arrival + output - 1)
+      }
+    tests:
+      - { in: [[[0, 10, 3], [0, 10, 1], [0, 10, 2]], 26], out: [2, 0, 2] }
+      - { in: [[[0, 5, 5]], 10], out: [4] }
+      - { in: [[[0, 5, 6]], 10], out: [-1] }
+      - { in: [[], 100], out: [] }
+      - { in: [[[0, 50, 10], [1, 80, 5], [2, 1, 1]], 100], out: [9, 14, 10] }
+      - { in: [[[0, 90, 5], [0, 200, 1], [1, 3, 2]], 100], out: [4, -1, 2] }
+      - { in: [[[0, 1, 2], [50, 1, 2]], 3], out: [1, 51] }
+      - { in: [[[0, 40, 4], [0, 40, 8], [0, 30, 10], [0, 30, 2], [3, 60, 5]], 100], out: [3, 7, 13, 9, 18] }
+    solution: |
+      function finishSteps(jobs, capacity) {
+        let now = 0, used = 0, running = []
+        const release = () => {
+          running = running.filter(r => {
+            if (r.last < now) { used -= r.need; return false }
+            return true
+          })
+        }
+        return jobs.map(([arrival, prompt, output]) => {
+          const need = prompt + output
+          if (need > capacity) return -1
+          now = Math.max(now, arrival)
+          release()
+          while (used + need > capacity) {
+            now = Math.min(...running.map(r => r.last)) + 1
+            release()
+          }
+          const last = now + output - 1
+          running.push({ last, need })
+          used += need
+          return last
+        })
+      }
+    python: |
+      import heapq
+
+      def finishSteps(jobs, capacity):
+          now, used, running, out = 0, 0, [], []
+          for arrival, prompt, output in jobs:
+              need = prompt + output
+              if need > capacity:
+                  out.append(-1)
+                  continue
+              now = max(now, arrival)
+              while running and (running[0][0] < now or used + need > capacity):
+                  last, freed = heapq.heappop(running)
+                  used -= freed
+                  now = max(now, last + 1)
+              last = now + output - 1
+              heapq.heappush(running, (last, need))
+              used += need
+              out.append(last)
+          return out
+    hints:
+      - "You do not need to loop over every step. Time only matters when a job arrives or finishes."
+      - "Keep one `now` for the queue. It never goes backwards, because jobs start in order."
+      - "If the next job does not fit, jump to the step after the earliest finish among the running jobs, free that memory, and check again."
+    complexity: "O(n log n) with a heap of finish times. The simple array version is O(n²)."
+    say: "I jump between events instead of simulating every token. For each job in order, I move time to its arrival, free what has finished, and if it does not fit I jump to the next finish. A heap makes that log n. Then I would point out the weakness: strict order means that one large prompt holds up small ones."
+    why: "In the fifth test, a tiny job needs 2 tokens of memory but waits until step 10, because an 85-token job is ahead of it. This is head-of-line blocking. Real servers trade strict fairness for utilisation, and they often reserve less than the worst case and accept some preemption."
+    hint: "Which moments can change whether the next job fits?"
+  - id: friday-freeze
+    type: sim
+    title: "Incident: 60 analysts and a frozen screen"
+    level: 5
+    role: Forward deployed engineer at a bank
+    prompt: "A self-hosted model runs on one GPU inside the bank. Since yesterday's release the assistant is almost unusable. The head of research is on the call."
+    meters:
+      - { id: speed, label: User experience, start: 15 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "First words take 14 seconds. The GPU shows 100 percent. The client's IT lead says: \"We will order a second server today.\" What do you do first?"
+        choices:
+          - { t: "Open the serving metrics: queue length, KV cache usage, preemptions, prompt length", to: s2, fx: { trust: 5 }, say: "KV usage is 99%. 38 requests are waiting, and preemptions rise every minute. Average prompt length went from 3,000 to 41,000 tokens yesterday." }
+          - { t: "Agree to the order, since the GPU is clearly at its limit", to: s1b, fx: { trust: -10 }, say: "Delivery takes three weeks. The analysts are waiting now." }
+          - { t: "Raise the maximum number of concurrent requests, so that the queue drains", to: s1b, fx: { speed: -10, trust: -15 }, say: "The queue shrinks and everything gets slower. More requests share the same full cache, and preemptions double." }
+      s1b:
+        text: "Ten minutes later nothing is better. The head of research asks, \"Do we know what is wrong, or are we guessing?\""
+        choices:
+          - { t: "\"I was guessing. Give me five minutes with the server's own metrics.\"", to: s2, fx: { trust: 10 }, say: "KV usage is 99%, 38 requests are waiting, and prompts jumped from 3,000 to 41,000 tokens yesterday." }
+          - { t: "Restart the server to clear the cache", to: dead, fx: { trust: -35 }, say: "All 60 sessions drop. They reconnect together, and every prompt has to be read again at once." }
+      s2:
+        text: "Yesterday's release began to send the **whole** contract with every question, instead of the relevant sections. You need relief now. The release can be switched off with a flag."
+        choices:
+          - { t: "Switch the flag off, so prompts return to about 3,000 tokens, and tell users what changed", to: s3, fx: { speed: 60, trust: 15 }, say: "The running requests finish, the cache drains, and first words are back under a second." }
+          - { t: "Turn on chunked prefill and leave the whole contracts in place", to: s2b, fx: { speed: 5, trust: -10 }, say: "Streams stop freezing, but people still wait 13 seconds to start. Chunking smooths the work. It does not create memory." }
+          - { t: "Turn on speculative decoding, to finish answers sooner", to: s2b, fx: { speed: -5, trust: -10 }, say: "The draft model needs memory too. The cache is now even smaller." }
+      s2b:
+        text: "The queue is still 35 long. Each request holds about 41,000 live tokens, over 5 GB each. The cache is the limit."
+        choices:
+          - { t: "Switch the release off, and send the relevant sections again", to: s3, fx: { speed: 60, trust: 5 }, say: "Fewer live tokens per request means more requests fit. Recovery takes a minute." }
+          - { t: "Limit answers to 200 tokens, to free memory sooner", to: weak, fx: { speed: 10, trust: -10 }, say: "The prompts hold the memory, not the answers. You gain almost nothing and cut off the analyses." }
+      s3:
+        text: "The service is healthy. The product owner says that whole contracts gave **better answers** on some cross-reference questions, and she wants the feature back next week."
+        choices:
+          - { t: "Measure which questions need whole contracts, route those to a limited queue, and load-test at 60 users with a p95 target", to: win, fx: { trust: 25, speed: 10 }, say: "One question in twelve needs the whole contract. Those get their own limit and a \"this takes longer\" message." }
+          - { t: "Refuse. Whole contracts do not fit on this hardware", to: weak, fx: { trust: -10 }, say: "It is safe, but she had a real quality gain, and you left it on the table." }
+          - { t: "Turn it back on, and order the second server to cover it", to: dead, fx: { trust: -30 }, say: "Twice the memory does not cover thirteen times the tokens. Next Friday looks the same, with a larger invoice." }
+      win: { text: "The feature returns, p95 holds at 60 users, and the bank delays the purchase until the measured load requires it. You found *which resource* was full, removed the cause, and turned the argument into numbers.", end: win }
+      weak: { text: "The incident is over, but either the users or the product lost something that a better question would have saved.", end: partial }
+      dead: { text: "The outage lasts all afternoon. No metric ever said \"add load\" or \"add hardware\". It said that the cache was full of very long prompts.", end: fail }
+    why: "GPU utilisation cannot tell you what is scarce. KV usage, queue length and prompt length can. Reduce live tokens first, then measure, then buy."
+  - id: chat-and-contracts
+    type: design
+    title: Chat and contracts on the same service
+    level: 5
+    prompt: "Design the serving layer for an assistant that handles short chats **and** 60,000-token contracts. Traffic is modest: 8 requests a second at peak."
+    budget: 8
+    unit: effort and hardware points
+    needs:
+      - "First token within 1 second (p95) for short chats"
+      - No visible freeze in a stream while a contract is being read
+      - "Every request starts with the same 2,000-token instructions, which should not be recomputed each time"
+      - Keep serving if one GPU server is lost
+      - "In a burst, slow down in a controlled way, with no storm of preemptions"
+    parts:
+      - { id: cont, name: Continuous batching with paged KV cache, cost: 1, note: Requests join and leave at every step }
+      - { id: static, name: Static batches of 64, cost: 1, note: Wait until the batch is full for the best throughput }
+      - { id: chunk, name: Chunked prefill, cost: 1, note: Long prompts are read in small pieces between decode steps }
+      - { id: disagg, name: Separate prefill and decode clusters, cost: 6, note: Cache moves over a fast network }
+      - { id: prefix, name: Prefix caching, cost: 1, note: Reuses blocks for identical opening tokens }
+      - { id: replica, name: Second GPU server behind a balancer, cost: 4, note: Either server can take all traffic at reduced speed }
+      - { id: admit, name: Admission limit by live tokens, cost: 1, note: Queues new work before the cache is full }
+      - { id: spec, name: Speculative decoding, cost: 2, note: A draft model guesses ahead }
+    checks:
+      - { label: Short chats start quickly, all: [cont], none: [static], why: "With static batches a chat waits for the batch to fill and then for the longest answer in it." }
+      - { label: Contracts do not freeze other streams, any: [chunk, disagg], why: "Either split the long prefill into pieces or move it to other GPUs." }
+      - { label: Shared instructions are computed once, all: [prefix], why: "The first 2,000 tokens are identical, so their blocks can be reused." }
+      - { label: One server can be lost, all: [replica], why: "Software settings do not replace a missing machine." }
+      - { label: Bursts do not cause preemption storms, all: [admit], why: "Without a limit on live tokens the cache overfills, and the server repeats work exactly when it is busiest." }
+    model: [cont, chunk, prefix, replica, admit]
+    why: "Disaggregation solves the freeze as well, but at 8 requests a second it takes the money that you need for a second server. Speculative decoding speeds up streams, which nobody complained about. Match each part to a stated need."
+    hint: "Two parts solve the freeze. Which one leaves enough budget for redundancy?"

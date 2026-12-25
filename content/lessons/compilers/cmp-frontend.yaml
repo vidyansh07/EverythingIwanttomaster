@@ -1,0 +1,371 @@
+id: cmp-frontend
+track: compilers
+title: Lexing, parsing and syntax trees
+minutes: 35
+hook: |
+  In February 2017 private messages, cookies and passwords from strangers' websites began to appear inside ordinary web pages. Some
+  had already been saved by search engines. The cause was in a parser at Cloudflare. At the end of a buffer it asked
+  "am I **exactly** at the end?" when it should have asked "am I at **or past** the end?" One step too far, and it kept
+  reading other people's memory.
+predict:
+  q: |
+    A program gets the text `10 - 3 - 2 * 2`. Before it can compute anything, it must decide which operation belongs to
+    which. What information does it need that is *not* in the text?
+  a: |
+    Two rules. **Precedence**: `*` holds its neighbours more tightly than `-`. **Associativity**: a row of `-` groups from the
+    left. With both, the text means `(10 - 3) - (2 * 2) = 3`. If you group from the right, you get `10 - (3 - 4) = 11`.
+    The parser's job is to turn a flat line into a tree in which the grouping is no longer in doubt.
+layers:
+  child: |
+    When you read a sentence, you first see letters, then words, then who did what to whom. A computer does the same with code.
+    First it finds the words. Then it draws a family tree of the words, so it knows which ones belong together.
+  client: |
+    Before software can act on instructions, it must understand their structure without guessing. This step does that. It also decides
+    how good your error messages are, and it is where many security problems begin, because it is the first code to touch
+    text from outside.
+  engineer: |
+    A lexer groups characters into tokens, usually with a finite automaton. A parser applies a grammar to tokens and builds a
+    tree. Semantic analysis then resolves names and types on that tree. Regular expressions can describe the tokens but
+    not nesting, which needs a stack: either an explicit one or the call stack of a recursive-descent parser.
+diagram:
+  caption: From characters to a checked tree
+  nodes:
+    - { id: text, label: "a - b * 2", sub: characters, x: 0, y: 1, kind: actor }
+    - { id: lexer, label: Lexer, sub: finite automaton, x: 1, y: 1, kind: compute }
+    - { id: tokens, label: Tokens, sub: NAME OP NAME OP NUM, x: 2, y: 1, kind: queue }
+    - { id: parser, label: Parser, sub: grammar + stack, x: 3, y: 1, kind: compute }
+    - { id: ast, label: Syntax tree, sub: "- at the top", x: 4, y: 1, kind: store }
+    - { id: sema, label: Names and types, x: 4, y: 3, kind: compute }
+    - { id: ir, label: To the optimiser, x: 2, y: 3, kind: external }
+  edges:
+    - { from: text, to: lexer }
+    - { from: lexer, to: tokens }
+    - { from: tokens, to: parser }
+    - { from: parser, to: ast }
+    - { from: ast, to: sema }
+    - { from: sema, to: ir }
+  steps:
+    - { focus: [text, lexer], say: "The lexer reads characters and takes the **longest** match, so `>=` is one token and not `>` then `=`." }
+    - { focus: [tokens], say: "Spaces and comments are usually gone. Each token keeps its line and column, which later makes a good error message possible." }
+    - { focus: [parser], say: "The parser asks for tokens one at a time and uses the grammar to decide what each one belongs to." }
+    - { focus: [ast], say: "The tree for `a - b * 2` has `-` at the top and `b * 2` below it. Precedence is now a shape, not a rule." }
+    - { focus: [sema, ir], say: "Only now can the compiler ask what `a` refers to and whether it can be subtracted. Then the tree is lowered to simpler code." }
+sections:
+  - h: Why there are two steps and not one
+    md: |
+      The split follows a real boundary in difficulty.
+
+      | Step | Pattern it must recognise | Machine needed |
+      |---|---|---|
+      | **Lexer** | "digits, then maybe a dot, then digits" | Finite automaton: a fixed number of states, no memory |
+      | **Parser** | "every `(` has its own `)`, to any depth" | A stack, to remember what is still open |
+      | **Semantic check** | "this name was declared, and is a number" | A symbol table: facts from elsewhere in the file |
+
+      A classic regular expression has no counter, so it cannot check nesting of any depth. That is the real reason not to
+      parse HTML or JSON with one. Some regex engines add recursion, but then you are writing a parser in a hard-to-read language.
+
+      The boundary leaks in real languages. In C, `a * b;` declares a pointer if `a` is a type and multiplies if `a` is a
+      variable. The parser cannot tell without the symbol table. Newer languages choose syntax that avoids such traps.
+  - h: Recursive descent and precedence
+    md: |
+      A **recursive-descent** parser has one function per grammar rule. The functions call each other, so the call stack
+      *is* the parse stack. It is easy to write, easy to debug, and gives you control over error messages. GCC, Clang, V8 and
+      TypeScript all use hand-written parsers of this kind.
+
+      Operators need one more idea. A **Pratt parser** gives each operator a binding power, and one loop handles them all:
+
+      ```python
+      def parse(min_bp):
+          left = atom()
+          while power(peek()) > min_bp:
+              op = next_token()
+              left = (op, left, parse(right_power(op)))
+          return left
+      ```
+
+      For a left-grouping operator, `right_power` equals its power, so an equal operator stops the inner call. For a
+      right-grouping one, such as exponent, it is one lower, so an equal operator continues the inner call.
+    reveal:
+      q: "A naive grammar has the rule `expr → expr - term`. Why does it hang a recursive-descent parser?"
+      a: |
+        The function for `expr` calls `expr` first, without reading a token, so it calls itself forever. This is **left
+        recursion**. Rewrite it as `term (- term)*` with a loop, and build the tree from the left inside the loop.
+  - h: Two trees, and why tools care
+    md: |
+      A **concrete syntax tree** keeps everything: brackets, commas, comments, spacing. An **abstract syntax tree** (AST) keeps
+      only meaning. A compiler wants the second. A formatter needs the first, because deleting your comments would be
+      unacceptable.
+
+      Trees power much more than compilers: linters, code search, automatic refactoring, query planners and template engines. Tree-sitter keeps a
+      concrete tree up to date as you type, so an editor can colour code that is broken half of the time. Coding
+      agents use the same trees to list a file's functions without reading all of it.
+  - h: Parsers are a security boundary
+    md: |
+      A parser is often the first code to touch hostile input. Three failures matter in interviews:
+
+      1. **Injection.** Building SQL by joining strings lets a user's text change the *tree*. A bound parameter arrives after the
+         statement is parsed, so it can only ever be a value.
+      2. **Two parsers, two answers.** If a proxy and a server disagree about where a request ends, an attacker hides
+         one request inside another. This is HTTP request smuggling.
+      3. **Resource use.** Deep nesting can overflow the stack of a recursive parser, and a backtracking regex can take exponential
+         time. Set limits on depth and size.
+
+      The safe habit is "parse, don't validate". Turn input into a typed structure once at the edge, and pass on only that.
+  - h: Good errors need recovery
+    md: |
+      A parser that stops at the first mistake is easy. An editor needs *all* the mistakes, while the file is incomplete. The
+      usual trick is **panic mode**: report, skip to a safe token such as `;` or `}`, and continue. Skip too little and
+      one typo reports forty errors. Skip too much and you hide real ones.
+
+      There is one more trick. A good parser accepts common *wrong* programs on purpose. It has a rule for `if (x = 5)` or for a missing comma, so
+      it can say what you probably meant. A message such as "unexpected token" only tells you where the parser gave up.
+real:
+  name: Cloudbleed, February 2017
+  md: |
+    Cloudflare rewrote HTML pages as they passed through its servers. One parser was generated by a tool called Ragel, and its
+    end-of-buffer check was an equality test on the pointer. A page that ended in an unfinished tag attribute could move
+    the pointer past the end, and equality was never true again, so the parser copied neighbouring memory into the page. The flaw was
+    years old. It leaked only after a **new** parser changed how buffers were passed in. Cloudflare's report puts the
+    peak, 13 to 18 February, at about 1 in every 3.3 million requests. It also says that `>=` would have caught it.
+numbers:
+  - { n: 1 in 3.3 million, what: "requests that may have leaked memory at the peak of Cloudbleed (Cloudflare's report)" }
+  - { n: O(n), what: time for a typical hand-written parser with one token of lookahead }
+  - { n: "1 loop", what: all that a Pratt parser needs for every binary operator }
+say: |
+  "The front end has three steps because each needs more memory than the last. The lexer finds tokens with a finite automaton.
+  The parser needs a stack, because brackets nest, and it builds a tree in which precedence has become shape. Then semantic analysis uses a
+  symbol table for names and types. I would write the parser by hand with recursive descent, and use binding powers for
+  operators, because error messages are better that way. I also treat a parser as a security boundary: SQL injection is user text
+  changing the tree, and bound parameters fix it because the tree is finished before the value arrives."
+traps:
+  - "Saying that regular expressions cannot parse HTML \"because it is messy\". The reason is nesting, which needs a stack."
+  - "Mixing up precedence with associativity. Precedence compares different operators. Associativity breaks a tie between equal ones."
+  - "Checking for the end of input with `==` or `!=` when the index can move by more than one."
+cards:
+  - { q: "Why can a finite automaton not match nested brackets?", a: "It has a fixed number of states, so it cannot count to any depth. Nesting needs a stack." }
+  - { q: "Precedence or associativity: which one decides 8 - 4 - 2?", a: "Associativity. The operators are equal, and `-` groups from the left, so the answer is 2." }
+  - { q: "What is left recursion, and how is it fixed?", a: "A rule that begins with itself, so recursive descent never consumes a token. Rewrite it as a loop over terms." }
+  - { q: "AST or concrete syntax tree: which one does a code formatter need?", a: "The concrete tree, because comments and layout must survive." }
+  - { q: "Why do bound parameters stop SQL injection?", a: "The statement's tree is fixed before the value arrives, so the value cannot add nodes." }
+  - { q: "How does a Pratt parser make an operator right-associative?", a: "It parses the right side with a slightly lower minimum power, so an equal operator is taken by the inner call." }
+links:
+  - { t: "Cloudflare: Incident report on memory leak caused by parser bug", u: "https://blog.cloudflare.com/incident-report-on-memory-leak-caused-by-cloudflare-parser-bug/" }
+  - { t: "Crafting Interpreters (Robert Nystrom, free online)", u: "https://craftinginterpreters.com/" }
+  - { t: "Python language reference: full grammar", u: "https://docs.python.org/3/reference/grammar.html" }
+games:
+  - id: pratt-trace
+    type: trace
+    title: Run a Pratt parser in your head
+    level: 4
+    prompt: "Follow the calls. This is the fastest way to stop being afraid of precedence."
+    setup: |
+      Binding powers: `-` is 10 and `*` is 20. Both group from the left.
+
+      ```python
+      def parse(min_bp):
+          left = next_token()                 # a name
+          while power(peek()) > min_bp:       # end of input has power 0
+              op = next_token()
+              left = (op, left, parse(power(op)))
+          return left
+      ```
+      Input: `a - b - c * d`, starting with `parse(0)`.
+    steps:
+      - { q: "`parse(0)` reads `a` and sees `-`. It takes the operator and calls `parse(?)`. What is the argument?", a: ["10"], why: "The power of `-`." }
+      - { q: "That inner call reads `b` and sees the next `-`. What does it do?", a: ["Return b"], options: ["Return b", "Take the operator and continue", "Report an error"], why: "`10 > 10` is false, so it stops. This is what makes `-` group from the left." }
+      - { q: "Back in `parse(0)`, what is `left` now?", a: ["(a - b)"], options: ["(a - b)", "a", "(b - c)", "(a - (b - c))"], why: "The first subtraction is complete before the second one starts." }
+      - { q: "The loop takes the second `-` and calls `parse(10)`. It reads `c` and sees `*`. What does it do?", a: ["Take the operator and call parse(20)"], options: ["Take the operator and call parse(20)", "Return c", "Take the operator and call parse(10)"], why: "`20 > 10` is true, so `*` captures `c` before `-` can." }
+      - { q: "With a = 10, b = 3, c = 2, d = 2, what is the result of the finished tree?", a: ["3"], why: "`(10 - 3) - (2 * 2) = 3`." }
+      - { q: "Someone changes `>` to `>=` in the loop. What is the result for the same values now?", a: ["11"], why: "Equal operators now continue in the inner call: `10 - (3 - (2 * 2)) = 11`. One character changed the associativity of every operator." }
+    why: "The comparison `power > min_bp` is the whole algorithm: a higher power continues, an equal one stops, a lower one returns."
+  - id: grammar-layers
+    type: fill
+    title: Put the precedence into the grammar
+    level: 5
+    prompt: |
+      Complete the grammar. It must follow normal mathematics: `-2^2` is `-(2^2)`, `2^3^2` is `2^(3^2)`, and `2^-1` must be accepted.
+      Every rule name is a possible answer.
+    lang: text
+    text: |
+      expr   := term   ( ("+" | "-") ___1___ )*
+      term   := unary  ( ("*" | "/") unary )*
+      unary  := "-" ___2___  |  power
+      power  := atom   ( "^" ___3___ )?
+      atom   := NUMBER  |  "(" ___4___ ")"
+    blanks: [[term], [unary], [unary], [expr]]
+    bank: [power, atom, NUMBER]
+    hint: "For the third blank, test `2^-1` and `2^3^2`. Which rule accepts both a minus sign and another `^`?"
+    why: |
+      Loosest at the top, tightest at the bottom. After `^` you need `unary`: it accepts the minus in `2^-1`, and through `power` it accepts another `^`,
+      which makes exponent group from the right. `power` in that blank would reject `2^-1`. `atom` would also break `2^3^2`. Brackets go
+      back to `expr`, which restarts the ladder.
+  - id: python-grouping
+    type: output
+    title: What did the parser decide?
+    level: 4
+    prompt: "All three lines are about grouping, not arithmetic. What is printed?"
+    lang: python
+    code: |
+      print(-2 ** 2)
+      print(2 ** 3 ** 2)
+      print(False == False in [False])
+    answer: |
+      -4
+      512
+      True
+    hint: "Python treats `in` as a comparison, and comparisons can be chained, as in `0 < x < 10`."
+    why: |
+      `**` holds tighter than unary minus, so the first is `-(2 ** 2)`. It groups from the right, so the second is `2 ** 9`. The third is a **chain**:
+      `(False == False) and (False in [False])`, which is `True`. Either way of adding brackets gives `False`, so no bracketed version equals the original.
+  - id: escape-overrun
+    type: bug
+    title: One backslash past the end
+    level: 5
+    lang: c
+    prompt: |
+      This function counts the characters in a quoted value, up to the closing quote or the end of the chunk. A backslash hides the next character, so
+      skipping two bytes is intended, and a chunk may legally end in a backslash. Yet for some chunks the function reads memory that is not part
+      of the buffer. Which line allows that?
+    code: |
+      size_t value_length(const char *buf, size_t len) {
+          size_t i = 0, n = 0;
+          while (i != len) {
+              if (buf[i] == '"') break;
+              if (buf[i] == '\\') {
+                  i += 2;
+                  n++;
+                  continue;
+              }
+              i++;
+              n++;
+          }
+          return n;
+      }
+    bug: "    while (i != len) {"
+    fix: |
+      ```c
+      while (i < len) {
+      ```
+      Equality is safe only if the index is certain to stop on that exact value. An order comparison is safe for any step size.
+    why: |
+      If the last byte is a backslash, `i` jumps from `len - 1` to `len + 1`. It never equals `len`, so the loop reads on into whatever is next in memory. This is
+      the same kind of mistake as Cloudbleed: the test for the end can be stepped over. A fuzzer with a memory checker finds it in seconds, and ordinary test
+      pages did not find it for years.
+    hint: "Try the smallest input in which `i` skips a value."
+  - id: injection-is-parsing
+    type: choice
+    title: The one place where a bound parameter fails
+    level: 5
+    prompt: |
+      A client binds parameters everywhere, except in a table view whose users choose the sort column: `"... ORDER BY " + column`. A tester injects SQL there. A developer changes it to
+      `ORDER BY $1` and binds the string `price`. The injection is gone, and so is the sorting: rows come back in no useful order. What is happening, and what is the right fix?
+    options:
+      - { t: "A parameter can only be a value, so this sorts every row by the same text. Look the choice up in a fixed list of column names", ok: true, why: "The tree was finished before `price` arrived, so it cannot become a column. The list lets your own code choose the identifier, and user text never reaches the SQL." }
+      - { t: "The driver put quotes around the value. Turn off its quoting for this one query, because the parameter is still bound", why: "With real binding there is no quoted text inside the statement to turn off. If you paste the raw text in, you are back at the injection." }
+      - { t: "The query plan was cached before the column was known. Force a new plan on each call, so that it can use the index", why: "Planning again uses the same tree. The sort key is still a constant, whatever the plan is." }
+      - { t: "Bound parameters do not protect ORDER BY. Go back to joining strings, and remove quotes and semicolons first", why: "The parameter did protect it. And `(CASE WHEN ... THEN price ELSE id END)` leaks data one bit at a time without a quote or a semicolon." }
+    why: "Parameters are safe *because* they cannot change the tree. The same fact makes them useless for names of tables and columns, or for `ASC` and `DESC`. For structure, choose from a list you wrote. For values, bind."
+  - id: write-the-parser
+    type: code
+    title: Write the operator parser
+    level: 5
+    prompt: |
+      Write `toPostfix(src)`. It parses an expression and returns its tokens in postfix order (operands first, then the operator), which is
+      the order a stack machine runs them. Return `null` for a syntax error.
+
+      - Operands: whole numbers (`42`) and lower-case names (`rate`). Spaces are ignored between tokens.
+      - `+ -` are loosest, then `* /`, then unary minus, then `^`. All binary operators group from the left except `^`, which groups from the right.
+      - Emit unary minus as `"neg"`. `-2^2` means `-(2^2)`, and `2^-1` is allowed. There is no unary plus.
+
+      `"2*(a+3)"` gives `["2","a","3","+","*"]`.
+    fn: toPostfix
+    starter: |
+      function toPostfix(src) {
+        return src.split(' ')
+      }
+    tests:
+      - { in: ["1+2*3"], out: ["1", "2", "3", "*", "+"] }
+      - { in: ["8 - 4 - 2"], out: ["8", "4", "-", "2", "-"] }
+      - { in: ["2*(a+3)"], out: ["2", "a", "3", "+", "*"] }
+      - { in: ["2^3^2"], out: ["2", "3", "2", "^", "^"] }
+      - { in: ["-2^2"], out: ["2", "2", "^", "neg"] }
+      - { in: ["2^-1*3"], out: ["2", "1", "neg", "^", "3", "*"] }
+      - { in: ["--a"], out: ["a", "neg", "neg"] }
+      - { in: ["1+"], out: null }
+      - { in: ["(1+2"], out: null }
+      - { in: ["1 2"], out: null }
+      - { in: [""], out: null }
+      - { in: ["2$3"], out: null }
+      - { in: ["price*(1-disc/100)^2 - -fee*3/(qty+1)"], out: ["price", "1", "disc", "100", "/", "-", "2", "^", "*", "fee", "neg", "3", "*", "qty", "1", "+", "/", "-"] }
+    solution: |
+      function toPostfix(src) {
+        const toks = src.match(/\d+|[a-z]+|\S/g) || []
+        const power = { '+': 10, '-': 10, '*': 20, '/': 20, '^': 40 }
+        const out = []
+        let i = 0
+        const parse = min => {
+          const t = toks[i++]
+          if (t === undefined) throw new SyntaxError('unexpected end')
+          if (t === '-') { parse(30); out.push('neg') }
+          else if (t === '(') { parse(0); if (toks[i++] !== ')') throw new SyntaxError('missing )') }
+          else if (/^(\d+|[a-z]+)$/.test(t)) out.push(t)
+          else throw new SyntaxError('unexpected ' + t)
+          while (power[toks[i]] > min) {
+            const op = toks[i++]
+            parse(op === '^' ? power[op] - 1 : power[op])
+            out.push(op)
+          }
+        }
+        try { parse(0) } catch (e) { return null }
+        return i === toks.length ? out : null
+      }
+    python: |
+      import re
+
+      def toPostfix(src):
+          toks = re.findall(r"[0-9]+|[a-z]+|\S", src)
+          power = {"+": 10, "-": 10, "*": 20, "/": 20, "^": 40}
+          out, i = [], 0
+
+          def take():
+              nonlocal i
+              i += 1
+              return toks[i - 1] if i <= len(toks) else None
+
+          def parse(low):
+              t = take()
+              if t is None:
+                  raise SyntaxError("unexpected end")
+              if t == "-":
+                  parse(30)
+                  out.append("neg")
+              elif t == "(":
+                  parse(0)
+                  if take() != ")":
+                      raise SyntaxError("missing )")
+              elif re.fullmatch(r"[0-9]+|[a-z]+", t):
+                  out.append(t)
+              else:
+                  raise SyntaxError(t)
+              while i < len(toks) and power.get(toks[i], 0) > low:
+                  op = take()
+                  parse(power[op] - 1 if op == "^" else power[op])
+                  out.append(op)
+
+          try:
+              parse(0)
+          except SyntaxError:
+              return None
+          return out if i == len(toks) else None
+    hints:
+      - "Split into tokens first. Then write one function, `parse(min)`, that reads an operand and loops while the next operator is stronger than `min`."
+      - "Unary minus has a power too. Put it between `*` and `^`, and parse its operand with that power."
+      - "For `^`, call `parse(power - 1)` so that an equal operator is taken by the inner call."
+      - "When the outer call returns, unread tokens mean an error, as in `1 2`."
+    complexity: "O(n) time. O(d) stack, where d is the nesting depth"
+    say: |
+      "I give each operator a binding power. One function reads an operand, then loops while the next operator is stronger than the minimum
+      it was given. Left-grouping operators pass their own power down, and exponent passes one less. Postfix falls out
+      because I emit each operator after its right side returns. Each token is read once, so it is linear. In production I would
+      also limit nesting depth, because hostile input could overflow the stack."
+    why: "This is a complete compiler front end and code generator for a stack machine in about 25 lines. The three classic mistakes are the associativity of `^`, unary minus against `^`, and accepting leftover tokens."

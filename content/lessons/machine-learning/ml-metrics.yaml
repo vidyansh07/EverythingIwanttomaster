@@ -1,0 +1,310 @@
+id: ml-metrics
+track: machine-learning
+title: "Precision, recall, calibration and the metric that lies"
+minutes: 40
+hook: |
+  A payments company buys a fraud model. The slide says: "catches 99 percent of fraud, wrong on only 1 percent of good payments". On Monday, analysts open the first 100 alerts.
+  **Ninety-one are honest customers.** The head of risk calls the vendor a liar. The vendor's numbers are all true.
+predict:
+  q: |
+    One payment in 1,000 is fraud. The model flags 99 percent of the fraud and 1 percent of the good payments. Out of one million payments, how many alerts are there, and what share of them is really fraud?
+  a: |
+    There are 1,000 frauds, and 990 are caught. There are 999,000 good payments, and 1 percent of them is 9,990 false alerts. That makes 10,980 alerts, of which `990 / 10,980 = 9 percent` are fraud.
+    The good payments outnumber the fraud so heavily that 1 percent of them buries 99 percent of the fraud.
+layers:
+  child: |
+    A smoke alarm that never rings is right almost every day, because fires are rare. It is still useless. Another alarm rings each time you make toast. Soon you ignore it. To judge an alarm, ask two things:
+    does it ring when there is a fire, and is there a fire when it rings?
+  client: |
+    "99 percent accurate" can describe a tool that finds nothing. We will agree on two numbers instead: how many of the real cases we catch, and how many of our alerts are worth your team's time.
+    You decide the balance, because you know what a missed case costs and what a wasted hour costs.
+  engineer: |
+    Precision depends on prevalence. Recall and false positive rate do not, if the score distributions within each class stay the same. Choose the threshold from costs or capacity, using calibrated
+    probabilities. Report the operating point and its slices, not only a threshold-free average such as AUC.
+diagram:
+  caption: "From one score to an action: four places where a metric can mislead"
+  nodes:
+    - { id: cases, label: 1M payments, sub: 0.1% fraud, x: 0, y: 1, kind: actor }
+    - { id: model, label: Model, sub: ranks by score, x: 1, y: 1, kind: compute }
+    - { id: calib, label: Calibration, sub: score to probability, x: 2, y: 1, kind: compute }
+    - { id: thresh, label: Threshold, sub: costs or capacity, x: 3, y: 1, kind: service }
+    - { id: review, label: Review queue, sub: precision lives here, x: 4, y: 0, kind: queue }
+    - { id: passed, label: Passed payments, sub: misses hide here, x: 4, y: 2, kind: store }
+    - { id: audit, label: Random audit, sub: measures the misses, x: 2, y: 2, kind: actor }
+  edges:
+    - { from: cases, to: model }
+    - { from: model, to: calib, label: AUC }
+    - { from: calib, to: thresh }
+    - { from: thresh, to: review, label: flagged }
+    - { from: thresh, to: passed, label: not flagged }
+    - { from: passed, to: audit, dashed: true }
+  steps:
+    - { focus: [cases, model], say: "The model gives each payment a score. **AUC** measures only whether frauds tend to rank above good payments." }
+    - { focus: [model, calib], say: "A score of 0.8 is not yet a probability. **Calibration** makes it one: of all cases at 0.8, about 80 percent should be fraud." }
+    - { focus: [calib, thresh], say: "Costs or team size set the threshold. This is a business choice, not a property of the model." }
+    - { focus: [thresh, review], say: "**Precision** is the share of this queue that is real. Your analysts feel it every hour." }
+    - { focus: [passed, audit], say: "Nobody checks what was passed. Unless you audit a random sample, your **recall** is a guess." }
+sections:
+  - h: Two questions, and the base rate between them
+    md: |
+      | | Really positive | Really negative |
+      |---|---|---|
+      | **Flagged** | True positive (TP) | False positive (FP) |
+      | **Not flagged** | False negative (FN) | True negative (TN) |
+
+      - **Recall** (sensitivity) = `TP / (TP + FN)`: of the real cases, how many did we catch?
+      - **Precision** (positive predictive value) = `TP / (TP + FP)`: of our alerts, how many were real?
+      - **False positive rate** = `FP / (FP + TN)`: of the harmless cases, how many did we disturb?
+
+      Recall and false positive rate each look inside *one* true class. Precision mixes both, so it moves with the **prevalence**, the share of real cases.
+
+      There is a quick way to do this in your head with odds: `odds after an alert = odds before × (recall / false positive rate)`. For the fraud model that is `1:999 × 99`, or about 1 to 10. That is 9 percent.
+
+      So a model tested on a balanced set, half fraud and half not, will show a precision that you will never see in production.
+    reveal:
+      q: "Recall stays at 99 percent. How low must the false positive rate go before half of the alerts are real?"
+      a: |
+        You need even odds after the alert, so `recall / FPR` must be 999. That gives `FPR ≈ 0.99 / 999`, about **0.1 percent**, ten times better than before. For rare events, precision is almost completely a fight for a lower false positive rate.
+  - h: The threshold belongs to the business
+    md: |
+      With a trustworthy probability `p`, compare the two mistakes. If you act, you waste `(1 − p) × cost of a false alert`. If you do not act, you risk `p × cost of a miss`. Act when
+
+      `p > cost_FP / (cost_FP + cost_FN)`
+
+      A check costs $5 and a missed fraud costs $95: act above 5 percent. The default of 0.5 is right only when both mistakes cost the same. This rule assumes that right decisions cost nothing extra, and that `p` is calibrated.
+
+      Often the real limit is people. If the team can open 200 cases a day, the threshold is wherever 200 cases end. Then the useful number is **precision in the top 200**.
+
+      **F1** is a single number between precision and recall. It weighs both equally and ignores true negatives. Your client almost never weighs them equally, so treat F1 as a summary and not a goal.
+  - h: Curves, and what each one hides
+    md: |
+      **ROC AUC** has a plain meaning: take one random positive and one random negative. AUC is the chance that the positive gets the higher score. It uses no threshold and does not depend on prevalence.
+
+      That is its strength when you compare rankers. It is also how it misleads. With 1 positive per 1,000, a false positive rate of 1 percent looks tiny on the ROC curve, and it is a flood in the queue.
+
+      The **precision-recall curve** shows that flood. Its baseline is the prevalence: a random model scores 0.001 here and 0.5 on ROC AUC. So never compare PR-AUC between datasets with different prevalence.
+
+      AUC also averages over thresholds that you would never use. Two models can cross: one better overall, the other better in the top 200 that you will really open.
+  - h: Calibration, when the number itself is used
+    md: |
+      A model is **calibrated** if, among all cases where it says 0.8, about 80 percent are positive. Ranking and calibration are separate. Divide every score by ten: AUC does not change at all, and the probabilities become nonsense.
+
+      Guo and colleagues showed in 2017 that modern deep networks tend to be **overconfident**. Their simplest repair worked best: *temperature scaling*. Divide the logits, the raw scores before softmax, by one number `T` fitted on validation data. The top class cannot change, so
+      accuracy stays the same.
+
+      Two common causes are easy to miss.
+
+      - **Resampling.** If you keep only 1 in 50 good payments for training, the model learns a world with 50 times more fraud. Correct it: `true odds = model odds ÷ 50`.
+      - **Drift.** When prevalence changes, old probabilities are wrong even if the ranking still holds.
+
+      Check with a reliability diagram: group the predictions, then plot predicted against observed. Log loss and the Brier score (mean squared error of the probability) reward calibration and ranking together.
+  - h: Ways that an honest metric lies
+    md: |
+      1. **Averages hide slices.** 94 percent overall can be 97 percent for English and 61 percent for Portuguese.
+      2. **Selective labels.** You learn the truth only for cases that you flagged. The missed ones are silently counted as negatives. Send a random sample of *passed* cases to review. Misses are rare, so sample more near the threshold and weight those rows back.
+      3. **Late labels.** Chargebacks arrive weeks later, so last week's fraud rate always looks good.
+      4. **Useless timing.** An alert after the doctor has already acted counts as a hit and helps nobody.
+
+      An LLM judge or a guardrail is a classifier too. Ask for its precision and recall against human labels before you quote its verdicts.
+real:
+  name: The sepsis alert that missed two thirds
+  md: |
+    Epic's sepsis model ran in hundreds of US hospitals. In 2021, Wong and colleagues at the University of Michigan published an independent check in *JAMA Internal Medicine*, on **38,455 hospital stays**. Sepsis occurred in 7 percent of them.
+
+    The AUC was **0.63**, well below what the developer had reported. At the alert threshold that they studied, the model caught 33 percent of the sepsis cases and missed 67 percent. It still raised an alert for about 18 percent of all stays, and only **12 percent** of those alerts were for a
+    patient with sepsis.
+
+    You can check this with odds. `33% / 17% ≈ 1.9`, and the odds before were 7 to 93. That gives about 0.15, close to the reported 12 percent. The lesson for a deployment: **validate on the client's own data**, at the threshold they will use.
+numbers:
+  - { n: "9%", what: "precision with 99% recall, 1% false positive rate and 1 case in 1,000" }
+  - { n: "C_FP / (C_FP + C_FN)", what: "threshold on a calibrated probability that minimises expected cost" }
+  - { n: "0.63 / 33% / 12%", what: "AUC, sensitivity and precision of the Epic sepsis model in the 2021 Michigan study" }
+  - { n: "prevalence", what: "baseline of a precision-recall curve; for ROC AUC the baseline is 0.5" }
+say: |
+  "For a rare event I ignore accuracy and ask two questions: how many real cases do we catch, and how many alerts are real? Precision depends on the base rate. With one fraud in a thousand, 99 percent recall and a 1 percent false positive rate still give
+  nine percent precision. I set the threshold from costs, or from how many cases the team can open. For that I need calibrated probabilities, so I check a reliability plot, especially if the training data was resampled. AUC only tells me about ranking. Finally I look at slices, and I audit some
+  cases that we did not flag, because otherwise recall is unknown."
+traps:
+  - "Reporting precision from a balanced test set as if production were balanced."
+  - "Treating 0.5 as the natural threshold. It assumes that both mistakes cost the same."
+  - "Saying that a high AUC means good probabilities. Any order-preserving change of the scores leaves AUC the same."
+  - "Quoting recall when only flagged cases were ever checked."
+cards:
+  - { q: "Which of precision, recall and false positive rate change with prevalence alone?", a: "Only precision. The other two each look inside one true class." }
+  - { q: "Give a plain meaning of ROC AUC.", a: "The chance that a random positive is scored above a random negative." }
+  - { q: "A false alert costs $20 and a miss costs $180. Where is the threshold?", a: "`20 / (20 + 180) = 10 percent`, on a calibrated probability." }
+  - { q: "You kept 1 in 50 negatives for training. How do you repair the probability?", a: "Divide the predicted odds by 50, then turn the odds back into a probability." }
+  - { q: "Why can temperature scaling not change accuracy?", a: "Dividing all the logits of an example by the same positive number keeps their order, so the top class stays." }
+  - { q: "How do you measure recall when only alerts are reviewed?", a: "Review a random sample of the cases that were not flagged, and estimate the misses." }
+links:
+  - { t: "Wong et al.: External validation of the Epic Sepsis Model (2021)", u: "https://pmc.ncbi.nlm.nih.gov/articles/PMC8218233/" }
+  - { t: "Guo et al.: On Calibration of Modern Neural Networks (2017)", u: "https://proceedings.mlr.press/v70/guo17a.html" }
+games:
+  - id: demo-to-production
+    type: trace
+    title: The precision that melted
+    level: 4
+    prompt: "A document classifier finds contracts with a risky clause. Follow it from the demo to real use."
+    setup: |
+      **Demo set:** 1,000 contracts, 500 risky. **Production:** 10,000 contracts a month, 2 percent risky.
+      At the chosen threshold, the model flags 80 percent of the risky contracts and 5 percent of the safe ones, in both places.
+    steps:
+      - { q: "In the demo, how many safe contracts are flagged?", a: ["25"], why: "5 percent of 500 safe contracts." }
+      - { q: "What is the demo precision, as a whole percent?", a: ["94", "94%"], why: "400 risky contracts are flagged. `400 / 425 = 94 percent`. This number is on the slide." }
+      - { q: "In one production month, how many risky contracts are flagged?", a: ["160"], why: "There are 200 risky contracts, and 80 percent of them is 160." }
+      - { q: "In the same month, how many safe contracts are flagged?", a: ["490"], why: "5 percent of 9,800." }
+      - { q: "What is the production precision, as a whole percent?", a: ["25", "25%", "24.6", "24.6%"], why: "`160 / 650 = 24.6 percent`. Three out of four alerts waste a lawyer's time." }
+      - { q: "Did the ROC AUC change between the demo and production?", a: ["No, only the class mix changed"], options: ["No, only the class mix changed", "Yes, it fell with the precision", "Yes, it rose, since there are more safe contracts"], why: "AUC compares one random positive with one random negative. How many there are of each does not matter, as long as the scores inside each class look the same." }
+      - { q: "You need at least 50 percent precision and must keep 80 percent recall. What is the highest false positive rate you can accept?", a: ["About 1.6%"], options: ["About 1.6%", "About 2.5%", "About 4%", "About 0.2%"], why: "With 160 true alerts you can afford 160 false ones. `160 / 9,800 = 1.6 percent`." }
+    why: "Nothing broke. The demo set was 25 times richer in risky contracts. Always restate precision at the client's real prevalence before anyone signs."
+  - id: undo-sampling
+    type: estimate
+    title: Which score should trigger a check?
+    level: 5
+    prompt: |
+      To speed up training, a team kept **all** the fraud cases but only 1 in 50 of the legitimate payments, chosen at random. The model is well calibrated *on that sample*, and nobody corrected its output.
+      In production, a needless check costs $4 and a missed fraud costs $96. A correct decision costs nothing.
+      Above which **raw model output**, in percent, should you check a payment?
+    calc: "100*(50*4/96)/(1+50*4/96)"
+    answer: 67.6
+    unit: percent
+    within: 1.08
+    steps:
+      - "Threshold on the *true* probability: `4 / (4 + 96) = 4 percent`."
+      - "As odds: `0.04 / 0.96 = 1/24`."
+      - "The model saw legitimate payments 50 times too rarely, so its odds are 50 times too high: `50 / 24 = 2.08`."
+      - "Back to a probability: `2.08 / 3.08 = 67.6 percent`."
+    why: "Using 4 percent directly on the raw output would check payments whose true risk is below 0.1 percent. A raw 60 percent sounds alarming, but it means 2.9 percent, which is not worth a check. AUC gives no warning, because the ranking was fine all the time."
+    hint: "Find the threshold for a true probability. Then work in odds to translate it into the model's distorted world."
+  - id: cheapest-threshold
+    type: code
+    title: Find the cheapest threshold
+    level: 4
+    prompt: |
+      Given `scores`, true `labels` (1 or 0), the cost of a false positive `fp` and of a false negative `fn`, choose a rule of the form "flag every case with score ≥ t", or flag nobody.
+      Return `[number flagged, total cost]` for the cheapest rule. If two rules cost the same, flag fewer cases.
+
+      Cases with **equal scores** cannot be separated by any threshold. Aim for `O(n log n)`.
+    fn: cheapestRule
+    starter: |
+      function cheapestRule(scores, labels, fp, fn) {
+        // start by flagging nobody, then lower the threshold
+        return [0, 0]
+      }
+    tests:
+      - { in: [[0.9, 0.8, 0.7, 0.6], [1, 0, 1, 0], 5, 20], out: [3, 5] }
+      - { in: [[0.5, 0.5, 0.5], [1, 0, 0], 10, 15], out: [0, 15] }
+      - { in: [[0.2, 0.9], [0, 0], 1, 100], out: [0, 0] }
+      - { in: [[0.1, 0.2], [1, 1], 5, 20], out: [2, 0] }
+      - { in: [[0.9, 0.8], [0, 1], 10, 10], out: [0, 10] }
+      - { in: [[], [], 3, 7], out: [0, 0] }
+      - { in: [[0.4, 0.95, 0.9, 0.1, 0.9, 0.8, 0.7, 0.75, 0.7, 0.3], [0, 1, 1, 0, 0, 0, 0, 1, 1, 1], 4, 30], out: [9, 16] }
+    solution: |
+      function cheapestRule(scores, labels, fp, fn) {
+        const order = scores.map((s, i) => [s, labels[i]]).sort((a, b) => b[0] - a[0])
+        let cost = fn * labels.reduce((a, b) => a + b, 0)
+        let best = [0, cost]
+        for (let i = 0; i < order.length; i++) {
+          cost += order[i][1] ? -fn : fp
+          const endOfTie = i + 1 === order.length || order[i + 1][0] !== order[i][0]
+          if (endOfTie && cost < best[1]) best = [i + 1, cost]
+        }
+        return best
+      }
+    python: |
+      def cheapestRule(scores, labels, fp, fn):
+          order = sorted(zip(scores, labels), key=lambda r: -r[0])
+          cost = fn * sum(labels)
+          best = [0, cost]
+          for i, (score, label) in enumerate(order):
+              cost += -fn if label else fp
+              end_of_tie = i + 1 == len(order) or order[i + 1][0] != score
+              if end_of_tie and cost < best[1]:
+                  best = [i + 1, cost]
+          return best
+    hints:
+      - "Flagging nobody costs `fn × number of positives`."
+      - "Sort by score, highest first. Each new flagged case changes the cost by `−fn` if it is positive and `+fp` if not."
+      - "Record a candidate only when the next score is different."
+    complexity: "O(n log n) time for the sort, O(n) extra space."
+    say: |
+      "I sort by score and move the threshold down one case at a time, so each step changes the cost by a constant amount. The subtle part is ties: I may only stop between two different scores. This is the same sweep that draws a ROC curve. I would choose the threshold on validation data and report its cost on
+      test data."
+    why: "If you stop inside a tie, you get a cost that no real threshold can achieve. Coarse scores, such as an LLM judge that answers 1 to 5, are full of ties."
+  - id: which-number
+    type: match
+    title: Which number answers the client's question?
+    level: 4
+    prompt: "Match each question to the one metric that answers it directly."
+    pairs:
+      - { l: "\"My team can open 50 cases a day. How many of those 50 will be real?\"", r: "Precision in the top 50" }
+      - { l: "\"Of the patients who really had it, how many did you warn us about?\"", r: Recall }
+      - { l: "\"How often will an honest customer be stopped?\"", r: False positive rate }
+      - { l: "\"When it says 30 percent, may I use 30 percent in my price formula?\"", r: Calibration by score group }
+      - { l: "\"Before we discuss any cut-off: does it put bad cases above good ones?\"", r: ROC AUC }
+      - { l: "\"We have 12 document types and the rare ones matter as much as the common ones. How good is it?\"", r: "Macro-averaged F1" }
+    decoys: [Accuracy, "Micro-averaged F1"]
+    why: "Micro-averaging pools all cases, so common types dominate. In a one-label problem it equals accuracy. Macro-averaging gives each type one vote. Honest customers are all *negatives*, so the last share is a false positive rate, not `1 − precision`."
+  - id: temperature
+    type: choice
+    title: What does temperature scaling promise?
+    level: 5
+    prompt: |
+      A 10-class classifier is overconfident. You fit one temperature `T` by minimising log loss on the validation set, with `T = 1` among the allowed values. You get `T = 2.5`, and divide all logits by it.
+      Which statements are **guaranteed**? Select all that apply.
+    options:
+      - { t: "Each example keeps the same predicted class as before", ok: true, why: "All ten logits of one example are divided by the same positive number, so their order stays." }
+      - { t: "Log loss on the validation set is no worse than before", ok: true, why: "`T = 1` was allowed, and it is the old model. The minimum cannot be worse than one of the candidates." }
+      - { t: "The probabilities are now calibrated for each customer segment", why: "One number corrects the average. One segment can stay overconfident while another becomes underconfident." }
+      - { t: "The order of examples by top-class confidence is the same as before", why: "This is the tempting one. With three or more classes, the new confidence depends on all the logits, so two examples can swap places. A rule such as \"review the 100 least confident\" can choose different cases." }
+      - { t: "Log loss on next month's data is no worse than before", why: "The guarantee holds only for the data that you fitted on. After drift, it can go either way." }
+    why: |
+      Within one example, order is safe. Across examples, it is not. Compare the logits `[4, 0, 0]` with `[4.2, 3.0, −9]`. At `T = 1` the first example is more confident (0.96 against 0.77). At a high temperature such as `T = 10` the second is (0.43 against 0.46).
+    hint: "Separate two kinds of order: between classes inside one example, and between examples."
+  - id: ninety-nine
+    type: sim
+    title: "\"We were promised 99 percent\""
+    level: 5
+    role: Forward deployed engineer at an insurer
+    prompt: "You present a pilot that finds fraudulent claims. About 1 claim in 100 is fraudulent. The operations director wants a number for the board."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: value, label: Business value, start: 40 }
+    start: s1
+    nodes:
+      s1:
+        text: "Director: \"The board wants 99 percent accuracy in the contract. Can you commit to that?\""
+        choices:
+          - { t: "\"A tool that never flags anything would already reach 99 percent. May I show you two better numbers?\"", to: s2, fx: { trust: 15 }, say: "She laughs, then writes it down. You gave her a sentence that she can use with the board." }
+          - { t: "\"Yes. We measured 99.1 percent in the pilot, so we are safe.\"", to: s1b, fx: { trust: 5, value: -20 }, say: "True, and useless. The contract now rewards you for finding nothing." }
+          - { t: "\"Accuracy is the wrong metric. The board should use PR-AUC.\"", to: s1c, fx: { trust: -20 }, say: "You are right, and she cannot repeat it to anyone. She closes her notebook." }
+      s1b:
+        text: "A week later, the head of investigations writes: \"You flag almost nothing. We found 14 fraud cases by hand that you passed.\" The draft contract still says 99 percent accuracy."
+        choices:
+          - { t: "Call the director, say that the target was a mistake, and propose cases caught and alerts worth opening", to: s2, fx: { trust: 5, value: 10 }, say: "Uncomfortable, but it is still a draft. She prefers to hear it now." }
+          - { t: "Point out that the pilot meets the agreed target", to: lost, fx: { trust: -45 }, say: "You win the sentence and lose the client." }
+      s1c:
+        text: "She asks: \"So is it good or not? In words, please.\""
+        choices:
+          - { t: "\"Out of 10 frauds it catches 7. Out of 10 alerts, 3 are real. Is that useful to your team?\"", to: s2, fx: { trust: 15 }, say: "Now she can judge it. She calls the head of investigations into the room." }
+          - { t: "Draw the precision-recall curve on the board and explain the axes", to: s2, fx: { trust: -10 }, say: "She follows about half. The head of investigations translates for her and saves you." }
+      s2:
+        text: "You show the pilot: it catches 70 percent of fraud, and 30 percent of alerts are real. Investigations says: \"Seven out of ten alerts are wrong? That is bad.\" You know that a check costs about $60, and a missed fraud about $4,000."
+        choices:
+          - { t: "Ask what a wasted check and a missed fraud cost them, and compute it together", to: s3, fx: { trust: 15, value: 20 }, say: "Ten alerts cost $600 and stop three frauds worth $12,000. The mood changes. At these costs you might even flag *more*." }
+          - { t: "Raise the threshold until 90 percent of alerts are real", to: s2b, fx: { trust: 5, value: -25 }, say: "They like the clean queue. The model now catches 15 percent of fraud." }
+      s2b:
+        text: "The queue is almost perfect, and fraud losses do not move. The finance team asks what the project is for."
+        choices:
+          - { t: "Bring both costs to the table, and set the threshold from them", to: s3, fx: { trust: 5, value: 25 }, say: "Finance has the cost of a missed fraud in a spreadsheet. The answer takes ten minutes." }
+          - { t: "Keep the threshold and promise a better model next quarter", to: slow, fx: { value: -10 }, say: "The model was not the problem." }
+      s3:
+        text: "They agree on a threshold. Last question from the director: \"How will we know, in six months, that it still catches 70 percent?\""
+        choices:
+          - { t: "\"We check a small random sample of the claims that it did **not** flag, every month.\"", to: win, fx: { trust: 15, value: 10 }, say: "You add the catch: misses are rare, so 100 random claims would probably show none. You agree on 300 a month, mostly just under the threshold, reweighted and pooled over six months." }
+          - { t: "\"The dashboard shows how many alerts turn out to be real, every day.\"", to: half, fx: { trust: -5 }, say: "That is precision. It says nothing about what you miss." }
+      win: { text: "The contract names two numbers, a threshold with a reason, and a way to see the misses. The board got one clear sentence.", end: win }
+      half: { text: "The launch goes well. In month five a new kind of fraud passes unseen, while the dashboard stays green. Precision cannot show misses.", end: partial }
+      slow: { text: "The pilot is extended, then forgotten. A threshold that matched the costs would have saved it.", end: partial }
+      lost: { text: "The target was met and the project was cancelled.", end: fail }
+    why: "Translate the metric into cases and money, let the client own the trade-off, and plan how to see what the model misses."

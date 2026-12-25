@@ -1,0 +1,365 @@
+id: bc-ethereum
+track: blockchain
+title: "Ethereum today: accounts, EVM and proof of stake"
+minutes: 35
+hook: |
+  On 4 December 2025, hours after Ethereum's Fusaka upgrade, validators that ran one popular client began to miss their
+  duties. Participation fell to 75 percent. Below two thirds, Ethereum stops finalising. **The margin was about eight
+  points, and a different client had enough share to erase it.** To see why that matters, you need to know what validators
+  vote on.
+predict:
+  q: |
+    A transaction runs out of gas halfway through and all its changes are undone. Does the sender get the fee back? What
+    would go wrong with the other answer?
+  a: |
+    No. The state changes are undone, but the **fee is still paid** and the sender's nonce still goes up. Validators already
+    did the work. If failure were free, an attacker could send heavy transactions that always fail and stall the network
+    at no cost.
+layers:
+  child: |
+    Bitcoin is a shared notebook of payments. Ethereum is a shared computer. Everyone runs the same small programs and must
+    get the same answer. People lock up money to be a referee. A referee who signs two different answers loses some of it.
+  client: |
+    Ethereum is a public system that runs agreed rules without a central operator. Payments and programs settle in about
+    12 seconds and become practically irreversible in about 15 minutes. It suits processes shared by companies that do not
+    want one of them in charge. It is slower and more public than your own database.
+  engineer: |
+    Ethereum is a replicated state machine. Accounts map to balance, nonce, code and storage, and the EVM is the
+    deterministic transition function. LMD-GHOST picks the head of the chain. Casper FFG finalises checkpoints once two
+    thirds of stake attests, and conflicting votes are slashable.
+diagram:
+  caption: One node is two programs, and one block has several authors
+  nodes:
+    - { id: user, label: User account, sub: signs a transaction, x: 0, y: 0, kind: actor }
+    - { id: el, label: Execution client, sub: "Geth, Nethermind, Besu", x: 1, y: 0, kind: compute }
+    - { id: state, label: World state, sub: accounts and storage, x: 1, y: 2, kind: store }
+    - { id: cl, label: Consensus client, sub: "Lighthouse, Prysm, Teku", x: 2, y: 0, kind: service }
+    - { id: builder, label: Block builder, sub: orders transactions, x: 3, y: 0, kind: external }
+    - { id: proposer, label: Proposer, sub: one validator per slot, x: 3, y: 2, kind: actor }
+    - { id: committee, label: Attesters, sub: vote on the head, x: 2, y: 3, kind: actor }
+    - { id: final, label: Finalised checkpoint, sub: two thirds of stake, x: 4, y: 3, kind: store }
+  edges:
+    - { from: user, to: el, label: transaction }
+    - { from: el, to: state, label: run EVM }
+    - { from: el, to: cl, label: Engine API }
+    - { from: builder, to: proposer, label: bid }
+    - { from: proposer, to: committee, label: block }
+    - { from: committee, to: final, label: votes }
+  steps:
+    - { focus: [user, el, state], say: "The **execution client** checks the signature, nonce and balance. Then it runs the code and updates the state." }
+    - { focus: [el, cl], say: "Since the Merge in 2022, a **consensus client** decides which block is the head. The two talk over the Engine API." }
+    - { focus: [builder, proposer], say: "Every 12 seconds one validator proposes. Most buy a ready-made block from a specialist **builder** who bids for the slot." }
+    - { focus: [proposer, committee], say: "A committee of validators attests to the block it sees as the head." }
+    - { focus: [committee, final], say: "Votes also link checkpoints, one per 32-slot epoch. Two links in a row with two thirds of stake **finalise** the older one." }
+sections:
+  - h: Accounts and the transition function
+    md: |
+      Ethereum keeps balances in **accounts**, not in separate coins. An account has a balance, a **nonce** (a counter of
+      transactions sent), and possibly code and storage.
+
+      The nonce has two jobs. It stops replay, and it forces order: nonce 8 cannot run before nonce 7. One stuck
+      transaction therefore blocks everything the account sends afterwards. This is a common production problem for services
+      that send from one hot wallet.
+
+      Classic accounts come in two kinds: those controlled by a key, and contracts controlled by code. Since the Pectra
+      upgrade in May 2025, EIP-7702 blurs this line. A key holder can sign an authorisation that points the account at
+      contract code. Users get batched actions and sponsored fees. But a signed authorisation gives that code power over the
+      account until it is replaced or cleared, so signing one is as serious as handing over a key.
+  - h: The EVM, in the terms an interviewer wants
+    md: |
+      The EVM is a stack machine with 256-bit words. It must be **deterministic**: thousands of nodes run the same bytes and
+      must reach the same state root. So there are no floats, no network calls and no local clock. Contracts read outside
+      facts only when someone writes them on chain, which is an oracle.
+
+      **Gas** meters each operation. It bounds loops, prices scarce resources and lets a node stop bad work. A call that fails
+      undoes its own changes, but keeps the fee. Mainnet blocks hold up to 60 million gas (December 2026), and since the
+      Fusaka upgrade one transaction may use at most 16,777,216.
+
+      Execution is mostly **serial**, because a transaction can touch any state and nobody knows which before it runs. This is
+      a real limit on throughput, not laziness.
+  - h: "Proof of stake: two votes at once"
+    md: |
+      A slot lasts 12 seconds and an epoch has 32 slots. Every active validator attests once per epoch, and its message
+      carries two votes.
+
+      | Vote | Rule | Gives you |
+      |---|---|---|
+      | Head of the chain | LMD-GHOST: follow the branch with the most recent votes | A usable head in seconds |
+      | Checkpoint link | Casper FFG: two thirds of stake **justifies** a checkpoint | Finality after about two epochs, near 13 to 16 minutes |
+
+      A checkpoint is finalised when it is justified and the next epoch's checkpoint is justified directly on top of it.
+      Reverting it would need at least a third of stake to sign conflicting votes. Such votes are provable, and
+      the protocol destroys stake for them. That is **slashing**. Being offline is not slashable. It costs small penalties.
+
+      If more than a third goes offline, blocks continue but finality stops. After four epochs an **inactivity leak**
+      shrinks the balances of absent validators until the rest are two thirds again. Ethereum prefers to stay available and
+      delay finality.
+    reveal:
+      q: "A validator machine dies. Why not run the same keys on two machines, so that one always answers?"
+      a: |
+        If both are alive for a moment, they may sign two different votes for the same slot. The network cannot tell that from
+        an attack, so it slashes you. Missing an hour costs very little. **For validators, downtime is cheaper than duplication.**
+  - h: What is changing right now
+    md: |
+      Facts as of late December 2026:
+
+      - **Fusaka** (3 December 2025) added PeerDAS, so nodes sample rollup data and need not download all of it. Later steps
+        raised the target to 14 data blobs per block, with a maximum of 21.
+      - **Glamsterdam** went live on the last public testnet, Hoodi, on 15 December 2026. Mainnet is tentatively set for
+        **26 January 2027**, so check before you quote it.
+      - Its two headline changes are **enshrined proposer-builder separation** (EIP-7732) and **block-level access lists**
+        (EIP-7928). The first moves the hand-off between proposer and builder into the protocol, so it needs no trusted
+        relay. It also gives nodes more of the slot to run the block. The second lists the state a block touches, so nodes
+        can read and execute in parallel.
+
+      In an interview, say what a change *unlocks*. More time to execute and known dependencies are what make a higher gas
+      limit safe.
+real:
+  name: "The Prysm incident, 4 December 2025"
+  md: |
+    Prysm's own post-mortem says old attestations made its nodes rebuild past states again and again until they ran out of
+    resources. Over 42 epochs, 248 of 1,344 slots were missed, or 18.5 percent. Participation fell to 75 percent, and
+    validators lost about 382 ETH in rewards. Finality held, because Prysm ran a minority of validators. The report notes that
+    Lighthouse may have been above 56 percent at the time. The same bug there would have stopped finality. **Client diversity is
+    a safety property, not a preference.** The bug had been on test networks for a month and was never triggered there.
+numbers:
+  - { n: 12 s / 32 slots, what: "one slot, and slots per epoch (6.4 minutes)" }
+  - { n: 2/3 of stake, what: "needed to justify a checkpoint" }
+  - { n: 1/3 of stake, what: "enough to stop finality by being offline" }
+  - { n: 60 million gas, what: "mainnet block limit, December 2026" }
+  - { n: "about 34%", what: "share of ETH staked, reported by The Block in August 2026" }
+say: |
+  "Ethereum is a replicated state machine. Accounts hold balance, nonce, code and storage, and the EVM is a deterministic
+  function that every node runs. Gas prices the work, and a failed transaction still pays. Since the Merge, a node is two
+  programs: an execution client and a consensus client. Validators vote for the head, which gives a usable chain in
+  seconds, and for checkpoints, which gives finality in about fifteen minutes once two thirds of stake agrees. Conflicting
+  votes are slashed, while downtime only costs a little. So I would never run one validator key on two machines, and I would
+  spread stake over several clients, because one client with over a third can stop finality on its own."
+traps:
+  - "Saying proof of stake made Ethereum faster or cheaper. It changed security and energy use. Capacity comes from the gas limit and from rollups."
+  - "Calling a transaction final once it is in a block. Included and finalised are different states with different risks."
+  - "Saying validators are slashed for being offline. Slashing is for signing conflicting messages."
+  - "Quoting an upgrade date from memory. Dates move, so give the date you checked."
+cards:
+  - { q: "What two jobs does an account nonce do?", a: "It stops replay and forces an account's transactions to run in order." }
+  - { q: "What still happens when a transaction reverts?", a: "The fee is charged and the nonce goes up. All other state changes are undone." }
+  - { q: "When is a checkpoint finalised in the normal case?", a: "When it is justified and the next epoch's checkpoint is justified directly on top of it." }
+  - { q: "What happens if 40 percent of stake goes offline?", a: "Blocks continue, finality stops, and after four epochs the inactivity leak drains the offline validators." }
+  - { q: "What is a node made of since the Merge?", a: "An execution client and a consensus client, joined by the Engine API." }
+  - { q: "What does EIP-7702 let a key holder do, and what is the risk?", a: "Point the account at contract code. A malicious or careless authorisation gives that code control of the funds." }
+  - { q: "What do the two Glamsterdam headliners unlock?", a: "Trust-free builder hand-off with more time to execute, and known state access for parallel work." }
+links:
+  - { t: "Glamsterdam upgrade page, ethereum.org", u: "https://ethereum.org/roadmap/glamsterdam/" }
+  - { t: "Prysm mainnet post-mortems", u: "https://prysm.offchainlabs.com/docs/misc/mainnet-postmortems/" }
+  - { t: "EIP-7732: Enshrined Proposer-Builder Separation", u: "https://eips.ethereum.org/EIPS/eip-7732" }
+games:
+  - id: justify-finalise
+    type: trace
+    title: Justified is not finalised
+    level: 5
+    prompt: "Track which checkpoints are safe while participation goes up and down."
+    setup: |
+      `C0` is finalised. `C1` to `C4` are the checkpoints of the next four epochs. In every epoch, voters link the **latest
+      justified** checkpoint to the current one. A checkpoint is justified with at least two thirds of stake. A checkpoint
+      is finalised when it is justified and the **very next** checkpoint is justified by a link from it.
+
+      | Epoch | Stake that votes |
+      |---|---|
+      | 1 | 90% |
+      | 2 | 60% |
+      | 3 | 70% |
+      | 4 | 80% |
+    steps:
+      - q: "After epoch 1, what is the state of C1?"
+        a: [Justified]
+        options: [Neither, Justified, Finalised]
+        why: "90 percent is above two thirds. It cannot be finalised yet, because no later checkpoint builds on it."
+      - q: "After epoch 2, what is the state of C2?"
+        a: [Neither]
+        options: [Neither, Justified, Finalised]
+        why: "60 percent is below 66.7 percent. Blocks still appear every 12 seconds, so users may notice nothing."
+      - q: "In epoch 3, which checkpoint do voters link from?"
+        a: [C1]
+        options: [C0, C1, C2]
+        why: "C2 was never justified, so C1 is still the latest justified checkpoint."
+      - q: "After epoch 3, what is the latest finalised checkpoint?"
+        a: [C0]
+        options: [C0, C1, C2, C3]
+        why: "C3 is justified by the link C1 to C3. That link skips C2, so it does not finalise C1."
+      - q: "After epoch 4, what is the latest finalised checkpoint?"
+        a: [C3]
+        options: [C1, C2, C3, C4]
+        why: "C3 to C4 is a direct link and C4 is justified, so C3 is final. C1 and C2 are its ancestors, so everything before C3 is final too."
+    why: "One weak epoch delayed finality by two epochs, then everything caught up at once. A system that waits for finality should expect jumps."
+  - id: state-transition
+    type: code
+    title: Write a small state transition
+    level: 4
+    prompt: |
+      Write `applyTxs(state, txs)`. `state` maps an address to `{balance, nonce}`. Each transaction is
+      `{from, to, value, nonce, gasLimit, gasUsed, gasPrice, reverts}`. Return the final state.
+
+      - **Invalid** transactions change nothing. A transaction is invalid if the sender does not exist, the nonce is not equal
+        to the sender's nonce, or the balance is less than `value + gasLimit × gasPrice`.
+      - A valid transaction adds 1 to the nonce and pays `gasUsed × gasPrice`, which is removed from the system.
+      - The value moves only if the transaction does not revert. A new recipient starts with nonce 0.
+    fn: applyTxs
+    starter: |
+      function applyTxs(state, txs) {
+        const s = structuredCloneLite(state)
+        // apply each transaction in order
+        return s
+      }
+      function structuredCloneLite(x) { return JSON.parse(JSON.stringify(x)) }
+    tests:
+      - { in: [{ a: { balance: 1000, nonce: 0 } }, [{ from: a, to: b, value: 100, nonce: 0, gasLimit: 50, gasUsed: 21, gasPrice: 2, reverts: false }]], out: { a: { balance: 858, nonce: 1 }, b: { balance: 100, nonce: 0 } } }
+      - { in: [{ a: { balance: 1000, nonce: 0 }, b: { balance: 0, nonce: 0 } }, [{ from: a, to: b, value: 100, nonce: 0, gasLimit: 50, gasUsed: 50, gasPrice: 2, reverts: true }]], out: { a: { balance: 900, nonce: 1 }, b: { balance: 0, nonce: 0 } } }
+      - { in: [{ a: { balance: 190, nonce: 0 }, b: { balance: 0, nonce: 0 } }, [{ from: a, to: b, value: 100, nonce: 0, gasLimit: 50, gasUsed: 10, gasPrice: 2, reverts: false }]], out: { a: { balance: 190, nonce: 0 }, b: { balance: 0, nonce: 0 } } }
+      - { in: [{ a: { balance: 500, nonce: 7 }, b: { balance: 0, nonce: 0 } }, [{ from: a, to: b, value: 1, nonce: 8, gasLimit: 10, gasUsed: 10, gasPrice: 1, reverts: false }, { from: a, to: b, value: 1, nonce: 7, gasLimit: 10, gasUsed: 10, gasPrice: 1, reverts: false }, { from: a, to: b, value: 1, nonce: 7, gasLimit: 10, gasUsed: 10, gasPrice: 1, reverts: false }]], out: { a: { balance: 489, nonce: 8 }, b: { balance: 1, nonce: 0 } } }
+      - { in: [{ a: { balance: 100, nonce: 0 } }, [{ from: a, to: a, value: 50, nonce: 0, gasLimit: 10, gasUsed: 10, gasPrice: 1, reverts: false }]], out: { a: { balance: 90, nonce: 1 } } }
+      - { in: [{ a: { balance: 100, nonce: 0 } }, [{ from: z, to: a, value: 0, nonce: 0, gasLimit: 0, gasUsed: 0, gasPrice: 1, reverts: false }]], out: { a: { balance: 100, nonce: 0 } } }
+      - { in: [{ a: { balance: 100, nonce: 0 } }, [{ from: a, to: c, value: 60, nonce: 0, gasLimit: 10, gasUsed: 5, gasPrice: 1, reverts: false }, { from: c, to: a, value: 50, nonce: 0, gasLimit: 10, gasUsed: 10, gasPrice: 1, reverts: false }]], out: { a: { balance: 85, nonce: 1 }, c: { balance: 0, nonce: 1 } } }
+    solution: |
+      function applyTxs(state, txs) {
+        const s = JSON.parse(JSON.stringify(state))
+        for (const t of txs) {
+          const from = s[t.from]
+          if (!from || from.nonce !== t.nonce) continue
+          if (from.balance < t.value + t.gasLimit * t.gasPrice) continue
+          from.nonce += 1
+          from.balance -= t.gasUsed * t.gasPrice
+          if (t.reverts) continue
+          if (!s[t.to]) s[t.to] = { balance: 0, nonce: 0 }
+          from.balance -= t.value
+          s[t.to].balance += t.value
+        }
+        return s
+      }
+    python: |
+      import copy
+
+      def applyTxs(state, txs):
+          s = copy.deepcopy(state)
+          for t in txs:
+              sender = s.get(t["from"])
+              if sender is None or sender["nonce"] != t["nonce"]:
+                  continue
+              if sender["balance"] < t["value"] + t["gasLimit"] * t["gasPrice"]:
+                  continue
+              sender["nonce"] += 1
+              sender["balance"] -= t["gasUsed"] * t["gasPrice"]
+              if t["reverts"]:
+                  continue
+              to = s.setdefault(t["to"], {"balance": 0, "nonce": 0})
+              sender["balance"] -= t["value"]
+              to["balance"] += t["value"]
+          return s
+    hints:
+      - "Separate two ideas: *invalid* (never enters a block) and *reverted* (included, but undone)."
+      - "The balance check uses the gas **limit**. The charge uses the gas **used**."
+      - "Change the live account objects, so that sending to yourself works."
+    complexity: O(t) for t transactions, plus the size of the state for the copy
+    say: |
+      "I check validity first, because an invalid transaction must leave no trace. Then I charge the fee and raise the nonce
+      before looking at the result, so a revert still pays. The check uses the gas limit, since nobody knows the real use
+      in advance. The charge uses gas actually used."
+    why: "Invalid and reverted look alike in a wallet. For the protocol they are opposites: one costs nothing, the other costs a fee and a nonce."
+  - id: slot-order
+    type: order
+    title: Who acts when a block is outsourced
+    level: 4
+    prompt: "Most blocks before Glamsterdam go through MEV-Boost and a trusted relay. Put the steps of one slot in order."
+    items:
+      - "Searchers and users send transactions to a builder"
+      - "The builder assembles a full block and submits it to a relay with a bid"
+      - "The relay checks that the block is valid and pays what it promises"
+      - "The proposer receives only the block header and the bid"
+      - "The proposer signs the header without seeing the transactions"
+      - "The relay releases the full block to the network"
+      - "Attesters run the block and vote for it as the head"
+    why: |
+      The proposer signs blind so that it cannot steal the builder's ordering. It must trust the relay to release the block, and
+      the builder must trust the relay to stay honest. EIP-7732 removes that trusted middle by recording the builder's signed
+      bid and payment in the protocol itself.
+    hint: "Who could cheat if the proposer saw the transactions before signing?"
+  - id: validator-incident
+    type: sim
+    title: "Incident: your validators stop attesting"
+    level: 5
+    role: Staking operations lead
+    prompt: "You run 2,000 validators for institutions. All use one consensus client. Hours after an upgrade, attestations stop."
+    meters:
+      - { id: funds, label: Client funds, start: 95 }
+      - { id: trust, label: Client trust, start: 65 }
+    start: s1
+    nodes:
+      s1:
+        text: "Memory is full on every node and attestations are failing. Other operators on the same client report the same. What do you do first?"
+        choices:
+          - { t: "Check the client team's incident channel, and state your loss rate to customers", to: s2, fx: { trust: 10 }, say: "The team confirms a client bug and is testing a flag. Your loss is small: missed rewards, no slashing." }
+          - { t: "Start the same keys on spare machines with another client, to recover quickly", to: s2b, fx: { funds: -5, trust: -5 }, say: "The spares come up. The old nodes are slow but not dead, and still hold the keys." }
+          - { t: "Upgrade every node to the newest development build", to: s1b, fx: { trust: -15 }, say: "The build has no fix for this problem, and now you run untested code everywhere." }
+      s1b:
+        text: "Forty minutes later nothing has improved. The client team posts a flag that avoids the bug, and names the builds it was tested on."
+        choices:
+          - { t: "Return to a tested release and apply the flag to 5 percent of nodes", to: s3, fx: { trust: 10 }, say: "The canary group attests again within an epoch." }
+          - { t: "Start the same keys on spare machines instead", to: s2b, fx: { funds: -5 }, say: "The spares come up while the old nodes recover on their own." }
+      s2:
+        text: "The team publishes a startup flag that avoids the bug. An investor asks why you do not move all 2,000 keys to another client right now."
+        choices:
+          - { t: "Test the flag on 5 percent of nodes, then roll it out", to: s3, fx: { trust: 10 }, say: "The canary group recovers in one epoch. You roll out in three steps." }
+          - { t: "Move the keys now, while the old nodes still run", to: s2b, fx: { funds: -5, trust: -5 }, say: "The new nodes sync quickly. For now, two machines hold each key." }
+      s2b:
+        text: "Two machines hold each key. The old nodes begin to answer again. You have perhaps one epoch before both sign."
+        choices:
+          - { t: "Stop the new signers at once, and confirm they are off", to: s3, fx: { trust: -5 }, say: "You lose some more rewards and avoid conflicting votes. It was close." }
+          - { t: "Leave both on, since attestations are recovering", to: slashed, fx: { funds: -45, trust: -50 }, say: "Both machines sign different votes for the same target. The evidence is public." }
+      s3:
+        text: "Attestations are back at 99 percent. Customers ask what will change. What do you commit to?"
+        choices:
+          - { t: "Split validators over three clients, and share slashing protection data before any key moves", to: win, fx: { trust: 20 }, say: "A bug in one client now touches a third of the fleet, and key moves have a safe procedure." }
+          - { t: "Keep one client, but add much more memory to each node", to: partial, fx: { trust: -10 }, say: "It would have delayed this bug, not removed the single point of failure." }
+      win: { text: "You treated downtime as cheap and double signing as the real danger. Then you removed the shared cause.", end: win }
+      partial: { text: "You are back online. The next bug in the same client will again stop all 2,000 validators together.", end: partial }
+      slashed: { text: "Hundreds of validators are slashed together. The penalty grows with the amount slashed in the same period, so a mass mistake costs more than a single one.", end: fail }
+    why: "Hours offline cost a small part of the yearly reward. Conflicting signatures cost principal, and correlated ones cost more. High availability habits from web servers are dangerous here."
+  - id: delegation-drain
+    type: choice
+    title: The wallet that kept leaking
+    level: 5
+    prompt: |
+      An attacker tricks a company's signing service into signing an EIP-7702 authorisation for a hot wallet. It is already
+      on chain. The team shuts down the withdrawal service and the signing service. Tokens keep leaving the wallet. What
+      ends the leak at its source?
+    options:
+      - { t: "Send a new authorisation from the wallet that points to the zero address", ok: true, why: "It clears the delegated code. Binance reported doing this on 30 October 2026 after its hot wallet theft." }
+      - { t: "Rotate the API credentials of the signing service and restart it", why: "A good step later. The attacker no longer needs a signature, because the code on the account now obeys them." }
+      - { t: "Raise the account's nonce by sending an empty transaction", why: "That invalidates unused authorisations signed for the old nonce. This one has already taken effect." }
+      - { t: "Wait, because a delegation lasts for one transaction only", why: "It persists on the account until another authorisation replaces or clears it." }
+    why: |
+      The permission lives **on chain**, so off-chain switches cannot remove it. Moving the funds to a clean wallet also works, if
+      you win the race. The design lesson: a signing service must parse what it signs, and refuse authorisations unless they
+      point to an approved contract.
+    hint: "Where is the attacker's permission stored now?"
+  - id: correlated-slashing
+    type: estimate
+    title: The price of failing together
+    level: 4
+    prompt: |
+      Ethereum makes slashing worse when many validators are slashed in the same period. Each one loses about this share of its balance:
+
+      `3 × (stake slashed in the period ÷ total stake)`, at most 100 percent.
+
+      Total stake is **41.4 million ETH** (August 2026). An operator holds **5 percent** of it. A faulty failover makes **all** its validators
+      sign twice. No one else is slashed. About how many **ETH** does the operator lose to this penalty?
+    calc: "41.4e6*0.05*(3*0.05)"
+    answer: 310500
+    unit: ETH
+    within: 1.15
+    steps:
+      - "The operator's stake: `41.4 million × 5% = 2.07 million ETH`."
+      - "Share lost by each validator: `3 × 5% = 15%`."
+      - "Loss: `2.07 million × 15% ≈ 310,000 ETH`."
+      - "Compare: if only one 32 ETH validator had failed alone, this penalty would be close to zero."
+    why: "The loss grows with the **square** of the operator's share. At one third of stake, the share lost reaches 100 percent, which is exactly the size needed to finalise two conflicting histories. The rule forgives accidents and punishes scale, so it rewards operators who do not share one failure cause."
+    hint: "The operator's share appears twice: once in its stake and once in the penalty rate."

@@ -1,0 +1,359 @@
+id: alg-concurrency
+track: algorithms
+title: Concurrency problems and lock-free ideas
+minutes: 50
+hook: |
+  A theatre sells seat 14C twice, about once a week. All tests pass. The code is one line long: *if the seat is free, sell it*. An engineer adds a log
+  line to investigate, and the problem disappears. She removes it, and it returns. **Nothing is random here.** Two requests sometimes take turns
+  in an order that nobody imagined, and the log line changed the timing. You cannot find such bugs by running the program more often. You find them by
+  thinking about every possible order.
+predict:
+  q: |
+    A counter starts at 0. Two threads each run `x = x + 1` one hundred times, with no lock. Loads and stores of `x` are atomic, but the whole line is
+    not. The highest final value is 200. What is the **lowest**?
+  a: |
+    **2**. Most people say 100. Thread A loads 0 and pauses. Thread B does 99 rounds. A stores 1, which wipes out B's work. B starts its last round and
+    loads that 1, then pauses. A finishes its other 99 rounds. B stores 1 + 1 = 2. You will write a program that finds this below.
+layers:
+  child: |
+    Two cooks look in the fridge. Both see one egg. Both start a cake that needs one egg. Looking and taking must be one move: put your hand on the egg
+    when you look, or have a rule that only the cook with the red hat may open the fridge.
+  client: |
+    Sometimes two customers do the same thing in the same split second, and both are told yes. It is rare, so testing misses it, and it grows
+    with your traffic. We make "check and reserve" one single step, so the second customer gets a clear no.
+  engineer: |
+    Correctness must hold for every interleaving, so protect an *invariant* and not a variable. Locks give mutual exclusion and ordering, and they bring deadlock,
+    priority inversion and convoys. Lock-free code retries a compare-and-swap on one word. It guarantees that some thread makes progress, and it moves the difficulty to ABA, memory reclamation and memory ordering.
+diagram:
+  caption: "The ABA problem on a lock-free stack"
+  nodes:
+    - { id: t1, label: Thread 1, sub: "pop: saw A, next is B", x: 0, y: 0, kind: actor }
+    - { id: t2, label: Thread 2, sub: "pops A and B, pushes A", x: 0, y: 2, kind: actor }
+    - { id: head, label: head, x: 1, y: 1, kind: store }
+    - { id: a, label: Node A, x: 2, y: 1, kind: compute }
+    - { id: b, label: Node B, sub: freed by thread 2, x: 3, y: 0, kind: compute }
+    - { id: c, label: Node C, x: 4, y: 1, kind: compute }
+  edges:
+    - { from: t1, to: head, label: "CAS(A → B)" }
+    - { from: t2, to: head, label: 3 operations }
+    - { from: head, to: a }
+    - { from: a, to: b, label: old next, dashed: true }
+    - { from: a, to: c, label: new next }
+    - { from: b, to: c, dashed: true }
+  steps:
+    - { focus: [head, a, b, c], say: "The stack is A, B, C. `head` points to A." }
+    - { focus: [t1, head], say: "Thread 1 wants to pop. It reads `head = A` and `A.next = B`. Before it can act, the operating system pauses it." }
+    - { focus: [t2, head, a, c], say: "Thread 2 pops A, pops B and frees B. Then it pushes A back. The stack is now A, C." }
+    - { focus: [t1, head, b], say: "Thread 1 wakes and runs: *if head is still A, set it to B*. The head **is** A, so the swap succeeds." }
+    - { focus: [head, b, c], say: "`head` now points to B, which is freed memory. C is lost. The check compared a value, but the question was \"has anything changed?\"" }
+sections:
+  - h: Races live between two steps
+    md: |
+      The usual shape is **check, then act**: read a value, decide, write. Between the read and the write, the world may change.
+
+      - A **data race** is two threads touching the same memory at once, at least one writing, with no synchronisation. In C++ that is undefined behaviour.
+      - A **race condition** is a wrong result that depends on timing. You can have it with no data race: two *atomic* calls, `get` and then `set`, are still two steps.
+
+      Languages do not save you. In Python, `x += 1` is several bytecodes, and the GIL may change hands between them. In Node there is one thread, but each `await` is a door
+      through which other requests walk in.
+
+      So ask *which fact must always be true*, for example "seats sold ≤ seats". Then make every step that could break it one unit. The unit can be a lock, one atomic instruction, one SQL `UPDATE ... WHERE seats > 0`, or
+      one thread that owns the data.
+  - h: "Waiting well: condition variables"
+    md: |
+      A consumer that finds an empty queue must sleep and *release the lock while it sleeps*. That is what a condition variable does.
+
+      ```python
+      with cond:
+          while not items:        # while, never if
+              cond.wait()         # releases the lock, sleeps, takes it again
+          item = items.pop(0)
+      ```
+
+      It is `while` because between the signal and the moment you hold the lock again, another consumer may have taken the item. Some systems also wake threads for no reason (*spurious wakeups*).
+
+      Use `notify()` if any one waiter can use the change. Use `notify_all()` if waiters wait for *different* things, or if everybody must react, as at shutdown.
+    reveal:
+      q: Producers and consumers wait on one shared condition of a full-or-empty queue of size 1. Why can `notify()` freeze the whole program?
+      a: |
+        A consumer takes an item and calls `notify()`. The wakeup can go to another *consumer*. It finds nothing and sleeps again. The producers, which could have continued, never hear of it.
+        Now everybody sleeps. Use two conditions, "not full" and "not empty", or `notify_all()`.
+  - h: Deadlock, and its less famous relatives
+    md: |
+      Deadlock needs four things at once: locks are exclusive, a thread holds one while it waits for another, nobody can take a lock away, and the waiting forms a **circle**. Break one of them. In
+      practice you break the circle: give all locks an order, such as account id, and always take the lower one first.
+
+      | Trouble | What you see | Usual fix |
+      |---|---|---|
+      | **Deadlock** | CPU at 0, stacks waiting for each other | One lock order, or a timeout and back-off |
+      | **Pool deadlock** | All workers wait for tasks queued in the same pool | A separate pool, or never block in a worker |
+      | **Livelock** | CPU busy, everyone politely retries, no progress | Random back-off |
+      | **Priority inversion** | An urgent thread waits for a slow one that cannot get CPU | Priority inheritance |
+  - h: Compare-and-swap, and what lock-free promises
+    md: |
+      `CAS(address, expected, new)` writes `new` only if the value is still `expected`, in one hardware step. Lock-free code reads, computes a new value, tries the CAS, and starts again if it failed.
+
+      - **Lock-free** means that *some* thread always finishes, even if others are paused at the worst point. One unlucky thread may retry for a long time.
+      - **Wait-free** means that *every* thread finishes in a limited number of steps. It is rarer and usually slower.
+
+      Lock-free does not mean faster. Its main gift is that a paused or killed thread cannot block the rest. You pay with two problems. **ABA**: the value is the same again, but the world has changed. Put a version number next to the pointer
+      and swap both together. **Reclamation**: when may you free a node that someone may still be reading? Hazard pointers, epochs and garbage collection are the known answers.
+  - h: What the hardware adds
+    md: |
+      **Ordering.** Compilers and processors reorder memory operations. If you write `data`, then `ready = true`, another core may see `ready` first. A **release** store and an **acquire** load repair this: whoever sees the flag also sees
+      everything written before it. x86 hides many of these mistakes that ARM shows, so code that "worked for years" can fail on a new server type.
+
+      **Cache lines.** Cores own memory in blocks, usually of 64 bytes. If many cores write to one counter, the line travels between them and more cores make it *slower*. Two unrelated variables in one line have the same problem, which is called **false sharing**. The best fix is not a smarter instruction. It is to **stop sharing**: one
+      counter per core, added up when somebody reads.
+real:
+  name: "Mars Pathfinder, 1997"
+  md: |
+    Days after landing on Mars, the Pathfinder spacecraft began to reset itself. A low-priority weather task (ASI/MET) held a mutex inside the operating system's pipe code. Medium-priority tasks kept it from running. The high-priority data bus task (`bc_dist`) needed the same mutex and missed its deadline,
+    so a safety check reset the computer. This is **priority inversion**. Glenn Reeves, who led the flight software team, wrote that they reproduced it on the ground in less than 18 hours, using a copy of the system with tracing left in the
+    code. The fix was to switch on an option that already existed, priority inheritance, which lends the waiter's priority to the lock holder. They changed it on a spacecraft that was already on Mars.
+numbers:
+  - { n: "2", what: "lowest final count when two threads each add 1 a hundred times without a lock" }
+  - { n: 64 bytes, what: "cache line on most x86 servers, so the unit that cores fight over" }
+  - { n: "4", what: "conditions that deadlock needs together. Break any one" }
+say: |
+  "I start with the invariant, not with the lock. Here it is 'never sell more seats than exist'. The bug is check-then-act: two requests both see one free seat. My first choice is to make it one atomic step where the data
+  lives, for example an UPDATE with the condition in the WHERE clause. Inside one process I use a mutex around the whole check and change, keep it short, and never call the network while I hold it. If I need two locks, I take them in a fixed order, so no circle can form. I go to compare-and-swap only
+  when a paused lock holder is a real problem, and then I must handle ABA and memory reclamation. For a hot counter, I would rather split it per core than make one shared counter clever."
+traps:
+  - "Believing that single-threaded JavaScript has no races. Every `await` between the check and the write is a gap."
+  - "Protecting the write but not the read before it. The decision was made on old data."
+  - "Saying \"lock-free is faster\". It promises progress. With low contention, a plain mutex is often just as quick."
+  - "Fixing a race with a sleep or a retry. You have changed how often it happens, and not whether."
+cards:
+  - { q: "What is the difference between a data race and a race condition?", a: "A data race is unsynchronised access to the same memory. A race condition is a result that depends on timing, even if each access is atomic." }
+  - { q: "Why must a condition variable wait inside a `while`?", a: "Another thread may take the item before you get the lock back, and wakeups can be spurious." }
+  - { q: "What is the most practical way to prevent deadlock?", a: "A global lock order, so that waiting can never form a circle." }
+  - { q: "What does lock-free guarantee?", a: "At any time some thread makes progress, even if others are paused. It does not promise that each thread does." }
+  - { q: "What is the ABA problem?", a: "A compare-and-swap succeeds because the value is the same again, although the structure changed in between." }
+  - { q: "What is priority inheritance?", a: "The thread that holds a lock temporarily gets the priority of the most urgent thread waiting for it." }
+  - { q: "What is false sharing?", a: "Different variables in one cache line, written by different cores, so the line keeps moving between them." }
+links:
+  - { t: "Glenn Reeves: What really happened on Mars", u: "https://www.cs.cornell.edu/courses/cs614/1999sp/papers/pathfinder2.html" }
+  - { t: "Python threading: Condition objects", u: "https://docs.python.org/3/library/threading.html#condition-objects" }
+games:
+  - id: one-thread-race
+    type: output
+    title: One thread, three tickets, one seat
+    level: 4
+    lang: javascript
+    prompt: "JavaScript runs one piece of code at a time. Three customers want the only seat. What are the two printed lines?"
+    code: |
+      const wait = () => new Promise(r => setTimeout(r, 1));
+
+      async function buyA(s) {
+        const left = s.seats;
+        if (left > 0) { await wait(); s.seats = left - 1; s.sold++; }
+      }
+      async function buyB(s) {
+        if (s.seats > 0) { s.seats -= 1; await wait(); s.sold++; }
+      }
+      async function run(buy) {
+        const s = { seats: 1, sold: 0 };
+        await Promise.all([buy(s), buy(s), buy(s)]);
+        console.log(s.sold, s.seats);
+      }
+      run(buyA).then(() => run(buyB));
+    answer: |-
+      3 0
+      1 0
+    why: |
+      In `buyA`, all three read 1 before the first timer fires. Each then writes `1 − 1 = 0`, so three seats are sold and the counter shows a healthy 0. If you expected −2, notice that they write a *saved* value. This is a **lost update**, and it is worse than a negative
+      number, because no report will show it. In `buyB` there is no `await` between the check and the change, so the first customer finishes both before the others look.
+    hint: "Which lines can run before the first `await` gives control back?"
+  - id: model-checker
+    type: code
+    title: Try every possible order
+    level: 5
+    prompt: |
+      Write a tiny **model checker**. All threads share one number `x`, which starts at 0. Each thread has a private register, which also starts at 0. `threads` is a list of programs, and each instruction is one atomic step:
+
+      - `["load"]`: register = x
+      - `["add", n]`: register += n
+      - `["store"]`: x = register
+      - `["lock", name]`: take the lock. If *anyone* holds it, even this thread, the thread cannot move
+      - `["unlock", name]`: release the lock
+
+      Return `[finals, deadlock]`. `finals` is the ascending list of all values that `x` can have when every thread has finished. `deadlock` is `true` if some order leads to a state where not all threads have finished and none can move.
+
+      The last test has two threads with 18 steps each. That is about 9 billion orders, but far fewer different *states*.
+    fn: outcomes
+    starter: |
+      function outcomes(threads) {
+        // explore every reachable state once
+        return [[], false];
+      }
+    tests:
+      - { in: [[[["load"],["add",1],["store"]]]], out: [[1],false] }
+      - { in: [[[["load"],["add",1],["store"]],[["load"],["add",1],["store"]]]], out: [[1,2],false] }
+      - { in: [[[["lock","A"],["load"],["add",1],["store"],["unlock","A"]],[["lock","A"],["load"],["add",1],["store"],["unlock","A"]]]], out: [[2],false] }
+      - { in: [[[["lock","A"],["load"],["add",1],["store"],["unlock","A"]],[["lock","B"],["load"],["add",1],["store"],["unlock","B"]]]], out: [[1,2],false] }
+      - { in: [[[["load"],["add",1],["lock","A"],["store"],["unlock","A"]],[["lock","A"],["load"],["add",1],["store"],["unlock","A"]]]], out: [[1,2],false] }
+      - { in: [[[["lock","A"],["lock","B"],["load"],["add",1],["store"],["unlock","B"],["unlock","A"]],[["lock","B"],["lock","A"],["load"],["add",1],["store"],["unlock","A"],["unlock","B"]]]], out: [[2],true] }
+      - { in: [[[["lock","A"],["lock","A"],["load"],["add",1],["store"],["unlock","A"],["unlock","A"]]]], out: [[],true] }
+      - { in: [[[["lock","G"],["lock","A"],["lock","B"],["load"],["add",1],["store"],["unlock","B"],["unlock","A"],["unlock","G"]],[["lock","G"],["lock","B"],["lock","A"],["load"],["add",1],["store"],["unlock","A"],["unlock","B"],["unlock","G"]]]], out: [[2],false] }
+      - { in: [[[["load"],["add",1],["store"]],[["load"],["add",1],["store"]],[["load"],["add",10],["store"]]]], out: [[1,2,10,11,12],false] }
+      - { in: [[[["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"]],[["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"],["load"],["add",1],["store"]]]], out: [[2,3,4,5,6,7,8,9,10,11,12],false] }
+    solution: |
+      function outcomes(threads) {
+        const finals = new Set(), seen = new Set();
+        let deadlock = false;
+        const explore = (x, pcs, regs, owner) => {
+          const key = JSON.stringify([x, pcs, regs, Object.entries(owner).sort()]);
+          if (seen.has(key)) return;
+          seen.add(key);
+          let done = true, moved = false;
+          threads.forEach((code, t) => {
+            if (pcs[t] === code.length) return;
+            done = false;
+            const [op, arg] = code[pcs[t]];
+            if (op === "lock" && owner[arg] !== undefined) return;   // blocked
+            moved = true;
+            let x2 = x;
+            const pcs2 = [...pcs], regs2 = [...regs], owner2 = { ...owner };
+            pcs2[t]++;
+            if (op === "load") regs2[t] = x;
+            if (op === "add") regs2[t] += arg;
+            if (op === "store") x2 = regs2[t];
+            if (op === "lock") owner2[arg] = t;
+            if (op === "unlock") delete owner2[arg];
+            explore(x2, pcs2, regs2, owner2);
+          });
+          if (done) finals.add(x);
+          else if (!moved) deadlock = true;
+        };
+        explore(0, threads.map(() => 0), threads.map(() => 0), {});
+        return [[...finals].sort((a, b) => a - b), deadlock];
+      }
+    python: |
+      def outcomes(threads):
+          finals, seen, deadlock = set(), set(), False
+          stack = [(0, (0,) * len(threads), (0,) * len(threads), frozenset())]
+          while stack:
+              state = stack.pop()
+              if state in seen:
+                  continue
+              seen.add(state)
+              x, pcs, regs, held = state
+              done, moved = True, False
+              for t, code in enumerate(threads):
+                  if pcs[t] == len(code):
+                      continue
+                  done = False
+                  op, *arg = code[pcs[t]]
+                  if op == "lock" and arg[0] in held:
+                      continue                                   # blocked
+                  moved = True
+                  x2, r, held2 = x, regs[t], held
+                  if op == "load": r = x
+                  if op == "add": r += arg[0]
+                  if op == "store": x2 = r
+                  if op == "lock": held2 = held | {arg[0]}
+                  if op == "unlock": held2 = held - {arg[0]}
+                  stack.append((x2, pcs[:t] + (pcs[t] + 1,) + pcs[t+1:], regs[:t] + (r,) + regs[t+1:], held2))
+              if done:
+                  finals.add(x)
+              elif not moved:
+                  deadlock = True
+          return [sorted(finals), deadlock]
+    hints:
+      - "A state is: x, the position of each thread, each register, and which locks are held. Nothing else matters for the future."
+      - "From a state, let each thread that can move take one step. That gives the next states."
+      - "Remember the states you have seen, for example as a JSON string in a `Set`. Different orders often meet in the same state."
+      - "If all threads are at the end, record `x`. If some are not at the end and nobody could move, it is a deadlock."
+    complexity: "O(S × T) for S reachable states and T threads. S grows quickly with the number of threads, which is called state explosion."
+    say: |
+      "I treat the program as a graph. A node is the full state: shared value, program counters, registers and locks. An edge is one thread taking one step. I search the graph and remember visited nodes, because billions of orders lead to only about ten thousand states. End states give me
+      the possible results, and a state with no moves that is not an end state is a deadlock. TLA+ and similar tools use this idea on real protocols."
+    why: "Compare the tests. A lock around only the store does not help. Two different locks do not help. Opposite lock orders deadlock, but an outer lock around both removes the deadlock. And the last test shows that six increments per thread can end at 2."
+  - id: hang-at-shutdown
+    type: bug
+    title: It only hangs when we deploy
+    level: 5
+    lang: python
+    prompt: "A service has 8 worker threads that call `get()` in a loop and exit when it returns `None`. On shutdown, the main thread calls `close()` and then waits for all workers. With one worker in the tests this works. In production, on a quiet evening, the shutdown hangs. Which line is wrong?"
+    code: |
+      class WorkQueue:
+          def __init__(self):
+              self.items = deque()
+              self.closed = False
+              self.ready = threading.Condition()
+
+          def put_many(self, batch):
+              with self.ready:
+                  self.items.extend(batch)
+                  self.ready.notify(len(batch))
+
+          def get(self):
+              with self.ready:
+                  while not self.items and not self.closed:
+                      self.ready.wait()
+                  return self.items.popleft() if self.items else None
+
+          def close(self):
+              with self.ready:
+                  self.closed = True
+                  self.ready.notify()
+    bug: "            self.ready.notify()"
+    fix: |
+      Closing concerns every waiting worker, so wake them all:
+      ```python
+      self.ready.notify_all()
+      ```
+    why: |
+      On a quiet evening all 8 workers sleep in `wait()`. `notify()` wakes one. It sees `closed`, returns `None` and exits, and the other 7 sleep forever. During the day, workers are busy and see `closed` when they next call `get()`, so nothing hangs.
+      `notify(len(batch))` is right, because each new item needs only one worker. The rule: wake one for *one unit of work*, and wake all for a *change that everyone must see*.
+    hint: "How many workers are asleep on a quiet evening, and how many of them hear the news?"
+  - id: aba-walk
+    type: trace
+    title: The swap that should have failed
+    level: 5
+    prompt: "Walk through a lock-free stack in C++, step by step. Memory is freed by hand."
+    setup: |
+      The stack is `head → A → B → C`. A pop reads `old = head` and `next = old->next`, then runs `CAS(&head, old, next)` and retries if that fails.
+
+      **Thread 1** starts a pop. It has read `old = A` and `next = B`, and then it is paused.
+
+      **Thread 2** now runs three complete operations: pop A, pop B (and frees B), push the *same* node A again.
+    steps:
+      - { q: "What does the stack look like now?", a: ["head → A → C"], options: ["head → A → C", "head → A → B → C", "head → C", "head → B → C"], why: "After two pops, only C is left. The push sets `A->next = C`." }
+      - { q: "Thread 1 wakes up and runs `CAS(&head, A, B)`. What happens?", a: ["It succeeds"], options: ["It succeeds", "It fails and retries", "It waits for thread 2", "It crashes at once"], why: "CAS compares the value of `head` with A. It is A. It cannot know that it was something else in between." }
+      - { q: "What is the damage?", a: ["head points to freed B, and C is lost"], options: ["head points to freed B, and C is lost", "A is popped twice, but the stack is correct", "The stack is empty, and nothing is lost", "B is in the stack twice"], why: "The next pop reads freed memory. C can no longer be reached from `head`. The crash often comes much later, in other code." }
+      - { q: "You add a version to `head` that grows by 1 with every successful change. Thread 1 read `(A, 7)`. What is the version when it wakes?", a: ["10"], why: "Thread 2 changed the head three times: 7 + 3 = 10. `CAS` expects `(A, 7)`, finds `(A, 10)` and fails, as it should." }
+      - { q: "The same algorithm in Java, where every push makes a **new** node. Can thread 1 be fooled in this way?", a: ["No, its reference keeps node A alive"], options: ["No, its reference keeps node A alive", "Yes, because Java also compares only values", "No, because Java runs one thread at a time", "Yes, whenever the new node holds an equal item"], why: "`compareAndSet` on a reference compares identity. Thread 1 still points to the old node, so the collector cannot reuse its address. If you recycle nodes yourself, ABA comes back." }
+    why: "CAS answers \"is the value equal?\". The algorithm needs \"has nothing happened?\". Versions make these the same question, and garbage collection makes most cases impossible."
+  - id: symptom-to-trouble
+    type: sort
+    title: Name the trouble from the symptom
+    level: 4
+    prompt: "Each line is what a team saw. Which problem explains it best?"
+    buckets: [Race condition, Deadlock, Priority inversion, Cache line contention]
+    items:
+      - { t: "Each payment reads the balance, adds in the app, and saves the result with one atomic UPDATE. After busy days, the total is a few payments short", b: 0, why: "A lost update. The UPDATE is atomic, but the value it writes was computed from an old read." }
+      - { t: "All 8 pool workers wait for subtasks that they put in the same pool. CPU is at 0%", b: 1, why: "A circle: workers wait for subtasks, and subtasks wait for a free worker. The threads themselves are the resource." }
+      - { t: "Two threads never use the same variable. Their counters are neighbours in one struct. Moving them 64 bytes apart triples the speed", b: 3, why: "False sharing. The variables are separate, but the cache line is not." }
+      - { t: "An urgent control task misses deadlines whenever medium tasks are busy. It waits for a lock held by a background task", b: 2, why: "The medium tasks keep the lock holder off the CPU, and so they block the urgent task indirectly." }
+      - { t: "Transfers between the same two accounts, in opposite directions, sometimes stop forever", b: 1, why: "Each transfer holds one account and waits for the other. Lock the lower account id first." }
+      - { t: "Two requests both read \"coupon unused\", and both apply it", b: 0, why: "Check, then act. Each query alone is atomic, and the pair is not." }
+      - { t: "The same loop is slower on 32 cores than on 4. All of its time goes to one atomic increment", b: 3, why: "The increment is correct, but only one core at a time can own the line." }
+      - { t: "The problem disappears when the lock lends the waiter's importance to its holder", b: 2, why: "That is priority inheritance, the Pathfinder fix." }
+    why: "Look at three things. Wrong data means a race. No progress and no CPU use means a deadlock. Correct but late means inversion or contention, and then ask whether the scheduler or the cache is in the way."
+  - id: hot-counter
+    type: choice
+    title: The counter that does not scale
+    level: 5
+    prompt: |
+      A gateway counts requests in one global counter. The team replaced its mutex with an atomic `fetch_add`. It got faster on 4 cores, but on 64 cores throughput is still flat, and the profiler blames that one instruction.
+      The count is read **once a second** for a dashboard, and it must not lose requests over time. What do you do?
+    options:
+      - { t: "One counter per core, each on its own cache line, and add them up when the dashboard reads", ok: true, why: "Writes no longer share anything, so they scale. The read is 64 loads once a second, which costs nothing. The sum may miss requests that are in flight, but they appear a second later." }
+      - { t: "One counter per core in a compact array of 64-bit integers, and add them up when the dashboard reads", why: "The right idea with a trap. Eight such integers fit in one 64-byte line, so eight cores still fight for it: false sharing." }
+      - { t: "A compare-and-swap loop with random back-off, because `fetch_add` is not truly lock-free", why: "`fetch_add` always succeeds in one step, and a CAS loop can fail and retry. Under contention it does more work on the same line." }
+      - { t: "Relax the memory ordering of `fetch_add`, so that the cores need not agree on the order", why: "Relaxed ordering is fine for a counter, and it removes some fences. But the core must still own the cache line for each increment, and that is the bottleneck." }
+      - { t: "Keep a plain, non-atomic counter, because a dashboard can accept a few lost updates", why: "The line still moves between the cores, so it stays slow. Under contention the loss is not a few: updates disappear in large numbers. In C++ it is also undefined behaviour." }
+    why: "The cost is not the instruction. It is 64 cores taking turns to own 64 bytes. Atomics make sharing *correct*. Only less sharing makes it *fast*. Java's `LongAdder` is built on this idea."
+    hint: "Which thing can only one core have at a time?"

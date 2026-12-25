@@ -1,0 +1,300 @@
+id: async-cron
+track: async-systems
+title: "Cron jobs at scale: missed, doubled and overlapping runs"
+minutes: 35
+hook: |
+  For three years one line in a crontab sent the invoices at 01:00. Then the server was replaced, and the line was not copied. **Nothing
+  failed. No error, no alert, no log.** Finance noticed 19 days later. The team then ran the schedule on two servers, to be safe. The next night,
+  every customer was billed twice.
+predict:
+  q: |
+    A job runs every hour and copies "all orders from the last 60 minutes". The scheduler is down from 02:00 to 06:30. Then it starts again and runs
+    the job once. Which orders are never copied? What single change to the job, not to the scheduler, would have prevented this?
+  a: |
+    The run at 06:30 copies 05:30 to 06:30. The last good run was at 01:00, so everything from **01:00 to 05:30** is missing. Let the job
+    remember how far it got and copy "everything since then" instead. Then one late run repairs any number of missed ones.
+layers:
+  child: |
+    An alarm clock tells you to feed the fish at 8. If the clock is broken, it does not ring, and it does not tell you that it is broken. If you own two
+    clocks, you may feed the fish twice. So keep a list by the tank: "Monday, fed". Look at the list, not only at the clock.
+  client: |
+    Night jobs fail in a quiet way: the danger is a job that never started. We record every planned run, so each one is either finished or visibly late.
+    If a run is late, you hear it from us before breakfast. And if a job runs again, nobody is billed twice.
+  engineer: |
+    Separate the schedule from the execution. Give each run an identity (job, scheduled time) and claim it once in durable storage. Process a window taken from that identity
+    or from a stored watermark, never from the current clock. Protect outside effects with keys, because a lock can expire while its owner still works. Alert on
+    missing success.
+diagram:
+  caption: The schedule proposes a run, the database decides
+  nodes:
+    - { id: s1, label: Scheduler A, sub: active, x: 0, y: 0, kind: service }
+    - { id: s2, label: Scheduler B, sub: standby, x: 0, y: 2, kind: service }
+    - { id: runs, label: Runs table, sub: UNIQUE (job and slot), x: 1, y: 1, kind: store }
+    - { id: queue, label: Queue, sub: one item per customer, x: 2, y: 1, kind: queue }
+    - { id: workers, label: Workers, x: 3, y: 1, kind: compute }
+    - { id: pay, label: Payment provider, sub: key customer+month, x: 4, y: 1, kind: external }
+    - { id: watch, label: Late-run alarm, sub: on another system, x: 1, y: 3, kind: service }
+  edges:
+    - { from: s1, to: runs, label: claim 01:00 }
+    - { from: s2, to: runs, label: also tries, dashed: true }
+    - { from: runs, to: queue, label: winner fans out }
+    - { from: queue, to: workers }
+    - { from: workers, to: pay }
+    - { from: watch, to: runs, label: success by 02:30? }
+  steps:
+    - { focus: [s1, s2], say: "Two schedulers run, so losing one does not lose the night. Sometimes both believe that they are active." }
+    - { focus: [s1, s2, runs], say: "Both try to insert the run `(billing, 01:00)`. The unique key lets one of them win. The slot is the **planned** time, not the current time." }
+    - { focus: [runs, queue], say: "The winner puts one small item per customer in a queue. The run no longer depends on one process that lives for hours." }
+    - { focus: [workers, pay], say: "Each charge carries a key built from customer and month. If an item runs twice, the provider charges once." }
+    - { focus: [watch, runs], say: "A separate system asks: did the 01:00 run **succeed** by 02:30? It also fires if nothing ever started." }
+sections:
+  - h: Four ways a schedule goes wrong
+    md: |
+      | Failure | Typical cause | Defence |
+      |---|---|---|
+      | **Missed** | host replaced, scheduler down, deadline passed | durable record of runs, catch-up, late-run alarm |
+      | **Doubled** | two schedulers, a retry after an unclear start | unique (job, slot), idempotent effects |
+      | **Overlapping** | a run takes longer than the interval | skip, queue or replace, chosen on purpose |
+      | **Crowded** | everyone picks 00:00 | spread the start times |
+
+      Classic `cron` remembers nothing. If the machine is off at 01:00, that run never existed. It is a clock with a list. It is not a
+      system that promises results.
+
+      The crowded case is real. GitHub's documentation warns that scheduled workflows can be delayed at busy times, names the start of every hour, and says that
+      some may be dropped. Pick minute 17, not minute 0.
+  - h: Give every run a name
+    md: |
+      The central idea: a run is not "now". A run is **(job, scheduled time)**.
+
+      ```sql
+      INSERT INTO runs (job, slot, state)
+      VALUES ('billing', '2026-12-01T01:00Z', 'started')
+      ON CONFLICT (job, slot) DO NOTHING;     -- 1 row: we own it. 0 rows: someone else does
+      ```
+
+      This gives you four things. Two schedulers cannot both start the slot. A missed slot is visible as a missing row. A backfill is a loop over old slots. And
+      the job gets its **window** from the slot: the 01:00 run processes 00:00 to 01:00, even if it really starts at 09:12.
+
+      A job that calls `now()` to choose its data cannot be repeated for yesterday. That is the first thing to look for in a review.
+    reveal:
+      q: The process inserted the row and then died. The row says `started` forever, and nobody else may take the slot. What is missing?
+      a: |
+        A lease on the run. The owner updates `heartbeat_at` while it works. If that is older than a few minutes, another process may take over with a conditional
+        update. The takeover can happen while the first owner is only slow, so the work must still be safe to repeat.
+  - h: Overlap is a business decision
+    md: |
+      When the 01:15 run is due and the 01:00 run is still busy, you can **allow** both, **skip** the new one, or **replace** the old one. Kubernetes CronJobs call these
+      `Allow` (the default), `Forbid` and `Replace`.
+
+      - Refreshing a report: skip. The next run covers it.
+      - Copying "everything since the watermark": skip. Nothing is lost.
+      - Processing a fixed window per run: do **not** simply skip, or this window is never processed. Queue it.
+
+      Kubernetes adds two surprises. After downtime it does not start one Job for each missed time. It starts at most the most recent one, and only if this is still inside
+      `startingDeadlineSeconds`, when you set it. Its documentation also says that a CronJob can, in some cases, create two Jobs or none for one
+      scheduled time, so Jobs should be idempotent.
+  - h: Why a lock is not enough
+    md: |
+      The usual first idea is a lock in Redis with a time limit. It helps, but it does not make a promise. The owner can pause (garbage collection, a frozen
+      virtual machine, a slow disk) for longer than the limit. The lock expires and a second owner starts. Then the first one wakes up and continues, sure that it still
+      holds the lock.
+
+      The fix is at the **target** of the write. Each new owner gets a higher number, a *fencing token*, and the storage refuses a number lower than the highest that it has seen.
+      If the target cannot check numbers, use an idempotency key there.
+
+      So a lock saves *work*. The check at the target saves *correctness*. Say which one you need. For a cache refresh, the lock alone is fine.
+  - h: Clocks, midnights and the job that never ran
+    md: |
+      **Time zones.** In New York in 2027, 02:30 does not exist on 14 March, and 01:30 happens twice on 7 November. Schedulers handle these hours in different ways. Schedule in UTC
+      when you can, or keep local jobs out of 01:00 to 03:00.
+
+      **Silence.** An alert for errors cannot see a job that did not start. Use a **dead man's switch**: the job reports success, and a separate system raises an alarm when the
+      report is *missing* by a deadline. Alert on "last success is too old", not on "last run failed". Check the size of the result too. A backup of zero bytes also exits with code 0.
+real:
+  name: Google's distributed cron
+  md: |
+    Google described its service in *Reliable Cron across the Planet* (ACM Queue, 2015), which is also a chapter of the SRE book. Several replicas agree through Paxos, a consensus protocol, and
+    one leader starts the jobs. The leader records that a launch **begins** before it starts it, and that it **ended** afterwards. So a new leader knows which launches are unclear. It can resolve them
+    because the names of launched jobs are fixed in advance, so it can ask the cluster whether that name exists. The authors say plainly that some jobs tolerate a skipped launch and others a
+    double one, and that skipping is usually easier to recover from. They also extended the crontab format with `?`, which means "any minute you like", to stop everyone from choosing midnight.
+numbers:
+  - { n: (job + slot), what: "the identity of one run; put a unique constraint on it" }
+  - { n: 1 run, what: "at most what a Kubernetes CronJob starts to catch up, however many times were missed" }
+  - { n: 2 local hours, what: "each year, in zones with summer time, one hour does not exist and one happens twice" }
+  - { n: last success + deadline, what: "the alarm that also catches a job that never started" }
+say: |
+  "I separate the schedule from the work. A run is identified by job and scheduled time, and I claim it with a unique row, so two schedulers cannot start the same slot
+  and a missing run is visible. The job takes its window from that slot, or from a stored watermark, never from the current time, so I can backfill any day. For overlap I choose on purpose between skip and
+  queue. A lock with a timeout saves work but does not guarantee correctness, because the owner can pause and wake up late, so the effect also needs an idempotency key or a fencing token. Big jobs fan out
+  into a queue. And I alert on missing success from a separate system, because the worst cron failure is silence."
+traps:
+  - "Running the same crontab on two servers for high availability, without a shared claim. That is a double run by design."
+  - "Selecting data with `now() - 1 hour`. A late run reads the wrong hour, and a missed run leaves a hole."
+  - "Relying on error alerts. A job that never started produces no errors."
+  - "Choosing skip-on-overlap for a job that owns a fixed window. The skipped window is lost without a word."
+  - "Saying \"we use a Redis lock, so it runs exactly once\". The lock can expire while the owner is still working."
+cards:
+  - { q: "What identifies one run of a scheduled job?", a: "The job name and the scheduled time (the slot), not the time at which it really started." }
+  - { q: "Why should a job not use now() to choose its data?", a: "A late, repeated or backfilled run would read a different window than the one it is responsible for." }
+  - { q: "What does a dead man's switch detect that an error alert cannot?", a: "A job that never started. It alarms when a success report is missing." }
+  - { q: "Why is a lock with a timeout not enough for correctness?", a: "The owner can pause past the timeout and continue later, while a second owner is working." }
+  - { q: "What does a fencing token do?", a: "Each new owner gets a higher number, and the target refuses writes with a lower one." }
+  - { q: "When is skipping an overlapping run safe?", a: "When the next run covers the same work, for example everything since a watermark. Not when each run owns a fixed window." }
+  - { q: "A Kubernetes CronJob was down for five hourly times. How many Jobs start on recovery?", a: "At most one, for the most recent missed time." }
+links:
+  - { t: "Google SRE book: Distributed Periodic Scheduling with Cron", u: "https://sre.google/sre-book/distributed-periodic-scheduling/" }
+  - { t: "Kubernetes CronJob documentation", u: "https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/" }
+  - { t: "Slack: Executing Cron Scripts Reliably At Scale", u: "https://slack.engineering/executing-cron-scripts-reliably-at-scale/" }
+games:
+  - id: zombie-writer
+    type: order
+    title: The worker that woke up too late
+    level: 4
+    prompt: "Two servers run the same nightly export. A lock lasts 60 seconds and hands out a rising number. Put the events in the only order that makes sense."
+    items:
+      - "Server A gets the lock with token 33"
+      - "Just before its write, A checks the lock. The answer is: yes, it is yours"
+      - "A's virtual machine freezes for 90 seconds"
+      - "The lock service sees no renewal and lets the lock expire"
+      - "Server B asks for the lock and gets token 34"
+      - "B writes the export, and the storage remembers 34 as the highest token"
+      - "A wakes up, trusts its earlier check, and sends its write with token 33"
+      - "The storage compares 33 with 34 and refuses the write"
+    why: "A cannot know that it was frozen. For A, no time passed. A even checked the lock just before the write, and the freeze came after the check. A shorter gap makes this rarer but never impossible. Only the storage sees both writes, and so it must decide."
+    hint: The storage can refuse token 33 only after it has seen a higher number.
+  - id: forbid-timeline
+    type: trace
+    title: Five slots, how many runs?
+    level: 5
+    prompt: "Follow a Kubernetes CronJob on a night when the first run is slow."
+    setup: |
+      - The schedule is every 15 minutes: 00:00, 00:15, 00:30, 00:45, 01:00.
+      - `concurrencyPolicy: Forbid`, and `startingDeadlineSeconds` is not set.
+      - The 00:00 run takes **40 minutes**. All later runs take 3 minutes.
+      - When the running Job ends, the controller starts the **most recent** missed time, if there is one. Older missed times are dropped.
+      - Each run copies "rows created in the 15 minutes before I really started".
+    steps:
+      - q: What happens at 00:15?
+        a: ["No Job starts, because one is still running"]
+        options: ["No Job starts, because one is still running", "A second Job starts next to the first", "The first Job is stopped and replaced"]
+        why: "`Forbid` never runs two at once. `Allow` would start a second one, and `Replace` would stop the first."
+      - q: "The slow run ends at 00:40. The missed times are 00:15 and 00:30. Which one starts now?"
+        a: ["00:30", "0:30", "the 00:30 one"]
+        why: "Only the most recent missed time is started, a few seconds after 00:40. The 00:15 slot is gone without an error."
+      - q: How many Jobs start in total from 00:00 up to and including 01:00?
+        a: ["4", "four"]
+        why: "They start at 00:00, 00:40 (for 00:30), 00:45 and 01:00. Four runs for five slots."
+      - q: "Rows from which period are never copied by any run? The 00:00 run copied 23:45 to 00:00."
+        a: ["00:00 to 00:25"]
+        options: ["00:00 to 00:25", "00:15 to 00:30", "00:00 to 00:15", "Nothing is lost"]
+        why: "The next run really starts at 00:40 and copies 00:25 to 00:40. So 00:00 to 00:25 is lost: more than the one dropped slot, because the window follows the clock."
+      - q: "Now suppose that `startingDeadlineSeconds` was 300. What is the next start after 00:40?"
+        a: ["00:45", "0:45"]
+        why: "At 00:40 the 00:30 time is already 600 seconds late, which is past the deadline. The controller waits for the next regular time."
+      - q: Which single change makes all these cases safe for the data?
+        a: ["Copy from a stored watermark up to now, and save the new watermark with the data"]
+        options: ["Copy from a stored watermark up to now, and save the new watermark with the data", "Change Forbid to Allow", "Set startingDeadlineSeconds to 86400", "Run every 5 minutes, but keep the 15-minute window"]
+        why: "`Allow` closes this hole but not one from downtime. A long deadline does not bring back older slots. Overlapping windows help until an outage is longer than the overlap, and they copy rows twice. A watermark makes one late run cover everything."
+    why: "The scheduler promises *attempts*, not coverage. Coverage must come from the job's own memory of how far it got."
+  - id: moving-watermark
+    type: bug
+    title: A few rows go missing every night
+    level: 5
+    lang: python
+    prompt: |
+      This export stores a watermark, so missed runs should not matter. Still, a few rows are missing in the warehouse each night, and more on nights when the upload is slow. The table is append-only, and a row is visible within a
+      few seconds of its `created_at`. Which line loses rows?
+    code: |
+      def export_orders(db, warehouse):
+          since = db.get_watermark("orders_export")
+          until = utcnow() - timedelta(minutes=2)
+          rows = db.query(
+              "SELECT * FROM orders WHERE created_at >= %s AND created_at < %s",
+              (since, until),
+          )
+          part = f"orders/{since:%Y%m%dT%H%M%S}.parquet"
+          warehouse.replace_part(part, rows)
+          db.set_watermark("orders_export", utcnow())
+    bug: "    db.set_watermark(\"orders_export\", utcnow())"
+    fix: |
+      Save the end of the window that you really read:
+      ```python
+      db.set_watermark("orders_export", until)
+      ```
+    why: |
+      The query reads up to `until`. The code then marks everything up to the *current* time as done. Rows from the last two minutes, plus rows created during the upload, are never read. A slower upload loses more, which matches
+      the symptom. The rest is good: the two-minute delay protects against rows that become visible late, and the file name comes from `since`, so a crash before the last line repeats the work and replaces the same file.
+    hint: The upload takes four minutes. Which orders are created in that time, and which run is responsible for them?
+  - id: dst-schedule
+    type: choice
+    title: Once every day, also on the strange days
+    level: 5
+    prompt: |
+      A bank's New York branch needs a daily report on the previous New York calendar day. It must start **exactly once per calendar day**, after midnight New York time, and it must be able to finish by 06:00 New York time. It takes one hour. New York is UTC−5 in winter and UTC−4
+      in summer. Clocks change at 02:00 local time. The scheduler follows the wall clock of the configured zone literally: it skips times that do not exist and fires twice for times that happen twice.
+
+      Which schedule is correct all year?
+    options:
+      - { t: "`30 7 * * *` in UTC, with the report date taken from the scheduled time in New York", ok: true, why: "UTC has no jumps, so it fires once a day. The local time is 02:30 in winter and 03:30 in summer: always after midnight, and finished by 04:30." }
+      - { t: "`30 2 * * *` in America/New_York, with the report date taken from the scheduled time", why: "On the spring day the clock jumps from 02:00 to 03:00. 02:30 does not exist, so there is no report." }
+      - { t: "`30 1 * * *` in America/New_York, with the report date taken from the scheduled time", why: "On the autumn day 01:30 happens twice, so this scheduler fires twice." }
+      - { t: "`30 4 * * *` in UTC, with the report date taken from the scheduled time in New York", why: "In summer it is 00:30 local time, which works. In winter it is 23:30 on the day **before**, so the day is not finished. It passes every test from March to November." }
+      - { t: "`30 1 * * *` and `30 2 * * *` in America/New_York, so that at least one always fires", why: "On a normal day both fire, which is two reports. It would need a unique claim per report date to be safe." }
+    why: "Test a schedule on four days: one in summer, one in winter and the two change days. UTC solves the change days, but you must still check the winter offset. A unique row per report date is a good second protection."
+  - id: billing-night
+    type: design
+    title: Nightly billing that you can sleep through
+    level: 5
+    prompt: "90,000 customers must be charged each night after 01:00. One charge takes about 1 second at the payment provider, which accepts 50 at a time. Today it is one script in one crontab. Redesign it."
+    budget: 10
+    unit: engineering days
+    needs:
+      - All charges are finished by 03:00
+      - Losing any one machine does not lose the night
+      - No customer is charged twice, even if a worker freezes and wakes up later
+      - "You know by 03:30 if the run did not happen at all"
+      - A missed night can be run the next morning for the correct date
+    parts:
+      - { id: ha, name: Active and standby scheduler, cost: 2, note: Standby takes over in a minute }
+      - { id: slot, name: Runs table with unique slot, cost: 2, note: "Claims (job, date) and feeds the job its date" }
+      - { id: key, name: Charge key per customer and date, cost: 3, note: Checked by the payment provider }
+      - { id: fanout, name: Queue with 50 parallel workers, cost: 2, note: One item per customer }
+      - { id: deadman, name: Missing-success alarm, cost: 1, note: Runs on a separate system }
+      - { id: twocron, name: Same crontab on two servers, cost: 1, note: One of them will surely run }
+      - { id: lock, name: Redis lock with 10-minute limit, cost: 2, note: Only one owner at a time }
+      - { id: errors, name: Alert on errors in the log, cost: 1, note: Pages when the job throws }
+      - { id: big, name: Larger server for the script, cost: 3, note: Four times the CPU }
+    checks:
+      - { label: Finished by 03:00, all: [fanout], why: "One after another, 90,000 seconds is 25 hours. With 50 workers it is 30 minutes. A larger CPU does not make the provider answer faster." }
+      - { label: One lost machine does not lose the night, all: [ha, fanout], why: "The schedule and the workers must both survive a loss." }
+      - { label: Two schedulers do not mean two runs, all: [slot], none: [twocron], why: "A handover can start the same night twice. A unique row lets one run win. Two independent crontabs only make the problem certain." }
+      - { label: No customer is charged twice, all: [key], why: "A frozen worker wakes up after its lock or lease has expired. Only a check at the provider stops the second charge." }
+      - { label: A run that never started is noticed, all: [deadman], why: "No start means no errors, so an error alert stays silent." }
+      - { label: A missed night can be run later, all: [slot], why: "The slot gives the job its date, so a run at 09:00 still bills the correct night." }
+    model: [ha, slot, key, fanout, deadman]
+    why: "These five parts cost exactly 10. The lock is the tempting one. It reduces double *work*, but it can expire while its owner sleeps, so it cannot replace the charge key."
+    hint: "For each protection ask: does it still work when a process freezes for 20 minutes and then continues?"
+  - id: explain-silent-cron
+    type: explain
+    title: "\"Why did nobody notice for 19 days?\""
+    level: 4
+    audience: The client's finance director, not technical, who found the missing invoices herself
+    seconds: 90
+    prompt: |
+      A server was replaced and the nightly invoice job was not moved. No invoices went out for 19 days. She asks: "Why did your monitoring not see it? And if you run them all tonight, will some customers get two?" Answer out loud.
+    rubric:
+      - Says the impact and takes responsibility before any explanation
+      - Explains why there was no alert, without technical words such as cron or exit code
+      - Answers the double-invoice question directly, with the reason
+      - Proposes a small first batch that she or her team can check before the rest
+      - Names the new alarm and the time by which she would hear about a missing run
+      - Says what is not known yet, or what she must decide, such as due dates
+    model: |
+      "No invoices left the system for 19 days, and you found it before we did. That is our failure, and I am sorry. Our alarms were set to ring when the job reported a problem. This job was never started on the new
+      server, so there was nothing to report. It is like a night guard who calls if he sees a thief: if the guard does not come to work, the phone stays quiet.
+
+      You asked about doubles. Each invoice has a number made from the customer and the day. If that number already exists, the system does not create it again, so a repeat is safe. I still suggest that we send 20 today, and that your team checks them.
+      If you agree, the rest go out tomorrow morning.
+
+      From tonight the alarm works the other way. If we do not see a finished run by 02:30, it wakes our engineer, and you get a message by 08:00. One decision is yours: should these late invoices keep their original due dates, or get new ones?"
+    why: "She asked two questions, so answer both. The comparison explains a hard idea in one line: alarms for errors cannot see absence. A small checked batch rebuilds trust better than a promise."

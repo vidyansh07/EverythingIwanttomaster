@@ -1,0 +1,335 @@
+id: fs-python-services
+track: full-stack
+title: "Python services: async, workers and the GIL"
+minutes: 40
+hook: |
+  An AI document service runs on four cores. The graphs show 25 percent CPU, plenty of memory and a fast database. Yet one request in a hundred takes
+  nine seconds, and now and then the load balancer declares a healthy server dead. Someone suggests more machines. The real cause is
+  **one 900 millisecond function**, and everyone else is standing in line behind it.
+predict:
+  q: |
+    On a four-core machine, one Python process is busy all the time, and the whole machine reports 25 percent CPU. You add eight threads, and the work is
+    pure Python calculation. What happens to the CPU graph and to the throughput?
+  a: |
+    Almost nothing. One lock lets **one thread at a time** run Python code in the process, so one core stays full: 25 percent of four. You
+    need more processes. "25 percent CPU on four cores" often means "100 percent of the only core we can use".
+layers:
+  child: |
+    A kitchen has many cooks and only one knife. While soup boils, a cook gives the knife to someone else, so waiting is no problem.
+    But when everyone must chop, extra cooks do not help. You need another kitchen with its own knife.
+  client: |
+    Most of the time your service is waiting for the AI model or the database, and it can wait for hundreds of things at once. A
+    few steps, such as reading a large PDF, need real computing. We move those to separate workers, so that one big file does not slow everyone else.
+  engineer: |
+    In standard CPython, the global interpreter lock (GIL) lets one thread per process run bytecode. Waiting for I/O releases it. So use asyncio or threads
+    for waiting, processes or an external queue for Python computation, and never run long synchronous work on the event loop.
+diagram:
+  caption: Waiting stays on the loop, computing leaves it
+  nodes:
+    - { id: lb, label: Load balancer, x: 0, y: 1, kind: external }
+    - { id: loop, label: Event loop, sub: "one thread, one process", x: 1, y: 1, kind: service }
+    - { id: model, label: Model API, sub: "2 s of waiting", x: 2, y: 0, kind: external }
+    - { id: threads, label: Thread pool, sub: blocking libraries, x: 2, y: 1, kind: compute }
+    - { id: queue, label: Job queue, x: 2, y: 2, kind: queue }
+    - { id: worker, label: Worker processes, sub: each has its own GIL, x: 3, y: 2, kind: compute }
+    - { id: db, label: PostgreSQL, x: 3, y: 1, kind: store }
+  edges:
+    - { from: lb, to: loop }
+    - { from: loop, to: model, label: await }
+    - { from: loop, to: threads, label: to_thread }
+    - { from: threads, to: db, label: blocking driver }
+    - { from: loop, to: queue, label: enqueue }
+    - { from: queue, to: worker }
+    - { from: worker, to: db, label: result }
+  steps:
+    - { focus: [lb, loop], say: "Each server process has one event loop on one thread. It switches between requests **only at an `await` that really waits**." }
+    - { focus: [loop, model], say: "While 80 requests wait for the model, the loop is free. Waiting costs a little memory and almost no CPU." }
+    - { focus: [threads, db], say: "A library without async support goes to a thread. It releases the GIL while it waits for the network, so the loop continues." }
+    - { focus: [queue, worker], say: "PDF parsing in pure Python needs a core. It goes to other processes, and each has its own interpreter and its own GIL." }
+    - { focus: [worker, db], say: "The worker stores the result. The API returned `202 Accepted` long ago, and the page shows progress." }
+sections:
+  - h: What the GIL does, and what it does not do
+    md: |
+      The **GIL** protects the interpreter's own memory, mainly the reference count that every object carries. A thread must hold it to run Python
+      bytecode. A thread gives it up in two ways:
+
+      1. **It waits**, for a socket, a disk or `time.sleep`. Many C extensions also release it during long calculations: NumPy for much of its work,
+         `zlib`, and `hashlib` on larger inputs.
+      2. **It is asked to.** When another thread is waiting, the running thread is asked to release the lock after 5 ms by default.
+
+      The GIL does **not** make your code thread-safe. `counter += 1` is a read, an add and a write, and a switch may happen in between. It only
+      keeps the interpreter from corrupting itself.
+
+      Removing it is now a real option. The *free-threaded* build has been officially supported, but optional, since Python 3.14 (October 2025). Its release
+      notes put the cost for single-threaded code at roughly 5 to 10 percent. The normal build of Python 3.15 (October 2026) still has the GIL. If you import a C
+      extension that does not declare support for free threading, the GIL is switched back on for the process, so check your dependencies first.
+  - h: Choose the tool by what the work is waiting for
+    md: |
+      | The work | Tool | Why |
+      |---|---|---|
+      | Hundreds of model or HTTP calls | `asyncio` | Thousands of waits on one thread |
+      | A library with no async version | `asyncio.to_thread` | It blocks a thread, not the loop |
+      | Pure Python calculation | Process pool | A new GIL per process |
+      | NumPy, compression, image resizing in C | Threads | They release the GIL while computing |
+      | Minutes of work, or work that must survive a deploy | Job queue and workers | Retries, limits, and separate scaling |
+
+      In FastAPI, the word `async` moves your code. An `async def` endpoint runs **on the event loop**. A plain `def` endpoint runs in a **thread
+      pool**, which has 40 threads by default. So `async def` with a blocking `requests.get` inside is the worst mix: it stops every request in the process.
+    reveal:
+      q: You change a slow endpoint from `async def` to `def`, and the site recovers. Have you fixed it?
+      a: |
+        You have moved the limit. The loop is free, but this process can now run only 40 such calls at once. At 2 seconds each, that is 20 requests a second.
+        More requests wait for a thread, and other `def` endpoints share the same pool. Use an async client if you need more.
+  - h: Count processes and concurrency separately
+    md: |
+      Two different limits are often mixed up:
+
+      - **Processes** follow CPU time: `requests per second × CPU seconds per request`, divided by the load you accept, about 60 percent.
+      - **Concurrency** follows total time (Little's law): `in flight = requests per second × seconds in the system`.
+
+      A model call with 15 ms of CPU and 2 seconds of waiting needs few processes and many slots. Then check what each slot holds. If a handler takes a database
+      connection **before** it calls the model, that connection is idle for 2 seconds, and a pool of 10 serves only five requests a second. Take
+      connections late and return them early.
+
+      Remember that every limit is **per process**. A pool of 20 in 10 processes on 6 machines is 1,200 connections to PostgreSQL.
+  - h: "Async code that survives production"
+    md: |
+      ```python
+      async def answer(question: str) -> Answer:
+          async with asyncio.timeout(20):
+              async with asyncio.TaskGroup() as tg:
+                  docs = tg.create_task(search(question))
+                  user = tg.create_task(load_profile())
+              return await generate(question, docs.result(), user.result())
+      ```
+
+      - A **timeout** on the whole operation. A call without one can wait for ever.
+      - A **TaskGroup** (Python 3.11). If one task fails, the others are cancelled. With `gather`, the other tasks continue by default.
+      - A **semaphore** shared by all requests, so that a busy hour does not exceed the provider's limit.
+      - **Let cancellation pass.** Catch `CancelledError` only to clean up, and then raise it again.
+
+      Watch **event loop lag**: schedule a callback for one second from now, and measure how late it runs. It is the number that explains
+      "everything is slow and nothing is busy".
+real:
+  name: Instagram turns off the garbage collector
+  md: |
+    Instagram ran Django with a master process that loads the code and then forks workers. Forked processes share memory pages until one of them writes to a
+    page, which is then copied (*copy-on-write*). In CPython, even **reading** an object changes its reference count, and that is a write.
+
+    In 2017 the team found that a big part of the copying came from the cyclic garbage collector, because it writes to the header of every object that it tracks. They
+    disabled it with `gc.set_threshold(0)`, since a library was turning collection back on after `gc.disable()`. They reported about 10 percent better
+    efficiency, from lower memory use and better CPU cache behaviour. Later work led to `gc.freeze()` in Python 3.7, which moves the objects
+    loaded before the fork out of the collector's reach. The lesson: *shared* memory in Python is shared only until someone looks at it.
+numbers:
+  - { n: 5 ms, what: "default time before a waiting thread asks for the GIL (sys.getswitchinterval)" }
+  - { n: "40", what: "default threads for plain def endpoints in FastAPI and Starlette, per process" }
+  - { n: rps × seconds, what: "requests in flight (Little's law)" }
+  - { n: 5 to 10%, what: "single-thread cost of the free-threaded build, in the Python 3.14 release notes" }
+say: |
+  "I first ask whether the work is waiting or computing. The GIL lets one thread per process run Python code, but waiting releases it. So for model calls and
+  databases I use asyncio, and one process can hold hundreds of requests. For pure Python calculation I use processes or a job queue, because
+  threads would share one core. The failure I look for is blocking work on the event loop. One 900 millisecond parse freezes every request in that
+  process, even health checks, while CPU looks low. I size processes from CPU time and concurrency from Little's law. Every pool and limit is per process, so I
+  multiply before I choose it. The free-threaded build has been supported since 3.14, but I would check every C extension before I rely on it."
+traps:
+  - "\"Python has the GIL, so threads are useless.\" They work well for I/O, and for C code that releases the lock."
+  - "\"I made it async, so it is faster.\" Async improves how many requests can wait together. One request alone is not quicker."
+  - "Reading 25 percent CPU on four cores as spare capacity, when one process has filled the only core it can use."
+  - "Setting a pool to 100 connections and forgetting to multiply by processes and machines."
+cards:
+  - { q: "What exactly does the GIL protect?", a: "The interpreter's internal state, such as reference counts. Not the logic of your own code." }
+  - { q: "Which work gains from threads under the GIL?", a: "Waiting for I/O, and C extensions that release the lock while they compute." }
+  - { q: "Where does FastAPI run `def` and `async def` endpoints?", a: "`def` in a thread pool (40 by default), `async def` on the event loop." }
+  - { q: "How do you calculate the number of processes?", a: "Requests per second × CPU seconds per request, divided by target utilisation. Check memory too." }
+  - { q: "What is event loop lag?", a: "How late a scheduled callback runs. High lag with modest CPU means that something blocks the loop." }
+  - { q: "Why does forked memory grow in Python although nothing is modified?", a: "Reading an object updates its reference count. That write copies the page." }
+  - { q: "`gather` or `TaskGroup` when one task fails?", a: "TaskGroup cancels the others and waits for them. By default, gather raises and leaves the others running." }
+links:
+  - { t: "Python docs: Developing with asyncio", u: "https://docs.python.org/3/library/asyncio-dev.html" }
+  - { t: "Python docs: Free-threading how-to", u: "https://docs.python.org/3/howto/free-threading-python.html" }
+  - { t: "Instagram: Dismissing Python Garbage Collection", u: "https://instagram-engineering.com/dismissing-python-garbage-collection-at-instagram-4dca40b29172" }
+games:
+  - id: route-the-work
+    type: sort
+    title: Where should this work run?
+    level: 4
+    prompt: "Standard CPython with the GIL, in a FastAPI service with one event loop per process. Choose the **simplest** place that keeps the service responsive."
+    buckets: [On the event loop, In a thread, In another process, In a job queue]
+    items:
+      - { t: "Call four model providers with an async HTTP client and keep the first good answer", b: 0, why: "All of it is waiting, and the library is async." }
+      - { t: "Read a report through a database driver that has only blocking calls, about 200 ms", b: 1, why: "It would block the loop. A thread waits instead, and the driver releases the GIL on the network." }
+      - { t: "Score 50,000 rows with a pure Python formula, about 2 seconds of CPU, and return the scores in this response", b: 2, why: "Threads would share one GIL with the event loop. A process pool uses another core, and the caller still gets a direct answer." }
+      - { t: "Convert a 40-minute video, and finish it even if the API is redeployed", b: 3, why: "It must outlive the request and the process. That needs a durable queue with retries." }
+      - { t: "Compress a 30 MB file with `zlib`, which releases the GIL while it works", b: 1, why: "C code without the GIL runs truly in parallel in a thread, with no cost to copy the data to a process." }
+      - { t: "Keep 3,000 quiet SSE streams open and send a ping every 25 seconds", b: 0, why: "This is almost pure waiting. 3,000 threads would waste memory." }
+      - { t: "Send 200,000 personal emails at 50 a second, with retries", b: 3, why: "Over an hour of work, with a rate limit and partial failures. It needs durable state." }
+    why: "Three questions in order: must it survive this process? Is it waiting or computing? If it computes, does it release the GIL?"
+  - id: lost-withdrawal
+    type: output
+    title: No threads, and still a race
+    level: 4
+    prompt: "One event loop, one thread. Two withdrawals run on a balance of 100, first with 2 slots and then with 1. What does this print?"
+    lang: python
+    code: |
+      import asyncio
+
+      async def withdraw(account, cents, gate):
+          async with gate:
+              seen = account["balance"]
+              await asyncio.sleep(0)
+              account["balance"] = seen - cents
+
+      async def run(slots):
+          account, gate = {"balance": 100}, asyncio.Semaphore(slots)
+          await asyncio.gather(*(withdraw(account, c, gate) for c in (30, 50)))
+          return account["balance"]
+
+      print(asyncio.run(run(2)), asyncio.run(run(1)))
+    answer: "50 20"
+    why: |
+      With two slots, both coroutines read 100 before either one writes. The withdrawal of 50 writes last, so the 30 is lost. With one slot, the second
+      waits for the first to finish: 70, then 20. **Every `await` is a place where the world can change.** Async removes switches at random points,
+      not races. With several processes, a lock in memory does not help either. Use one `UPDATE ... SET balance = balance - 30` in the database.
+    hint: "At `sleep(0)`, the loop runs whoever else is ready. Who has already read the balance?"
+  - id: frozen-loop
+    type: trace
+    title: Follow one event loop for one second
+    level: 5
+    prompt: "One server process, one event loop, the standard build with the GIL. The machine has several free cores. Work out what each request sees."
+    setup: |
+      - `t = 0 ms`: request **A** arrives. It uses 5 ms of CPU, awaits the database for 40 ms, and then parses a PDF in pure Python for 900 ms **on the loop**.
+      - `t = 50 ms`: request **B** arrives. It needs 1 ms of CPU and nothing else.
+      - `t = 100 ms`: a **health probe** arrives. It needs 1 ms of CPU. The probe gives up after 500 ms.
+    steps:
+      - q: "At what time, in ms, does the PDF parse start?"
+        a: ["45", "45 ms", "45ms"]
+        why: "5 ms of CPU, then 40 ms of waiting. The loop is idle, so A continues as soon as the database answers."
+      - q: "About when is B answered?"
+        a: ["About 946 ms"]
+        options: ["About 51 ms", "About 946 ms", "About 500 ms"]
+        why: "The parse holds the loop from 45 to 945. B arrives at 50, needs 1 ms, and waits for 895 ms. The CPU graph for the machine looks calm."
+      - q: "What happens to the health probe?"
+        a: ["It times out, although the process is working"]
+        options: ["It is answered at about 101 ms", "It times out, although the process is working", "It interrupts the parse and is answered"]
+        why: "It could be answered only after 945 ms, but it gives up at 600. After a few of these, the platform kills a busy and healthy process, and its load moves to the others."
+      - q: "You move the parse to `asyncio.to_thread`. What does the probe see now?"
+        a: ["An answer within a few tens of ms"]
+        options: ["Still a timeout, because of the GIL", "An answer within a few tens of ms", "An answer only after the parse ends"]
+        why: "The parsing thread must hand over the GIL when asked, about every 5 ms. The loop gets its turns, with small delays. This fixes the *freeze*."
+      - q: "Two PDFs now arrive together, and each is parsed in its own thread. About how long until both are done?"
+        a: ["1,800 ms"]
+        options: ["900 ms", "1,800 ms", "450 ms"]
+        why: "Pure Python in two threads shares one GIL, so the 1,800 ms of CPU work runs on one core at a time. Threads fixed the freeze, not the throughput."
+      - q: "What brings two parses back to about 900 ms, with no change to the parser or the Python build?"
+        a: ["A process pool with two workers"]
+        options: ["Four threads instead of two", "A process pool with two workers", "Marking the parser as `async def`"]
+        why: "Each process has its own GIL and its own core. Writing `async def` before computing code changes nothing, because it never waits."
+    why: "There are two separate problems: a **blocked loop** (moved by any thread) and **limited cores** (solved only by processes, code that releases the GIL, or a free-threaded build). Name which one you are fixing."
+  - id: private-semaphore
+    type: bug
+    title: The limit that does not limit
+    level: 4
+    lang: python
+    prompt: |
+      The model provider allows **20 calls at once**. The service has one process. The load test sent one batch of 500 documents, and the
+      provider never saw more than 20 calls. On busy mornings it sees up to 80, and starts to refuse them. Which line is at fault?
+    code: |
+      client = httpx.AsyncClient(timeout=30)
+
+      async def summarise(doc: str) -> str:
+          response = await client.post(MODEL_URL, json={"text": doc})
+          response.raise_for_status()
+          return response.json()["summary"]
+
+      @app.post("/batch")
+      async def batch(docs: list[str]) -> list[str]:
+          gate = asyncio.Semaphore(20)
+
+          async def limited(doc: str) -> str:
+              async with gate:
+                  return await summarise(doc)
+
+          return await asyncio.gather(*(limited(d) for d in docs))
+    bug: "    gate = asyncio.Semaphore(20)"
+    fix: |
+      Create it once, next to the client, so that all requests share it:
+      ```python
+      client = httpx.AsyncClient(timeout=30)
+      gate = asyncio.Semaphore(20)
+      ```
+      With several processes, divide the limit between them, or keep the count in Redis.
+    why: |
+      The semaphore is created inside the handler, so each request has its own. Four batches give `4 × 20 = 80`. A test with one batch would pass. The same
+      question applies to every limit: **what is it shared by?** One request, one process, or the whole fleet?
+    hint: "How many semaphores exist while four batches are running?"
+  - id: slots-per-process
+    type: estimate
+    title: How many requests does each process hold?
+    level: 4
+    prompt: |
+      A service gets **400 requests a second**. Each needs **15 ms** of CPU in Python and **2 seconds** of waiting for a model. You choose the number of processes so that
+      each uses **60 percent** of one core. How many requests are in flight **in each process**, on average?
+    calc: "400*(2+0.015)/(400*0.015/0.6)"
+    answer: 80.6
+    unit: requests
+    within: 1.15
+    steps:
+      - "CPU needed: `400 × 0.015 = 6` cores."
+      - "At 60 percent each: `6 / 0.6 = 10` processes."
+      - "In flight in total: `400 × 2.015 = 806` (Little's law)."
+      - "Per process: `806 / 10 ≈ 81`."
+    why: |
+      With async code, 81 waiting requests are easy. With blocking endpoints in the default pool of 40 threads, ten processes hold only 400 requests, so throughput stops
+      near `400 / 2.015 ≈ 200` a second. That is half the demand, and CPU is only 30 percent of each core. **The limit is slots, not CPU**, and the
+      CPU graph will never tell you.
+    hint: "Find the processes from CPU time first. Then use Little's law for the whole service, and divide."
+  - id: slow-but-idle
+    type: sim
+    title: "Slow, and nothing is busy"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "Your contract-analysis service runs at an insurer. p50 is 300 ms and p99 is 9 seconds. The machine has 4 cores at 27 percent, one Python process, and one event loop. The demo to the board is at 15:00. It is 13:30."
+    meters:
+      - { id: time, label: Time left, start: 90 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: a
+    nodes:
+      a:
+        text: "The client's lead asks for a bigger machine: \"We have budget. Just double it.\" What do you do first?"
+        choices:
+          - { t: "Take stack samples of the running process with `py-spy` while requests are slow", to: b, fx: { time: -10, trust: 5 }, say: "It attaches without a restart. In 71 percent of samples, the main thread is inside `parse_tables`." }
+          - { t: "Move to 8 cores as they ask", to: a2, fx: { time: -30, trust: -5 }, say: "CPU drops to 14 percent. p99 stays at 9 seconds. One process cannot use the new cores." }
+          - { t: "Raise the timeout at the load balancer to 60 seconds", to: a2, fx: { time: -10, trust: -10 }, say: "Fewer errors, and the same waiting. Users notice the waiting." }
+      a2:
+        text: "Nothing is better. The lead looks at the graph. \"So it is idle, and slow?\""
+        choices:
+          - { t: "\"One core is full and the others cannot help. Let me find out what fills it\", and take stack samples", to: b, fx: { time: -10, trust: 10 }, say: "You explained the strange graph in one sentence. The samples point to `parse_tables` on the event loop." }
+          - { t: "Rewrite the parser in Rust, which will use the CPU properly", to: late, fx: { time: -70, trust: -15 }, say: "A good idea for next month. At 15:00 it is half finished." }
+      b:
+        text: "`parse_tables` is pure Python. It runs inside an `async def` endpoint and takes 0.8 to 1.5 seconds for a large contract. While it runs, nobody else is served. What do you change before the demo?"
+        choices:
+          - { t: "Run it in a process pool with 3 workers through `run_in_executor`", to: c, fx: { time: -25, trust: 10 }, say: "The loop is free and three cores can parse. You must now check that the arguments can be pickled." }
+          - { t: "Run it in `asyncio.to_thread`", to: c2, fx: { time: -10, trust: 5 }, say: "A one-line change. Small requests are quick again, but large contracts still share one core." }
+          - { t: "Add `await asyncio.sleep(0)` before the call, to let others run", to: b2, fx: { time: -10 }, say: "Others run once, and then the parse blocks the loop as before." }
+      b2:
+        text: "p99 has not moved. A single pause before the parse does not split the 1.5 seconds. 45 minutes may remain."
+        choices:
+          - { t: "Move the parse off the loop, into a process pool", to: c, fx: { time: -25 }, say: "Now the loop never runs that code." }
+          - { t: "Put more `sleep(0)` calls inside the parser's loops", to: late, fx: { time: -40, trust: -10 }, say: "It helps a little, slows the parser, and breaks a test that you have no time to understand." }
+      c2:
+        text: "Small requests: 40 ms. With five large contracts at once, each takes 6 seconds. The board will upload ten together. What now?"
+        choices:
+          - { t: "Replace the thread with a process pool of 3 workers", to: c, fx: { time: -20, trust: 5 }, say: "Threads cured the freeze. Processes give you the cores." }
+          - { t: "Raise the thread pool to 64", to: slow, fx: { time: -10, trust: -10 }, say: "More threads share the same GIL. Every contract now becomes slow together." }
+      c:
+        text: "p99 is 1.6 seconds in a test. A 60-page contract makes memory jump, and one pool worker is killed. The pool now raises `BrokenProcessPool` for every request. It is 14:35."
+        choices:
+          - { t: "Limit upload size and parses in flight, recreate the pool when it breaks, and test again with ten large files", to: win, fx: { time: -15, trust: 15 }, say: "You bounded the work, and you know how it fails." }
+          - { t: "Raise the pool to 12 workers so that one death matters less", to: slow, fx: { time: -5, trust: -15 }, say: "Twelve parsers use twelve times the memory. The machine starts to kill processes." }
+          - { t: "Leave it. The board will not upload a file like that", to: slow, fx: { trust: -25 }, say: "The chairman uploads the largest contract that he can find." }
+      win: { text: "The demo runs. You tell the client the next step: a job queue, so that parsing scales separately from the API and survives a deploy.", end: win }
+      slow: { text: "Part of the demo hangs. The cause was known, but the limits were not in place.", end: partial }
+      late: { text: "The demo runs on the old version, and it freezes twice. You chose a project where a small move was enough.", end: fail }
+    why: |
+      Low CPU with high latency means that something **waits its turn**. A stack sample finds it in minutes. Then fix two things in order: free the loop, and use more cores.
+      Finally, bound the work, because a process pool moves the memory risk as well as the CPU.

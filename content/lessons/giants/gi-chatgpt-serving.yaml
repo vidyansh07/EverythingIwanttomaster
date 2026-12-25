@@ -1,0 +1,390 @@
+id: gi-chatgpt-serving
+track: giants
+title: How an AI assistant serves millions of chats
+minutes: 40
+hook: |
+  You have been chatting with an assistant for an hour. You type "make it shorter" and it knows exactly what "it" is. But the model
+  remembers nothing. The machine that answers you may never have seen you before, and between your two messages it has served
+  thousands of other people. **Every memory you noticed was rebuilt in the second before the first word appeared.** Building that
+  illusion for hundreds of millions of people is a distributed systems problem with a very expensive processor at the end.
+predict:
+  q: |
+    In a chat, each turn (your message plus the answer) adds 500 tokens. To answer turn 20, the system sends the whole conversation
+    to the model again. Over 20 turns the chat contains 10,000 tokens of text. How many tokens has the system sent
+    through the model in total?
+  a: |
+    Counting each turn's own tokens, turn `n` handles `500 × n` tokens, so the total is `500 × (1 + 2 + ... + 20) = 105,000`. That is more
+    than **ten times** the text. The cost of a chat grows with the *square* of its length, unless earlier work is reused. That is
+    why routing a chat back to the machine that still holds its work is so important.
+layers:
+  child: |
+    Imagine a very clever friend who forgets everything after each sentence. Before each answer, a helper quickly reads the whole story so far to
+    your friend. If the same helper comes back with the page still open, it goes much faster. If a different helper comes, they
+    must start again from page one.
+  client: |
+    The assistant is not one large computer that knows you. For each message, ordinary servers collect your conversation, check the rules
+    and your limits, and send it all to a specialised machine that writes the answer word by word. Those machines are the costly part.
+    Most of our design work keeps them busy with useful work and keeps your wait short.
+  engineer: |
+    A stateless model sits behind a stateful product. The control path loads a conversation branch, assembles a prompt and admits it by
+    token cost. A cache-aware scheduler trades prefix reuse against queue time. GPUs run prefill and decode, and tokens pass
+    through a resumable log to the client. Durable state is small and ordinary. The KV cache is large, valuable and disposable.
+diagram:
+  caption: From "make it shorter" to the first token
+  nodes:
+    - { id: user, label: You, sub: "web or phone", x: 0, y: 1, kind: actor }
+    - { id: chat, label: Chat service, sub: "auth, limits, prompt", x: 1, y: 1, kind: service }
+    - { id: db, label: Conversation store, sub: "a tree of messages", x: 1, y: 2, kind: store }
+    - { id: sched, label: Scheduler, sub: "cache match vs queue", x: 2, y: 1, kind: service }
+    - { id: gpu1, label: GPU pool A, sub: "has your prefix", x: 3, y: 0, kind: compute }
+    - { id: gpu2, label: GPU pool B, sub: "idle, cold", x: 3, y: 1, kind: compute }
+    - { id: kv, label: KV store, sub: "RAM and SSD", x: 4, y: 0, kind: store }
+    - { id: log, label: Stream log, sub: "numbered tokens", x: 1, y: 0, kind: queue }
+    - { id: tools, label: Tools, sub: "search, code, files", x: 2, y: 2, kind: external }
+  edges:
+    - { from: user, to: chat, label: message }
+    - { from: chat, to: db, label: load branch }
+    - { from: chat, to: sched, label: full prompt }
+    - { from: sched, to: gpu1, label: "warm, short queue" }
+    - { from: sched, to: gpu2, label: cold, dashed: true }
+    - { from: gpu1, to: kv, label: move blocks }
+    - { from: gpu1, to: log, label: tokens }
+    - { from: log, to: user, label: stream }
+    - { from: chat, to: tools, label: if model asks, dashed: true }
+  steps:
+    - { focus: [user, chat, db], say: "The chat service loads the **branch** you are looking at. The model has no memory, so the service must send everything." }
+    - { focus: [chat, sched], say: "It builds one long prompt: rules, tools, history, new message. The parts that never change go first." }
+    - { focus: [sched, gpu1, gpu2], say: "Pool A has already read 6,000 of these tokens but has a queue. Pool B is idle but must read all of them. The scheduler compares the two **finish times**." }
+    - { focus: [gpu1, kv], say: "If your earlier work was moved out of GPU memory to RAM or SSD, copying it back is often cheaper than calculating it again." }
+    - { focus: [gpu1, log, user], say: "Tokens go into a short-lived, numbered log and then to you. If your phone loses its connection, it can ask for everything after token 212." }
+    - { focus: [chat, tools], say: "If the model asks for a tool, the service runs it, adds the result to the prompt, and goes round again. One question can become ten model calls." }
+sections:
+  - h: The model is stateless, the product is not
+    md: |
+      Three kinds of state live in the system, and mixing them up causes most design mistakes.
+
+      | State | Where | If it is lost |
+      |---|---|---|
+      | Conversations, accounts, limits | Database, replicated | The user has lost their work. Unacceptable |
+      | Tokens of the answer in progress | Short-lived log | The user presses "try again" |
+      | KV cache: the model's work on a prefix | GPU memory, RAM, SSD | One slower answer. Nobody else notices |
+
+      A conversation looks like a list, but it is a **tree**. When you edit message 3 or regenerate an answer, a new branch starts.
+      So each message stores its parent, and the service walks *up* from the message on your screen. Sorting by time instead would feed
+      the model branches that you left behind.
+
+      The durable part can be surprisingly ordinary. In January 2026, OpenAI described the PostgreSQL system behind ChatGPT and its API:
+      **one primary** for all writes and nearly 50 read replicas, handling millions of queries a second. Write-heavy workloads that
+      can be sharded were moved elsewhere. Reads scale with copies. Writes must be protected.
+  - h: Send the chat back to the machine that remembers
+    md: |
+      Reading the prompt (**prefill**) produces a KV cache. It can be reused if the next prompt starts with **exactly the same tokens**.
+      This changes load balancing. A plain balancer picks the least busy machine. Here, the least busy machine may have to
+      repeat 6,000 tokens of work. A better score is an estimate of the time to the first token:
+
+      `wait = queue time + (prompt tokens − matched prefix) / prefill speed`
+
+      Two failures sit at the two ends. **Ignore the cache**, and you pay again for each turn. **Follow only the cache**, and everyone who shares a
+      popular system prompt lands on the same machine. The formula handles both, because a long queue cancels the benefit of a match.
+
+      Moonshot AI's *Mooncake* paper goes further. It separates prefill machines from decode machines and joins the unused RAM and SSD of
+      the GPU cluster into one shared KV store. In the version published at FAST 2025, it lets the Kimi assistant handle 115% more requests on
+      A800 clusters and 107% more on H800 clusters, compared with their previous systems.
+  - h: Streaming is a promise across a bad network
+    md: |
+      Answers take many seconds, and phones change networks. Design these cases on purpose:
+
+      - **The connection drops.** Is the answer lost? Write tokens to a log with sequence numbers. The client reconnects and asks for
+        everything after the last number it saw.
+      - **The user presses stop.** The cancel must travel all the way to the GPU. If only the browser stops listening, you pay for the
+        rest of an answer that nobody reads.
+      - **The machine dies at token 300.** Start again on another machine, with the 300 tokens as part of the prompt. Prefill makes this fast,
+        and the user sees a short pause.
+
+      Dropping and stopping look the same at the network level. Only the client knows the difference, so *stop* needs its own
+      explicit request.
+    reveal:
+      q: "Why not keep the answer in the memory of the web server that holds the connection?"
+      a: |
+        Because the client may reconnect to a *different* web server. Also, every deploy of that service would cut thousands of answers
+        in the middle. With the log outside the server, any server can continue any stream.
+  - h: When demand is larger than the GPUs
+    md: |
+      Web servers scale in seconds. GPU capacity does not: machines are scarce, and a large model takes minutes to load. So overload is
+      a product decision that you must make *before* it happens:
+
+      1. **Admit by tokens, not by requests.** One request with 200,000 tokens can cost as much as hundreds of short ones.
+      2. **Give work a class.** Live chat first, then agents in the background, then batch jobs. Batch work is your reserve: pausing it
+         frees capacity at once.
+      3. **Refuse early.** "Busy, try again in 30 seconds" is better than a 60-second wait that ends in an error.
+      4. **Drop dead work.** If the user has gone, remove the request from the queue.
+      5. **Degrade openly.** Use a smaller model or shorter answers, and tell the user.
+  - h: Tools turn one question into a loop
+    md: |
+      With search, code and files, one question becomes many model calls, and each call re-sends a longer prompt. So the prefix cache matters
+      even more. The loop also needs limits: a maximum number of steps, a token budget and a deadline. While a slow tool runs, the scheduler
+      must choose: keep the KV cache in expensive GPU memory, move it to RAM, or throw it away and calculate it again.
+real:
+  name: OpenAI, 11 December 2024
+  md: |
+    From 3:16 PM to 7:38 PM Pacific time, ChatGPT, the API and Sora were degraded or down. The models were not the cause. OpenAI's
+    write-up says that a new telemetry service was deployed to every cluster and made each node send expensive requests to the Kubernetes
+    API. The largest clusters suffered most, and their control planes failed. Running services should have survived that. But they used
+    DNS inside the cluster to find each other, and that DNS depended on the control plane. Cached DNS answers kept things working for a short
+    time, so the rollout **looked healthy while it spread**. Then engineers could not remove the bad service easily, because the tool for
+    removing it was the control plane.
+numbers:
+  - { n: 900 million, what: "weekly ChatGPT users, announced by OpenAI in February 2026" }
+  - { n: 2.5 billion, what: "prompts a day to ChatGPT, reported in mid-2025" }
+  - { n: 1 + ~50, what: "PostgreSQL primary and read replicas described by OpenAI in January 2026" }
+  - { n: +107% to +115%, what: "more requests handled by Mooncake, compared with Kimi's previous systems" }
+  - { n: n², what: "how the total tokens of a chat grow with its number of turns, without prefix reuse" }
+say: |
+  "The model is stateless, so for each message the service loads the conversation branch, builds a full prompt and sends it all again. That
+  means cost grows with the square of the chat length, unless we reuse work. So the central piece is a scheduler that knows
+  which machine holds which prefix. It compares queue time plus the uncached tokens it would have to read, and picks the earliest
+  first token. Tokens go to the client through a short numbered log, so a dropped phone connection can continue. I keep three kinds
+  of state apart: conversations are durable, the stream lives for minutes, and the KV cache can be thrown away. And because I cannot
+  add GPUs in seconds, I admit by tokens, put live chat before batch, and drop requests whose user has already left."
+traps:
+  - "Giving the KV cache backups and replication as if it were data. It can always be calculated again. Protect the conversations."
+  - "Using plain round-robin for chat. It ignores the most expensive thing in the system, the work already done for this prefix."
+  - "Putting the time or the user's name at the top of the system prompt. Every token after the first difference must be processed again."
+  - "Sharing cached prefixes between customers without thinking. The answer text does not leak, but a faster reply can reveal that somebody else sent the same prefix."
+cards:
+  - { q: "Why does the total work of a chat grow with the square of its length?", a: "Each turn sends the whole history again. Prefix reuse removes most of that repeated work." }
+  - { q: "How should a scheduler compare a warm, busy machine with a cold, idle one?", a: "By expected time to first token: queue time + uncached tokens ÷ prefill speed." }
+  - { q: "Why is a conversation a tree?", a: "Edits and regenerated answers create branches. History is built by following parents from the visible message." }
+  - { q: "How does a client continue a broken stream?", a: "Tokens are kept in a numbered log for a short time. The client asks for everything after the last number it has." }
+  - { q: "Why must \"stop\" be an explicit request?", a: "On the network, a stop looks like a lost connection. One should cancel the GPU work, and the other should not." }
+  - { q: "What hid the damage during OpenAI's December 2024 rollout?", a: "Cached DNS answers. Services kept working until the entries expired, after the change had reached many clusters." }
+links:
+  - { t: "OpenAI: Scaling PostgreSQL to power 800 million ChatGPT users", u: "https://openai.com/index/scaling-postgresql/" }
+  - { t: "Mooncake (FAST 2025)", u: "https://www.usenix.org/conference/fast25/presentation/qin" }
+  - { t: "OpenAI write-up of the 11 December 2024 incident", u: "https://status.openai.com/incidents/ctrsv3lwd797/write-up" }
+games:
+  - id: where-state-lives
+    type: sort
+    title: Protect it, keep it briefly, or let it go
+    level: 4
+    prompt: "You have a limited budget for durability. Where does each piece of state belong?"
+    buckets: [Durable database, Short-lived shared log, Disposable cache]
+    items:
+      - { t: "The text of a finished answer", b: 0, why: "The user expects to find it next year. Running the model again would give different words." }
+      - { t: "Attention keys and values for the first 6,000 tokens of a chat", b: 2, why: "Large and valuable, but it can be calculated again from the text." }
+      - { t: "Tokens 1 to 212 of an answer that is still being written", b: 1, why: "Any web server must be able to replay them after a reconnect. When the answer is complete, the final text is saved and these can go." }
+      - { t: "Which message is the parent of which", b: 0, why: "Without this link, an edited conversation cannot be rebuilt." }
+      - { t: "The scheduler's map of which GPU holds which prefix", b: 2, why: "If it is wrong or lost, some requests are slower. The GPUs can report it again." }
+      - { t: "The result of a tool that has just sent an email for the user", b: 0, why: "It cannot be repeated safely. If this record is lost, the agent may send the email twice." }
+      - { t: "A signal that the user pressed stop on the answer in progress", b: 1, why: "The machine that generates must see it, whichever server received it. An hour later it means nothing." }
+      - { t: "The KV cache of the system prompt that every user shares", b: 2, why: "It is popular, not precious. Any machine can create it again in one prefill." }
+    why: "Ask what a loss costs. A slower answer means cache. A lost connection means short log. Lost work or a repeated side effect means database. The tool result is the one people miss: actions in the real world cannot be recalculated."
+  - id: prefix-router
+    type: code
+    title: Write the cache-aware scheduler
+    level: 5
+    prompt: |
+      A prompt is a list of block names. Each worker is `{ queueMs, free, cached }`:
+
+      - `queueMs`: how long a new request waits there
+      - `free`: how many new blocks fit in its memory
+      - `cached`: a list of block sequences that it already holds
+
+      A cached sequence helps only for the blocks that match **from the start** of the prompt, without a gap. Use the longest such
+      match. The blocks that do not match must be calculated, take `msPerBlock` each, and must fit in `free`.
+
+      Return the index of the worker with the lowest expected time to first token. If two are equal, take the one with **more** matched
+      blocks, because it leaves less work for the fleet. If they are still equal, take the smaller index. Return `-1` if the request fits nowhere.
+    fn: route
+    starter: |
+      function route(prompt, workers, msPerBlock) {
+        // least busy worker: ignores the cache and the memory
+        let best = 0
+        workers.forEach((w, i) => { if (w.queueMs < workers[best].queueMs) best = i })
+        return best
+      }
+    tests:
+      - { in: [[s, a, b, c], [{ queueMs: 50, free: 9, cached: [[s, a, b]] }, { queueMs: 0, free: 9, cached: [] }], 40], out: 0 }
+      - { in: [[s, a, b, c], [{ queueMs: 500, free: 9, cached: [[s, a, b]] }, { queueMs: 0, free: 9, cached: [] }], 40], out: 1 }
+      - { in: [[s, a, b, c], [{ queueMs: 0, free: 9, cached: [[a, b, c]] }, { queueMs: 10, free: 9, cached: [[s]] }], 40], out: 1 }
+      - { in: [[s, a, b, c], [{ queueMs: 0, free: 1, cached: [[s, a]] }, { queueMs: 300, free: 4, cached: [] }], 40], out: 1 }
+      - { in: [[s, a], [{ queueMs: 0, free: 0, cached: [[s]] }, { queueMs: 0, free: 1, cached: [] }], 40], out: -1 }
+      - { in: [[s, a], [{ queueMs: 0, free: 5, cached: [] }, { queueMs: 40, free: 5, cached: [[s]] }], 40], out: 1 }
+      - { in: [[s, a, b], [{ queueMs: 90, free: 0, cached: [[s, x], [s, a, b, c]] }, { queueMs: 0, free: 5, cached: [[s]] }], 40], out: 1 }
+      - { in: [[s, a, b], [{ queueMs: 70, free: 0, cached: [[s, x], [s, a, b, c]] }, { queueMs: 0, free: 5, cached: [[s]] }], 40], out: 0 }
+      - { in: [[s, a], [{ queueMs: 5, free: 5, cached: [[s]] }, { queueMs: 5, free: 5, cached: [[s]] }], 40], out: 0 }
+    solution: |
+      function route(prompt, workers, msPerBlock) {
+        const matched = seq => { let n = 0; while (n < seq.length && n < prompt.length && seq[n] === prompt[n]) n++; return n }
+        let best = -1, bestMs = Infinity, bestHit = -1
+        workers.forEach((w, i) => {
+          const hit = Math.max(0, ...w.cached.map(matched))
+          const todo = prompt.length - hit
+          if (todo > w.free) return
+          const ms = w.queueMs + todo * msPerBlock
+          if (ms < bestMs || (ms === bestMs && hit > bestHit)) { best = i; bestMs = ms; bestHit = hit }
+        })
+        return best
+      }
+    python: |
+      def route(prompt, workers, msPerBlock):
+          def matched(seq):
+              n = 0
+              while n < len(seq) and n < len(prompt) and seq[n] == prompt[n]:
+                  n += 1
+              return n
+          best = None
+          for i, w in enumerate(workers):
+              hit = max([matched(s) for s in w["cached"]], default=0)
+              todo = len(prompt) - hit
+              if todo > w["free"]:
+                  continue
+              key = (w["queueMs"] + todo * msPerBlock, -hit, i)
+              if best is None or key < best:
+                  best = key
+          return -1 if best is None else best[2]
+    hints:
+      - "First write a helper that counts how many blocks of a cached sequence match from position 0."
+      - "Skip a worker if the blocks still to be calculated do not fit in `free`. Do this before you compare times."
+      - "Compare by three things in order: time, then more matched blocks, then index."
+    complexity: O(W × S × P) for W workers, S cached sequences and P prompt blocks
+    say: |
+      "I estimate the time to first token on each worker: queue plus uncached blocks times the cost of a block. The match must be a
+      prefix, because each token's keys and values depend on everything before it. The formula balances itself. A popular
+      prefix attracts traffic until the queue costs more than the match saves, and then requests spill to a cold worker, which
+      becomes warm. In production I would keep a radix tree of prefixes, so I would not scan each sequence."
+    why: "The third test is the trap. A worker holds three of the four blocks, but not the first, so none of its work can be reused."
+  - id: wrong-branch
+    type: bug
+    title: The assistant answers a question you deleted
+    level: 5
+    lang: python
+    prompt: |
+      Each message stores its parent, so that edits create branches. Users report a strange problem. They regenerate an answer, go back to
+      the **older** version of it, and continue from there. The next answer then talks about the version they left. Which line is responsible?
+    code: |
+      def add_user_message(db, chat_id, leaf_id, text):
+          parent = db.one("SELECT id FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1", chat_id)
+          msg_id = new_id()
+          db.run("INSERT INTO messages (id, chat_id, parent_id, role, text) VALUES (?, ?, ?, 'user', ?)",
+                 msg_id, chat_id, parent, text)
+          return build_history(db, chat_id, msg_id)
+
+      def build_history(db, chat_id, leaf_id):
+          rows = db.all("SELECT id, parent_id, role, text FROM messages WHERE chat_id = ?", chat_id)
+          by_id = {row.id: row for row in rows}
+          path, node = [], by_id.get(leaf_id)
+          while node:
+              path.append(node)
+              node = by_id.get(node.parent_id)
+          return path[::-1]
+    bug: "    parent = db.one(\"SELECT id FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1\", chat_id)"
+    fix: |
+      The parent is the message on the user's screen, which the client already sends as `leaf_id`. Check that it belongs to this chat:
+      ```python
+      parent = db.one("SELECT id FROM messages WHERE chat_id = ? AND id = ?", chat_id, leaf_id)
+      if parent is None:
+          raise NotFound("message is not in this chat")
+      ```
+    why: |
+      "Newest in the chat" and "what the user is looking at" are the same until somebody goes back to an older branch. Then the new message is
+      attached to the regenerated answer, and `build_history` correctly follows the wrong parent. `build_history` needs no `ORDER BY`,
+      because it follows links and not time. The unused `leaf_id` in the first function was the clue.
+    hint: "One of the function's inputs is never used."
+  - id: peak-servers
+    type: estimate
+    title: How many GPU servers at the peak?
+    level: 4
+    prompt: |
+      Start from the reported 2.5 billion prompts a day. The other numbers are **assumptions** for this exercise, not facts about OpenAI:
+
+      - The busiest moment has 2 times the average traffic.
+      - 90% of prompts need one model call. 10% use tools and need **six** calls each.
+      - Each call generates 400 tokens at 40 tokens a second. Ignore prefill time.
+      - One 8-GPU server runs 200 calls at the same time at that speed.
+
+      How many servers are needed just for generation at the peak?
+    calc: "2.5e9/86400*2 * (0.9*1 + 0.1*6) * (400/40) / 200"
+    answer: 4340
+    unit: servers
+    within: 1.4
+    steps:
+      - "Average rate: `2,500,000,000 / 86,400 ≈ 28,900` prompts a second."
+      - "Peak: `× 2 ≈ 57,900` a second."
+      - "Calls per prompt: `0.9 × 1 + 0.1 × 6 = 1.5`, so about `86,800` calls a second."
+      - "Time per call: `400 / 40 = 10` seconds."
+      - "Little's law, in progress at once: `86,800 × 10 ≈ 868,000` calls."
+      - "Servers: `868,000 / 200 ≈ 4,340`."
+    why: "The step people forget is Little's law: arrivals times duration gives concurrency. The second surprise is the mix: the 10% of prompts that use tools cause `0.6 / 1.5 = 40%` of the load, so a small rise in agent use needs many more servers. Real fleets need more, for prefill, failures, several models and long reasoning."
+  - id: popular-prefix
+    type: choice
+    title: One machine is melting, 39 are bored
+    level: 5
+    prompt: |
+      A bank launches an assistant on 40 GPU workers. Every request begins with the same 6,000-token block of rules and tool definitions, followed by the
+      customer's own conversation. To get cache hits, the router hashes the **first 1,000 tokens** of the prompt and uses the result to choose a worker.
+
+      On launch day, one worker has a 9-second queue and the others are almost idle. Which routing change keeps most of the cache benefit
+      and fixes the queue?
+    options:
+      - { t: "Hash the conversation id, and send a request elsewhere if its worker's queue is too long", ok: true, why: "Chats spread over all workers, and each chat returns to the worker with its history. The shared 6,000 tokens are calculated once per worker, 40 times in total, and then stay warm everywhere." }
+      - { t: "Hash the first 6,000 tokens instead, so that the whole shared block takes part in the choice", why: "The block is the same for everyone, so all requests still get the same hash and the same worker." }
+      - { t: "Use round-robin, so that every worker receives exactly the same number of requests", why: "The queue disappears and the shared block is warm everywhere, but each turn of a chat lands on a different worker. The customer's own history is processed again every time." }
+      - { t: "Put the customer's id on the first line of the prompt, so that the hashes become different", why: "This spreads the load, but now nothing after the first line is shared. Every new customer pays for the 6,000 tokens again." }
+      - { t: "Keep the routing and give the busy worker twice as many GPUs until the launch is over", why: "One worker now does the work of two, and 39 still do nothing. The hash still sends all traffic to one place." }
+    why: "There are two prefixes here. The shared one is popular, so *copy* it to every worker. The personal one belongs to one chat, so *stick* to a worker. The hash must contain what makes requests different, not what makes them the same."
+    hint: "What value does the hash have for customer A, and for customer B?"
+  - id: monday-nine
+    type: sim
+    title: "Incident: Monday, 09:02"
+    level: 5
+    role: Engineer who runs the client's assistant
+    prompt: "8,000 employees of a client use your assistant on a fixed pool of GPUs. Today it is nearly unusable. Find out why, recover, and make sure it does not return."
+    meters:
+      - { id: speed, label: Response speed, start: 10 }
+      - { id: trust, label: Client trust, start: 65 }
+    start: s1
+    nodes:
+      s1:
+        text: "Time to first token went from 0.8 to 14 seconds. All GPUs are at 100%. The number of requests is only 10% higher than last Monday. What do you do first?"
+        choices:
+          - { t: "Compare tokens per request with last Monday, split into cached and uncached", to: s2, fx: { trust: 0 }, say: "Total input tokens per request are the same. **Uncached** tokens are up six times, starting at 08:30." }
+          - { t: "Ask the cloud provider for 50% more GPU servers", to: s1b, fx: { trust: -15 }, say: "None are free in this region before noon. And 10% more requests cannot explain 17 times more waiting." }
+          - { t: "Raise the client timeout from 30 to 120 seconds, so fewer requests fail", to: s1b, fx: { speed: -5, trust: -15 }, say: "Errors fall and the queue grows. People now wait two minutes for an answer." }
+      s1b:
+        text: "09:15. Nothing is better, and the client's IT lead has joined the call. You still do not know why the same requests cost more today."
+        choices:
+          - { t: "Say that plainly, and compare cached and uncached tokens with last Monday", to: s2, fx: { trust: 5 }, say: "Uncached input tokens jumped six times at 08:30. The IT lead likes that you have something concrete." }
+          - { t: "Restart all GPU workers in case one of them is stuck", to: cold, fx: { speed: -10, trust: -35 }, say: "The model takes 12 minutes to load, and every cache is now empty." }
+      s2:
+        text: "At 08:30 someone released a small prompt change. The system prompt now begins with \"It is Monday 08:30:07 and you are helping Maria\". What is the fastest safe step?"
+        choices:
+          - { t: "Roll the prompt back, and pause the overnight batch summaries that are still running", to: s3, fx: { speed: 45, trust: 10 }, say: "New requests hit the cache again within a minute, and the paused batch frees a fifth of the GPUs." }
+          - { t: "Keep the new prompt, but round the time to the minute", to: s2b, fx: { speed: 5, trust: -10 }, say: "The name is still at the top, and the prefix still changes every minute." }
+          - { t: "Switch everyone to a smaller model until the evening", to: s2b, fx: { speed: 20, trust: -20 }, say: "It is faster, but the legal team immediately reports worse answers. The wasted work is still there." }
+      s2b:
+        text: "Better than before, but still slow. Each request still processes thousands of tokens that every other user has just processed."
+        choices:
+          - { t: "Roll the prompt back to last week's version", to: s3, fx: { speed: 35, trust: 5 }, say: "The cached share returns to its old level. This was available ten minutes ago." }
+          - { t: "Accept it for today and plan a proper fix for next week", to: slow, fx: { trust: -30 }, say: "By lunch, two departments have gone back to their old tool." }
+      s3:
+        text: "New work is cheap again, but first tokens still take 11 seconds. 9,000 requests are in the queue. Most are from people who closed the tab or have already asked again."
+        choices:
+          - { t: "Drop queued requests whose client has disconnected, and serve the rest", to: s4, fx: { speed: 35, trust: 10 }, say: "7,600 entries disappear. First tokens are under a second within two minutes." }
+          - { t: "Let the queue empty in order, because that is fair", to: s4b, fx: { speed: 10, trust: -15 }, say: "For 25 minutes the GPUs write answers that nobody reads." }
+          - { t: "Restart the workers to clear the queue", to: cold, fx: { speed: -30, trust: -30 }, say: "The queue is gone. So are the loaded model and the warm caches, at the busiest hour of the week." }
+      s4b:
+        text: "09:55. It is finally fast. The IT lead asks what will stop this from happening again."
+        choices:
+          - { t: "Test prompt changes on 5% of traffic, alert when the cached share falls, drop dead requests automatically", to: late, fx: { trust: 15 }, say: "The plan is right. The slow recovery still appears in their report." }
+          - { t: "Promise to be more careful with prompt changes", to: slow, fx: { trust: -20 }, say: "They have heard that sentence from other suppliers." }
+      s4:
+        text: "09:24. It is fast again. The IT lead asks what will stop this from happening again."
+        choices:
+          - { t: "Test prompt changes on 5% of traffic, alert when the cached share falls, drop dead requests automatically", to: win, fx: { trust: 20 }, say: "Three controls, and each answers something they saw today." }
+          - { t: "Buy 50% more GPUs, so there is always room", to: slow, fx: { trust: -15 }, say: "Uncached work rose six times. Half as much again would not have helped." }
+      win: { text: "You asked why the **same** requests cost more, removed the cause, cleared the dead work, and treated a prompt as a release. That is the full answer.", end: win }
+      late: { text: "Correct diagnosis and a good plan. But you served 25 minutes of answers to people who had left. After an overload, the queue is a second incident.", end: partial }
+      slow: { text: "The service works, but the client does not believe that it will keep working. You left either the cause or the prevention unfinished.", end: partial }
+      cold: { text: "A restart removed the most valuable thing the workers had: a loaded model and warm caches. The outage is now much longer.", end: fail }
+    why: "Requests are not the unit of load for a language model. Uncached tokens are. Watch the cached share as closely as the error rate, and treat a prompt change as a deploy."

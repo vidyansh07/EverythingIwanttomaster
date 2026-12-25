@@ -1,0 +1,330 @@
+id: cloud-networking
+track: cloud
+title: VPCs, subnets, NAT and private connectivity
+minutes: 45
+hook: |
+  Your AI product works in the demo account. In the hospital's account the same container starts, passes its health check, and then
+  every model call hangs for 30 seconds and fails. The security group allows everything out. The hospital's network engineer joins the
+  call and asks one question: **"What path does that packet take, and what path does the reply take?"**
+predict:
+  q: |
+    A server has only a private address, `10.0.5.20`. It calls a public API and gets an answer. The API has never heard of `10.0.5.20`.
+    What must have remembered something so that the reply could come back?
+  a: |
+    A **NAT** (network address translation) device. It replaced the private address with its own public one, chose a free source port, and stored
+    that mapping. The reply comes to the NAT, which looks up the port and sends it on. Those ports are finite, which is
+    why NAT can run out.
+layers:
+  child: |
+    Your home has rooms inside a fence. Rooms can send letters out through one mailbox, which writes the house address on the envelope and
+    remembers who sent it. Strangers cannot post letters straight into a room. Only the front door accepts visitors.
+  client: |
+    Your systems sit on a private network that the internet cannot reach. Visitors come in through one guarded door. Our servers go out through
+    one controlled exit whose address your partners can approve. Traffic to storage and to your own systems never crosses the public internet.
+  engineer: |
+    A packet's fate is decided by DNS, then the route table (the longest matching prefix wins), then stateful and stateless filters, in both directions. "Public" and
+    "private" are properties of routing, not labels. NAT gives outbound-only access at the cost of finite ports and per-gigabyte fees, and private endpoints
+    remove both for supported services.
+diagram:
+  caption: One way in, one controlled way out, and a private path to managed services
+  nodes:
+    - { id: user, label: Internet users, x: 0, y: 1, kind: actor }
+    - { id: lb, label: Load balancer, sub: public subnet, x: 1, y: 1, kind: service }
+    - { id: app, label: App servers, sub: private subnet, x: 2, y: 1, kind: compute }
+    - { id: db, label: Database, sub: "private, no route out", x: 3, y: 2, kind: store }
+    - { id: pe, label: Private endpoint, sub: private IP or route, x: 3, y: 0, kind: service }
+    - { id: s3, label: Object storage, x: 4, y: 0, kind: store }
+    - { id: nat, label: NAT gateway, sub: public subnet, x: 2, y: 3, kind: service }
+    - { id: ext, label: Third-party API, sub: sees the NAT address, x: 4, y: 3, kind: external }
+  edges:
+    - { from: user, to: lb, label: "443" }
+    - { from: lb, to: app, label: "8080" }
+    - { from: app, to: db, label: "5432" }
+    - { from: app, to: pe }
+    - { from: pe, to: s3 }
+    - { from: app, to: nat, label: 0.0.0.0/0 }
+    - { from: nat, to: ext, label: new source port }
+  steps:
+    - { focus: [user, lb], say: "Only the load balancer has a public address. Its subnet has a route to the internet gateway, and that route is what makes the subnet *public*." }
+    - { focus: [lb, app], say: "The app accepts port 8080 only from the load balancer's security group, not from an address range." }
+    - { focus: [app, db], say: "The database subnet has no default route at all. Even a compromised database process has no direct path to the internet." }
+    - { focus: [app, nat, ext], say: "Calls to outside APIs match `0.0.0.0/0` and leave through NAT. The partner sees one stable address and can allow-list it." }
+    - { focus: [app, pe, s3], say: "Storage traffic takes the private endpoint. It is not charged per gigabyte by the NAT, and it uses none of its ports." }
+sections:
+  - h: What makes a subnet private
+    md: |
+      A **VPC** (AWS, Google Cloud) or **VNet** (Azure) is a private address range with its own routing. Nothing in a subnet's name makes it public.
+      On AWS its **route table** does: a subnet is public if it has a route to an internet gateway, and a server there also needs a public address.
+
+      Routing follows one rule: **the longest matching prefix wins**. With `10.0.0.0/8 → transit gateway` and `10.40.8.0/21 → peering`, a packet to
+      `10.40.9.17` takes the peering link, whatever the order of the rows.
+
+      Two facts to know before you choose address ranges:
+
+      - Each cloud reserves addresses in every subnet: five on AWS and Azure, four on Google Cloud. A `/28` on AWS gives 11 usable addresses, not 16.
+      - Two networks with **overlapping ranges** cannot be peered. Everybody picks `10.0.0.0/16`. Ask for the client's address plan in the first meeting.
+  - h: Filters, and the reply that never arrives
+    md: |
+      A **stateful** filter remembers a connection, so replies are allowed automatically. A **stateless** one judges every packet alone.
+
+      | | AWS security group | AWS network ACL | Google Cloud firewall rule | Azure NSG |
+      |---|---|---|---|---|
+      | Attached to | Network interface | Subnet | Network, targeted by tag or service account | Subnet or interface |
+      | Stateful | Yes | **No** | Yes | Yes |
+      | Can deny | No, allow only | Yes, by rule number | Yes, by priority | Yes, by priority |
+
+      The classic failure is a network ACL that allows outbound 443 but not the reply. The reply comes back to an **ephemeral port**, a temporary high
+      port chosen by the client, so the ACL must allow inbound 1024 to 65535.
+
+      Learn to read the error. A **timeout** usually means that a packet was dropped: a filter, a missing route, or a one-way path. **Connection refused**
+      usually means the packet arrived and nothing was listening. A **403** means that the network is fine and you should look at identity.
+    reveal:
+      q: The app can open a connection to the database, but queries that return many rows hang. Small queries work. Which layer?
+      a: |
+        Suspect the **path MTU**. Large packets are dropped somewhere, often in a VPN tunnel with a smaller maximum packet size, and the ICMP message that
+        would tell the sender to use smaller ones is blocked. Handshakes and small replies fit, so everything looks healthy until data flows.
+  - h: NAT runs out of ports and money
+    md: |
+      NAT tells connections apart by source port, so each NAT address has a limit **per destination** (address, port and protocol):
+
+      - AWS NAT gateway: 55,000 simultaneous connections per address to one destination, with up to 8 addresses.
+      - Azure NAT Gateway: 64,512 ports per address, up to 16 addresses, shared on demand by the subnet.
+      - Google Cloud NAT: 64,512 ports per address, but by default **only 64 per VM** unless you raise it or turn on dynamic allocation.
+
+      AI workloads reach this limit easily, because thousands of slow, streaming calls all go to *one* model endpoint. The first fix is to reuse connections (keep-alive,
+      HTTP/2), and only then to add addresses. Idle connections also expire: the AWS NAT gateway drops them after 350 seconds, so send TCP keepalives sooner than that.
+
+      A classic AWS NAT gateway lives in **one zone**. If three zones share one, losing that zone cuts all of them off, and the other two pay cross-zone transfer in normal times.
+      In US East the list price is $0.045 an hour plus **$0.045 per GB** processed, on top of normal transfer.
+      Azure is ending the old habit of relying on a hidden exit: with API versions released after 31 March 2026, new virtual networks get private subnets by default, so you must choose an outbound method.
+  - h: Private paths, and the DNS that makes them real
+    md: |
+      | You want | AWS | Google Cloud | Azure |
+      |---|---|---|---|
+      | Reach object storage without NAT | Gateway endpoint (free) | Private Google Access | Service endpoint or private endpoint |
+      | Private IP for one service | Interface endpoint (PrivateLink) | Private Service Connect | Private endpoint |
+      | Join two networks | VPC peering | VPC peering | VNet peering |
+      | Join many | Transit Gateway | Network Connectivity Center | Virtual WAN or a hub VNet |
+      | Dedicated line to a data centre | Direct Connect | Cloud Interconnect | ExpressRoute |
+
+      **Peering is not transitive** on any of them. If A peers with B and B with C, A cannot reach C.
+
+      Peering joins *networks*. A private endpoint exposes *one service*, in one direction, and works even with overlapping ranges.
+      That is why it is the usual answer for selling an API to an enterprise.
+
+      Half of all private endpoint tickets are DNS. The app still calls `mybucket.blob.core.windows.net`. That name must resolve to the private address inside
+      the network, through a private zone linked to it. If it resolves to a public address, you built the road and nobody is using it. On Azure, also disable the public endpoint, because creating a private one does not close it.
+real:
+  name: Slack, 4 January 2021
+  md: |
+    Slack's engineering write-up describes the first working day after the holidays. Its web tier and its backends sat in different VPCs, joined by AWS **Transit Gateways**, which
+    AWS manages and which are meant to scale on their own. Traffic jumped from a quiet holiday level and one gateway became overloaded and dropped packets. Calls to backends slowed down, and
+    web servers filled up with waiting work. Slack tried to add **1,200 web servers**, which could not help while the network between tiers was saturated. AWS noticed the packet loss and raised the gateway capacity by hand.
+    The lesson: the shared network hop is a component with a capacity, even when it has no settings page.
+numbers:
+  - { n: "5 / 5 / 4", what: "addresses reserved in each subnet on AWS, Azure and Google Cloud" }
+  - { n: "55,000", what: "simultaneous connections per NAT address to one destination on an AWS NAT gateway" }
+  - { n: "64", what: "default minimum ports per VM on Google Cloud NAT with static allocation" }
+  - { n: "350 s", what: "idle time after which an AWS NAT gateway drops a connection" }
+  - { n: "$0.045/GB", what: "AWS NAT gateway processing charge in US East, list price" }
+say: |
+  "I follow the packet both ways. First DNS: does the name resolve to the address I expect? Then the route table, where the longest prefix wins. Then the filters on each side, remembering that
+  security groups are stateful and network ACLs are not. A timeout tells me something dropped the packet. A refusal tells me it arrived. For the layout, only the load balancer is public, the app
+  is in private subnets, and the database has no route out. Outbound calls go through NAT, one per zone, and storage goes through a private endpoint, so we do not pay NAT fees for it. If a customer
+  needs our API privately, I offer a PrivateLink-style endpoint before peering, because it exposes one service and survives overlapping address ranges."
+traps:
+  - "Saying \"it is in a private subnet, so it is secure\". Private means that nobody can start a connection from the internet. Data can still leave through NAT."
+  - "Opening a security group to 0.0.0.0/0 to test a timeout and leaving it. Use flow logs or a reachability test instead."
+  - "One NAT gateway for three zones presented as highly available."
+  - "Assuming that a private endpoint is in use without checking what the name resolves to from inside the network."
+cards:
+  - { q: "What makes an AWS subnet public?", a: "A route to an internet gateway in its route table. Servers also need a public address to use it." }
+  - { q: "Timeout or connection refused: what does each suggest?", a: "Timeout: the packet or its reply was dropped. Refused: it arrived, and nothing listens on that port." }
+  - { q: "Why does a network ACL need inbound 1024 to 65535 for outbound calls?", a: "It is stateless. Replies arrive on the client's ephemeral port and must be allowed explicitly." }
+  - { q: "A peers with B, and B peers with C. Can A reach C?", a: "No. Peering is not transitive on AWS, Google Cloud or Azure." }
+  - { q: "Which connection option works when both sides use 10.0.0.0/16?", a: "A private endpoint service: PrivateLink, Private Service Connect or Azure Private Link." }
+  - { q: "What is the first fix for NAT port exhaustion to one API?", a: "Reuse connections with keep-alive or HTTP/2. Then add NAT addresses." }
+links:
+  - { t: "AWS: NAT gateway basics", u: "https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-basics.html" }
+  - { t: "Slack's outage on January 4th 2021", u: "https://slack.engineering/slacks-outage-on-january-4th-2021/" }
+  - { t: "Azure: default outbound access", u: "https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access" }
+games:
+  - id: read-the-symptom
+    type: sort
+    title: Which layer is lying?
+    level: 4
+    prompt: "A customer pastes these into chat. Sort each one by the layer you would check **first**."
+    buckets: [DNS, Route or filter, Nothing listening, Packet size, Identity]
+    items:
+      - { t: "`connect: connection refused` within 1 ms, from a server in the same subnet", b: 2, why: "Something answered at once and rejected it. The packet arrived." }
+      - { t: "`curl` hangs for 30 seconds at `Trying 10.8.3.4...` and then times out", b: 1, why: "The name resolved, and no answer came to the first packet. It, or its reply, was dropped." }
+      - { t: "The private endpoint is healthy, but the app's logs show it connecting to `20.60.12.8`", b: 0, why: "That is a public address. The private zone is missing or not linked to this network." }
+      - { t: "TLS works, then: `403 AccessDenied: not authorized to perform s3:GetObject`", b: 4, why: "The service answered you. The network has done its job." }
+      - { t: "Over the VPN, login works and small queries work. Any large result freezes", b: 3, why: "Only full-size packets are lost, which is the signature of an MTU problem." }
+      - { t: "Works from subnet A. The same image in subnet B cannot reach the same address and times out", b: 1, why: "Same name, same target, different route table or subnet filter." }
+      - { t: "The container is running, but the app binds to `127.0.0.1:8080`, and the load balancer reports refused", b: 2, why: "Nothing listens on the container's own address. Bind to 0.0.0.0." }
+      - { t: "`getaddrinfo ENOTFOUND db.internal.corp` from the new VPC, but it works from the old one", b: 0, why: "The name itself cannot be resolved there. No packet has been sent to the database yet." }
+    why: "Work in order: name, path, listener, size, permission. Each error message rules out the layers before it, and saying that aloud calms a tense call."
+  - id: one-way-acl
+    type: bug
+    title: The security group allows it, and it still hangs
+    level: 4
+    lang: hcl
+    prompt: |
+      Private app servers call a payment API over HTTPS. Every call times out. Security groups allow all outbound traffic, and the NAT gateway works
+      for other subnets. This is the network ACL for the app subnets. Which line breaks the calls?
+    code: |
+      locals {
+        vpc = "10.20.0.0/16"
+        any = "0.0.0.0/0"
+
+        ingress = [
+          { rule = 100, cidr = local.vpc, from = 8080, to = 8080 },
+          { rule = 110, cidr = local.any, from = 443, to = 443 },
+        ]
+        egress = [
+          { rule = 100, cidr = local.any, from = 443, to = 443 },
+          { rule = 110, cidr = local.vpc, from = 1024, to = 65535 },
+        ]
+      }
+    bug: "    { rule = 110, cidr = local.any, from = 443, to = 443 },"
+    fix: |
+      Allow the replies on ephemeral ports:
+      ```hcl
+      { rule = 110, cidr = local.any, from = 1024, to = 65535 },
+      ```
+    why: |
+      The app calls *out to* port 443 from a temporary high port, such as 51544. The reply comes *from* 443 *to* 51544. A network ACL is stateless, so it checks that reply against the inbound rules, and only 443 and 8080 are open.
+      The egress rule for high ports is correct: it carries the app's replies to the load balancer. The security group is not at fault, because it is stateful.
+    hint: "Write down the source and destination port of the reply."
+  - id: longest-prefix
+    type: trace
+    title: Follow the route table
+    level: 4
+    prompt: "A server in zone b of an AWS VPC in `eu-west-1` sends six packets. Decide where each one goes."
+    setup: |
+      | Destination | Target |
+      |---|---|
+      | `10.20.0.0/16` | local |
+      | `10.0.0.0/8` | tgw (transit gateway) |
+      | `10.40.8.0/21` | pcx (peering) |
+      | S3 prefix list for `eu-west-1` | vpce (gateway endpoint) |
+      | `0.0.0.0/0` | nat (a zonal NAT gateway in zone a) |
+    steps:
+      - { q: "To `10.40.9.17`", a: [pcx], options: [local, tgw, pcx, vpce, nat], why: "A /21 starting at 10.40.8.0 covers 10.40.8.0 to 10.40.15.255. It is more specific than the /8." }
+      - { q: "To `10.40.16.5`", a: [tgw], options: [local, tgw, pcx, vpce, nat], why: "Just outside the /21, which ends at 10.40.15.255. The /8 is the longest match left." }
+      - { q: "To an S3 bucket in `eu-west-1`", a: [vpce], options: [local, tgw, pcx, vpce, nat], why: "The prefix list is more specific than 0.0.0.0/0, so the traffic avoids NAT and its fee." }
+      - { q: "To an S3 bucket in `us-east-1`", a: [nat], options: [local, tgw, pcx, vpce, nat], why: "This gateway endpoint covers S3 in its own region. Traffic for the other region falls through to the default route, with NAT fees." }
+      - { q: "Zone a fails. The server in zone b calls a public API. What happens?", a: ["It fails until the route changes"], options: ["It fails until the route changes", "NAT fails over to zone b by itself", "It uses the internet gateway directly", "It uses the transit gateway"], why: "A zonal NAT gateway does not move. Use one per zone, or AWS's newer regional NAT gateway." }
+      - { q: "All zones are back. A server in the peered network (`10.40.8.0/21`) has no NAT. Its team points `0.0.0.0/0` at the peering link, to borrow *your* NAT gateway. Does that work?", a: ["No, peering does not pass traffic on"], options: ["No, peering does not pass traffic on", "Yes, once your route table has a return route", "Yes, if the security groups allow it", "Only for traffic in the same zone"], why: "Your route table would even have the return route (`pcx`). It still fails: a VPC peer cannot use your NAT, internet gateway or gateway endpoint. Shared egress needs a transit gateway design." }
+    why: "Longest prefix first, always. Then ask which zone the target lives in, because a correct route to a dead gateway is still an outage."
+  - id: nat-addresses
+    type: estimate
+    title: Streaming model calls through NAT
+    level: 5
+    prompt: |
+      At peak, your fleet starts 9,000 calls a second to **one** model endpoint (one IP and port). Each call opens its own connection and streams for 24 seconds.
+      An AWS NAT gateway supports 55,000 simultaneous connections per address to one destination. Keep 25 percent extra on top of the expected load. How many NAT addresses do you need?
+    calc: "Math.ceil(9000*24*1.25/55000)"
+    answer: 5
+    unit: addresses
+    within: 1
+    steps:
+      - "Open connections = arrival rate × duration: `9,000 × 24 = 216,000`."
+      - "With 25 percent extra: `270,000`."
+      - "`270,000 ÷ 55,000 = 4.9`, so 5 addresses. The default is one, and the maximum per gateway is 8."
+    why: "One address would fail at about 2,300 calls a second, with CPU and memory looking healthy. The better fix is HTTP/2: with 100 streams per connection, 216,000 calls need about 2,160 connections, and one address is plenty."
+    hint: "Little's law: things in progress = arrival rate × time each one takes."
+  - id: free-block
+    type: code
+    title: Find the first free subnet
+    level: 5
+    prompt: |
+      A client gives you a VPC range, the ranges already in use, and the size you need. Return the **lowest** free block of that size as a CIDR string, or `null` if none fits.
+      A block must be aligned: a `/24` can start only at a multiple of 256 addresses. Ranges in `used` may have any size and may lie partly or fully outside the VPC.
+
+      `firstFree("10.0.0.0/16", ["10.0.0.0/24", "10.0.2.0/23"], 24)` returns `"10.0.1.0/24"`.
+      A `/8` with a `/28` request has about a million candidates, so do not test them one by one against every range.
+    fn: firstFree
+    starter: |
+      function firstFree(vpc, used, prefix) {
+        // return e.g. "10.0.1.0/24", or null
+        return null
+      }
+    tests:
+      - { in: ["10.0.0.0/16", ["10.0.0.0/24", "10.0.2.0/23"], 24], out: "10.0.1.0/24" }
+      - { in: ["10.0.0.0/16", [], 20], out: "10.0.0.0/20" }
+      - { in: ["10.0.0.0/16", ["10.0.0.0/28"], 20], out: "10.0.16.0/20" }
+      - { in: ["10.0.0.0/24", ["10.0.0.0/25", "10.0.0.128/25"], 28], out: null }
+      - { in: ["10.0.0.0/24", ["10.0.0.0/8"], 28], out: null }
+      - { in: ["10.0.0.0/24", [], 16], out: null }
+      - { in: ["192.168.0.0/16", ["10.0.0.0/8", "192.168.0.0/17"], 18], out: "192.168.128.0/18" }
+      - { in: ["10.0.0.0/22", ["10.0.1.0/24", "10.0.0.0/23", "10.0.2.0/26"], 25], out: "10.0.2.128/25" }
+      - { in: ["10.0.0.0/8", ["10.0.0.0/9", "10.128.0.0/10"], 28], out: "10.192.0.0/28" }
+    hints:
+      - "Turn each address into a number from 0 to 2^32 − 1. A block is then a half-open interval [start, end)."
+      - "Sort the used intervals by start and keep one cursor at the lowest address that may be free."
+      - "Before each comparison, round the cursor up to a multiple of the block size. If the block ends before the next used interval starts, you are done. Otherwise move the cursor to that interval's end, if it is further."
+    solution: |
+      function firstFree(vpc, used, prefix) {
+        const parse = c => {
+          const [ip, p] = c.split('/')
+          const size = 2 ** (32 - Number(p))
+          const n = ip.split('.').reduce((a, o) => a * 256 + Number(o), 0)
+          const start = Math.floor(n / size) * size
+          return [start, start + size]
+        }
+        const [lo, hi] = parse(vpc)
+        const size = 2 ** (32 - prefix)
+        const align = x => Math.ceil(x / size) * size
+        let cur = align(lo)
+        for (const [s, e] of used.map(parse).sort((a, b) => a[0] - b[0])) {
+          if (cur + size <= s) break
+          if (e > cur) cur = align(e)
+        }
+        if (cur + size > hi) return null
+        const ip = [24, 16, 8, 0].map(b => Math.floor(cur / 2 ** b) % 256).join('.')
+        return ip + '/' + prefix
+      }
+    python: |
+      def firstFree(vpc, used, prefix):
+          def parse(c):
+              ip, p = c.split("/")
+              size = 2 ** (32 - int(p))
+              n = 0
+              for octet in ip.split("."):
+                  n = n * 256 + int(octet)
+              start = n // size * size
+              return start, start + size
+
+          lo, hi = parse(vpc)
+          size = 2 ** (32 - prefix)
+          align = lambda x: -(-x // size) * size
+          cur = align(lo)
+          for s, e in sorted(map(parse, used)):
+              if cur + size <= s:
+                  break
+              if e > cur:
+                  cur = align(e)
+          if cur + size > hi:
+              return None
+          ip = ".".join(str(cur >> b & 255) for b in (24, 16, 8, 0))
+          return f"{ip}/{prefix}"
+    complexity: "O(n log n) time for n used ranges, O(n) space. It does not depend on the size of the VPC."
+    say: "I treat CIDR blocks as intervals of integers, sort the used ones and sweep a cursor over them. The cursor is always aligned to the block size. The first gap that holds one block is the answer. The trap in JavaScript is signed 32-bit shifts, so I use arithmetic."
+    why: "This is what an address-management tool does. The edge cases are the real ones: a used range larger than the VPC, one outside it, and a gap that is big enough but not aligned."
+  - id: overlapping-customer
+    type: choice
+    title: Both networks are 10.0.0.0/16
+    level: 5
+    prompt: |
+      A bank must call **one** HTTPS API in your AWS account. Both VPCs use `10.0.0.0/16`, and neither side will renumber. The bank forbids traffic over the internet, and
+      its security team will not accept any path that lets your network open connections into theirs. What do you propose?
+    options:
+      - { t: "Publish the API as an endpoint service, and the bank creates an interface endpoint for it", ok: true, why: "PrivateLink gives the bank a local address for one service. Connections start only on their side, and overlapping ranges do not matter." }
+      - { t: "Peer the two VPCs and limit the traffic with security groups on both sides", why: "Peering is refused when the ranges overlap. It would also join whole networks, which is more than they accept." }
+      - { t: "Attach both VPCs to a Transit Gateway with separate route tables", why: "Neither side can route to `10.0.0.0/16` elsewhere, because its own local route wins. It also creates a two-way path." }
+      - { t: "Expose the API publicly and allow only the bank's NAT addresses", why: "Common and simple, but the traffic uses public addressing, which the bank ruled out." }
+      - { t: "Build a site-to-site VPN between the two networks", why: "It encrypts the traffic but does not solve the overlap without extra NAT, and it opens a network path in both directions." }
+    why: "Peering connects networks, and an endpoint connects a consumer to a service. On Google Cloud the same answer is Private Service Connect, and on Azure it is a Private Link service with a private endpoint in the bank's VNet."
+    hint: "Do they need your network, or one port on it?"

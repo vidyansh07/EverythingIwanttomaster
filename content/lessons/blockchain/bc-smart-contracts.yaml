@@ -1,0 +1,289 @@
+id: bc-smart-contracts
+track: blockchain
+title: "Smart contracts, gas and famous exploits"
+minutes: 40
+hook: |
+  In March 2023 a lending protocol called Euler lost about 197 million dollars. The code had been audited several times. The
+  attack used one function that let users **give money away**. It moved a balance and forgot to ask one question: is this
+  account still solvent? Every other function asked it.
+predict:
+  q: |
+    A contract pays you, then sets your balance to zero. Your address is itself a contract, and its code runs when it receives
+    ETH. What can that code do before the balance is set to zero?
+  a: |
+    It can call `withdraw` again. The balance still shows the old amount, so the contract pays a second time, and a third. The
+    lines run in the order written, but a call to an outside address **hands over control in the middle**. That is reentrancy.
+layers:
+  child: |
+    A vending machine gives you the drink before it takes your coin. If you are quick, you press the button again before it
+    notices. The fix: take the coin first, then give the drink.
+  client: |
+    A smart contract is a program that holds money, and anyone in the world may try to trick it. It cannot be quietly patched
+    after a mistake. So most of the budget goes to deciding what must never happen, testing that, limiting how much can be
+    lost, and protecting the people who hold the admin keys.
+  engineer: |
+    A contract is public, composable code with a balance. Every external call is a possible context switch to an attacker, and
+    flash loans remove the capital limit. Security means invariants that hold after every state transition, prices that one
+    transaction cannot move, rounding that favours the protocol, and delayed, multi-party control of admin powers.
+diagram:
+  caption: How reentrancy pays twice
+  nodes:
+    - { id: attacker, label: Attacker contract, x: 0, y: 1, kind: external }
+    - { id: withdraw, label: withdraw(), sub: "1. reads the balance", x: 2, y: 1, kind: service }
+    - { id: store, label: balances, sub: still the old value, x: 4, y: 1, kind: store }
+    - { id: recv, label: receive(), sub: runs on payment, x: 0, y: 3, kind: compute }
+    - { id: eth, label: ETH in the vault, x: 2, y: 3, kind: store }
+  edges:
+    - { from: attacker, to: withdraw, label: call }
+    - { from: withdraw, to: store, label: read }
+    - { from: withdraw, to: eth, label: 2. pay }
+    - { from: eth, to: recv, label: control passes }
+    - { from: recv, to: attacker, label: call again, dashed: true }
+  steps:
+    - { focus: [attacker, withdraw, store], say: "The attacker calls `withdraw`. The vault reads a balance of 1 ETH, which is correct so far." }
+    - { focus: [withdraw, eth, recv], say: "The vault sends 1 ETH. The payment runs the attacker's `receive` function **before** the vault's next line." }
+    - { focus: [recv, attacker, withdraw], say: "`receive` calls `withdraw` again. The stored balance has not changed, so the check passes again." }
+    - { focus: [store], say: "The balance is set to zero only when the calls unwind. By then the vault is empty. Update storage first and the second call finds zero." }
+sections:
+  - h: Gas shapes the design
+    md: |
+      Gas is the price list of the EVM, and storage is the expensive item. Before the Glamsterdam upgrade, writing a new
+      non-zero value to an untouched slot costs 22,100 gas. Changing an existing one costs 5,000. A plain transfer costs
+      21,000. Glamsterdam, tentatively due in January 2027, raises the cost of creating new state.
+
+      Three habits follow:
+
+      1. **Do not push to many.** A loop over a growing list will one day exceed the limit and lock the contract. Let each
+         user *pull* their share. For airdrops, store one Merkle root and let users prove their entry.
+      2. **Use events for history.** Logs are much cheaper than storage, but contracts cannot read them.
+      3. **Never depend on exact gas costs.** They change with upgrades. Code that relied on the 2,300 gas given by
+         `transfer` broke when reads became dearer.
+  - h: "The exploit map: five root causes"
+    md: |
+      Exploits have different names but repeat a few causes. This is the table to be able to redraw.
+
+      | Root cause | Case | The missing idea |
+      |---|---|---|
+      | Control handed over too early | The DAO, 2016, about 3.6 million ETH | Update state before calling out |
+      | A path that skips the invariant | Euler, 2023, about $197M | Check solvency after *every* change |
+      | Wrong check of a message | Wormhole and Nomad bridges, 2022 | Trust only proofs that were verified |
+      | Arithmetic and rounding | Cetus, 2025, about $223M; Balancer, 2025 | Round against the user, test extremes |
+      | Keys and people | Bybit, 2025, about $1.5B; Drift, 2026, about $285M | Know what you sign; delay admin actions |
+
+      The last row now matters most by value. Trackers of the first half of 2026 counted smart contract bugs as the majority of
+      *incidents*. About three quarters of the *money* came from stolen keys and signing systems. A perfect audit does not cover
+      a signer who approves the wrong transaction.
+    reveal:
+      q: "Drift's multisig needed two approvals. How can a signature given on Monday be used by an attacker on Thursday?"
+      a: |
+        Normally a Solana transaction expires within a minute or two, because it names a recent block hash. A **durable nonce**
+        replaces that, so a signed transaction stays valid until used. Drift said attackers obtained approvals in advance through
+        deception, then submitted them later. Signers must see what they approve, and admin actions need a time delay.
+  - h: Flash loans remove "nobody has that much money"
+    md: |
+      A **flash loan** lends any amount with no collateral, if it is repaid in the same transaction. If not, the whole
+      transaction is undone. The lender carries no credit risk.
+
+      So never argue that an attack needs too much capital. Assume that every caller has hundreds of millions for one
+      transaction. This breaks any contract that reads a price from a pool's current balances. The attacker trades to move the
+      pool, uses the false price, and trades back.
+
+      Safer inputs are an independent oracle feed with a freshness check, or a time-weighted average price in a deep pool. Then
+      ask what happens when that source is late or wrong, because one day it will be.
+  - h: What a professional process looks like
+    md: |
+      - **Write the invariants first.** For example: "the sum of user claims never exceeds assets". Then fuzz random sequences
+        of calls and check them after each one. Unit tests cover paths you imagined. Invariant tests find the one you forgot.
+      - **Order: checks, effects, interactions.** Add a reentrancy lock too, because two functions may share state.
+      - **Limit the damage.** Caps on deposits and borrows, a fast pause, and a slow unpause.
+      - **Upgrades.** A proxy keeps storage and delegates to replaceable code. This allows fixes, and it means that whoever holds
+        the upgrade key can take everything. Put it behind a multisig and a time delay that lets users leave.
+
+      Audits come last. They are a review of finished work, not a replacement for any of the above.
+real:
+  name: "Balancer V2, 3 November 2025"
+  md: |
+    Balancer's stable pools had run since 2021 with many audits. One code path rounded a scaled amount **down** where it should
+    have favoured the pool. The error was a fraction of the smallest token unit. The attacker first pushed pool balances very
+    low, where such an error is a large share of the value, then repeated tiny swaps many times inside one batch. Balancer's
+    post-mortem names three conditions: the rounding error, rate providers, and a low-liquidity state. It puts the theft at
+    $94.8 million, while security firms that count forks and other chains report $120 to $128 million. "Too small to matter" is
+    only true for one call at a normal scale.
+numbers:
+  - { n: "22,100 gas", what: "writing a new non-zero value to an untouched storage slot, before Glamsterdam" }
+  - { n: "16,777,216 gas", what: "maximum for one Ethereum transaction since the Fusaka upgrade" }
+  - { n: "about 3/4", what: "share of value stolen in the first half of 2026 that came from keys and infrastructure, not contract bugs" }
+  - { n: 1 transaction, what: "how long an attacker needs capital, thanks to flash loans" }
+say: |
+  "I treat a contract as public code that holds money and calls strangers. First, every external call can hand control to an
+  attacker, so I update state before calling out and add a lock. Second, I write down invariants, such as 'every account stays
+  solvent', and check them after every state change. Euler lost about 200 million because one function skipped that check.
+  Third, I assume that callers have unlimited money for one transaction, so I never price assets from a pool's current balance.
+  Fourth, rounding always favours the protocol. And because most of the money now goes through stolen keys, admin actions need
+  several signers, a time delay and a readable description of what is being signed."
+traps:
+  - "Saying \"it was audited\" as proof of safety. Euler, Balancer and Cetus all had audits."
+  - "Claiming that Solidity 0.8 solved arithmetic. It reverts on overflow, but not on rounding, casts or bit shifts."
+  - "Thinking a reentrancy lock on one function is enough. Another function that shares the state can be the way back in."
+  - "Forgetting the people. A multisig of rushed signers who see only a hash is one signature in practice."
+cards:
+  - { q: "What is the checks, effects, interactions order?", a: "Validate, update your own storage, then call outside contracts." }
+  - { q: "Why does a flash loan change your threat model?", a: "Anyone can hold huge capital for one transaction, so \"too expensive to attack\" is not a defence." }
+  - { q: "What did Euler's donation function forget?", a: "To check that the account was still solvent afterwards." }
+  - { q: "In a vault, which way do you round shares burned on withdrawal?", a: "Up, so the user pays at least the full value and dust stays in the vault." }
+  - { q: "Why store a Merkle root for an airdrop?", a: "One storage write replaces thousands. Each user pays to prove and claim an entry." }
+  - { q: "What is the hidden risk of an upgradeable proxy?", a: "Whoever controls the upgrade can replace the logic and take the funds. Use a multisig and a time delay." }
+links:
+  - { t: "Trail of Bits on the Balancer hack", u: "https://blog.trailofbits.com/2025/11/07/balancer-hack-analysis-and-guidance-for-the-defi-ecosystem/" }
+  - { t: "Solidity security considerations", u: "https://docs.soliditylang.org/en/latest/security-considerations.html" }
+  - { t: "EIP-7825: Transaction Gas Limit Cap", u: "https://eips.ethereum.org/EIPS/eip-7825" }
+games:
+  - id: exploit-cause
+    type: match
+    title: Match the incident to its root cause
+    level: 4
+    prompt: "Match what happened to the check that would have stopped it."
+    pairs:
+      - { l: "The DAO, 2016: ETH was sent, then the caller's balance was reduced", r: "Update storage before the external call" }
+      - { l: "Euler, 2023: a user could give collateral to reserves while holding debt", r: "Test account solvency after every balance change" }
+      - { l: "Nomad bridge, 2022: an upgrade marked the zero root as proven, so any message passed", r: "Reject default values when checking a proof" }
+      - { l: "Bybit, 2025: signers approved a cold wallet change that their screens showed as routine", r: "Decode the payload on an independent device before signing" }
+      - { l: "Cetus, 2025: a guard before a left shift used the wrong limit and let high bits vanish", r: "Test the maths library at its extreme inputs" }
+      - { l: "Ronin bridge, 2022: five of nine validator keys were taken, four from one company", r: "Spread signing keys over independent operators" }
+    decoys: ["Add a freshness check to the price feed"]
+    why: "Only three of these six are classic contract logic bugs. Bridges, signers and shared libraries need their own threat models."
+  - id: vault-rounding
+    type: bug
+    title: The vault that leaks one unit at a time
+    level: 5
+    lang: solidity
+    prompt: "This vault tracks its own assets, and the token is a normal ERC-20. Fuzzing shows that the value of one share slowly falls when a user makes many tiny withdrawals. Which line is at fault?"
+    code: |
+      function withdraw(uint256 assets, address to) external nonReentrant {
+          uint256 supply = totalShares;
+          uint256 managed = totalManagedAssets;
+          uint256 shares = (assets * supply) / managed;
+          require(shareBalance[msg.sender] >= shares, "not enough shares");
+          shareBalance[msg.sender] -= shares;
+          totalShares = supply - shares;
+          totalManagedAssets = managed - assets;
+          asset.safeTransfer(to, assets);
+      }
+    bug: "    uint256 shares = (assets * supply) / managed;"
+    fix: |
+      Round **up** when the user chooses the assets and pays in shares:
+      ```solidity
+      uint256 shares = Math.mulDiv(assets, supply, managed, Math.Rounding.Ceil);
+      ```
+    why: |
+      Integer division rounds down. With `supply = 1,000` and `managed = 1,999`, a withdrawal of 1 asset costs
+      `1,000 / 1,999 = 0` shares. The user receives an asset for nothing. One unit is tiny, but a loop repeats it, and some
+      tokens have few decimals. The ERC-4626 vault standard sets the rule: rounding must always favour the vault.
+    hint: "Try assets = 1 when one share is worth almost two assets."
+  - id: reentrancy-trace
+    type: trace
+    title: Count the calls in a reentrancy attack
+    level: 5
+    prompt: "Follow the call stack. Remember that a revert undoes everything inside that call."
+    setup: |
+      The vault holds **10 ETH** in total. The attacker deposited **1 ETH** of it.
+      ```solidity
+      function withdraw() external {            // Solidity 0.8
+          uint256 bal = balances[msg.sender];
+          require(bal > 0);
+          (bool ok, ) = msg.sender.call{value: bal}("");
+          require(ok);
+          balances[msg.sender] = 0;             // line X
+      }
+      ```
+      The attacker's `receive()` calls `withdraw()` again while the vault still holds at least 1 ETH.
+    steps:
+      - q: "The first payment has just arrived. What value does `balances[attacker]` hold, in ETH?"
+        a: ["1"]
+        why: "Line X has not run. The payment happens in the middle of the function."
+      - q: "How many `withdraw` calls are open at the deepest point?"
+        a: ["10"]
+        why: "Each call pays 1 ETH. After the tenth payment the vault holds 0, so `receive` stops calling."
+      - q: "The team changes line X to `balances[msg.sender] -= bal`. The attacker now re-enters **exactly once**. The inner call finishes. What does the outer call do at line X?"
+        a: ["It reverts, because 0 minus 1 underflows"]
+        options: ["It reverts, because 0 minus 1 underflows", "It sets the balance to 0 and succeeds", "It wraps to a huge number and succeeds", "It sets the balance to minus 1"]
+        why: "The inner call reduced the balance to 0. The outer one still holds `bal = 1`. Solidity 0.8 checks the subtraction and reverts."
+      - q: "How much ETH does the attacker leave with after that revert?"
+        a: ["0"]
+        why: "The outer revert undoes both payments. It worked by luck, not by design: this vault is saved by an arithmetic check."
+      - q: "What is the proper fix?"
+        a: ["Move the balance update above the external call"]
+        options: ["Move the balance update above the external call", "Limit withdraw to accounts that are not contracts", "Rely on the checked subtraction", "Emit an event before the call"]
+        why: "With the balance already at zero, the second call fails its own check. Blocking contracts breaks smart wallets, and EIP-7702 lets normal accounts hold code."
+    why: "Reentrancy is about **stale state during a call**. Reads in other functions can also be fooled at that moment, so protect shared state and not one line."
+  - id: airdrop-gas
+    type: estimate
+    title: Can we just loop over the users?
+    level: 4
+    prompt: |
+      A client wants to push tokens to **20,000** new holders in one contract loop. Assume **30,000 gas** per recipient, mostly
+      one new storage slot. One transaction may use at most **16,777,216** gas. What is the minimum number of transactions?
+    calc: "Math.ceil(20000*30000/16777216)"
+    answer: 36
+    unit: transactions
+    within: 1.15
+    steps:
+      - "Total gas: `20,000 × 30,000 = 600 million`."
+      - "Divide by the cap: `600,000,000 ÷ 16,777,216 ≈ 35.8`, so 36 transactions."
+      - "Compare with a block: 600 million gas fills ten whole blocks at a 60 million limit."
+    why: "Offer the pull design: store one Merkle root and let each user claim. The client pays for one small write, and people who never claim cost nothing. You also avoid tracking which of 36 batches failed."
+  - id: launch-controls
+    type: design
+    title: Launch a lending market
+    level: 5
+    prompt: "You have 12 engineer-weeks before a lending market opens to the public. Choose the controls."
+    budget: 12
+    unit: engineer-weeks
+    needs:
+      - One stolen admin key must not be able to drain funds
+      - A flash loan must not be able to fake the collateral price
+      - Any sequence of calls must leave accounts solvent
+      - An unknown bug in the first month must have a bounded cost
+    parts:
+      - { id: timelock, name: "Multisig with a 48-hour delay", cost: 3, note: "Users can see an upgrade coming and leave" }
+      - { id: invariants, name: Invariant fuzzing, cost: 3, note: "Random call sequences, checked after each call" }
+      - { id: oracle, name: "Independent oracle with freshness check", cost: 2, note: "Prices from many sources, off the pool" }
+      - { id: caps, name: Supply and borrow caps, cost: 2, note: "Small at launch, raised slowly" }
+      - { id: pause, name: Pause guardian, cost: 1, note: "Can stop new borrowing, cannot move funds" }
+      - { id: spot, name: Spot price from the largest pool, cost: 0, note: "No extra dependency" }
+      - { id: audit2, name: Second external audit, cost: 5, note: "Another firm reads the same code" }
+      - { id: hotkey, name: Single admin key for fast fixes, cost: 0, note: "Upgrade in minutes" }
+      - { id: bounty, name: Bug bounty programme, cost: 2, note: "Pays researchers for private reports" }
+    checks:
+      - { label: One stolen key cannot drain the market, all: [timelock], none: [hotkey], why: "An instant single-key upgrade is a drain function with a friendly name." }
+      - { label: Price cannot be moved in one transaction, all: [oracle], none: [spot], why: "A flash loan can move even the largest pool for the length of one transaction." }
+      - { label: Every path keeps accounts solvent, all: [invariants], why: "A second audit reads the same paths. Fuzzing finds call orders that people do not imagine, like Euler's donation." }
+      - { label: Loss is bounded and can be stopped, all: [caps, pause], why: "Caps limit what is there to lose. A pause limits how long it goes on." }
+    model: [timelock, invariants, oracle, caps, pause]
+    why: "The five controls cost 11 of 12 weeks. The second audit is worth having, but at 5 weeks it would push out two controls that work even when the reviewers miss something."
+    hint: "Which controls still help on the day that your own code is wrong?"
+  - id: merkle-claim
+    type: fill
+    title: Complete the airdrop claim
+    level: 4
+    prompt: |
+      You sold the client the *pull* design. Users claim with a Merkle proof. Smart wallets must be able to claim, nobody may claim
+      with a proof copied from the mempool, and a token that calls back must not get paid twice.
+    lang: solidity
+    text: |
+      function claim(uint256 index, uint256 amount, bytes32[] calldata proof) external {
+          require(!claimed[index], "already claimed");
+          bytes32 leaf = keccak256(bytes.concat(
+              keccak256(abi.encode(index, ___1___, amount))
+          ));
+          require(MerkleProof.verify(proof, ___2___, leaf), "bad proof");
+          ___3___[index] = true;
+          token.___4___(msg.sender, amount);
+      }
+    blanks: [[msg.sender], [merkleRoot], [claimed], [safeTransfer]]
+    bank: [tx.origin, block.coinbase, "proof[0]", locked, safeTransferFrom, approve]
+    why: |
+      With `msg.sender` inside the leaf, a copied proof works only for its owner. `tx.origin` would name the outer account, which is not the
+      smart wallet, and any contract that a user calls could claim for them. The flag is set **before** the transfer, so a callback finds the claim used.
+      The double hash stops an attacker from presenting an inner tree node as if it were a leaf.
+    hint: "Whose address must be in the leaf, so that a proof seen in the mempool is useless to others?"

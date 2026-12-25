@@ -1,0 +1,348 @@
+id: fnd-memory-hierarchy
+track: foundations
+title: Caches, RAM and why locality wins
+minutes: 35
+hook: |
+  Two loops add up the same 8,000 × 8,000 grid of integers. One goes row by row, the other column by column. Both do
+  64 million additions and get the same total. On a cloud Xeon we measured about 55 ms for the first and 650 ms for the
+  second. **Big-O says they are equal. The hardware disagrees by a factor of twelve.**
+predict:
+  q: |
+    Memory moves in blocks of 64 bytes. An integer here is 4 bytes, and rows are stored one after another. If the grid is
+    far bigger than the cache, how often does each loop have to fetch a new block?
+  a: |
+    Row by row: once every **16** additions, because one block holds 16 neighbours. Column by column: on nearly **every**
+    addition, because the next value is 32,000 bytes away. By the time you return to use its neighbour, the block has been
+    evicted. The hardware also sees the row pattern and fetches ahead, which widens the gap.
+layers:
+  child: |
+    Your desk is small but quick to reach. The library is huge but far away. When you need one page, you bring back the whole
+    book, because you will probably want the next page too. Reading one page from each of a thousand books means a thousand walks.
+  client: |
+    A processor can do hundreds of calculations in the time it takes to fetch one item from main memory. So it keeps recent
+    and nearby data close. If we store the values you use together next to each other, the same report on the same
+    machine can run many times faster. It is a change of layout, not a bigger bill.
+  engineer: |
+    Data moves in 64-byte lines on most CPUs through set-associative L1, L2 and shared L3. Cost depends on lines touched, whether
+    accesses are predictable for the prefetcher, and whether loads depend on each other. Across cores, coherence works per
+    line, so independent variables that share a line still contend.
+diagram:
+  caption: Each step away from the core is bigger and slower
+  nodes:
+    - { id: core0, label: Core 0, sub: "registers, under 1 ns", x: 0, y: 0, kind: compute }
+    - { id: core1, label: Core 1, sub: runs another thread, x: 0, y: 2, kind: compute }
+    - { id: l1a, label: L1 and L2 of core 0, sub: "~1 ns and ~4 ns", x: 1, y: 0, kind: store }
+    - { id: l1b, label: L1 and L2 of core 1, sub: private copy, x: 1, y: 2, kind: store }
+    - { id: l3, label: Shared L3, sub: "~10-30 ns", x: 2, y: 1, kind: store }
+    - { id: ram, label: Main memory, sub: "~100 ns", x: 3, y: 1, kind: store }
+    - { id: ssd, label: NVMe SSD, sub: "~100,000 ns", x: 4, y: 1, kind: external }
+  edges:
+    - { from: core0, to: l1a }
+    - { from: core1, to: l1b }
+    - { from: l1a, to: l3, label: miss }
+    - { from: l1b, to: l3, label: miss }
+    - { from: l3, to: ram, label: 64-byte line }
+    - { from: ram, to: ssd, label: 4 KB page }
+    - { from: l1a, to: l1b, label: invalidate, dashed: true }
+  steps:
+    - { focus: [core0, l1a], say: "A hit in L1 costs about 4 or 5 cycles, close to 1 ns. Good code lives here." }
+    - { focus: [l1a, l3], say: "A miss in L2 goes to L3, which all cores share. It costs tens of cycles." }
+    - { focus: [l3, ram], say: "Main memory costs about 100 ns, or hundreds of lost instructions. A whole 64-byte line comes back, not only the bytes you asked for." }
+    - { focus: [ram, ssd], say: "If the data is not in RAM, it is about a thousand times worse, and the kernel puts your thread to sleep." }
+    - { focus: [l1a, l1b], say: "When core 0 writes to a line, core 1's copy must be invalidated. If both keep writing, the line bounces between them." }
+sections:
+  - h: The ladder, in human time
+    md: |
+      These are typical server figures. Exact values vary by chip. The ratios are what matter.
+
+      | Where the data is | Time | If one cycle were one second |
+      |---|---|---|
+      | L1 cache (32-64 KB per core) | ~1 ns | 4 seconds |
+      | L2 cache (1-2 MB per core) | ~4 ns | 15 seconds |
+      | L3 cache (tens of MB, shared) | ~10-30 ns | 1-2 minutes |
+      | Main memory | ~100 ns | 6-7 minutes |
+      | NVMe SSD | ~100 µs | 4-5 days |
+
+      Caches work because programs have **locality**. *Temporal*: what you used, you will use again. *Spatial*: what is
+      next to it, you will use soon. Code with neither runs at the speed of main memory, on any processor.
+  - h: Lines, sets and ways
+    md: |
+      A cache stores **lines**, 64 bytes on x86 and most Arm servers (128 on Apple's M-series). An address splits into three parts:
+
+      `[ tag | set index | offset in line ]`
+
+      The index picks one **set**, which has room for a few lines, called **ways**. A 32 KB, 8-way L1 has `32,768 / 64 / 8 = 64` sets.
+      A line can live only in its own set. So there are three reasons to miss:
+
+      - **Compulsory**: the first touch of a line.
+      - **Capacity**: the data you are using is bigger than the cache.
+      - **Conflict**: too many of your lines map to the same set, while other sets are empty.
+
+      Conflict misses explain a strange graph: a loop that is slow only when the array width is exactly 4,096 bytes. Adding
+      64 bytes of padding per row fixes it.
+    reveal:
+      q: With 64 sets of 64-byte lines, why is a step of 4,096 bytes the worst one?
+      a: |
+        `64 × 64 = 4,096`. Each step returns to the same set. Your whole working set competes for 8 places, and the other 63
+        sets hold nothing.
+  - h: Predictable beats close
+    md: |
+      The **prefetcher** watches for steady steps through memory and fetches lines before you ask. So a forward scan
+      of an array much bigger than any cache can still run close to memory *bandwidth*, not at 100 ns per line.
+
+      A **linked list** defeats it twice. The address of node 5 is stored inside node 4, so nothing can start early,
+      neither the prefetcher nor the out-of-order core. A million scattered nodes is a million waits in a row, about 100 ms.
+      The same million 8-byte values in an array are 8 MB, which streams in about a millisecond.
+
+      Random reads that do *not* depend on each other sit in between. The core can have ten or more misses in flight at once.
+  - h: Lay out data for the question you ask
+    md: |
+      ```python
+      # array of structures: each record keeps all of its fields together
+      trades = [{"id": 1, "price": 9.5, "note": "..."}, ...]
+      # structure of arrays: each field is one packed block
+      price = np.array([...]);  quantity = np.array([...])
+      ```
+
+      A scan of `price` in the second form uses all 64 bytes of each line. This is the idea behind column stores such as
+      Parquet and DuckDB. The first form wins when you load one whole record by id.
+
+      A Python list holds *pointers*, so each element is a separate object somewhere on the heap. NumPy arrays and
+      JavaScript typed arrays hold the values themselves. When you must cross a big grid both ways, as in matrix
+      multiplication, work in small **tiles** that fit in cache.
+
+      **Where the rule breaks:** locality changes the constant, not the growth. A cache-friendly O(n²) loses to a cache-hostile
+      O(n log n) once n is large. Choose the algorithm first.
+  - h: When cores share a line
+    md: |
+      Each core has private caches, so the hardware must keep copies consistent. In the **MESI** protocol a line is Modified,
+      Exclusive, Shared or Invalid. To write, a core must own the only valid copy, so it invalidates all others.
+
+      This works per *line*, not per variable. If thread A's counter and thread B's counter sit in the same 64 bytes, each write
+      steals the line from the other core. No data is shared, yet the threads slow each other down. This is **false sharing**.
+      Pad each counter to its own line, or keep per-thread counters and add them when read. `perf c2c` on Linux finds the guilty line.
+real:
+  name: Netflix, three times the cores and worse latency
+  md: |
+    In a 2022 engineering post, Netflix described moving a Java service from AWS machines with 16 virtual CPUs to machines with
+    48. They expected about three times the throughput per machine. Instead average latency got worse by more than 50 percent, and
+    under even load the machines split into a fast group and a slow group. Hardware counters pointed at the cache. Two fields inside the JVM's class metadata,
+    used for type checks, sat on one line: one was written often, the other read by every thread. Padding them apart fixed
+    the false sharing. Removing the repeated writes to the shared field fixed the rest. They report 3.5 times the throughput that they first saw on
+    the big machine. No profiler of Java methods could have shown it.
+numbers:
+  - { n: 64 bytes, what: "cache line on x86 and most Arm servers (128 on Apple M-series)" }
+  - { n: "~1 / 4 / 20 / 100 ns", what: "L1, L2, L3 and main memory, typical" }
+  - { n: "~100×", what: main memory compared with L1 }
+  - { n: 12×, what: "row order against column order in our 8,000 × 8,000 test" }
+say: |
+  "The CPU is about a hundred times faster at reading L1 than main memory, so for data-heavy code I count cache lines, not only operations.
+  Data moves in 64-byte lines, so sequential access gets the next values for free and lets the prefetcher
+  run ahead. Pointer chasing gets neither, which is why an array usually beats a linked list even for some O(n) inserts. With several threads I also watch
+  for false sharing, where independent variables on one line make cores fight over it. I would confirm with perf before changing the
+  layout. And I would pick the right algorithm first, because locality only changes the constant."
+traps:
+  - "Saying that a linked list wins for inserting in the middle because it is O(1). Finding the place is O(n) cache misses."
+  - "Blaming locks when threads do not scale. Check for false sharing too, which appears with no lock at all."
+  - "Benchmarking with a tiny array that fits in L1, then promising the same speed on 10 GB."
+  - "Treating prefetching as a fix for pointer chasing. The next address is not known until the current load returns."
+cards:
+  - { q: "Name the three kinds of cache miss in one core.", a: "Compulsory (first touch), capacity (working set too big), conflict (too many lines in one set)." }
+  - { q: "How do you compute the number of sets in a cache?", a: "Size ÷ line size ÷ ways. A 32 KB, 8-way cache with 64-byte lines has 64 sets." }
+  - { q: "Why is a linked list slow to walk even with a good prefetcher?", a: "Each address is stored in the previous node, so loads must happen one after another." }
+  - { q: "What is false sharing?", a: "Threads write different variables that sit on the same cache line, so the line bounces between cores." }
+  - { q: "When does an array of structures beat a structure of arrays?", a: "When you use most fields of one record at a time, such as a lookup by id." }
+  - { q: "What must a core do before it writes to a Shared line?", a: "Invalidate all other copies, so that it holds the only valid one (Modified)." }
+  - { q: "What does locality not change?", a: "The growth rate of the algorithm. It changes only the constant factor." }
+links:
+  - { t: "Ulrich Drepper: What Every Programmer Should Know About Memory (2007)", u: "https://people.freebsd.org/~lstewart/articles/cpumemory.pdf" }
+  - { t: "Linux kernel documentation: False Sharing", u: "https://docs.kernel.org/kernel-hacking/false-sharing.html" }
+games:
+  - id: cache-simulator
+    type: code
+    title: Build a set-associative cache
+    level: 4
+    prompt: |
+      Write `cacheMisses(addresses, lineSize, sets, ways)`. It returns how many reads miss, starting from an empty cache.
+
+      - The line number is `floor(address / lineSize)`. The line belongs to set `line % sets`.
+      - Each set holds at most `ways` lines. When it is full, evict the line in **that set** that was used least recently.
+      - A hit also counts as a use.
+    fn: cacheMisses
+    starter: |
+      function cacheMisses(addresses, lineSize, sets, ways) {
+        // your code
+        return addresses.length
+      }
+    tests:
+      - { in: [[], 64, 4, 2], out: 0 }
+      - { in: [[0, 4, 8, 60], 64, 4, 2], out: 1 }
+      - { in: [[0, 64, 0, 64], 64, 4, 2], out: 2 }
+      - { in: [[0, 256, 512, 0], 64, 4, 2], out: 4 }
+      - { in: [[0, 256, 0, 512, 0], 64, 4, 2], out: 3 }
+      - { in: [[0, 256, 0, 256, 0, 256], 64, 4, 1], out: 6 }
+      - { in: [[0, 320, 0, 320, 0, 320], 64, 4, 1], out: 2 }
+      - { in: [[0, 64, 128, 0, 64, 128], 64, 1, 2], out: 6 }
+      - { in: [[0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 0, 32, 64, 96, 128, 160], 32, 4, 2], out: 14 }
+    solution: |
+      function cacheMisses(addresses, lineSize, sets, ways) {
+        const cache = Array.from({ length: sets }, () => new Map())
+        let misses = 0
+        for (const address of addresses) {
+          const line = Math.floor(address / lineSize)
+          const set = cache[line % sets]
+          if (set.has(line)) set.delete(line)
+          else {
+            misses++
+            if (set.size === ways) set.delete(set.keys().next().value)
+          }
+          set.set(line, true)
+        }
+        return misses
+      }
+    python: |
+      from collections import OrderedDict
+
+      def cacheMisses(addresses, lineSize, sets, ways):
+          cache = [OrderedDict() for _ in range(sets)]
+          misses = 0
+          for address in addresses:
+              line = address // lineSize
+              s = cache[line % sets]
+              if line in s:
+                  s.move_to_end(line)
+              else:
+                  misses += 1
+                  if len(s) == ways:
+                      s.popitem(last=False)
+                  s[line] = True
+          return misses
+    hints:
+      - "Keep one small LRU per set, not one for the whole cache."
+      - "A JavaScript `Map` remembers insertion order. Delete and re-insert a line to mark it as recent."
+      - "On a hit you must still update the order."
+    complexity: "O(n) time and O(sets × ways) space with an ordered map per set"
+    say: |
+      "I turn each address into a line number, use the modulo to choose the set, and keep a small LRU in each set. On a miss
+      in a full set I evict only from that set. That is how conflict misses appear: a cache can miss while most of it is empty."
+    why: "Compare the tests that alternate between two addresses in a 1-way cache. A step of 256 bytes misses every time. A step of 320 bytes misses only twice, because the lines fall into different sets. That is why 64 bytes of padding can fix a slow loop."
+  - id: columns-or-rows
+    type: estimate
+    title: What the wide record costs you
+    level: 4
+    prompt: |
+      A table in memory has 50 million records of 128 bytes each, aligned to cache lines. A query sums one 8-byte field.
+      One thread reads memory at 20 GB per second (use 1 GB = 10⁹ bytes), and lines are 64 bytes. Assume that bandwidth is
+      the only limit and that only lines containing needed data are read.
+
+      How many **milliseconds** does each scan save if you store the field as its own packed column?
+    calc: "(50e6*64 - 50e6*8) / 20e9 * 1000"
+    answer: 140
+    unit: ms
+    within: 1.15
+    steps:
+      - "Records: the field sits in one of the record's two lines, so the scan reads 64 bytes per record, not 128. `50M × 64 = 3.2 GB`."
+      - "`3.2 GB / 20 GB/s = 160 ms`."
+      - "Packed column: `50M × 8 = 0.4 GB`, which takes `20 ms`."
+      - "Saved: `160 − 20 = 140 ms` per scan, an 8 times speed-up."
+    why: "Count lines, not bytes requested and not record size. The record layout wastes 56 of every 64 bytes that it moves. Real chips may fetch the neighbouring line as well, which makes the record layout look even worse."
+    hint: "How many of the record's two cache lines does the query need?"
+  - id: false-sharing-trace
+    type: trace
+    title: Two threads, one cache line
+    level: 5
+    prompt: "Follow one line through the MESI protocol while two cores use *different* variables on it."
+    setup: |
+      Variables `a` and `b` are neighbours on the same 64-byte line. Core 0 only uses `a`. Core 1 only uses `b`.
+      Each core has a private write-back cache, and the protocol is plain MESI. At the start neither cache holds the line.
+    steps:
+      - { q: "Core 0 reads `a`. No other cache has the line. In which state does core 0 hold it?", a: [Exclusive], options: [Modified, Exclusive, Shared, Invalid], why: "It is the only copy and it matches memory. Exclusive lets core 0 write later without asking anyone." }
+      - { q: "Core 1 reads `b`. What is core 0's state now?", a: [Shared], options: [Modified, Exclusive, Shared, Invalid], why: "Two caches now hold clean copies, so both are Shared." }
+      - { q: "Core 0 writes `a`. What happens to core 1's copy, which it wanted only for `b`?", a: [It becomes Invalid], options: [It becomes Invalid, It is updated in place, Nothing because b did not change, It becomes Modified], why: "Coherence tracks whole lines. The hardware does not know that core 1 cares about a different variable." }
+      - { q: "Core 1 reads `b` again. `b` has never changed. What happens?", a: [A miss that brings the line back from core 0], options: [A hit because b is unchanged, A miss that brings the line back from core 0, A page fault, An error because the line is locked], why: "This is a coherence miss. Core 0 supplies its modified line, and in plain MESI memory is updated too." }
+      - { q: "Both copies are Shared again. Core 0 writes `a` once more. What must it do first?", a: [Invalidate core 1's copy], options: [Nothing because it wrote the line before, Invalidate core 1's copy, Read the line from the SSD, Take a mutex], why: "Its ownership was lost when core 1 read the line. The cycle starts again, and each turn costs a trip between cores." }
+      - { q: "You pad so that `a` and `b` are on separate lines. Core 0 writes `a` a million times while core 1 reads `b` a million times. About how many misses does core 1 have on `b`?", a: ["1"], options: ["0", "1", "About 500,000", "1,000,000"], why: "One compulsory miss, then only hits. 64 bytes of wasted memory bought back almost all the traffic." }
+    why: "Nothing in the source code is shared, so code review and lock profilers miss it. The sign is a program that gets slower when you add cores, with no lock contention."
+  - id: slower-on-48-cores
+    type: design
+    title: The engine that got slower on 48 cores
+    level: 5
+    prompt: |
+      A risk engine moved from 8 cores to a two-socket, 48-core server and became slower. Profiling shows three problems. All
+      threads update hit counters on every trade. Each scan reads whole 256-byte trade records to use only price and quantity. And half
+      of all memory reads go to the other socket. Counters are shown on a dashboard once a second. Spend your engineering days well.
+    budget: 9
+    unit: engineering days
+    needs:
+      - Counter updates must not move cache lines between cores
+      - A scan must read at most a quarter of the bytes that it reads today
+      - Workers must read trades from their own socket's memory
+      - "Opening one trade shows all 32 fields, and must still read at most 4 cache lines"
+      - The dashboard total may be up to one second old
+    parts:
+      - { id: padded, name: "Per-thread counters, one cache line each", cost: 2, note: Summed when the dashboard reads }
+      - { id: packed, name: Per-thread counters in a plain array, cost: 1, note: Eight 8-byte counters per line }
+      - { id: atomic, name: One shared atomic counter, cost: 1, note: Lock-free increment }
+      - { id: columns, name: Price and quantity as packed columns, cost: 4, note: The full records stay for lookups }
+      - { id: allcols, name: Convert all 32 fields to columns, cost: 3, note: "One copy of the data, nothing to keep in sync" }
+      - { id: prefetch, name: Prefetch hints in the scan loop, cost: 2, note: Ask for records earlier }
+      - { id: pin, name: "Partition trades and pin workers, per socket", cost: 3, note: Memory is allocated by the worker that uses it }
+      - { id: bandwidth, name: Server with twice the memory bandwidth, cost: 5, note: Includes migration work }
+      - { id: arena, name: Allocate all trades at start-up on one thread, cost: 1, note: Simple single block of memory }
+    checks:
+      - { label: Counters scale with cores, all: [padded], none: [packed, atomic], why: "A lock-free atomic still needs the line in one core at a time. A packed array puts eight threads' counters on one line, which is false sharing." }
+      - { label: The scan reads far fewer bytes, any: [columns, allcols], why: "16 useful bytes out of 256. Prefetching or more bandwidth moves the same wasted bytes sooner." }
+      - { label: Opening one trade stays cheap, none: [allcols], why: "With every field in its own column, one trade is spread over 32 cache lines. Its 256-byte record fits in 4." }
+      - { label: Reads stay on the local socket, all: [pin], none: [arena], why: "Linux normally places a page on the socket of the thread that first touches it. One start-up thread would put everything on one socket." }
+    model: [padded, columns, pin]
+    why: "Each problem needs its own layout change: 2 + 4 + 3 uses the whole budget. The cheap options look right in code review because they remove locks, but coherence works on lines, not locks. Converting every field is a day cheaper, but it makes a single trade eight times more expensive to open. The bigger server costs more than the column change and hides the waste."
+    hint: "Which parts reduce the traffic, and which only move the same traffic faster?"
+  - id: bad-stride
+    type: output
+    title: The cursed array width
+    level: 4
+    lang: python
+    prompt: "This models a cache with 64 sets of 64-byte lines. It takes 64 addresses, a fixed step apart, and finds how many lines land in the fullest set. What does it print?"
+    code: |
+      from collections import Counter
+
+      def fullest_set(step, line=64, sets=64):
+          used = Counter((i * step // line) % sets for i in range(64))
+          return max(used.values())
+
+      print(*[fullest_set(s) for s in (64, 1024, 4096, 4160)])
+    answer: "1 16 64 1"
+    why: |
+      - Step 64: each address is on the next line, so 64 lines spread over 64 sets.
+      - Step 1,024: 16 lines at a time, so only 4 sets are used, with 16 lines each. An 8-way cache thrashes.
+      - Step 4,096: every address lands in set 0.
+      - Step 4,160 (4,096 plus one line): each address moves one set along, and the spread is perfect again.
+
+      This is why adding 64 bytes to a row can make a column loop faster.
+    hint: "Turn each step into a number of lines first, then take it modulo 64."
+  - id: explain-list-vs-array
+    type: explain
+    title: Defend the array
+    level: 4
+    audience: An interviewer who says "a linked list has O(1) insertion, so why did you use an array?"
+    seconds: 90
+    prompt: |
+      Your code keeps 5,000 small records in sorted order, with frequent inserts and full scans. You used a plain array. Defend it, and
+      say when you would change your mind.
+    rubric:
+      - Agrees that the insertion itself is O(1), but says that finding the position is not
+      - Explains that memory moves in lines of about 64 bytes, so neighbours come for free
+      - Explains that list nodes must be loaded one after another because each holds the next address
+      - Says that moving a few thousand small elements is one fast sequential copy
+      - Names a condition that would change the choice, such as much larger n, large records or node pointers that must stay valid
+      - Says how to check it, for example with a benchmark at the real size
+    model: |
+      "You are right that linking a node is constant time. But first I must find the place, and in a list that means following pointers.
+      Each node can be a cache miss of up to a hundred nanoseconds, and the next address is unknown until the current one arrives.
+      In the array I can use binary search, then shift at most five thousand small elements. That is one sequential copy, which the
+      hardware does very well. The full scans gain even more, because every 64-byte line holds several records.
+
+      I would change my mind with millions of elements, when shifting becomes the main cost. Then I would use a B-tree, which keeps the
+      good part: many keys per node. I would also use a list if other code held pointers to nodes, as in an LRU cache with a hash map. I would
+      benchmark at our real size rather than trust either argument."
+    why: "Accept what is true in the question, then show the hidden cost. Naming the point at which you would switch is what separates judgement from a memorised fact."

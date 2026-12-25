@@ -1,0 +1,363 @@
+id: cloud-iam
+track: cloud
+title: "IAM: identities, roles and least privilege"
+minutes: 45
+hook: |
+  A customer wants to help you move fast. They paste an access key into Slack with the note "this one can do everything, delete it when you are done".
+  Eleven months later the engagement is over, the engineer has left, and the key is still in a `.env` file on three laptops. No firewall was broken.
+  **The login was valid.** In the cloud, permission is the perimeter.
+predict:
+  q: |
+    A role has no permission at all for a storage bucket. The bucket's own policy says that this role may read it. Both are in one AWS account.
+    Can the role read? Does your answer change if the bucket is in another account?
+  a: |
+    In the same account, **yes**: one allow from either side is enough. Across accounts, **no**: both sides must allow it. The owner of the caller and the
+    owner of the resource each have to agree.
+layers:
+  child: |
+    Every worker in a big building has a badge. The badge says who you are. A list at each door says who may enter. Good badges stop working at the end of the
+    day, so a lost one is not dangerous for long.
+  client: |
+    No person or program in your cloud should hold a permanent password. Each one proves who it is, receives a pass that expires in about an hour, and can do only its
+    own job. When someone leaves, or a machine is compromised, you know exactly what they could reach and how to stop it.
+  engineer: |
+    IAM answers one question per API call: may this principal do this action on this resource under these conditions? Prefer federated, short-lived credentials to
+    stored keys. Then reason about the effective permission: grants add up, guardrails intersect, and an explicit deny wins.
+diagram:
+  caption: A deployment job gets a one-hour pass without storing any secret
+  nodes:
+    - { id: job, label: CI job, sub: GitHub Actions, x: 0, y: 1, kind: actor }
+    - { id: idp, label: Identity provider, sub: signs an OIDC token, x: 0, y: 3, kind: external }
+    - { id: sts, label: Token service, sub: STS / WIF / Entra ID, x: 2, y: 1, kind: service }
+    - { id: trust, label: Trust policy, sub: who may become this role, x: 2, y: 0, kind: store }
+    - { id: authz, label: Permission check, sub: on every API call, x: 2, y: 3, kind: service }
+    - { id: guard, label: Org guardrails, sub: maximum allowed, x: 3, y: 4, kind: store }
+    - { id: grant, label: Role permissions, sub: what the role may do, x: 1, y: 4, kind: store }
+    - { id: res, label: Production bucket, x: 4, y: 3, kind: store }
+  edges:
+    - { from: job, to: idp, label: "1. who am I?" }
+    - { from: job, to: sts, label: 2. signed token }
+    - { from: sts, to: trust, label: 3. check claims, dashed: true }
+    - { from: sts, to: authz, label: 4. short-lived creds }
+    - { from: grant, to: authz, dashed: true }
+    - { from: guard, to: authz, dashed: true }
+    - { from: authz, to: res, label: 5. allowed }
+  steps:
+    - { focus: [job, idp], say: "The job asks its own platform for a signed token. The token says which repository, branch and environment this run belongs to." }
+    - { focus: [job, sts], say: "It sends that token to the cloud's token service. No cloud secret is stored in CI." }
+    - { focus: [sts, trust], say: "The **trust policy** decides who may become this role. If its condition is too wide, any repository can. Most mistakes are made here." }
+    - { focus: [sts, authz], say: "The job receives credentials that expire, by default after one hour on AWS." }
+    - { focus: [grant, guard, authz], say: "On each call, the grants say what is allowed and the guardrails cap it. An explicit deny anywhere ends the discussion." }
+    - { focus: [authz, res], say: "Only then does the call reach the resource. The audit log records the role and the session name." }
+sections:
+  - h: Two separate questions
+    md: |
+      Every setup has two halves, and people mix them up:
+
+      1. **Who can become this identity?** On AWS this is the role's *trust policy*. On Google Cloud it is who holds `Service Account Token Creator` or `Service Account User`
+         on the service account. On Azure it is where the managed identity is attached, or its *federated credentials*.
+      2. **What can this identity do?** These are the permission policies, or role assignments.
+
+      A role with tiny permissions and an open trust policy is a small leak. A role with admin rights and an open trust policy is a breach.
+
+      | Idea | AWS | Google Cloud | Azure |
+      |---|---|---|---|
+      | Identity for a workload | IAM role | Service account | Managed identity |
+      | Kubernetes pod identity | Pod Identity or IRSA | Workload Identity Federation for GKE | Entra Workload ID |
+      | External CI without keys | OIDC provider + role | Workload Identity Federation | Federated credential |
+      | Organisation-wide limit | SCP, RCP | Deny policy, principal access boundary, org policy | Azure Policy, some deny assignments |
+  - h: How a decision is made
+    md: |
+      The three clouds differ here, and a senior interviewer will probe it.
+
+      **AWS**: start from deny. An explicit deny in *any* policy wins. Then every guardrail that applies must allow the action: service control policies (SCPs), a permissions boundary, a session policy.
+      Guardrails **never grant**. They only cap. Finally a grant is needed: from the identity policy *or* the resource policy in the same account, from **both** across accounts.
+      A few resource policies that name a user or a session directly can bypass a boundary, so test unusual setups with the policy simulator.
+
+      **Google Cloud**: allow policies are attached to the organisation, folder, project or resource, and **they add up going down**. You cannot remove an inherited grant at a lower level.
+      Principal access boundaries are checked first, then deny policies, then allow policies.
+
+      **Azure**: a role assignment is *principal + role + scope*, and assignments add up and are inherited. `NotActions` only shortens one role's list. **It is not a deny.** If another role grants the action, you have it.
+      Management and data are also separate: subscription Owner has no data-plane right to read blobs, but it can list the account keys, which can.
+    reveal:
+      q: You removed a user's role on a Google Cloud project, and they can still read the bucket. Name two places to look.
+      a: |
+        A grant inherited from the **folder or organisation**, and membership of a **group** that has a role. The project page shows only part of the picture, so use the Policy Troubleshooter. It evaluates
+        the whole chain.
+  - h: Permissions that are secretly admin
+    md: |
+      Least privilege fails when a harmless-looking permission can be **traded up**. The pattern is always the same: *I may start something, and I may choose the identity it runs as.*
+
+      - AWS: `iam:PassRole` plus `lambda:CreateFunction`. Create a function that runs as the admin role, then run it.
+      - Google Cloud: `iam.serviceAccounts.actAs` plus the right to create a VM or a Cloud Run service.
+      - Azure: Contributor on a VM that has a powerful managed identity. Run a command on it and ask for its token.
+
+      So limit `PassRole` to named roles, never `*`. When you review a role, ask what it can *become*, not only what it can do.
+      Getting to least privilege is a loop: start narrow in development, run the real workload, read the access log or the last-used report, and remove what was not used.
+  - h: Working inside a customer's account
+    md: |
+      For a forward deployed engineer this is daily work. The good pattern on AWS: the customer creates a role that trusts *your* account, limits its permissions, and requires an **ExternalId** that you generate for that customer.
+
+      The ExternalId stops the **confused deputy** problem. Without it, another of your customers could give your product the *first* customer's role ARN, and your system would open the wrong account on their behalf.
+      The ExternalId is not a password. It works because your product always sends the value that belongs to the customer who is asking.
+
+      On Google Cloud, ask them to grant roles to a service account in your project, or to let it impersonate one of theirs. On Azure, use a multi-tenant app or Azure Lighthouse. In all cases the customer can see your calls in their own audit log, and can end your access alone, in a minute.
+real:
+  name: Microsoft AI researchers and 38 terabytes
+  md: |
+    In June 2023 the security company Wiz found a link in a public Microsoft GitHub repository, meant to share open AI models. The link held an Azure **account SAS token**, a signed URL that grants access by itself.
+    It covered the **whole storage account** instead of one folder, and allowed **full control** instead of read. Wiz counted 38 TB of extra private data, including workstation backups with keys and Teams messages.
+    The token was first published in July 2020, and its expiry had been moved to **October 2051**. Microsoft invalidated it within two days of the report and said that no customer data was exposed.
+    An account SAS is signed with the account key and is not listed anywhere, so nobody could see that it existed, and the way to revoke it is to rotate the key. A user delegation SAS, limited to seven days, avoids both problems.
+numbers:
+  - { n: 1 hour, what: "default life of credentials from an AWS AssumeRole call and of a Google Cloud access token" }
+  - { n: 7 days, what: "longest life of an S3 presigned URL, a Cloud Storage V4 signed URL and an Azure user delegation SAS" }
+  - { n: "0", what: "long-lived cloud keys that a CI pipeline needs when it uses OIDC federation" }
+say: |
+  "I separate two questions: who can become this identity, and what can it do. For workloads I use a role, a service account or a managed identity, so there is no stored key, and CI federates through OIDC with a condition that names the exact repository and environment.
+  For permissions, I remember that grants add up, guardrails only cap, and an explicit deny wins. When I review a policy I look for permissions that can be traded up, above all PassRole or acting as a service account. In a customer's account I ask
+  for a role they own, with an external ID, a narrow policy and their audit log switched on, so they can switch me off without calling me."
+traps:
+  - "Saying that an SCP or a permissions boundary grants access. It sets a ceiling and gives nothing."
+  - "Treating Azure `NotActions` as a deny."
+  - "Rotating a leaked key and stopping there. Ask what the attacker created with it: new users, new keys, new trust."
+  - "Calling a policy least privilege because it has no wildcard, when it includes PassRole on an admin role."
+cards:
+  - { q: "What two questions does every role setup answer?", a: "Who can become it (trust), and what it can do (permissions)." }
+  - { q: "AWS cross-account access: which policies must allow it?", a: "Both: the identity policy in the caller's account and the policy on the resource side." }
+  - { q: "Can a Google Cloud project remove a role inherited from a folder?", a: "No. Allow policies add up. Remove the grant at its source, or use a deny policy." }
+  - { q: "What does Azure NotActions do?", a: "It subtracts actions from that one role. It does not deny them if another role grants them." }
+  - { q: "Why is iam:PassRole dangerous?", a: "With the right to create compute, it lets you run code as a stronger role." }
+  - { q: "What problem does an ExternalId solve?", a: "The confused deputy: a vendor's product being tricked into using another customer's role." }
+  - { q: "How do you cut off stolen role credentials before they expire?", a: "Add a deny to the role for sessions issued before now (`aws:TokenIssueTime`). Changing the trust policy does not affect live sessions." }
+links:
+  - { t: "AWS: policy evaluation logic", u: "https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html" }
+  - { t: "Google Cloud: IAM policy types", u: "https://docs.cloud.google.com/iam/docs/policy-types" }
+  - { t: "Wiz: 38TB of data exposed by Microsoft AI researchers", u: "https://www.wiz.io/blog/38-terabytes-of-private-data-accidentally-exposed-by-microsoft-ai-researchers" }
+  - { t: "GitHub: OpenID Connect reference", u: "https://docs.github.com/en/actions/reference/security/oidc" }
+games:
+  - id: trust-wildcard
+    type: bug
+    title: The deploy role that trusts too many
+    level: 4
+    lang: json
+    prompt: |
+      This AWS trust policy lets GitHub Actions deploy `acme/payments` to production. In a review, an intern's new repository in the same organisation also managed to assume the role. Which line allows it?
+      (These repositories use GitHub's older, name-based subject format.)
+    code: |
+      {
+        "Version": "2012-10-17",
+        "Statement": [{
+          "Effect": "Allow",
+          "Principal": {
+            "Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"
+          },
+          "Action": "sts:AssumeRoleWithWebIdentity",
+          "Condition": {
+            "StringEquals": {
+              "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+            },
+            "StringLike": {
+              "token.actions.githubusercontent.com:sub": "repo:acme/*"
+            }
+          }
+        }]
+      }
+    bug: "        \"token.actions.githubusercontent.com:sub\": \"repo:acme/*\""
+    fix: |
+      Name the repository **and** the protected environment, with an exact match:
+      ```json
+      "StringEquals": {
+        "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+        "token.actions.githubusercontent.com:sub": "repo:acme/payments:environment:production"
+      }
+      ```
+      Repositories created after 15 July 2026 use a subject that also contains the numeric owner and repository ids, so read the real claim before you write the condition.
+    why: |
+      `repo:acme/*` matches every repository, branch and pull request workflow in the organisation. The `aud` check only proves that the token was meant for AWS, not who sent it.
+      Even `repo:acme/payments:*` would be too wide, because a workflow on any branch could deploy. The environment claim brings GitHub's approval rules into the decision.
+    hint: Which claim identifies the sender?
+  - id: who-can-do-what
+    type: trace
+    title: "Six requests, three clouds: allowed or denied?"
+    level: 5
+    prompt: "Judge each request from only the facts given. Assume no other policy applies."
+    setup: |
+      Remember the three models. **AWS**: guardrails cap, one grant is enough in the same account, both sides are needed across accounts. **Google Cloud**: grants add up down the hierarchy. **Azure**: assignments add up, and management is separate from data.
+    steps:
+      - { q: "AWS. The role's policy allows `s3:*`. An SCP allows everything except requests outside `eu-central-1`, which it denies. The role reads a bucket in `us-east-1`.", a: [Denied], options: [Allowed, Denied], why: "An explicit deny wins, wherever it is attached." }
+      - { q: "AWS, one account. The role has no S3 permission. The bucket policy allows this role's ARN to call `s3:GetObject`.", a: [Allowed], options: [Allowed, Denied], why: "In the same account a grant on the resource side is enough." }
+      - { q: "AWS, two accounts. The bucket in account B allows a role from account A. That role has no S3 permission in A.", a: [Denied], options: [Allowed, Denied], why: "Across accounts both sides must allow. A's administrator has not." }
+      - { q: "Google Cloud. A folder grants a group *Storage Object Viewer*. A project inside it grants the group nothing. A group member reads an object in the project.", a: [Allowed], options: [Allowed, Denied], why: "The effective policy is the union of every level. Silence at the project level removes nothing." }
+      - { q: "Azure. A user has a custom role at subscription scope with `NotActions` on deleting VMs, and also *Contributor* on one resource group. They delete a VM in that group.", a: [Allowed], options: [Allowed, Denied], why: "NotActions trims only its own role. Contributor grants the delete." }
+      - { q: "Azure. A user is *Owner* of the subscription and has no other role. They read a blob using their Entra token.", a: [Denied], options: [Allowed, Denied], why: "Owner has management actions but no data actions. They could still list the account key and use that, so treat Owner as able to read everything." }
+    why: "Most wrong answers come from using one cloud's model on another. In an interview, name the model before you give the verdict."
+  - id: trade-up
+    type: match
+    title: Small permission, big door
+    level: 5
+    prompt: "An attacker holds one identity with only the permissions on the left. Match each to the way it becomes more power."
+    pairs:
+      - { l: "`iam:PassRole` on `*`, `lambda:CreateFunction` and `lambda:InvokeFunction`", r: "Runs its own code as a stronger role that already trusts the service" }
+      - { l: "`iam:CreatePolicyVersion` on a policy attached to itself", r: "Rewrites its own permissions and makes the new version the default" }
+      - { l: "`iam:UpdateAssumeRolePolicy` on an admin role in the same account", r: "Adds itself to the list of who may become that role, then switches to it" }
+      - { l: "`iam.serviceAccounts.getAccessToken` on an owner service account", r: "Asks for a short-lived token of the stronger account directly, with no compute needed" }
+      - { l: "`iam.serviceAccountKeys.create` on a service account", r: "Downloads a credential that still works after its own access is removed" }
+      - { l: "`Microsoft.Storage/storageAccounts/listKeys/action`", r: "Reads and writes all data with a shared key, ignoring data role assignments" }
+      - { l: "`Microsoft.Authorization/roleAssignments/write` at subscription scope", r: "Gives itself Owner with one API call" }
+    why: "None of these contains the word *admin*. When you review a role, look for three verbs: **pass** an identity, **mint** a credential, **edit** a policy."
+  - id: evaluate
+    type: code
+    title: Write the policy engine
+    level: 5
+    prompt: |
+      Implement a simplified AWS decision. A statement is `{effect, action, resource}`, where `*` in `action` or `resource` matches any run of characters, including none. All matching is case-sensitive.
+
+      `decide(req, p)` gets `req = {action, resource, crossAccount}` and `p = {guardrails, identity, resource}`. `identity` and `resource` are lists of statements. `guardrails` is a list of such lists
+      (for example an SCP and a permissions boundary). Return:
+
+      1. `"explicit deny"` if any matching statement anywhere has effect `Deny`;
+      2. `"implicit deny"` if any guardrail list has no matching `Allow`;
+      3. `"allow"` if identity **or** resource allows (same account), or if **both** allow (cross-account);
+      4. otherwise `"implicit deny"`.
+    fn: decide
+    starter: |
+      function decide(req, p) {
+        // "allow" | "explicit deny" | "implicit deny"
+        return "allow"
+      }
+    tests:
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/a.txt", crossAccount: false }
+          - { guardrails: [], identity: [{ effect: Allow, action: "s3:Get*", resource: "bkt/*" }], resource: [] }
+        out: allow
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/a.txt", crossAccount: false }
+          - { guardrails: [], identity: [], resource: [] }
+        out: implicit deny
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/a.txt", crossAccount: false }
+          - { guardrails: [], identity: [], resource: [{ effect: Allow, action: "s3:GetObject", resource: "bkt/*" }] }
+        out: allow
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/a.txt", crossAccount: true }
+          - { guardrails: [], identity: [], resource: [{ effect: Allow, action: "s3:GetObject", resource: "bkt/*" }] }
+        out: implicit deny
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/a.txt", crossAccount: true }
+          - { guardrails: [[{ effect: Allow, action: "*", resource: "*" }]], identity: [{ effect: Allow, action: "s3:*", resource: "*" }], resource: [{ effect: Allow, action: "s3:GetObject", resource: "bkt/*" }] }
+        out: allow
+      - in:
+          - { action: "s3:DeleteObject", resource: "bkt/a.txt", crossAccount: false }
+          - { guardrails: [[{ effect: Allow, action: "*", resource: "*" }], [{ effect: Allow, action: "s3:Get*", resource: "*" }]], identity: [{ effect: Allow, action: "*", resource: "*" }], resource: [] }
+        out: implicit deny
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/a.txt", crossAccount: false }
+          - { guardrails: [[{ effect: Allow, action: "*", resource: "*" }]], identity: [], resource: [] }
+        out: implicit deny
+      - in:
+          - { action: "s3:GetObject", resource: "bkt/hr/pay.csv", crossAccount: false }
+          - { guardrails: [], identity: [{ effect: Allow, action: "*", resource: "*" }], resource: [{ effect: Deny, action: "s3:*", resource: "bkt/hr/*" }] }
+        out: explicit deny
+      - in:
+          - { action: "s3:GetObject", resource: "bktXlogs", crossAccount: false }
+          - { guardrails: [], identity: [{ effect: Allow, action: "s3:GetObject", resource: "bkt.logs" }], resource: [] }
+        out: implicit deny
+      - in:
+          - { action: "ec2:StopInstances", resource: "i-1", crossAccount: false }
+          - { guardrails: [[{ effect: Allow, action: "s3:*", resource: "*" }, { effect: Deny, action: "ec2:*", resource: "*" }]], identity: [{ effect: Allow, action: "ec2:Stop*", resource: "i-*" }], resource: [] }
+        out: explicit deny
+    hints:
+      - "Write one helper that says whether a list has a matching statement with a given effect. Every rule uses it."
+      - "Check denies over all lists first. Only then look at guardrails and grants."
+      - "If you build a regular expression from the pattern, escape the other special characters. A dot in a bucket name must match only a dot."
+    solution: |
+      function decide(req, p) {
+        const like = (pat, s) => {
+          const parts = pat.split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+          return new RegExp('^' + parts.join('[\\s\\S]*') + '$').test(s)
+        }
+        const has = (list, effect) => list.some(s =>
+          s.effect === effect && like(s.action, req.action) && like(s.resource, req.resource))
+        const all = [...p.guardrails, p.identity, p.resource]
+        if (all.some(l => has(l, 'Deny'))) return 'explicit deny'
+        if (!p.guardrails.every(l => has(l, 'Allow'))) return 'implicit deny'
+        const id = has(p.identity, 'Allow'), rs = has(p.resource, 'Allow')
+        return (req.crossAccount ? id && rs : id || rs) ? 'allow' : 'implicit deny'
+      }
+    python: |
+      import re
+
+      def decide(req, p):
+          def like(pat, s):
+              return re.fullmatch(".*".join(map(re.escape, pat.split("*"))), s, re.S) is not None
+
+          def has(stmts, effect):
+              return any(s["effect"] == effect and like(s["action"], req["action"])
+                         and like(s["resource"], req["resource"]) for s in stmts)
+
+          if any(has(l, "Deny") for l in [*p["guardrails"], p["identity"], p["resource"]]):
+              return "explicit deny"
+          if not all(has(l, "Allow") for l in p["guardrails"]):
+              return "implicit deny"
+          i, r = has(p["identity"], "Allow"), has(p["resource"], "Allow")
+          return "allow" if (i and r if req["crossAccount"] else i or r) else "implicit deny"
+    complexity: "O(s) pattern matches for s statements. A pattern with many stars can backtrack, so a real engine uses a linear matcher."
+    say: "Deny is a scan over everything. Guardrails are an AND, because each one is a ceiling. Grants are an OR inside one account and an AND across accounts, because two owners must agree. I escape the pattern so that a dot is a dot."
+    why: "The order is the lesson: deny, ceiling, grant. Test 7 is the one that candidates miss: a guardrail that allows everything still grants nothing."
+  - id: revoke-now
+    type: choice
+    title: Stolen session, eleven hours left
+    level: 5
+    prompt: |
+      A build worker leaked temporary credentials from an AWS role. The session is valid for eleven more hours, and the attacker is using it now. The leak itself is already fixed.
+      Forty healthy workers use the same role, and each one calls `AssumeRole` again when it gets an access error. What stops the attacker **now** with the least damage?
+    options:
+      - { t: "Attach a deny to the role for sessions whose `aws:TokenIssueTime` is before now", ok: true, why: "Permissions are checked on each call, so old sessions fail almost at once. Healthy workers assume the role again and get newer sessions." }
+      - { t: "Edit the role's trust policy so that only the workers can assume it", why: "Trust is checked when a session is created. The attacker already has one, so nothing changes for eleven hours." }
+      - { t: "Deactivate the access keys of the user who deployed the worker", why: "The stolen credentials belong to a role session. They do not depend on that user's keys." }
+      - { t: "Delete the role and create it again with the same name and policies", why: "It stops the attacker, and also all forty workers until everything is rebuilt. Policies elsewhere that point to the old role can break too." }
+      - { t: "Shorten the role's maximum session duration to one hour", why: "This applies to new sessions only. The stolen one keeps its original expiry." }
+    why: "Trust is evaluated once and permissions on every call, so revoke on the permission side. The AWS console's *Revoke active sessions* button adds this same policy. On Google Cloud, disabling the service account is the blunt equivalent. Next, search the audit log for anything the attacker *created*."
+    hint: "Which of these is checked again on every API call?"
+  - id: admin-key-offer
+    type: sim
+    title: "\"Just use this admin key\""
+    level: 4
+    role: Forward deployed engineer
+    prompt: "Day one at an insurer. Your connector needs to read one S3 bucket of claims. The platform lead is busy and wants to be helpful."
+    meters:
+      - { id: trust, label: Security team trust, start: 50 }
+      - { id: speed, label: Progress, start: 50 }
+    start: s1
+    nodes:
+      s1:
+        text: "Platform lead: \"Getting a role approved takes two weeks. Here is my admin access key. Start today, and we will clean up later.\""
+        choices:
+          - { t: "Decline, ask them to deactivate the key now, and offer a template for a read-only role that they can review in ten minutes", to: s2, fx: { trust: 25, speed: -5 }, say: "The key has been in a chat, so it counts as leaked. Your template turns two weeks of drafting into one review." }
+          - { t: "Use the key today only, and store it in your password manager", to: s1b, fx: { trust: -10, speed: 25 }, say: "The demo works by lunch, and every call you make is logged under the lead's name." }
+          - { t: "Say you cannot start until security has approved a role", to: s1c, fx: { trust: 5, speed: -30 }, say: "Correct and passive. The ticket joins a queue that nobody is pushing." }
+      s1b:
+        text: "14:00. An alert fires: \"admin key used from an unknown network\". The security team opens an incident and calls the platform lead."
+        choices:
+          - { t: "Join the call, say it was you, list what you accessed, ask them to revoke the key, and bring the role template", to: s2, fx: { trust: 5, speed: -20 }, say: "It is uncomfortable for ten minutes. Honest facts close the incident quickly." }
+          - { t: "Let the platform lead explain, and stop using the key", to: out, fx: { trust: -50 }, say: "The log shows your address. Your silence is now part of the report." }
+      s1c:
+        text: "Three days pass. The project sponsor asks what is blocking you."
+        choices:
+          - { t: "Send security a finished role template with exact actions, an ExternalId and an audit query", to: s2, fx: { trust: 20, speed: 10 }, say: "\"Vendors never send us this.\" It is reviewed the same day." }
+          - { t: "Ask the sponsor to overrule security", to: out, fx: { trust: -45 }, say: "You get access and lose every later review." }
+      s2:
+        text: "Security reviews your template. \"Why should we trust your account, and what is this ExternalId?\""
+        choices:
+          - { t: "\"It ties the role to you alone. If another customer gave us your role's address, our system would send their ID and AWS would refuse.\"", to: s3, fx: { trust: 20 }, say: "They nod. That is the confused deputy problem in two sentences." }
+          - { t: "\"It proves that the call really comes from our servers and not from an attacker.\"", to: s3, fx: { trust: -10 }, say: "Their engineer objects: the trusted account already proves that. The ExternalId shows **which customer** the call is for. You correct yourself and move on." }
+      s3:
+        text: "Now the permissions. The connector reads new claims, and your draft says `s3:*` on the bucket \"to be safe\"."
+        choices:
+          - { t: "Cut it to list and read on the claims prefix, plus decrypt on that one key, and test it", to: win, fx: { trust: 20, speed: 15 }, say: "The first test fails on `kms:Decrypt` for the key, which you had predicted. By 16:00 it runs." }
+          - { t: "Keep `s3:*` and promise to reduce it after the pilot", to: half, fx: { trust: -15, speed: 10 }, say: "They approve it for 30 days, with a warning in the risk register." }
+      win: { text: "Read-only, one prefix, expiring sessions, visible in their log and removable by them. You also earned an ally in security on day one.", end: win }
+      half: { text: "It runs. On day 31 the role expires during a demo, because nobody reduced it. \"Later\" is not a plan for permissions.", end: partial }
+      out: { text: "Access came back, but trust did not. Your next request goes through a formal vendor review.", end: fail }
+    why: "The fastest legitimate path is to do the reviewer's work for them: a small template, a plain reason for every line, and a way for them to switch you off."

@@ -1,0 +1,333 @@
+id: alg-complexity
+track: algorithms
+title: Amortised analysis, NP-hardness and good-enough answers
+minutes: 45
+hook: |
+  A delivery client asks you for *the best* route plan for 60 vans and 900 stops, by 05:00 each morning. A junior engineer says "easy". A senior engineer says "impossible, it is NP-hard".
+  Both answers lose the deal. The client does not need the best plan. She needs a good plan, before 05:00, and **an honest number for how far it can be
+  from the best**. This lesson is about how to give that number, and about knowing which problems really need it.
+predict:
+  q: |
+    One van must visit 25 stops and return. There are `25! ≈ 1.6 × 10²⁵` orders. At a billion orders a second, that is about 490 million years.
+    Someone concludes: "NP-hard, so nobody can solve this exactly." What is wrong with that?
+  a: |
+    NP-hard says that no known method is fast on *every large* input. It does not say that 25 stops are hard. Dynamic programming over subsets needs about
+    `25² × 2²⁵ ≈ 2 × 10¹⁰` steps, which takes minutes and not ages. Good solvers do far larger tours. Checking all orders is the slowest
+    method, and it is not a measure of the problem.
+layers:
+  child: |
+    Some puzzles are easy to check but slow to solve, like a big jigsaw. You can see at once that it is right. If the puzzle is enormous, you may never
+    find the perfect answer. But you can often find a very good one, and know how good it is.
+  client: |
+    A perfect plan could take longer to compute than the day you are planning. We can give you a plan each night that is proven to be within, say, four percent of perfect.
+    If you want to close that gap, we can tell you what it costs, and you can decide if it is worth it.
+  engineer: |
+    Amortised cost is a worst-case bound on a *sequence* of operations, with no probability in it. NP-hardness is shown by reducing a known hard problem *to* yours,
+    and it concerns the general case. The way out is a small parameter, special structure, a guaranteed approximation, or a solver that reports a bound and a gap.
+diagram:
+  caption: Know how good the plan is without knowing the best plan
+  nodes:
+    - { id: model, label: Model, sub: goal + rules, x: 0, y: 1, kind: service }
+    - { id: heur, label: Heuristic search, x: 1, y: 0, kind: compute }
+    - { id: relax, label: Relaxed problem, x: 1, y: 2, kind: compute }
+    - { id: plan, label: Best plan so far, sub: 1040 km, x: 2, y: 0, kind: store }
+    - { id: bound, label: Lower bound, sub: 1000 km, x: 2, y: 2, kind: store }
+    - { id: gap, label: Gap at most 4%, x: 3, y: 1, kind: service }
+    - { id: client, label: Client decides, x: 4, y: 1, kind: actor }
+  edges:
+    - { from: model, to: heur }
+    - { from: model, to: relax }
+    - { from: heur, to: plan }
+    - { from: relax, to: bound }
+    - { from: plan, to: gap }
+    - { from: bound, to: gap }
+    - { from: gap, to: client }
+  steps:
+    - { focus: [model], say: "Write down the goal and the rules: minimise distance, respect van sizes and time windows." }
+    - { focus: [heur, plan], say: "A heuristic builds a legal plan quickly and keeps improving it. You always have something to deliver. Now it is 1,040 km." }
+    - { focus: [relax, bound], say: "In parallel, solve an **easier** problem by dropping some rules. Its best answer is 1,000 km. The real problem has more rules, so it cannot do better." }
+    - { focus: [plan, bound, gap], say: "The perfect plan is somewhere between 1,000 and 1,040. So yours is at most 4% above it, and you never had to find it." }
+    - { focus: [gap, client], say: "Now it is a business choice: is another hour of computing worth at most 4%?" }
+sections:
+  - h: "Amortised: the total is what counts"
+    md: |
+      A dynamic array (Python `list`, JavaScript `Array`, Go slice) is full at 1,024 items. The next append allocates more space and copies all of them. That append is
+      `O(n)`. Why do we still call append `O(1)`?
+
+      Because expensive appends are *paid for* by cheap ones. With doubling, all copies up to `n` items add up to `1 + 2 + 4 + …`, which is less than `2n`. So `n` appends cost `O(n)` in total. This holds for **every** sequence, unlucky ones included, so it is not the same as "average case".
+
+      Two details that interviewers check:
+
+      - Grow by a **factor**, never by a fixed amount. Adding 1,000 places each time makes the total quadratic. Any factor above 1 works.
+      - Shrink **later** than you grow. If you halve the array as soon as it is half full, a push and a pop at the border copy everything each time. Halve at a *quarter* full.
+
+      Amortised cost says nothing about one single call. In a system with a latency target, that one slow append matters. Redis therefore resizes its main hash table in small steps, moving a few buckets during each operation.
+  - h: What NP-hard does and does not say
+    md: |
+      - **P**: a solution can be *found* in polynomial time.
+      - **NP**: a proposed solution can be *checked* in polynomial time. It does not mean "not polynomial".
+      - **NP-hard**: at least as hard as everything in NP. A fast method for one such problem gives one for all of NP.
+
+      To show that your problem is hard, take a **known hard** problem and turn it into yours. The direction matters. Turning *your* problem into SAT only shows that a SAT solver can solve it,
+      which is true for sorting too.
+
+      The statement is about the worst case, for large inputs, and for the general problem. Your data may be none of these.
+    reveal:
+      q: Knapsack is NP-hard, but it has an `O(n × W)` table. Is this a contradiction?
+      a: |
+        No. `W` is a number in the input. Written in binary, it takes only `log W` digits, so `n × W` is exponential in the input's length. This is called pseudo-polynomial. In practice it is good news: with small integer weights, exact answers are cheap.
+  - h: Easy problems with a hard twin
+    md: |
+      The change of one word can move a problem across the border. Learn the pairs.
+
+      | Fast and exact | Its NP-hard twin |
+      |---|---|
+      | Shortest path | Longest path without repeats |
+      | Use every **street** once (Euler) | Visit every **corner** once (Hamilton) |
+      | Rules with 2 parts (2-SAT) | Rules with 3 parts (3-SAT) |
+      | Match pairs | Match triples |
+      | Minimum cut | Maximum cut |
+      | Cover points on a **line** | Cover points on a **map** |
+
+      In an interview, look for the easy twin first. Data on a line, on a tree, or without cycles is often enough to be on the left side.
+  - h: Five honest ways out
+    md: |
+      1. **It is small.** With 20 items, `2²⁰` is a million. Solve it exactly.
+      2. **It has structure.** Lines, trees, small integers or independent regions bring you back to fast methods.
+      3. **An approximation with a guarantee.** Greedy set cover stays within about `ln n` of the best. For scheduling, "longest job first" is within `4/3`. For tours on a map, Christofides is within `1.5`.
+      4. **A solver.** SAT, integer programming and constraint solvers handle many large real cases, and optimisation solvers report a bound while they run. Set a time limit and read the gap.
+      5. **A heuristic plus a bound.** Local search gives the plan, and a relaxed problem gives the limit.
+
+      A heuristic *without* a bound is acceptable too, if you say so. "It is 12% better than your current plan" is a fact that clients can use. "It is nearly optimal" is not a fact until you have a bound.
+  - h: Or change the question
+    md: |
+      The best way out is often not an algorithm. Ask which rule makes the problem hard, and whether anybody needs it. Fixed regions per van, or time windows of two hours in place of ten minutes, can turn one huge problem into sixty small ones. That is a talk with the client, and not a weekend with a solver.
+real:
+  name: Go modules avoid a hard problem
+  md: |
+    A package manager must choose one version of each dependency so that all requirements hold. When packages may demand ranges or exclude versions, this is **NP-complete**. In *Version SAT* (2016), Russ Cox shows it by turning 3-SAT into package dependencies. Many tools accept that and use
+    solvers or backtracking.
+
+    Go changed the question. In Go modules, a package can state only a *minimum* version of each dependency, and incompatible major versions count as different packages. Then the answer is simple: walk through all requirements and take the largest minimum for each module. Cox describes it as needing nothing more than recursive graph
+    traversals. The price is less freedom: a module cannot forbid a newer version of what it uses. Go decided that speed and predictable builds were worth it.
+numbers:
+  - { n: "< 2n", what: copies made by a doubling array in n appends }
+  - { n: 4/3, what: worst case of longest-job-first scheduling against the best plan }
+  - { n: ln n, what: approximate worst-case factor of greedy set cover }
+  - { n: "2²⁵ × 25²", what: "about 2 × 10¹⁰ steps: an exact tour of 25 stops with subset DP" }
+say: |
+  "This contains the travelling salesman problem, so it is NP-hard, and I would not promise the optimum at this size. But that is where the work starts. First I check whether our case is special: is it small, on a line, or split into regions? If not, I build a legal plan fast and improve it with local search until the deadline. In parallel, I solve a relaxed version
+  that ignores some rules, which gives a lower bound. If my plan is 1,040 kilometres and the bound is 1,000, I can tell the client that we are at most four percent from perfect, without knowing the perfect plan. Then she can decide whether more computing is worth it."
+traps:
+  - "Reducing in the wrong direction. Turning your problem into SAT does not show that it is hard."
+  - "Giving up at \"NP-hard\". It is about large, general, worst cases, and yours may be none of these."
+  - "Calling amortised cost \"the average case\". It is a guarantee for the total of any sequence."
+  - "Saying \"near-optimal\" without a bound. Better than today is a fact. Near the best needs proof."
+cards:
+  - { q: "What is the difference between amortised and average-case cost?", a: "Amortised is a worst-case bound on the total of any sequence. Average case assumes something about the inputs." }
+  - { q: "How do you prove that problem X is NP-hard?", a: "Transform a known NP-hard problem into X in polynomial time." }
+  - { q: "Why shrink a dynamic array at one quarter full, and not at one half?", a: "At one half, a push and a pop at the border can each copy the whole array." }
+  - { q: "How can you know that a plan is within 4% without knowing the best?", a: "Solve a relaxed problem for a lower bound, and compare your plan with it." }
+  - { q: "What does pseudo-polynomial mean?", a: "Polynomial in a numeric value of the input, such as a capacity, but not in the number of digits." }
+  - { q: "What are the easy twins of 3-SAT and of the Hamiltonian path?", a: "2-SAT and the Euler path, which uses every edge once." }
+  - { q: "Greedy set cover: what is its guarantee?", a: "At most about ln n times the smallest number of sets." }
+links:
+  - { t: "Russ Cox: Version SAT", u: "https://research.swtch.com/version-sat" }
+  - { t: "The Go Blog: A Proposal for Package Versioning in Go", u: "https://go.dev/blog/versioning-proposal" }
+  - { t: "Google OR-Tools: optimisation guides", u: "https://developers.google.com/optimization" }
+games:
+  - id: border-thrash
+    type: output
+    title: The array that copies itself all day
+    level: 4
+    lang: python
+    prompt: "A dynamic array counts how many items it copies when it changes size. It is filled with 8 items, and then the same push and pop are repeated 100 times. What is printed?"
+    code: |
+      class Arr:
+          def __init__(self, shrink_at):
+              self.cap, self.n, self.copies = 1, 0, 0
+              self.shrink_at = shrink_at
+
+          def push(self):
+              if self.n == self.cap:
+                  self.cap *= 2
+                  self.copies += self.n
+              self.n += 1
+
+          def pop(self):
+              self.n -= 1
+              if self.n <= self.cap * self.shrink_at:
+                  self.cap //= 2
+                  self.copies += self.n
+
+      def test(shrink_at):
+          a = Arr(shrink_at)
+          for _ in range(8):
+              a.push()
+          a.copies = 0
+          for _ in range(100):
+              a.push()
+              a.pop()
+          return a.copies
+
+      print(test(0.5), test(0.25))
+    answer: "1600 8"
+    why: |
+      With 8 items in 8 places, a push doubles to 16 and copies 8. The pop leaves 8 items, which is half of 16, so it halves again and copies 8. That is 16 copies for each round, and 1,600 in total. With one quarter, the first push copies 8. After that, 8 items are more than a quarter of 16, so nothing shrinks and nothing is copied.
+      The gap between the two limits is what pays for the next copy. Without the gap, the amortised `O(1)` is gone.
+    hint: "Write down capacity and count after one push and one pop."
+  - id: two-part-rules
+    type: code
+    title: Find the flags that cannot be on or off
+    level: 5
+    prompt: |
+      A client has `n` feature flags, numbered 1 to `n`, and a list of rules. Each rule has **two** parts, and at least one part must be true. `5` means "flag 5 is on", and `-5` means "flag 5 is off". For example:
+
+      - "3 needs 5" is `[-3, 5]`
+      - "3 and 5 cannot both be on" is `[-3, -5]`
+      - "4 must be on" is `[4, 4]`
+
+      Write `contradictions(n, rules)`. Return, in ascending order, each flag that is **impossible in both positions**: being on forces it to be off, and being off forces it to be on. If the list is empty, a legal setting exists.
+
+      `n` can be 40 and more, so trying all settings is out of the question.
+    fn: contradictions
+    starter: |
+      function contradictions(n, rules) {
+        return [];
+      }
+    tests:
+      - { in: [2,[]], out: [] }
+      - { in: [1,[[1,1]]], out: [] }
+      - { in: [1,[[1,1],[-1,-1]]], out: [1] }
+      - { in: [2,[[1,2],[-1,2],[1,-2],[-1,-2]]], out: [1,2] }
+      - { in: [3,[[-1,2],[-2,3],[-1,-3]]], out: [] }
+      - { in: [3,[[-1,2],[-2,3],[-1,-3],[1,1]]], out: [1,2,3] }
+      - { in: [4,[[1,2],[-1,2],[1,-2],[-1,-2],[-3,4]]], out: [1,2] }
+      - { in: [4,[[-1,2],[-2,3],[-3,1],[1,2],[-3,-4]]], out: [] }
+      - { in: [8,[[1,2],[-1,3],[-2,3],[-3,4],[-4,5],[-5,-6],[6,7],[-7,8],[-8,-3]]], out: [1,2,3,4,5,6,7,8] }
+      - { in: [40,[[-1,2],[-2,3],[-3,4],[-4,5],[-5,6],[-6,7],[-7,8],[-8,9],[-9,10],[-10,11],[-11,12],[-12,13],[-13,14],[-14,15],[-15,16],[-16,17],[-17,18],[-18,19],[-19,20],[-20,21],[-21,22],[-22,23],[-23,24],[-24,25],[-25,26],[-26,27],[-27,28],[-28,29],[-29,30],[-30,31],[-31,32],[-32,33],[-33,34],[-34,35],[-35,36],[-36,37],[-37,38],[-38,39],[-39,40],[21,22],[-22,-40]]], out: [21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40] }
+    solution: |
+      function contradictions(n, rules) {
+        const next = new Map();
+        const add = (a, b) => { if (!next.has(a)) next.set(a, []); next.get(a).push(b); };
+        for (const [a, b] of rules) { add(-a, b); add(-b, a); }
+        const forces = (from, target) => {
+          const seen = new Set([from]), stack = [from];
+          while (stack.length) {
+            const lit = stack.pop();
+            if (lit === target) return true;
+            for (const m of next.get(lit) ?? []) if (!seen.has(m)) { seen.add(m); stack.push(m); }
+          }
+          return false;
+        };
+        const bad = [];
+        for (let f = 1; f <= n; f++) if (forces(f, -f) && forces(-f, f)) bad.push(f);
+        return bad;
+      }
+    python: |
+      from collections import defaultdict
+
+      def contradictions(n, rules):
+          nxt = defaultdict(list)
+          for a, b in rules:
+              nxt[-a].append(b)          # if a is false, b must be true
+              nxt[-b].append(a)          # and the other way round
+
+          def forces(start, target):
+              seen, stack = {start}, [start]
+              while stack:
+                  lit = stack.pop()
+                  if lit == target:
+                      return True
+                  for m in nxt[lit]:
+                      if m not in seen:
+                          seen.add(m); stack.append(m)
+              return False
+
+          return [f for f in range(1, n + 1) if forces(f, -f) and forces(-f, f)]
+    hints:
+      - "If one part of a rule is false, the other part must be true. So `[a, b]` gives two arrows: `-a → b` and `-b → a`."
+      - "Arrows form chains. \"Flag 1 on\" may force something ten steps away."
+      - "Flag f is impossible when there is a chain from `f` to `-f` **and** a chain from `-f` to `f`."
+      - "One chain alone is fine. It only means that the flag is fixed to one value."
+    complexity: "O(n × (n + rules)) with one search per flag. Strongly connected components give O(n + rules)."
+    say: |
+      "Each rule with two parts is a pair of implications: if one part fails, the other must hold. I build that graph and search it. If 'on' leads to 'off' and 'off' leads to 'on', the flag has no legal value, and otherwise a legal setting exists. That is 2-SAT, and with strongly connected components it runs in linear time. If the client allows rules with three parts, a failed part leaves a choice
+      and not a forced step. The chains are gone, and the problem becomes NP-hard."
+    why: "Two parts give certainty: one fails, so the other holds. That is why no guessing is needed. Knowing where this breaks, at three parts, is what separates a memorised algorithm from an understood one. The list of impossible flags also gives the client something to repair."
+  - id: longest-first
+    type: trace
+    title: How far from the best are we?
+    level: 4
+    prompt: "Seven data jobs run on three identical machines. Use *longest job first*: take the jobs from long to short, and give each to the machine that is free first."
+    setup: |
+      Job lengths in hours: `5, 5, 4, 4, 3, 3, 3`. Machines: X, Y, Z. In a tie, the earlier letter wins. A job cannot be split.
+
+      The goal is to finish the last job as early as possible.
+    steps:
+      - { q: "Before any planning: which finish time can no plan beat, going only by the total work and the longest job? (hours)", a: ["9"], why: "Total work is 27 hours on 3 machines, so 9. The longest job is 5. The lower bound is the larger one: 9." }
+      - { q: "After the jobs 5, 5, 4, 4, what are the loads of X, Y and Z?", a: ["5, 5, 8"], options: ["5, 5, 8", "9, 5, 4", "5, 9, 4", "9, 9, 0"], why: "X and Y get 5 each, Z gets 4, and Z is free first, so it takes the second 4." }
+      - { q: "Two of the 3-hour jobs follow. What are the loads now?", a: ["8, 8, 8"], options: ["8, 8, 8", "5, 8, 11", "11, 5, 8", "8, 5, 11"], why: "X goes from 5 to 8, then Y goes from 5 to 8." }
+      - { q: "The last job is placed. When does everything finish? (hours)", a: ["11"], why: "All machines are at 8, so one of them goes to 11." }
+      - { q: "You know only your plan (11) and the bound (9). What may you honestly tell the client?", a: ["At most 2 hours above the best"], options: ["At most 2 hours above the best", "Exactly 2 hours above the best", "The best plan takes 9 hours", "This plan is the best possible"], why: "The best is somewhere from 9 to 11. A bound does not promise that a plan of 9 exists." }
+      - { q: "Now search by hand. What is the true best finish time? (hours)", a: ["9"], why: "5 + 4, 5 + 4 and 3 + 3 + 3. Here the bound is reached." }
+    why: "11/9 is exactly the worst case for three machines: `4/3 − 1/(3 × 3)`. So the greedy rule has a guarantee, and this example shows that the guarantee cannot be improved. The bound cost one division, and it told you how much a better search could win."
+  - id: wrong-way-proof
+    type: choice
+    title: The proof that proves nothing
+    level: 5
+    prompt: |
+      A colleague wants to tell a client that their shift-planning problem cannot be solved quickly in general. His argument: "I wrote every shift rule as a SAT formula. SAT is NP-complete. So shift planning is NP-hard." What is your review comment?
+    options:
+      - { t: "It shows that a SAT solver can plan shifts. To show hardness, turn a known hard problem into shift planning", ok: true, why: "A method for SAT solves your problem, so yours is *no harder* than SAT. Hardness needs the other direction: a method for shift planning would solve something already known to be hard." }
+      - { t: "It is right, if the formula has polynomial size. Add that sentence, and the argument is complete", why: "Polynomial size matters for every reduction, but the direction is still wrong. You can also write sorting as a polynomial SAT formula." }
+      - { t: "It shows that shift planning is NP-complete, which is weaker than NP-hard, so change that word", why: "NP-complete is the *stronger* statement: NP-hard and also in NP. The argument shows neither hardness nor completeness." }
+      - { t: "It is right for the worst case only. Add that typical weeks may be easier, and send it to the client", why: "The remark about typical weeks is good, but it cannot repair the proof. The problem may still have a fast exact method, such as matching." }
+      - { t: "It would be right with 3-SAT in place of SAT, because general SAT has no fixed rule length", why: "Both are NP-complete. Changing one for the other does not turn the arrow around." }
+    why: "Say it like this: *hard thing → my thing*. The mistake is expensive here, because shift planning with one simple limit per person is often a flow problem that a laptop solves in milliseconds."
+    hint: "Replace \"shift planning\" with \"sorting a list\" and read the argument again."
+  - id: which-side-of-the-border
+    type: sort
+    title: Which side of the border?
+    level: 5
+    prompt: "Inputs are large, and the client wants the exact best answer. Which of these have a known fast (polynomial) method?"
+    buckets: [Fast and exact, NP-hard in general]
+    items:
+      - { t: "Place the fewest chargers, anywhere you like, along **one straight motorway**, so that each exit has one within 50 km", b: 0, why: "Go from west to east, and place each charger as far along as the next uncovered exit allows. On a line, greedy is optimal." }
+      - { t: "Open the fewest warehouses from a list, so that each town on the **map** is within one day of one", b: 1, why: "This is set cover. Greedy gives about ln n, and a solver often does better." }
+      - { t: "Plan an inspection that walks along every street exactly once", b: 0, why: "An Euler path. Look at whether the network is connected, and count the corners with an odd number of streets." }
+      - { t: "Plan an inspection that passes every street corner exactly once", b: 1, why: "A Hamiltonian path. It sounds almost the same, but no local count tells you the answer." }
+      - { t: "Assign 500 drivers to 500 shifts, with a cost for each pair, at the lowest total cost", b: 0, why: "The assignment problem: the Hungarian algorithm in O(n³)." }
+      - { t: "Divide servers into two groups, so that the traffic **between** the groups is as large as possible", b: 1, why: "Maximum cut. Its twin, minimum cut between two given servers, is fast." }
+      - { t: "The longest chain of tasks in a project plan where no task depends on itself, even indirectly", b: 0, why: "Longest path is hard in general, but not in a graph without cycles. Go through the tasks in topological order." }
+      - { t: "Pack parcels of many different sizes into as few identical vans as possible", b: 1, why: "Bin packing. First-fit decreasing is close to the best in practice and has a guarantee." }
+    why: "The words that decide are *line*, *edges and not nodes*, *pairs* and *no cycles*. Before you say NP-hard to a client, look for one of them in the problem."
+  - id: five-am-planner
+    type: design
+    title: Ship the 05:00 route planner
+    level: 5
+    prompt: "60 vans, 900 stops, time windows and van sizes. The data is final at 04:30, and the plan is due at 05:00 every day. You have 10 weeks of engineering. Choose the parts."
+    budget: 10
+    unit: weeks
+    needs:
+      - A legal plan exists at 05:00 every day, even on a bad day
+      - Plans improve for as long as time is left
+      - The client sees how far a plan can be from the best
+      - Dispatchers can fix a stop to a van, and the planner respects it
+    parts:
+      - { id: rules, name: Rule checker and cost function, cost: 2, note: "Van sizes, time windows, kilometres" }
+      - { id: greedy, name: Fast greedy first plan, cost: 1, note: Inserts each stop where it costs least }
+      - { id: local, name: Local search with a time limit, cost: 3, note: Moves and swaps stops between vans }
+      - { id: bound, name: Lower bound from a relaxed model, cost: 2, note: Solves an easier version of the problem }
+      - { id: pins, name: Pinned stops in the editor, cost: 2, note: Become rules for the search }
+      - { id: exact, name: Exact solver that runs until proven optimal, cost: 4, note: Returns only a proven best plan }
+      - { id: gpu, name: GPU cluster that tries random plans, cost: 3, note: A billion plans each second }
+      - { id: ml, name: Model that predicts good routes, cost: 5, note: Learns from last year's plans }
+    checks:
+      - { label: A legal plan is always ready, all: [greedy, rules], none: [exact], why: "The greedy plan exists after seconds, and the checker makes sure it is legal. A solver that delivers only a proven optimum may have nothing at 05:00." }
+      - { label: Better with more time, all: [local], why: "Local search can stop at any moment and keep its best plan. Random plans almost never beat it: with 900 stops, a billion tries a second is nothing." }
+      - { label: An honest gap, all: [bound], why: "Without a bound you can say only \"better than yesterday\". A predicted route is not a bound." }
+      - { label: Dispatchers stay in control, all: [pins], why: "They know about the closed bridge. A planner that ignores them will not be used." }
+    model: [rules, greedy, local, bound, pins]
+    why: "The five parts cost exactly 10 weeks. Each of the tempting parts forces you to drop something the client needs. The exact solver answers a question about proof, but the client asked about 05:00."
+    hint: "For each need, ask which part still delivers if the clock runs out."

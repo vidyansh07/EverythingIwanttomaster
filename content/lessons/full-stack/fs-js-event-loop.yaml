@@ -1,0 +1,369 @@
+id: fs-js-event-loop
+track: full-stack
+title: The event loop, promises and Node under load
+minutes: 40
+hook: |
+  A Node service handles 3,000 requests a second at 20 percent CPU. Then one customer uploads a 60 MB JSON file.
+  For 700 milliseconds, nobody gets an answer. The health check times out, Kubernetes kills the pod, and its traffic moves to the next pod.
+  Then the customer's client retries the upload. **One request, one thread, and the pods fall one by one.**
+predict:
+  q: |
+    A Node process has 2,000 open requests, each waiting two seconds for an AI model to answer. How many threads are blocked?
+    Now one request runs a 200 ms loop. How many of the 2,000 are delayed?
+  a: |
+    First: **none**. A waiting socket is an entry in a kernel list, not a thread. Second: **all of them**, by up to 200 ms.
+    Node is excellent at waiting and terrible at computing on the main thread.
+layers:
+  child: |
+    One waiter serves the whole restaurant. He takes an order, gives it to the kitchen, and goes to the next table.
+    That works very well, until one guest asks him to stand still and count a jar of a thousand beans.
+  client: |
+    Our server is designed to handle thousands of conversations at once, as long as most of them are waiting for something. Heavy calculations go
+    to separate workers, so one large report cannot slow down all your other users.
+  engineer: |
+    JavaScript runs on one thread. libuv waits for readiness of sockets through the kernel, and uses a small thread pool for files, `dns.lookup`, and some crypto.
+    Callbacks run in phases. After each callback, Node drains the nextTick queue and then the microtasks. Any long synchronous work delays everything.
+diagram:
+  caption: Node's loop, with one JavaScript thread in the middle
+  nodes:
+    - { id: timers, label: Timers, sub: "setTimeout, setInterval", x: 1, y: 0, kind: queue }
+    - { id: poll, label: Poll, sub: finished I/O, x: 3, y: 0, kind: queue }
+    - { id: kernel, label: Kernel, sub: "sockets, epoll", x: 4, y: 0, kind: external }
+    - { id: js, label: JS thread, sub: one callback at a time, x: 2, y: 1, kind: compute }
+    - { id: micro, label: Microtasks, sub: "nextTick, then promises", x: 0, y: 1, kind: queue }
+    - { id: pool, label: Thread pool, sub: 4 threads by default, x: 4, y: 1, kind: compute }
+    - { id: close, label: Close, sub: closed sockets, x: 1, y: 2, kind: queue }
+    - { id: check, label: Check, sub: setImmediate, x: 3, y: 2, kind: queue }
+  edges:
+    - { from: timers, to: poll }
+    - { from: poll, to: check }
+    - { from: check, to: close }
+    - { from: close, to: timers }
+    - { from: kernel, to: poll, label: ready }
+    - { from: pool, to: poll, label: done }
+    - { from: poll, to: js, label: callback }
+    - { from: js, to: micro, label: drain after each }
+    - { from: js, to: pool, label: "fs, dns, crypto", dashed: true }
+  steps:
+    - { focus: [timers, poll, check, close], say: "The loop moves around these phases. Each has a queue of callbacks." }
+    - { focus: [js], say: "All callbacks run on one thread, and each runs to its end. Nothing can interrupt it." }
+    - { focus: [js, micro], say: "After **each** callback, Node empties the `nextTick` queue and then the promise queue, before the loop moves on." }
+    - { focus: [kernel, poll], say: "Network sockets need no thread. The kernel reports which ones are ready." }
+    - { focus: [pool, js], say: "File work, `dns.lookup`, password hashing and compression go to a pool of four threads. They share it, so one can starve another." }
+    - { focus: [poll, check], say: "After I/O callbacks comes `setImmediate`. That is why, inside an I/O callback, an immediate runs before a zero timer." }
+sections:
+  - h: One thread, two kinds of queue
+    md: |
+      The **call stack** runs your code until it is empty. Then the queues decide what comes next.
+
+      - **Macrotasks**: timers, I/O callbacks, `setImmediate`. The loop takes these phase by phase.
+      - **Microtasks**: promise callbacks and the code after an `await`. They are drained **completely** after each callback.
+      - **`process.nextTick`**: Node only. In ordinary callbacks it runs before the promise queue.
+
+      `await` splits a function in two. The part before it runs now, synchronously. The part after it becomes a microtask when the promise settles.
+      So an `async` function that only computes is as blocking as any other function.
+
+      Because the microtask queue is drained completely, a promise that always schedules another promise starves timers and I/O forever. The process
+      uses 100 percent CPU and answers nothing.
+  - h: Where the waiting happens
+    md: |
+      | Work | Where it waits | Limit you hit first |
+      |---|---|---|
+      | HTTP calls, database sockets, WebSockets | The kernel | Memory, file descriptors, the other side |
+      | `fs` calls, `dns.lookup`, async `scrypt` and `zlib` | libuv thread pool | **4 threads** by default |
+      | `JSON.parse`, regular expressions, loops, templates | Your only JS thread | One CPU core |
+
+      The middle row causes mysterious incidents. Calling an API by host name normally uses `dns.lookup`. If four slow tasks occupy the pool, the lookup queues behind them, and
+      your *network* call looks slow. `UV_THREADPOOL_SIZE` raises the limit, but set it before the process starts, and remember that hashing also needs real cores.
+    reveal:
+      q: "Your service hashes passwords with async `scrypt`, so the loop is free. Why do file downloads become slow at 09:00, when everyone logs in?"
+      a: |
+        Hashing and file reads share the same four threads. A burst of logins fills the pool's queue, and each file read waits behind it.
+        The event loop looks healthy, so look at the pool: limit concurrent hashes, or give login its own process.
+  - h: Promises under load
+    md: |
+      Three habits separate demo code from production code.
+
+      1. **Limit concurrency.** `Promise.all(ids.map(load))` with 10,000 ids starts 10,000 loads at once. Use a pool of about 10 to 50, chosen by what the *other side* can take.
+      2. **Respect backpressure.** `res.write()` returns `false` when its buffer is full. If you ignore this, a slow reader makes your memory grow. `pipeline()` handles it.
+      3. **Bound the waiting.** `Promise.race` with a timer stops *your* waiting, but the work continues. Pass `AbortSignal.timeout(2000)` so that the request is cancelled too.
+
+      `Promise.all` rejects at the first failure and does not cancel the others. `Promise.allSettled` waits for all and tells you each result. An unhandled rejection
+      ends a modern Node process by default, so one forgotten `await` can take down a server.
+  - h: Seeing it, and fixing it
+    md: |
+      Do not look at average CPU alone. On an 8-core machine, one blocked event loop shows as 12.5 percent. Watch these:
+
+      - **Event loop delay**, from `monitorEventLoopDelay()`: how late callbacks run.
+      - **Event loop utilisation**: the share of time the loop is busy. Alert well below 100 percent, because queues grow quickly near the top.
+      - A **CPU profile or flame graph** under real load, to see which function holds the thread.
+
+      Then choose the smallest fix: do less, stream it, split it with `setImmediate` between pieces, move it to a **worker thread**, or
+      send it to a queue. More processes add capacity, but each one can still be blocked by one bad request.
+
+      Splitting must use `setImmediate`, not promises. Microtasks run before the loop can serve anyone else.
+  - h: Living behind a load balancer
+    md: |
+      Two failures appear only in production, and interviewers like both.
+
+      **Random 502 errors at low traffic.** The load balancer keeps idle connections open and reuses them. If Node closes an idle connection first, a new request can arrive on a connection that is just closing. Set the server's
+      `keepAliveTimeout` *longer* than the idle timeout of the load balancer, so that the load balancer always closes first.
+
+      **Errors at each deploy.** On `SIGTERM`, a pod should fail its readiness check, wait until traffic has moved away, call `server.close()`, finish open requests, close the database pool, and then exit. Set a deadline, because one long stream can hold the process forever.
+
+      Keep **liveness** and **readiness** separate. "Not ready" means *send me no traffic*, which is right for a busy pod. "Not live" means *kill me*, which turns overload into an outage.
+real:
+  name: Netflix, "Node.js in Flames" (2014)
+  md: |
+    Netflix saw latency on its new Node web app climb by about **10 ms every hour**, up to around 60 ms, until instances were restarted. The heap looked stable, so it was not
+    a simple memory leak. CPU flame graphs showed time inside Express's route matching. Express kept its handlers in one array and walked it for each request. A
+    function that ran 10 times an hour to refresh routes was adding the **same handlers again** each time. The lesson: "slower over time, fixed by a restart" is not always memory. Something is growing, and a profile shows what is walking over it.
+numbers:
+  - { n: "4", what: "default libuv thread pool size" }
+  - { n: "1 / cores", what: "share of total CPU that one fully blocked event loop shows" }
+  - { n: "10 ms per hour", what: "latency growth in Netflix's 2014 story" }
+  - { n: "1000 / CPU ms", what: "maximum requests per second for one Node process, from CPU time per request" }
+say: |
+  "Node runs JavaScript on one thread and lets the kernel wait for sockets, so thousands of slow network calls are cheap. The danger is computing. A 200 ms JSON parse
+  delays every open request by up to 200 ms. After each callback Node drains nextTick and then promises, so awaiting does not give others a turn; only a macrotask does. Files,
+  dns.lookup and password hashing use a pool of four threads, so a login burst can slow file reads. In production I watch event loop
+  delay, not only CPU, take a profile, and then stream the work, move it to a worker thread, or queue it. I also limit concurrency, because Promise.all over ten thousand items attacks my own database."
+traps:
+  - "\"Node is single-threaded\", with nothing after it. Your JavaScript is. The kernel, the thread pool and worker threads are not."
+  - "Making a function `async` to stop it blocking. It still computes on the same thread."
+  - "A liveness check that the busy event loop must answer within one second. Overload then becomes a restart loop."
+  - "Using `await` in a loop for independent calls, or `Promise.all` without a limit. The first is too slow, and the second is too much."
+cards:
+  - { q: "What runs first after the current callback: a promise callback or `setTimeout(fn, 0)`?", a: "The promise callback. All microtasks are drained before the loop continues." }
+  - { q: "Name three things that use libuv's thread pool.", a: "File system calls, `dns.lookup`, and async crypto such as `scrypt`. Async `zlib` does too." }
+  - { q: "Why does splitting work with promises not keep a server responsive?", a: "Microtasks are drained before any I/O is handled. Use `setImmediate` or a worker thread." }
+  - { q: "What does `res.write()` returning `false` mean?", a: "The buffer is above its limit. Stop writing until the `drain` event." }
+  - { q: "Does `Promise.race` with a timeout cancel the slow work?", a: "No. Pass an `AbortSignal` to cancel it." }
+  - { q: "One Node process on 8 cores is blocked. What does total CPU show?", a: "About 12.5 percent. Watch event loop delay instead." }
+links:
+  - { t: "Node.js: do not block the event loop", u: "https://nodejs.org/learn/asynchronous-work/dont-block-the-event-loop" }
+  - { t: "libuv design overview", u: "https://docs.libuv.org/en/v1.x/design.html" }
+games:
+  - id: print-order
+    type: output
+    title: Predict the order
+    level: 4
+    lang: javascript
+    prompt: "This runs as a normal CommonJS script in Node. What does it print?"
+    code: |
+      const log = []
+      setTimeout(() => log.push('T'), 0)
+      Promise.resolve()
+        .then(() => {
+          log.push('P1')
+          process.nextTick(() => log.push('N2'))
+        })
+        .then(() => log.push('P2'))
+      process.nextTick(() => log.push('N1'))
+      ;(async () => {
+        log.push('A1')
+        await null
+        log.push('A2')
+      })()
+      log.push('S')
+      setTimeout(() => console.log(log.join(' ')), 20)
+    answer: "A1 S N1 P1 A2 P2 N2 T"
+    hint: "Write down the promise queue at the moment `S` is added. Is it emptied before Node looks at `nextTick` again?"
+    why: "The async function runs at once until `await`, so A1 comes before S. Then N1. The promise queue holds P1 and A2. P1 adds P2 to the end of that queue, and N2 to the other one. Node finishes the whole promise queue, P2 included, before it returns to `nextTick`. The timer comes last."
+  - id: loop-simulator
+    type: code
+    title: Build the scheduler
+    level: 5
+    fn: runLoop
+    prompt: |
+      Write `runLoop(program)`, a small model of Node's scheduling. `program` maps a function name to its list of steps. Start with `main`. Steps are:
+
+      - `["log", x]`: add `x` to the output
+      - `["tick", f]`: like `process.nextTick(f)`
+      - `["micro", f]`: like `Promise.resolve().then(f)`
+      - `["macro", f]`: like `setTimeout(f, 0)`, first in, first out
+
+      After `main`, and after **each** macrotask: empty the tick queue, then empty the whole microtask queue, and repeat while ticks remain. Then take one macrotask. Return the output when nothing is left.
+    starter: |
+      function runLoop(program) {
+        const out = []
+        for (const [op, arg] of program.main) {
+          if (op === 'log') out.push(arg)
+          // schedule the rest
+        }
+        return out
+      }
+    tests:
+      - { in: [{ main: [[log, 1], [log, 2]] }], out: [1, 2] }
+      - { in: [{ main: [] }], out: [] }
+      - { in: [{ main: [[macro, m], [micro, p], [tick, t], [log, s]], m: [[log, M]], p: [[log, P]], t: [[log, T]] }], out: [s, T, P, M] }
+      - { in: [{ main: [[micro, a], [micro, b]], a: [[log, a], [tick, t], [micro, c]], b: [[log, b]], c: [[log, c]], t: [[log, t]] }], out: [a, b, c, t] }
+      - { in: [{ main: [[macro, x], [macro, y]], x: [[log, x], [micro, p]], y: [[log, y]], p: [[log, p]] }], out: [x, p, y] }
+      - { in: [{ main: [[tick, a], [micro, m]], a: [[log, a], [tick, b]], b: [[log, b]], m: [[log, m]] }], out: [a, b, m] }
+      - { in: [{ main: [[macro, x], [micro, p]], x: [[log, x], [macro, z], [tick, t]], p: [[log, p], [macro, w]], z: [[log, z]], w: [[log, w]], t: [[log, t], [micro, q]], q: [[log, q]] }], out: [p, x, t, q, w, z] }
+      - { in: [{ main: [[micro, a], [log, 0]], a: [[log, 1], [tick, b]], b: [[log, 2], [micro, c]], c: [[log, 3], [tick, d], [macro, e]], d: [[log, 4]], e: [[log, 5]] }], out: [0, 1, 2, 3, 4, 5] }
+    solution: |
+      function runLoop(program) {
+        const out = [], queues = { tick: [], micro: [], macro: [] }
+        const run = (name) => {
+          for (const [op, arg] of program[name]) {
+            if (op === 'log') out.push(arg)
+            else queues[op].push(arg)
+          }
+        }
+        const drain = () => {
+          do {
+            while (queues.tick.length) run(queues.tick.shift())
+            while (queues.micro.length) run(queues.micro.shift())
+          } while (queues.tick.length)
+        }
+        run('main')
+        drain()
+        while (queues.macro.length) {
+          run(queues.macro.shift())
+          drain()
+        }
+        return out
+      }
+    python: |
+      from collections import deque
+
+      def runLoop(program):
+          out = []
+          queues = {"tick": deque(), "micro": deque(), "macro": deque()}
+
+          def run(name):
+              for op, arg in program[name]:
+                  if op == "log":
+                      out.append(arg)
+                  else:
+                      queues[op].append(arg)
+
+          def drain():
+              while queues["tick"] or queues["micro"]:
+                  while queues["tick"]:
+                      run(queues["tick"].popleft())
+                  while queues["micro"]:
+                      run(queues["micro"].popleft())
+
+          run("main")
+          drain()
+          while queues["macro"]:
+              run(queues["macro"].popleft())
+              drain()
+          return out
+    hints:
+      - "Keep three first-in, first-out queues and one function that runs a named list of steps."
+      - "Draining is a loop around two loops, because a microtask can add a tick."
+      - "Call drain after `main` and after every single macrotask, not after all of them."
+    complexity: "O(steps) if queue removal is O(1). JavaScript's `shift` is fine for small queues; use a head index for large ones."
+    say: |
+      "There are three queues with priorities. After each macrotask I drain ticks, then all microtasks, and repeat until both are empty. That explains starvation too: if a microtask
+      always adds another microtask, the inner loop never ends and no timer or socket is served."
+    why: "You have now written the rule instead of memorising it. Any ordering puzzle in an interview is one run of this function."
+  - id: pool-queue
+    type: estimate
+    title: The file read behind the logins
+    level: 4
+    prompt: |
+      At 09:00, 200 logins arrive together in one Node process. Each calls async `scrypt`, which needs 80 ms on one thread. The pool has the default 4 threads, and the machine has 8 free cores.
+      Just after that, a health check calls `fs.stat`. About how many milliseconds does `fs.stat` wait before it starts?
+    calc: "200/4*80"
+    answer: 4000
+    unit: ms
+    within: 1.15
+    steps:
+      - "The pool runs 4 hashes at a time, whatever the number of free cores."
+      - "200 hashes need `200 / 4 = 50` rounds."
+      - "Each round takes 80 ms: `50 × 80 = 4,000 ms`. `fs.stat` is next in the queue."
+    why: "The event loop is idle, and half of the cores are free, yet a tiny file call waits four seconds and the health check fails. Raising the pool to 8 halves the wait. Limiting concurrent logins protects everything else."
+  - id: where-it-runs
+    type: sort
+    title: Who does the waiting?
+    level: 4
+    prompt: "Each line is one piece of work in a Node server. What does it occupy while it is in progress?"
+    buckets: [The JavaScript thread, A libuv pool thread, No thread at all]
+    items:
+      - { t: "`JSON.parse` of a 40 MB body inside an `async` function", b: 0, why: "`async` changes nothing. Parsing is synchronous." }
+      - { t: "`await fs.promises.readFile('model.bin')`", b: 1, why: "Asynchronous file calls are blocking calls made on a pool thread." }
+      - { t: "30 seconds of waiting for tokens from an AI model on an open connection", b: 2, why: "The kernel tells libuv when bytes arrive. Until then nothing runs." }
+      - { t: "`dns.lookup('api.partner.example')`", b: 1, why: "It calls the operating system's blocking `getaddrinfo`, so it needs a thread." }
+      - { t: "A regular expression that backtracks on a hostile input", b: 0, why: "Matching runs on the JS thread and cannot be interrupted." }
+      - { t: "`dns.resolve4('api.partner.example')`", b: 2, why: "Unlike `dns.lookup`, it sends DNS packets itself over a socket (with the c-ares library), so it needs no pool thread. It also ignores the hosts file." }
+      - { t: "`crypto.scrypt(password, salt, 64, done)`", b: 1, why: "The callback version runs in the pool. `scryptSync` would block the JS thread." }
+      - { t: "`rows.sort(byDate)` on 2 million rows after `await db.query(...)`", b: 0, why: "The query waited in the kernel. The sort runs here." }
+    why: "Sockets wait for free, files and hashing borrow one of four threads, and computation takes the only thread you have."
+  - id: csv-export
+    type: bug
+    title: The export that eats all the memory
+    level: 5
+    lang: typescript
+    prompt: "This export reads rows as a stream, and works in the office. For a customer on a slow connection, memory climbs until the process is killed. Which line is the cause?"
+    code: |
+      async function exportOrders(req: Request, res: Response) {
+        res.setHeader('Content-Type', 'text/csv')
+        const rows = db.streamQuery(ORDERS_SQL, [req.user.companyId])
+        for await (const row of rows) {
+          res.write(toCsvLine(row))
+        }
+        res.end()
+      }
+    bug: "    res.write(toCsvLine(row))"
+    fix: |
+      Stop reading when the client is slow. `pipeline` handles waiting, errors and disconnected clients:
+      ```ts
+      import { pipeline } from 'node:stream/promises'
+      await pipeline(rows, async function* (source) {
+        for await (const row of source) yield toCsvLine(row)
+      }, res)
+      ```
+      By hand: `if (!res.write(line)) await once(res, 'drain')`, plus code for a client that disconnects.
+    why: "The database can send faster than the customer can receive. `write` returns `false` to say that its buffer is full, but it still accepts the data. Ignoring that value moves the whole table into memory, one line at a time."
+    hint: "What does this function do when the reader is slower than the database?"
+  - id: falling-pods
+    type: sim
+    title: "Incident: the pods restart one by one"
+    level: 5
+    role: Engineer on call
+    prompt: "Every few minutes, one of your eight Node pods is killed. Errors rise after each kill. Total CPU looks normal."
+    meters:
+      - { id: health, label: Service health, start: 45 }
+      - { id: insight, label: Understanding, start: 10 }
+    start: s1
+    nodes:
+      s1:
+        text: "The kill reason is always `Liveness probe failed: timeout`. Average CPU is 30 percent. Memory is flat. Where do you look?"
+        choices:
+          - { t: "Compare event loop delay with the times of the kills", to: s2, fx: { insight: 40 }, say: "Delay is normally 5 ms. Seconds before each kill it jumps to 4,000 ms on that pod only." }
+          - { t: "Double the number of pods, because the service must be overloaded", to: s1b, fx: { health: 5, insight: -5 }, say: "Sixteen pods. The kills continue, with a little less pain for each one." }
+          - { t: "Raise the memory limit, because kills usually mean memory", to: s1b, fx: { health: -5 }, say: "The kill reason was the probe, not `OOMKilled`. Nothing changes." }
+      s1b:
+        text: "Another pod dies. The incident lead asks what the evidence says, not what usually happens."
+        choices:
+          - { t: "Graph event loop delay per pod", to: s2, fx: { insight: 40 }, say: "One pod at a time jumps to 4,000 ms, then dies." }
+          - { t: "Remove the liveness probe and close the incident", to: hidden, fx: { health: -20 }, say: "The kills stop. The four-second freezes do not." }
+      s2:
+        text: "Something holds the JS thread for four seconds. The load balancer retries failed requests on another pod. What do you want to know next?"
+        choices:
+          - { t: "Which request was running on each pod just before the freeze", to: s3, fx: { insight: 30 }, say: "The same one each time: `POST /import` from one customer, with a 90 MB body. The load balancer retries it on the next pod." }
+          - { t: "Whether the database was slow at those times", to: s2b, fx: { insight: 5, health: -10 }, say: "The database was fine. A slow database would not freeze the loop, because waiting on a socket is free." }
+      s2b:
+        text: "You have ruled out waiting. The thread is computing. Another pod dies while you think."
+        choices:
+          - { t: "Find the last request that started on each dead pod", to: s3, fx: { insight: 30 }, say: "`POST /import`, one customer, 90 MB, retried on pod after pod." }
+          - { t: "Restart all pods to get a clean state", to: again, fx: { health: -30 }, say: "Clean for two minutes. Then the retry arrives." }
+      s3:
+        text: "One poison request is walking through the fleet. You need relief in minutes. What do you do?"
+        choices:
+          - { t: "Reject bodies above 10 MB on `/import` at the gateway with status 413, and tell the customer's account team", to: s4, fx: { health: 45 }, say: "The kills stop at once. One customer cannot import for now, and they know why." }
+          - { t: "Rewrite the import to stream the file, and deploy it", to: slowfix, fx: { health: -25 }, say: "It is the right design. It also takes a day, and pods die all afternoon." }
+      s4:
+        text: "Stable. The customer has a real need for large imports. What is the lasting fix?"
+        choices:
+          - { t: "Upload to object storage, return 202, and process it in a separate worker that streams. Stop retrying POSTs at the load balancer", to: win, fx: { health: 25, insight: 20 }, say: "The web pods never touch the file. A bad import can now only hurt an import worker." }
+          - { t: "Raise the liveness timeout to 10 seconds and allow large bodies again", to: hidden, fx: { health: -25 }, say: "No pod is killed. Every user on that pod still waits four seconds." }
+      win: { text: "Loop delay showed *what*, the last request showed *who*, the gateway limit stopped the damage, and the queue removed the cause.", end: win }
+      hidden: { text: "You silenced the alarm. Users still freeze, and now nothing tells you.", end: fail }
+      again: { text: "A restart cannot fix a request that comes back.", end: fail }
+      slowfix: { text: "Good engineering, bad order. Stop the damage first, then rebuild.", end: partial }
+    why: "Low average CPU with probe timeouts points to a blocked loop. Failures that move from pod to pod point to a retried poison request."

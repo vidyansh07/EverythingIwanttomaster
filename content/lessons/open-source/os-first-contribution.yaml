@@ -1,0 +1,299 @@
+id: os-first-contribution
+track: open-source
+title: From issue to merged pull request
+minutes: 35
+hook: |
+  Two people find the same bug in a popular library. The first sends a 900-line pull request that fixes it, renames things and
+  adds an option. Nobody answers for three months. The second sends 14 lines and a test that fails without them. It is merged on
+  Thursday. **Both fixes worked.** Only one was cheap to accept.
+predict:
+  q: |
+    A project has 3 maintainers, and each can give it 6 hours a week. It receives 120 pull requests a week. A careful first review takes
+    25 minutes. What happens, and what does that mean for your pull request?
+  a: |
+    Work arriving: `120 × 25 min = 50` hours. Time available: `3 × 6 = 18` hours. The queue grows every week, so
+    maintainers must choose. They choose the changes that are quick to understand, clearly wanted and safe. Your job is not
+    only to write a correct fix. It is to make **the decision to accept it** cheap.
+layers:
+  child: |
+    You want to add a brick to a wall that others are building. First ask where a brick is missing. Bring one brick that fits, and
+    show that it holds. If you bring a truck of bricks, nobody has time to check them.
+  client: |
+    When a tool you depend on has a bug, we can fix it at the source instead of keeping a private copy. A private copy costs you work at every
+    upgrade. A fix that the project accepts is maintained with the rest of the tool.
+  engineer: |
+    A contribution transfers cost: you write it once and the maintainers carry it. Reduce their cost with prior agreement on the
+    approach, one logical change, a regression test that fails on the main branch, a description that explains why, and quick
+    answers in review. Follow the project's rules on sign-off, licence agreements and AI assistance.
+diagram:
+  caption: The path of a small fix
+  nodes:
+    - { id: you, label: You, x: 0, y: 1, kind: actor }
+    - { id: issue, label: Issue, sub: agree on the approach, x: 1, y: 0, kind: queue }
+    - { id: fork, label: Your fork, sub: one branch per change, x: 1, y: 2, kind: store }
+    - { id: ci, label: CI checks, x: 2, y: 2, kind: compute }
+    - { id: rev, label: Maintainer review, x: 3, y: 1, kind: actor }
+    - { id: main, label: Main branch, x: 4, y: 1, kind: store }
+    - { id: rel, label: Release, x: 4, y: 3, kind: external }
+  edges:
+    - { from: you, to: issue, label: reproduce it }
+    - { from: you, to: fork, label: test and fix }
+    - { from: fork, to: ci, label: open the PR }
+    - { from: ci, to: rev }
+    - { from: issue, to: rev, label: context, dashed: true }
+    - { from: rev, to: main, label: merge }
+    - { from: main, to: rel }
+  steps:
+    - { focus: [you, issue], say: "Reproduce the bug on the **current** main branch. Post the smallest example and your planned approach on the issue." }
+    - { focus: [you, fork], say: "Write the test first and watch it fail. Then make the smallest change that turns it green." }
+    - { focus: [fork, ci], say: "Open the pull request. CI is your first reviewer. Read its log before a person has to." }
+    - { focus: [ci, rev], say: "A maintainer looks for reasons to say no: scope, side effects, future cost. Answer those in the description." }
+    - { focus: [rev, main], say: "Reply to each comment with a change or a reason. A squash merge often turns your branch into one commit." }
+    - { focus: [main, rel], say: "Merged is not released. Watch for bug reports about your change. That is how trust starts." }
+sections:
+  - h: Choose the project by how it answers strangers
+    md: |
+      The best project is one that you **already use**, because you know what "working" means. Then check whether outsiders succeed there.
+      Open the last 20 closed pull requests and look at people who are not members:
+
+      - How long until the first human reply?
+      - How many were merged, and how large were they?
+      - Is there a `CONTRIBUTING` file, and do the last merged changes follow it?
+
+      Stars measure readers, not reviewers. A library with 2,000 stars and a two-day reply teaches you more than a famous one that
+      leaves you waiting until March.
+
+      A `good first issue` label is a weak signal. Look for a bug with a clear reproduction, no owner, and a maintainer who wrote "yes, this
+      is a bug". Better still, fix one that hurt you at work.
+  - h: Do the expensive part before you write code
+    md: |
+      1. **Search** open and closed issues and pull requests. A rejected attempt tells you what they do not want.
+      2. **Reproduce** on the main branch, not on the version you installed last year.
+      3. **Find the cause.** `git bisect` finds the commit that broke it in about `log2(n)` tests: 1,000 commits need about 10.
+      4. **Say what you plan**, in three sentences: the cause, the change, and what you will not touch.
+
+      For a small bug, do not wait for permission. For a new option, a new dependency or a public API, wait. Those are product
+      decisions, and code is a weak argument for them.
+    reveal:
+      q: "Your fix is correct, but it changes the default behaviour for existing users. Is it a bug fix?"
+      a: |
+        For the maintainer it is a breaking change. Somebody relies on the old behaviour. Offer an approach that keeps the
+        default, or ask whether they want it in the next major version with a deprecation notice. Raise it yourself, before a reviewer
+        finds it.
+  - h: Write a pull request that is easy to accept
+    md: |
+      One logical change. No renames, no formatting, no "while I was here". Reviewers read the description before the code, so
+      give them the decision in one screen:
+
+      ```text
+      Fix retry after a 429 with no Retry-After header
+
+      Problem: parse_delay(None) raised TypeError, so the client crashed
+      instead of retrying. Introduced in 3f1c2ab, first released in 4.2.
+      Change: treat a missing header as the default delay.
+      Test: test_retry_without_header fails on main and passes here.
+      Not changed: behaviour when the header is present.
+      ```
+
+      The most valuable line is **"fails on main and passes here"**. It proves that the test covers the bug. A test that passes in both
+      places proves nothing.
+  - h: Review is a conversation about cost
+    md: |
+      | They say | They often mean | Good reply |
+      |---|---|---|
+      | "Can you split this?" | I can accept half today | Split it the same day |
+      | "Is this needed?" | I will maintain it for ten years | Show a real use, or remove it |
+      | "Nit: ..." | Small, optional | Do it, without debate |
+      | Nothing, for ten days | The queue is long | One polite message with a short summary |
+
+      If you disagree, bring a test or a measurement, once. If they still say no, thank them and close it. The project is theirs.
+      The issue thread and your analysis are still public, and still useful.
+  - h: Rules that end contributions quickly
+    md: |
+      - **Sign-off.** Some projects need a Developer Certificate of Origin line, `Signed-off-by`, which `git commit -s` adds. It says that you have the right to submit the code. Others need a **CLA**, a contract that gives the project's owner rights in your work.
+      - **Employer rights.** Check your contract before you contribute from a work laptop.
+      - **Security bugs** go to the private address in `SECURITY.md`, never to a public issue.
+      - **AI assistance.** Read the policy each time. A 2026 survey of 1,000 popular GitHub repositories found 118 with an AI policy. Of those, 78 percent allow AI help, and 51 percent require you to disclose it. In December 2026, tinygrad's README said that a new contributor's pull request that looks AI-written will be closed without feedback.
+
+      The rule behind all these policies is simple: **you must be able to explain and defend every line.**
+real:
+  name: curl ends its bug bounty
+  md: |
+    curl paid for security reports for years. By mid-2025 its lead developer, Daniel Stenberg, said that many reports were
+    "AI slop": long, confident and wrong. Each one still had to be investigated by a small team. In January 2026 he announced the end of the
+    bounty, and it stopped on 31 January. The project did not ban AI. In December 2026 its contribution guide still accepts code
+    written with AI help, if it meets the normal standards. But it bans people who send made-up reports, and tells you to verify a finding and
+    then **write the report yourself**. The lesson: the cost of a contribution is measured in the maintainer's hours, not in yours.
+numbers:
+  - { n: log2(n), what: "tests that git bisect needs for n commits, so about 10 for 1,000" }
+  - { n: 118 of 1000, what: "popular GitHub repositories with an AI policy for contributors, in a 2026 study" }
+  - { n: "51%", what: "share of those policies that require disclosure of AI help" }
+  - { n: 1 week, what: "minimum wait before you ping reviewers, in the Linux kernel's guide" }
+say: |
+  "I treat a pull request as a request for someone else's time. I pick a project I use, and I check how it treats outside contributors. I
+  reproduce the bug on the main branch, find the commit that caused it, and post my plan on the issue. Then I send one small change with a
+  test that fails on main and passes on my branch, and I write down what I did not change. In review I answer the same day, and I
+  split the work if they ask. If I use an AI tool I follow the project's policy and disclose it when asked, and I never submit a line that I cannot
+  explain."
+traps:
+  - "Opening a large pull request before anyone agreed that the change is wanted."
+  - "Showing a test that passes, but never checking that it fails without the fix."
+  - "Commenting \"please assign this to me\" on ten issues. Post an analysis of one."
+  - "Force-pushing over a reviewer's work, or rewriting history in the middle of a review with no note."
+cards:
+  - { q: "What makes a regression test convincing in a pull request?", a: "It fails on the main branch and passes with your change." }
+  - { q: "How many builds does `git bisect` need for about 1,000 commits?", a: "About 10, because it halves the range each time." }
+  - { q: "What does a `Signed-off-by` line certify?", a: "That you accept the Developer Certificate of Origin: you have the right to submit the code under the project's licence." }
+  - { q: "DCO or CLA: what is the difference?", a: "A DCO is a statement about origin. A CLA is a contract, often one that gives the owner broad rights, sometimes including the right to relicense." }
+  - { q: "When should you ask before you write code?", a: "When you add an option, a dependency or a public API, or change default behaviour." }
+  - { q: "Why does curl want AI-found bugs to be reported in your own words?", a: "It shows that you verified the bug, and it removes invented details that waste maintainers' time." }
+links:
+  - { t: "curl: contributing, including AI use", u: "https://github.com/curl/curl/blob/master/docs/CONTRIBUTE.md" }
+  - { t: "Developer Certificate of Origin", u: "https://developercertificate.org/" }
+  - { t: "git bisect documentation", u: "https://git-scm.com/docs/git-bisect" }
+games:
+  - id: pick-the-project
+    type: choice
+    title: Where will your first pull request land?
+    level: 4
+    prompt: |
+      You have three weeks and about 20 hours, and you want **one merged bug fix that you can discuss in interviews**. You have written Python services for
+      three years. All four projects have an open, confirmed bug that you can reproduce. Data is for the last 90 days.
+
+      | Project | Stars | First reply to outsiders | Outsider PRs merged | Notes |
+      |---|---|---|---|---|
+      | Orbit, an AI framework | 92,000 | 31 days | 4 of 610 | You have used it once |
+      | Quillpipe, a Python job queue | 3,100 | 2 days | 38 of 71 | You run it in production |
+      | Fastlex, a C++ parser | 11,000 | 3 days | 22 of 40 | You last wrote C++ in 2016 |
+      | Formkit, a Python form library | 1,900 | none in 90 days | 0 of 6 | Last release 14 months ago |
+    options:
+      - { t: "Orbit, because a merged fix in a famous project impresses everyone", why: "Fewer than 1 in 100 outside pull requests are merged, and the first reply takes longer than your three weeks." }
+      - { t: "Quillpipe, because it answers quickly and you know how it should behave", ok: true, why: "More than half of outside pull requests are merged, replies take two days, and you have a real story: you hit the bug in production." }
+      - { t: "Fastlex, because its reply time is good and it has more stars", why: "The project is healthy, but you would spend your 20 hours on C++ and the build system." }
+      - { t: "Formkit, because there is no competition for its open bugs", why: "There is no reviewer either. Nobody can merge your work." }
+    why: "Reply time and the outside merge rate tell you whether a merge is possible. Your own use of the project tells you whether you can judge the fix, and it gives you the interview story."
+  - id: bisect-flaky
+    type: trace
+    title: Bisect a bug that hides
+    level: 5
+    prompt: "Work through `git bisect` by hand, then see what an unreliable test does to it."
+    setup: |
+      Commit `c0` is good and `c16` is bad. The commits between them are in a straight line. **The bug was introduced in `c11`**, so `c11` to `c16` are bad.
+
+      At each step bisect tests the middle of the remaining range. First it tests `c8`.
+      It also has a rule for scripts: exit code 0 means good, 1 means bad, and 125 means "skip, this commit cannot be tested".
+    steps:
+      - { q: "`c8` is tested. The bug is not there. Which commit is tested next?", a: [c12], options: [c4, c10, c11, c12], why: "The first bad commit is now between `c9` and `c16`. The middle is `c12`." }
+      - { q: "`c12` is bad, then `c10` is good. Which commit is tested next?", a: [c11], options: [c9, c11, c13], why: "Only `c11` and `c12` are left, and `c12` is known to be bad. So test `c11`." }
+      - { q: "`c11` is bad, so it is the first bad commit. How many commits were tested in total?", a: ["4"], options: ["3", "4", "5", "16"], why: "`c8`, `c12`, `c10`, `c11`. There were 16 candidates, and `log2(16) = 4`." }
+      - { q: "Start again. This time the bug makes the test fail only **1 run in 3**. You test each commit once. `c8` passes, and `c12` passes **by luck**. After that every bad commit you test does fail. Which commit is blamed?", a: [c13], options: [c11, c12, c13, c14], why: "Bisect believes that `c12` is good, so it searches `c13` to `c16`. It tests `c14` (bad), then `c13` (bad), and blames `c13`. One false pass sends it to an innocent commit, with no warning." }
+      - { q: "You repeat the test until it fails, at most n times for each commit. A bad commit passes one run with probability 2/3. What is the smallest n that keeps a false pass below 1 percent?", a: ["12"], options: ["3", "5", "12", "100"], why: "`(2/3)^11` is about 1.2 percent, and `(2/3)^12` is about 0.8 percent. So 12 runs." }
+      - { q: "At one commit the project does not compile. Your script exits with 1. What goes wrong?", a: ["Bisect treats it as bad and may blame a commit before the real one"], options: ["Bisect stops with an error", "Bisect treats it as bad and may blame a commit before the real one", "Bisect ignores the commit"], why: "A broken build is not evidence of your bug. Exit with 125 so that bisect picks a neighbour." }
+    why: "Bisect is a binary search, and it trusts every answer. With a flaky test, make each answer reliable first: repeat the run, and separate \"cannot be tested\" from \"bad\"."
+  - id: stale-base
+    type: bug
+    title: "\"This branch still has conflicts\""
+    level: 4
+    lang: bash
+    prompt: |
+      You forked a project last month. `origin` is your fork and `upstream` is the project. The maintainer asks you to rebase because of conflicts. You run
+      this script. It finishes with no error, but the pull request still shows conflicts. Which line is the cause?
+    code: |
+      set -euo pipefail
+      git fetch upstream
+      git switch fix/retry-delay
+      git rebase origin/main
+      pytest tests/test_retry.py -q
+      git push --force-with-lease origin fix/retry-delay
+    bug: "git rebase origin/main"
+    fix: |
+      ```bash
+      git rebase upstream/main
+      ```
+    why: |
+      `origin/main` is the main branch of **your fork**, and it is still a month old. The rebase had nothing new to apply, so it succeeded and changed nothing. The
+      pull request is compared with the project's main branch, which is `upstream/main`. The forced push is fine: after a rebase you
+      need one, and `--force-with-lease` refuses to overwrite commits that you have not seen.
+    hint: "Which remote was fetched, and which remote is used?"
+  - id: red-ci
+    type: sort
+    title: CI is red. Whose problem is it?
+    level: 4
+    prompt: "Your pull request changes only `retry.py` and its test. Decide what each result tells you to do first."
+    buckets: [Fix my change, Show it is not mine, Wait for a maintainer]
+    items:
+      - { t: "`test_retry_header` fails on your branch and passes on main, five runs out of five", b: 0, why: "It is repeatable, and the only difference is your change." }
+      - { t: "`test_upload_s3` fails with a DNS timeout. It also failed on three pull requests by other people today", b: 1, why: "Link those runs in a short comment. That saves the maintainer the search." }
+      - { t: "No jobs have started. The page says \"workflows awaiting approval\"", b: 2, why: "GitHub can hold the workflows of first-time contributors until a maintainer approves them." }
+      - { t: "The type checker reports that `delay` in `retry.py` can be `None`", b: 0, why: "This is a real finding in your file, even if all the tests pass." }
+      - { t: "The lint job fails on `legacy.py`, which you did not touch. The same job is red on main", b: 1, why: "Say so, and do not fix it in this pull request. An unrelated change makes the review harder." }
+      - { t: "Tests pass on Python 3.13 and 3.14 but fail on 3.10, on syntax in your new test. The project supports 3.10", b: 0, why: "The supported versions are part of the contract. Write it in older syntax." }
+      - { t: "The licence bot asks whether your employer's CLA is on file. Your employer signed last week", b: 2, why: "The remaining step is on the project's side. Give them the facts and wait." }
+    why: "Compare with main first. That one check separates your failures from theirs. Then do the maintainer's homework: link the evidence instead of writing \"looks unrelated\"."
+  - id: regression-test
+    type: fill
+    title: Write the test that proves the bug
+    level: 4
+    prompt: |
+      `parse_delay` crashes when the server sends no `Retry-After` header. The agreed behaviour: a missing header means the default of 1.0 second, and a header of `"0"` still means **zero**. Complete the
+      smallest fix and the test.
+    lang: python
+    text: |
+      def parse_delay(header, default=1.0):
+          if header ___1___:
+              return default
+          return float(header)
+
+      def test_missing_header_uses_default():
+          assert parse_delay(___2___) == 1.0
+
+      def test_zero_is_not_missing():
+          assert parse_delay("0") == ___3___
+
+      # The first test must ___4___ on the main branch, before the fix.
+    blanks: [["is None"], ["None"], ["0.0", "0"], ["fail"]]
+    bank: ["== 0", "is not None", "\"\"", "1.0", "pass"]
+    why: "`is None` tests exactly the case that was agreed. The second test protects a neighbouring case that a careless fix could break: zero is a real value, not a missing one. And if the first test passes on main, it does not cover the bug."
+  - id: review-thread
+    type: sim
+    title: "Review: \"I am not sure we want this\""
+    level: 5
+    role: First-time contributor
+    prompt: "You fixed a crash in a job queue library that your team uses. The review does not go as you hoped."
+    meters:
+      - { id: merge, label: Chance of merge, start: 40 }
+      - { id: rep, label: Standing in the project, start: 50 }
+    start: a
+    nodes:
+      a:
+        text: "Your pull request is 240 lines: the crash fix (18 lines), a test, and a new `retry_strategy` option. The maintainer writes: \"Thanks. The fix looks right. I am not sure that we want the option.\""
+        choices:
+          - { t: "Remove the option from this pull request today, and open an issue about it with your use case", to: b, fx: { merge: 35, rep: 15 }, say: "\"Perfect, that makes it easy.\" The decision is now about 18 lines." }
+          - { t: "Explain in detail why the option is useful, and ask for a second opinion", to: a2, fx: { merge: -15, rep: -5 }, say: "The fix now waits for a debate that it does not need." }
+          - { t: "Say that your company needs both this month", to: a2, fx: { merge: -20, rep: -20 }, say: "Your deadline is not the maintainer's deadline." }
+      a2:
+        text: "Nine days pass. Another user reports the same crash and asks when the fix will land."
+        choices:
+          - { t: "Split the work: leave only the fix and its test here, and say so in one line", to: b, fx: { merge: 35, rep: 10 }, say: "Late, but right. The maintainer replies within an hour." }
+          - { t: "Publish your own fork and post the link in the thread", to: fork, fx: { merge: -40, rep: -20 }, say: "Three people try it. You now have users, and no maintainers." }
+      b:
+        text: "A second reviewer writes: \"Did you consider that `close()` can run at the same time? I think this can still crash.\" You did not consider it. An AI assistant wrote part of the fix, and the project asks for disclosure."
+        choices:
+          - { t: "Write a test for that case, share what it shows, and state which part was AI-assisted", to: c, fx: { merge: 15, rep: 25 }, say: "The test fails one time in 50. The reviewer was right, and now everyone can see it." }
+          - { t: "Paste the reviewer's question into the assistant and post its answer", to: slop, fx: { merge: -40, rep: -40 }, say: "The answer names a lock that does not exist in this project. The reviewer notices." }
+          - { t: "Reply that it cannot happen, because all the tests pass", to: b2, fx: { merge: -15, rep: -15 }, say: "The tests never call `close()` during a retry. The reviewer points this out." }
+      b2:
+        text: "The thread is colder now. The reviewer marks the pull request as \"changes requested\"."
+        choices:
+          - { t: "\"You were right, and I was wrong. Here is a test that shows the race, and a fix.\"", to: c, fx: { merge: 15, rep: 15 }, say: "People remember who can say this." }
+          - { t: "Ask the first maintainer to overrule the reviewer", to: slop, fx: { merge: -30, rep: -40 }, say: "They trust each other more than they trust you." }
+      c:
+        text: "Both reviewers approve. Before the merge, CI shows one failure in a file that you did not touch. It is also failing on main."
+        choices:
+          - { t: "Link the failing run on main, and leave the file alone", to: win, fx: { merge: 10, rep: 10 }, say: "Merged ten minutes later." }
+          - { t: "Fix that file too, in this pull request", to: part, fx: { merge: -5 }, say: "Now a third person must review a change that they did not expect. It is merged two weeks later." }
+      win: { text: "Merged. The option is a separate discussion, and the maintainer asks whether you would like to review the next fix in that file.", end: win }
+      part: { text: "Merged, but late. Every extra line needs an extra decision.", end: partial }
+      fork: { text: "You kept your option and lost the project. Every release now costs you a merge.", end: fail }
+      slop: { text: "Closed. The code may have been fine, but nobody believes that you understand it.", end: fail }
+    why: "Separate what is agreed from what is not, and land the agreed part. When a reviewer finds a real hole, prove it with a test. Trust is the thing you are really building."

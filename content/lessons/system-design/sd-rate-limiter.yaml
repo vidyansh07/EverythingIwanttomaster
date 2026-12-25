@@ -1,0 +1,345 @@
+id: sd-rate-limiter
+track: system-design
+title: Design a distributed rate limiter
+minutes: 40
+hook: |
+  One customer deploys a loop with no delay. It sends 90,000 requests a second to your API. You have a limit of 100 a
+  second per customer, but you run 60 gateway servers, and each one counts alone. So each server happily allows 100. The
+  customer gets 6,000 a second, sixty times the limit, and **everyone else's requests start to time out**.
+predict:
+  q: |
+    A fixed-window limiter allows 100 requests per minute and resets at the start of each minute. What is the largest
+    number of requests that a clever client can send in two seconds without being refused?
+  a: |
+    **200.** It sends 100 in the last second of one minute, and 100 in the first second of the next. Both windows are within
+    their limit. A fixed window limits the *count per calendar window*, not the *rate in any 60 seconds*.
+layers:
+  child: |
+    A water fountain has a bucket that fills slowly. You can take a big drink if the bucket is full. If you drank it all, you
+    must wait while it fills again. That way there is water for everybody.
+  client: |
+    One customer's mistake should not slow down your other customers. Each customer gets a fair allowance, with room for short
+    busy moments. When they pass it, they get a clear message that says when to try again. Nobody else notices.
+  engineer: |
+    Keep a token bucket or a sliding-window counter per identity in shared memory, updated atomically. For hot identities, let
+    each gateway lease a batch of tokens, and trade a small, bounded overshoot for far fewer shared operations. Decide
+    per route whether to fail open or closed, and keep local limits as a floor.
+diagram:
+  caption: Gateways spend leased tokens locally and visit Redis only to refill
+  nodes:
+    - { id: client, label: Client, x: 0, y: 1, kind: actor }
+    - { id: g1, label: Gateway A, sub: "holds 50 tokens", x: 1, y: 0, kind: service }
+    - { id: g2, label: Gateway B, sub: "holds 50 tokens", x: 1, y: 2, kind: service }
+    - { id: redis, label: Redis, sub: bucket per tenant, x: 2, y: 1, kind: store }
+    - { id: rules, label: Limits config, x: 2, y: 3, kind: store }
+    - { id: api, label: API servers, x: 3, y: 0, kind: compute }
+  edges:
+    - { from: client, to: g1 }
+    - { from: client, to: g2 }
+    - { from: g1, to: redis, label: lease 50 }
+    - { from: g2, to: redis, label: lease 50 }
+    - { from: rules, to: g2, label: push rules, dashed: true }
+    - { from: g1, to: api, label: allowed }
+  steps:
+    - { focus: [client, g1, g2], say: "A load balancer spreads one tenant over many gateways. No gateway can see the whole rate alone." }
+    - { focus: [g1, redis], say: "Gateway A asks Redis for a **batch** of 50 tokens. A Lua script refills the bucket and takes the batch in one atomic step." }
+    - { focus: [g1, api], say: "The next 50 requests are allowed from local memory, with no network call." }
+    - { focus: [g2, redis], say: "Gateway B leases its own batch from the same bucket, so the total stays controlled." }
+    - { focus: [redis], say: "When the bucket is empty, Redis grants nothing. The gateways answer 429 with `Retry-After`." }
+    - { focus: [rules, g2], say: "Rules are pushed to every gateway. A limit can change in seconds, without a deploy." }
+sections:
+  - h: Ask what the limit protects
+    md: |
+      "Design a rate limiter" hides four different products. Ask which one is meant.
+
+      | Goal | Key | Accuracy needed | If the limiter is down |
+      |---|---|---|---|
+      | Fairness between customers | tenant id | Roughly right | Allow, with local limits |
+      | Stop password guessing | account **and** IP | Strict | Refuse, or ask for a challenge |
+      | Protect a fragile database | the resource itself | Concurrency, not rate | Refuse the extra |
+      | Billing plan or monthly quota | tenant id | Exact, but slow is fine | Allow, count from logs |
+
+      Limits by IP address alone are weak. A whole office can share one address, and an attacker can rent thousands.
+      **Concurrency** limits matter as much as rate limits. Ten requests a second that each hold a connection for 30 seconds mean
+      300 connections in use.
+  - h: Choose the algorithm by its error
+    md: |
+      | Algorithm | State per key | Weakness |
+      |---|---|---|
+      | Fixed window | 1 counter | Twice the limit across a window edge |
+      | Sliding log | 1 timestamp per request | Memory grows with the limit |
+      | Sliding-window counter | 2 counters | Assumes the previous window was evenly spread |
+      | Token bucket | tokens + timestamp | You must explain two numbers: burst and rate |
+
+      The **sliding-window counter** estimates the last 60 seconds as
+      `previous × (share of it still inside the window) + current`. With 84 requests in the previous minute and 36 so far, 15 seconds
+      into this one: `84 × 0.75 + 36 = 99`.
+
+      The **token bucket** suits APIs, because real clients send bursts. Over any period of `t` seconds, it admits at most
+      `capacity + rate × t`. Learn that formula. It answers most follow-up questions.
+  - h: Make the check atomic
+    md: |
+      `GET`, compare, then `SET` from the gateway is a race. Two gateways both read "1 token left", and both allow. Run the
+      decision inside Redis, where a script executes without interruption:
+
+      ```lua
+      local t = redis.call('TIME')
+      local now = t[1] * 1000 + math.floor(t[2] / 1000)      -- one clock for all gateways
+      local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+      local cap, rate, want = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+      local tokens = math.min(cap, (tonumber(b[1]) or cap) + (now - (tonumber(b[2]) or now)) * rate / 1000)
+      local ok = tokens >= want
+      if ok then tokens = tokens - want end
+      redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+      redis.call('PEXPIRE', KEYS[1], math.ceil(cap / rate * 1000))  -- a full bucket needs no key
+      return ok and 1 or 0
+      ```
+
+      Refill is computed when a request arrives. No background job touches millions of buckets.
+  - h: The hot tenant
+    md: |
+      The 90,000-a-second client also attacks your limiter. All of its checks hit **one key on one shard**. Adding shards does not help.
+
+      **Lease tokens in batches.** Each gateway takes 50 at a time and spends them locally, which cuts Redis calls by up to 50 times.
+      The cost: tokens can sit unused in a quiet gateway, so a tenant near its limit may be refused slightly early. Shrink
+      the batch as the bucket empties, and return or expire unused tokens.
+
+      **Cache the refusal.** When Redis says "empty for 800 ms", the gateway can refuse this tenant locally for 800 ms.
+      Refused traffic is the largest traffic, so make it the cheapest.
+
+      Across regions, a check in one global store adds a slow round trip to each call. The usual choice is a share of the limit
+      per region, rebalanced every few seconds, or counters that are exchanged asynchronously. Both can be wrong for a short time.
+      Say by how much.
+    reveal:
+      q: Redis is unreachable. Do you let requests through or refuse them?
+      a: |
+        "Fail open or closed" is not one global choice. For a normal API, use a short timeout, then fall back to a **local**
+        limit, for example the tenant's limit divided by the number of gateways. You stay up, and a loop still cannot run free.
+        For login attempts or an expensive paid action, refuse. Failing open there turns an outage into a security hole.
+  - h: Limits for AI traffic
+    md: |
+      For a language model API, one request can cost 200 tokens or 200,000. Counting requests is almost meaningless, and you
+      do not know the output size in advance. So **reserve, then settle**:
+
+      1. Reserve `input tokens + max output tokens` before the call.
+      2. When the call ends, return what was not used.
+      3. If the caller disappears, the reservation expires.
+
+      Also limit concurrent streams for each tenant. Otherwise a few long generations can hold all your capacity while the request rate
+      looks calm. When you refuse, send `429` with `Retry-After`, and ask clients to add **jitter**. Without it, everyone
+      you refused returns in the same second.
+real:
+  name: Cloudflare's sliding-window counters
+  md: |
+    In a 2017 engineering post, *How we built rate limiting capable of scaling to millions of domains*, Cloudflare explains why it
+    chose the sliding-window counter with two numbers per key. Each data centre counts alone, because traffic from one
+    address normally reaches one data centre. The post reports a test on 400 million requests from 270,000 sources:
+    only **0.003 percent** of requests were wrongly allowed or wrongly limited. Two integers were good enough.
+numbers:
+  - { n: "capacity + rate × t", what: "the most a token bucket admits in any t seconds" }
+  - { n: "2×", what: "worst burst of a fixed window, across the window edge" }
+  - { n: "0.003%", what: "requests judged wrongly by a sliding-window counter, in Cloudflare's 2017 test" }
+  - { n: "429 + Retry-After", what: "the refusal that a good client can act on" }
+say: |
+  "First I ask what the limit protects, because fairness, login protection and a fragile database need different answers.
+  For API fairness I use a token bucket per tenant in Redis, updated by a Lua script, so two gateways cannot spend the same token.
+  It admits at most capacity plus rate times time, so I can state the worst case. One hot tenant would overload one shard, so
+  gateways lease tokens in batches and remember refusals locally. If Redis is down, I fall back to a smaller local limit rather
+  than letting everything through, except on login, where I refuse. For AI traffic I reserve the maximum tokens first and
+  return the unused part."
+traps:
+  - "Counting on each gateway alone. With 60 gateways, the real limit is up to 60 times higher."
+  - "Reading and then writing the counter from the gateway. Two servers spend the same last token."
+  - "Saying \"fail open\" for everything. On a login route, that is an invitation."
+  - "Limiting only requests per second when each request can hold a connection for 30 seconds."
+  - "Sending 429 without `Retry-After`, so that refused clients retry at once and add to the load."
+cards:
+  - { q: "What is the most a token bucket can admit in t seconds?", a: "Capacity + rate × t. The capacity is the burst, the rate is the long-term average." }
+  - { q: "How can a fixed window allow twice its limit?", a: "A full window's worth just before the edge, and another just after it." }
+  - { q: "How does a sliding-window counter estimate the current rate?", a: "Previous count × the share of the previous window still inside, plus the current count." }
+  - { q: "Why lease tokens in batches?", a: "One hot tenant is one key on one shard. Batches turn many shared checks into a few, with a small loss of accuracy." }
+  - { q: "How do you rate limit an LLM call when you do not know the output length?", a: "Reserve input + maximum output, then return the unused tokens when the call ends." }
+  - { q: "Rate limit or concurrency limit for a slow, fragile database?", a: "Concurrency. Load in use is rate × duration, so slow calls can overload it at a low rate." }
+links:
+  - { t: "Cloudflare: Counting things, a lot of different things", u: "https://blog.cloudflare.com/counting-things-a-lot-of-different-things/" }
+  - { t: "Stripe: Scaling your API with rate limiters", u: "https://stripe.com/blog/rate-limiters" }
+games:
+  - id: bucket-walk
+    type: trace
+    title: Walk the token bucket
+    level: 4
+    prompt: "Work out each decision by hand. Interviewers ask for exactly this."
+    setup: |
+      The bucket has a **capacity of 10** tokens and refills at **2 tokens a second**. It starts full at time 0. A request that costs
+      more tokens than are available is refused and takes nothing.
+    steps:
+      - { q: "At time 0, eight requests of cost 1 arrive together. How many tokens are left?", a: ["2"], why: "`10 − 8 = 2`. The burst is allowed because the bucket was full." }
+      - { q: "At 1.5 seconds, how many tokens are there before the next request?", a: ["5"], why: "`2 + 1.5 × 2 = 5`." }
+      - { q: "At 1.5 seconds, one request of cost 6 arrives. How many tokens are left after the decision?", a: ["5"], why: "It is refused, because 6 is more than 5. A refusal takes nothing." }
+      - { q: "What should `Retry-After` say for that request, in seconds, before rounding up?", a: ["0.5", ".5"], why: "One token is missing. `1 / 2 = 0.5` seconds. The header takes whole seconds, so you would send 1." }
+      - { q: "Nothing more arrives until 10 seconds. How many tokens are there then?", a: ["10"], why: "`5 + 8.5 × 2 = 22`, but the capacity caps it at 10. Unused time is not saved for ever." }
+      - { q: "Starting from that full bucket, what is the most cost it can admit over the next 5 seconds?", a: ["20"], why: "`capacity + rate × t = 10 + 2 × 5 = 20`." }
+      - { q: "The bucket is full again. Gateway A leases 6 tokens in one batch, and crashes at once. One second later, how many tokens can the other gateways get?", a: ["6"], why: "`10 − 6 + 2 = 6`. The 6 leased tokens are lost for now. That error is on the safe side: the tenant gets less, never more. The size of the batch limits the loss." }
+    why: "Two numbers define the contract. Capacity is how patient you are with bursts. Rate is what you can sustain."
+  - id: polite-client
+    type: bug
+    title: The polite client that is refused forever
+    level: 5
+    lang: lua
+    prompt: |
+      The limit is 5 requests a second, with a capacity of 20. A client that sends one request every 100 ms gets its first burst, then is
+      refused **for ever**. It never gets even one request a second. If it stops for a full second, it works again. Which line is wrong?
+    code: |
+      local now, cap, rate = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+      local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+      local tokens = tonumber(b[1]) or cap
+      local elapsed = now - (tonumber(b[2]) or now)
+      local refill = math.floor(elapsed * rate / 1000)
+      tokens = math.min(cap, tokens + refill)
+      local ok = tokens >= 1
+      if ok then tokens = tokens - 1 end
+      redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+      redis.call('PEXPIRE', KEYS[1], math.ceil(cap / rate * 1000))
+      return ok and 1 or 0
+    bug: "local refill = math.floor(elapsed * rate / 1000)"
+    fix: |
+      Keep the fraction:
+      ```lua
+      local refill = elapsed * rate / 1000
+      ```
+      Or, if you need whole tokens, move `ts` forward only by the time that those whole tokens represent.
+    why: |
+      100 ms at 5 a second is 0.5 tokens. `floor` makes it 0, and then the script saves `ts = now`, so the half token is lost.
+      The next call loses its half as well. The bucket never fills while the client keeps asking. A client that waits one second earns 5
+      whole tokens, which is why a pause repairs it.
+    hint: "How many tokens does the client earn between two requests? What happens to that number?"
+  - id: region-overshoot
+    type: estimate
+    title: How wrong can the global limit be?
+    level: 4
+    prompt: |
+      A tenant may send **10,000 requests a minute** worldwide. Your 5 regions count locally and exchange totals once a second.
+      Delivery takes up to 0.5 seconds. A script sends **3,000 requests a second**, spread evenly over all regions, from the start of
+      a fresh one-minute window.
+
+      In the worst case, how many requests are **allowed** in that minute before every region knows that the limit is reached?
+    calc: "10000 + 3000*(1+0.5)"
+    answer: 14500
+    unit: requests
+    within: 1.1
+    steps:
+      - "The true total reaches 10,000 after about 3.3 seconds."
+      - "In the worst case, that moment is just after an exchange. The next exchange is 1 second away, and takes 0.5 seconds to arrive."
+      - "For those 1.5 seconds, all regions still allow traffic: `3,000 × 1.5 = 4,500`."
+      - "Allowed: `10,000 + 4,500 = 14,500`, which is 45 percent over."
+    why: "Overshoot is *arrival rate × knowledge delay*. It does not depend on the limit. State this bound, then ask whether it is acceptable. For fairness, often yes. For a paid quota, count exactly afterwards."
+  - id: sliding-counter
+    type: code
+    title: Build the two-counter sliding window
+    level: 4
+    fn: allowRequests
+    prompt: |
+      Implement the sliding-window counter. `times` holds request times in milliseconds, in ascending order. Windows are fixed blocks:
+      window `k` covers `k × size` up to, but not including, `(k + 1) × size`.
+
+      For a request at time `t`, with `e` milliseconds passed in its window, estimate:
+      `previous × (size − e) / size + current`. Both counts include **allowed requests only**. Allow the request if the estimate **plus this request**
+      is at most `limit`. Return an array of `true` and `false`. Compare with whole numbers to avoid rounding errors.
+    starter: |
+      function allowRequests(times, limit, size) {
+        return times.map(() => true)
+      }
+    tests:
+      - { in: [[0, 1, 2], 2, 1000], out: [true, true, false] }
+      - { in: [[900, 910, 920, 930, 1000, 1250, 1300, 1500], 4, 1000], out: [true, true, true, true, false, true, false, true] }
+      - { in: [[999, 1000], 1, 1000], out: [true, false] }
+      - { in: [[0, 2500], 1, 1000], out: [true, true] }
+      - { in: [[0, 1, 1999, 2000, 2999], 1, 1000], out: [true, false, false, true, false] }
+      - { in: [[], 5, 1000], out: [] }
+      - { in: [[5, 6, 7], 0, 1000], out: [false, false, false] }
+      - { in: [[100, 200, 300, 60100, 80000, 80001, 100000, 119999, 120000], 3, 60000], out: [true, true, true, false, true, false, true, false, true] }
+    solution: |
+      function allowRequests(times, limit, size) {
+        let win = -2, prev = 0, cur = 0
+        return times.map(t => {
+          const w = Math.floor(t / size)
+          if (w !== win) {
+            prev = w === win + 1 ? cur : 0
+            cur = 0
+            win = w
+          }
+          const left = size - (t - w * size)
+          const ok = prev * left + (cur + 1) * size <= limit * size
+          if (ok) cur++
+          return ok
+        })
+      }
+    python: |
+      def allowRequests(times, limit, size):
+          win, prev, cur, out = -2, 0, 0, []
+          for t in times:
+              w = t // size
+              if w != win:
+                  prev = cur if w == win + 1 else 0
+                  cur, win = 0, w
+              left = size - (t - w * size)
+              ok = prev * left + (cur + 1) * size <= limit * size
+              cur += ok
+              out.append(ok)
+          return out
+    hints:
+      - "Keep three values: the current window number, its count and the previous window's count."
+      - "If at least one whole window was empty, the previous count must become 0, not the last count you saw."
+      - "Multiply both sides of the comparison by `size`, so that no division is needed."
+    complexity: "O(n) time, O(1) space per key"
+    say: "I keep two counters per key. When the window moves by one, current becomes previous. When it moves further, both are zero. The estimate assumes the previous window was evenly spread, which is the known error. In Redis I would do this with two keys that include the window number, so old ones simply expire."
+    why: "The skipped window is the common bug. If you carry an old count over a gap, you refuse a client that has been quiet for minutes."
+  - id: llm-limit
+    type: choice
+    title: The tenant that stays inside every limit
+    level: 5
+    prompt: |
+      Your AI gateway limits each tenant to 60 requests a minute and 100,000 tokens a minute. Tokens are **added to the counter when a response
+      finishes**. One tenant sends 40 requests at the same moment. Each has 3,000 input tokens and may produce up to 8,000 output tokens. Over the next
+      minute it uses 440,000 tokens, and no request is refused. Which change fixes the cause?
+    options:
+      - { t: "Reserve input plus maximum output tokens at the start, and return the unused part at the end", ok: true, why: "Each request reserves 11,000 tokens. The ninth fits and the tenth is refused, before any work is done. Settling afterwards gives back what was not used." }
+      - { t: "Lower the request limit for this tenant from 60 to 20 a minute", why: "20 such requests can still use 220,000 tokens. It also punishes tenants who send many tiny requests." }
+      - { t: "Replace the fixed token counter with a sliding log of finished responses", why: "The window was never the problem. At the moment of the decision, the counter still says 0, whatever algorithm reads it." }
+      - { t: "Check the token counter again after each response, and block the tenant if it is over", why: "All 40 requests were admitted together. A later check stops only the next batch, after the capacity is gone." }
+      - { t: "Move the counter update into a Lua script, so that it is atomic", why: "The updates were not lost. They simply came after all the admissions." }
+    why: "A limiter that learns the cost after the work can only limit the *next* burst. When the cost is unknown in advance, reserve the worst case and settle later."
+    hint: "What does the token counter show at the moment when the fortieth request is admitted?"
+  - id: ai-gateway-design
+    type: design
+    title: Build the limiter for an AI gateway
+    level: 5
+    prompt: |
+      40 gateways serve 400,000 requests a second. One tenant alone sends 120,000 a second. Limits count **model tokens** per tenant. Being
+      wrong by 2 percent is acceptable. Pick the parts.
+    budget: 10
+    unit: complexity points
+    needs:
+      - "Enforce one shared limit per tenant across all 40 gateways"
+      - "Survive one tenant that sends 120,000 requests a second"
+      - "Limit token use, although the output size is not known in advance"
+      - "Keep some protection when the shared store is down"
+    parts:
+      - { id: redis, name: Redis cluster with replicas, cost: 3, note: Shared buckets }
+      - { id: lua, name: Lua refill-and-take script, cost: 1, note: The decision is one atomic step }
+      - { id: lease, name: Batched token leases per gateway, cost: 3, note: Gateways spend locally between refills }
+      - { id: strict, name: Central check on every request, cost: 1, note: "Exact, one Redis call each" }
+      - { id: settle, name: Reserve and settle, cost: 2, note: "Hold the maximum, return the rest" }
+      - { id: local, name: Local fallback limits, cost: 1, note: "Tenant limit ÷ number of gateways" }
+      - { id: open, name: Allow everything if Redis fails, cost: 0, note: Simple and available }
+      - { id: raft, name: Raft-replicated counters, cost: 5, note: Never loses a count }
+      - { id: ip, name: Limit by client IP address, cost: 1, note: No tenant lookup needed }
+    checks:
+      - { label: One shared limit across gateways, all: [redis, lua], why: "Without a shared store, 40 gateways each allow the full limit. Without an atomic step, two gateways can spend the same tokens." }
+      - { label: The 120K-a-second tenant does not melt a shard, all: [lease], none: [strict], why: "A check per request puts 120,000 script calls a second on the single shard that owns this key. Leases reduce that by the batch size." }
+      - { label: Token use is limited in time, all: [settle], why: "The real cost is known only at the end. Without a reservation, a burst is admitted before anything is counted." }
+      - { label: Some protection without Redis, all: [local], none: [open], why: "Allowing everything removes the limit exactly when the system is already in trouble." }
+      - { label: Limits follow the tenant, none: [ip], why: "A tenant's servers may share one address or use hundreds. The contract is with the tenant." }
+    model: [redis, lua, lease, settle, local]
+    why: "This costs exactly 10. The Raft option buys accuracy that the 2 percent tolerance does not need, and it makes the hot key slower."
+    hint: "The accuracy requirement tells you which expensive part you can leave out."

@@ -1,0 +1,339 @@
+id: sec-compliance
+track: security
+title: SOC 2, GDPR, HIPAA and data residency for engineers
+minutes: 40
+hook: |
+  A German health insurer loves your demo. Then its security lead opens a spreadsheet with 214 questions. Question 31: *"Where is our members' data processed?"* You write: "In Frankfurt."
+  She replies in ten minutes. *"Your error tracker is in Oregon. Your support team in Manila can open customer records. Your AI provider's terms allow processing in any region. Which part of Frankfurt is that?"*
+  **The database was in Frankfurt. The data was not.**
+predict:
+  q: |
+    All servers and disks of a product are in the EU. A support engineer in India opens a customer's record in her browser to answer a ticket, and saves nothing.
+    Has personal data left the EU?
+  a: |
+    For the GDPR, **yes, in practice**: when an organisation outside the EU gets access to the data, regulators treat it as a transfer, even when nothing is stored there. Location of the disk is one question. Who can *see* the data, and from where, is another.
+layers:
+  child: |
+    You lend a friend your diary. Good rules are: he uses it only for what you agreed, he tells you who else reads it, he gives it back when you ask, and he tells you quickly if he loses it. The laws in this lesson are these rules, for companies.
+  client: |
+    You need three things from us: proof that our controls really run, a contract that says what we may do with your data, and the truth about where it goes. We show you an independent report, a list of every company that touches the data, and a map of its path. If something is not ready, we tell you the date.
+  engineer: |
+    Compliance turns into system properties: a known data map, deletion that reaches every copy, access that is limited and logged, evidence that is produced by the pipeline, and region limits that cover backups, logs, support access and subprocessors. If a property is not testable, you cannot promise it.
+diagram:
+  caption: "\"It is hosted in Frankfurt\" and five other places"
+  nodes:
+    - { id: member, label: Member in Berlin, x: 0, y: 1, kind: actor }
+    - { id: app, label: App, sub: Frankfurt, x: 1, y: 1, kind: service }
+    - { id: db, label: Database, sub: Frankfurt, x: 2, y: 1, kind: store }
+    - { id: backup, label: Backup copy, sub: Virginia, x: 4, y: 1, kind: store }
+    - { id: llm, label: AI provider, sub: any region, x: 2, y: 0, kind: external }
+    - { id: errors, label: Error tracker, sub: Oregon, x: 1, y: 3, kind: external }
+    - { id: support, label: Support screen, sub: Manila, x: 3, y: 3, kind: actor }
+  edges:
+    - { from: member, to: app }
+    - { from: app, to: db }
+    - { from: db, to: backup, label: nightly copy }
+    - { from: app, to: llm, label: case notes }
+    - { from: app, to: errors, label: request body }
+    - { from: db, to: support, label: remote access, dashed: true }
+  steps:
+    - { focus: [member, app, db], say: "This is the part that everybody draws: app and database in Frankfurt." }
+    - { focus: [db, backup], say: "Disaster recovery copies the database to another continent every night. Somebody chose the default region pair." }
+    - { focus: [app, llm], say: "Each summary sends case notes to an AI provider. The contract and the API endpoint decide the region, not your cloud account." }
+    - { focus: [app, errors], say: "When a request fails, the error tracker stores the whole request, with name and diagnosis." }
+    - { focus: [db, support], say: "Support sees records on a screen. Nothing is copied, and it is still access from outside the EU." }
+sections:
+  - h: Three names, three different kinds of thing
+    md: |
+      | | What it is | Who says that you meet it |
+      |---|---|---|
+      | **SOC 2** | A *report* by an independent accountant about your controls | The auditor's opinion. There is no certificate |
+      | **GDPR** | A *law* on personal data of people in the EU | Regulators and courts. Nobody can sell you a "GDPR certificate" that settles it |
+      | **HIPAA** | A US *law* on health data held by care providers, insurers and their vendors | The US health department. There is no official certification |
+
+      So "Are you SOC 2, GDPR and HIPAA certified?" has no correct yes. A strong answer is: "We have a SOC 2 Type 2 report, we sign a data processing agreement and a BAA, and here is our data map."
+  - h: "SOC 2: do you do what you say?"
+    md: |
+      A company chooses its categories. **Security** is always included. Availability, processing integrity, confidentiality and privacy are optional. The *Type* is the important word:
+
+      - **Type 1**: on one day, the controls were designed well.
+      - **Type 2**: over a period, often 3 to 12 months, they really worked. The auditor takes samples: "Show me the approval for these 25 production changes."
+
+      That sample is where engineers come in. Make evidence a side effect: branch protection requires a review, the pipeline records who deployed, access requests are tickets. If you must take screenshots in the last week, the control did not exist.
+
+      When a vendor sends *you* a report, read four places: the **scope** (is it the product that you buy?), the **period**, the **exceptions**, and the **user entity controls**, which list what *you* must do, such as removing your former employees. A report with two exceptions and honest answers can be better than an empty one with a tiny scope.
+
+      The criteria may change: in October 2026 the AICPA proposed new ones, planned for work that begins from 31 December 2027.
+  - h: GDPR as system requirements
+    md: |
+      First find your role. The **controller** decides why and how data is used, usually your client. The **processor** works on its instructions, usually you. A processor needs a contract (Article 28), names its **subprocessors**, and does not use the data for its own aims, such as training a model.
+
+      | Duty | What you build |
+      |---|---|
+      | Erasure (Art. 17), answer within one month | Delete by user in every store, including search indexes, embeddings and vendors |
+      | Breach notice (Art. 33) | Tell the client fast. The controller has **72 hours** from when it becomes aware |
+      | Data minimisation | Do not log request bodies. Set a retention time for every table |
+      | Transfers (Chapter V) | A legal basis for each access from outside the EU |
+
+      **Pseudonymous is not anonymous.** A table keyed by a hash of the email can be linked back by whoever holds the key or can repeat the hash, so for you it is still personal data.
+
+      Check changes before you quote them. A proposal called the *Digital Omnibus* would extend the 72 hours to 96 and require notice only for high risks. The EU's member states agreed their position in October 2026. Parliament had not agreed its own by late October, so I would still build for **72**.
+    reveal:
+      q: Backups cannot be edited row by row. How can you erase one person?
+      a: |
+        Keep backups for a short, fixed time, so that the copy ends by itself. Do not use it for anything except recovery. Keep a small list of erased IDs, and **apply it again after every restore**, or the person comes back. For long backups, encrypt each person's or tenant's data with its own key and destroy the key. Write the real number of days in your contract.
+  - h: HIPAA in one page
+    md: |
+      **PHI** is health information that can be linked to a person, held by a care provider, an insurer or their vendor. A vendor that handles it is a **business associate** and must sign a **BAA**, a contract with fixed duties.
+
+      Three points surprise engineers:
+
+      1. A cloud provider that stores only *encrypted* PHI and has *no key* still needs a BAA, according to the US health department's guidance.
+      2. "HIPAA-eligible service" means that you *may* build a compliant system with it. Your configuration does the rest.
+      3. Some controls, including encryption at rest, are officially "addressable": do it, or write down why something else is reasonable. A stricter rule was proposed in January 2025. By December 2026 it was not final.
+
+      After a breach, affected people must be told without unreasonable delay and within 60 days at most. For 500 or more, the health department is told in the same period.
+  - h: "Residency, sovereignty and access"
+    md: |
+      Clients say "residency" and mean different things. Ask which one:
+
+      - **Residency**: data is stored in the region.
+      - **Access**: only people in the region can see it.
+      - **Sovereignty**: a foreign government cannot force the provider to hand it over. An EU region of a US company does not fully answer this. A key held by the client helps, as long as your service does not need plain text all the time.
+
+      For the US, many companies use the EU-US Data Privacy Framework. The EU's General Court upheld it in September 2025, and an appeal (C-703/25 P) was filed in October 2025. Two earlier frameworks were struck down. So design the switch: know which flows would have to stop.
+real:
+  name: TikTok and the engineers in China
+  md: |
+    In May 2025, Ireland's data protection regulator fined TikTok **€530 million**. The main point was not a hacked server. Staff in China could reach European users' data **remotely**, and TikTok had not shown that the data had equal protection there.
+
+    €485 million was for the transfers, and €45 million for not telling users clearly. TikTok appealed. In June 2026, press reports said that Ireland's High Court had upheld the breach, and told the regulator to look again at its order to stop the transfers.
+
+    For an engineer, the lesson is concrete. Your access rules, your on-call plan and your support tools are part of the transfer map. A list of server locations is not enough.
+numbers:
+  - { n: "72 hours", what: "for a controller to report a personal data breach under GDPR Article 33, from awareness" }
+  - { n: "1 month", what: "to answer a GDPR request; two more months are possible for complex ones" }
+  - { n: "€20M or 4%", what: "highest GDPR fine: the larger of the two, 4% of worldwide yearly turnover" }
+  - { n: "60 days", what: "longest time to tell affected people after a HIPAA breach is discovered" }
+  - { n: "€530M", what: "GDPR fine for TikTok, May 2025; €485M of it for transfers" }
+say: |
+  "I treat compliance as system properties that I can test. SOC 2 is an auditor's report, and Type 2 says that controls worked over a period, so I let the pipeline produce the evidence. Under GDPR I first ask who is the controller and who is the processor. Usually my client is the controller, so I process on their
+  instructions, name my subprocessors, and warn them fast, because they have 72 hours. For residency I draw every path: backups, logs, error tracking, support access and the AI provider. TikTok's fine in 2025 was about remote access from China, not about where the disks were. For US health data, each vendor that holds
+  it signs a BAA, even if it holds only encrypted data. When something is not ready, I say so, with a date and an interim measure, because a wrong yes in a security questionnaire becomes a breach of contract."
+traps:
+  - "\"We are GDPR certified.\" No certificate settles that. An experienced buyer stops trusting the other answers."
+  - "Calling hashed or tokenised data anonymous, while the company can still link it back."
+  - "Forgetting derived copies in an erasure: embeddings, caches, exports, fine-tuning files and vendor logs."
+  - "\"Our cloud provider is HIPAA compliant, so we are.\" The provider covers its part. Access, logs and configuration are yours."
+  - "Answering \"72 hours\" when you are the processor. Your legal duty is \"without undue delay\", and your contract often says 24 hours."
+cards:
+  - { q: "SOC 2 Type 1 or Type 2: what is the difference?", a: "Type 1: controls are designed well at one date. Type 2: they also worked over a period, tested with samples." }
+  - { q: "Controller or processor: who reports a breach to the authority?", a: "The controller, within 72 hours of awareness. The processor informs the controller without undue delay." }
+  - { q: "Does remote access from outside the EU count as a transfer?", a: "Regulators treat it as one, even if nothing is stored there. TikTok's €530M fine was mainly about this." }
+  - { q: "Does a vendor with only encrypted PHI and no key need a BAA?", a: "Yes, according to the US health department's cloud guidance." }
+  - { q: "How do you erase someone from immutable backups?", a: "Short retention, use only for recovery, and apply the list of erased IDs again after each restore. Or destroy a per-person key." }
+  - { q: "Which four parts of a vendor's SOC 2 report do you read first?", a: "Scope, period, exceptions, and the controls that you as the user must operate." }
+  - { q: "Residency or sovereignty: what is the difference?", a: "Residency: where data is stored. Sovereignty: which government can force access to it." }
+links:
+  - { t: "GDPR, official text", u: "https://eur-lex.europa.eu/eli/reg/2016/679/oj" }
+  - { t: "HHS: Guidance on HIPAA and Cloud Computing", u: "https://www.hhs.gov/hipaa/for-professionals/special-topics/health-information-technology/cloud-computing/index.html" }
+  - { t: "AICPA: proposed update of the SOC 2 criteria (October 2026)", u: "https://www.aicpa-cima.com/news/article/aicpa-proposes-update-of-soc-2-r-trust-services-criteria-to-enhance-the-relevance-usability-and-value-of-cpas-reports" }
+games:
+  - id: residency-map
+    type: code
+    title: Find where the data really goes
+    level: 5
+    prompt: |
+      Write the check that would have answered question 31. `systems` maps each system to its region. Each flow says which kinds of data it **can** carry. A system passes on a kind only if it holds that kind itself.
+      Copies move on: if A sends to B and B sends to C, then C may hold it too. Loops are possible. A support screen counts as a system in the region where the person sits.
+
+      `source` holds all kinds in `sensitive` at the start. Return every pair `"system:kind"` where a **sensitive** kind reaches a system whose region is not in `allowed`. Sort the list alphabetically.
+    fn: residencyLeaks
+    starter: |
+      function residencyLeaks(systems, flows, source, sensitive, allowed) {
+        // systems: { app: "eu", errors: "us" }
+        // flows: [{ from: "app", to: "errors", carries: ["email"] }]
+        return null
+      }
+    tests:
+      - { in: [{ app: eu, db: eu }, [{ from: app, to: db, carries: [email, health] }], app, [email, health], [eu]], out: [] }
+      - { in: [{ app: eu, errors: us }, [{ from: app, to: errors, carries: [email, trace] }], app, [email, health], [eu]], out: ["errors:email"] }
+      - { in: [{ app: eu, db: eu, backup: us }, [{ from: app, to: db, carries: [email, health] }, { from: db, to: backup, carries: [email, health] }], app, [email, health], [eu]], out: ["backup:email", "backup:health"] }
+      - { in: [{ app: eu, stats: eu, bi: us }, [{ from: app, to: stats, carries: [email] }, { from: stats, to: bi, carries: [email, health] }], app, [email, health], [eu]], out: ["bi:email"] }
+      - { in: [{ app: eu, queue: eu, llm: us, crm: uk }, [{ from: llm, to: crm, carries: [health] }, { from: queue, to: llm, carries: [health] }, { from: app, to: queue, carries: [health] }, { from: llm, to: queue, carries: [health] }], app, [email, health], [eu, uk]], out: ["llm:health"] }
+      - { in: [{ app: eu, a: us, b: eu, c: us }, [{ from: app, to: a, carries: [email] }, { from: a, to: b, carries: [email, health] }, { from: app, to: b, carries: [health] }, { from: b, to: c, carries: [email, health] }, { from: c, to: a, carries: [health] }], app, [email, health], [eu]], out: ["a:email", "a:health", "c:email", "c:health"] }
+      - { in: [{ app: us, db: eu }, [], app, [email], [eu]], out: ["app:email"] }
+    solution: |
+      function residencyLeaks(systems, flows, source, sensitive, allowed) {
+        const seen = new Set(sensitive.map(k => source + ':' + k))
+        const todo = sensitive.map(k => [source, k])
+        while (todo.length) {
+          const [sys, kind] = todo.pop()
+          for (const f of flows) {
+            const key = f.to + ':' + kind
+            if (f.from === sys && f.carries.includes(kind) && !seen.has(key)) {
+              seen.add(key)
+              todo.push([f.to, kind])
+            }
+          }
+        }
+        return [...seen].filter(key => !allowed.includes(systems[key.split(':')[0]])).sort()
+      }
+    python: |
+      def residencyLeaks(systems, flows, source, sensitive, allowed):
+          seen = {(source, k) for k in sensitive}
+          todo = list(seen)
+          while todo:
+              system, kind = todo.pop()
+              for f in flows:
+                  nxt = (f["to"], kind)
+                  if f["from"] == system and kind in f["carries"] and nxt not in seen:
+                      seen.add(nxt)
+                      todo.append(nxt)
+          return sorted(f"{s}:{k}" for s, k in seen if systems[s] not in allowed)
+    hints:
+      - "This is a graph search, but a system alone is not the state. What else do you need to know?"
+      - "Search over pairs of *(system, kind of data)*. A system can be reached first with email and later with health data."
+      - "Mark a pair as seen when you add it. That also ends loops."
+    complexity: "O(kinds × systems × flows) as written; O(kinds × (systems + flows)) with an adjacency list"
+    say: |
+      "I model residency as reachability. The state is the pair of system and data kind, because the same system can be harmless for one kind and a violation for another. I generate the graph from the subprocessor list and the network config, and run this check in CI, so that a new integration cannot change the answer quietly."
+    why: "If you mark only systems as seen, the search in the sixth test stops too early and misses `a:health`. This is the bug in many real data maps too: \"we already checked that vendor\", but for other data."
+  - id: erase-lena
+    type: sort
+    title: "\"Delete everything about me\""
+    level: 5
+    prompt: "Lena, a private customer of a German online shop, closes her account and asks for erasure. She also says: \"Never email me again.\" You run the shop's data platform. What happens to each item?"
+    buckets: ["Erase now", "Keep, but locked and limited", "Let it expire, never use it", "Not her personal data"]
+    items:
+      - { t: "Her profile and delivery addresses in the main database", b: 0, why: "The reason for keeping them ended with the account." }
+      - { t: "Invoices from last year, which tax law says the shop must keep", b: 1, why: "A legal duty is an exception to erasure. Keep only the invoice, away from marketing and product use." }
+      - { t: "Vectors in a search index, made from her support chats", b: 0, why: "Derived data about a person is still personal data. Delete by user ID." }
+      - { t: "Encrypted database backups that cannot be edited and are deleted after 30 days", b: 2, why: "Accepted practice when the time is short and stated, and erased IDs are removed again after a restore." }
+      - { t: "\"41,200 orders in March, 12% from Bavaria\"", b: 3, why: "An aggregate over many people cannot be linked back to her." }
+      - { t: "Page views stored under a hash of her email, used by the analytics team", b: 0, why: "Anybody with her email can repeat the hash. This is pseudonymous, and so it is still hers." }
+      - { t: "One line with her address on the do-not-contact list", b: 1, why: "Without it, the next imported list would email her again. Keep only what is needed for this." }
+      - { t: "Records for an open court case about her unpaid order", b: 1, why: "Data needed for legal claims may be kept, limited to that purpose." }
+      - { t: "An event log that cannot be edited and drops everything after 14 days", b: 2, why: "The short, automatic limit does the deletion. Stop new consumers from copying it." }
+    why: "Erasure is a decision for each purpose, and not one SQL statement. Most failures are in the derived copies, and most over-reactions are in deleting what the law says you must keep."
+  - id: last-copy
+    type: estimate
+    title: When is she really gone?
+    level: 5
+    prompt: |
+      A client asks: "After a deletion request on day 0, on which day is the **last copy** gone?" The facts for one request:
+
+      - The row is deleted from the database on day 3. Daily database backups are kept 35 days each.
+      - The warehouse deletes the row one day later. Its daily backups are kept 56 days each.
+      - The event log drops events after 14 days. The last event about her is from day 3.
+      - On day 30, an accident forces the team to **restore the database from the backup of day 2**. They apply the list of erased IDs again on day 32. The restored database feeds nothing else until then, but its daily backups continue.
+
+      Assume that a backup can be taken just before each deletion.
+    calc: "Math.max(3+35, 3+1+56, 3+14, 32+35)"
+    answer: 67
+    unit: days
+    within: 1.03
+    steps:
+      - "Database, first deletion: the last backup with her row expires on day `3 + 35 = 38`."
+      - "Warehouse: deleted on day `3 + 1 = 4`, and its last backup expires on day `4 + 56 = 60`."
+      - "Event log: `3 + 14 = 17`."
+      - "The restore brings her back on day 30. The last backup before day 32 lives until day `32 + 35 = 67`."
+      - "The paths run in parallel, so take the longest: **67**."
+    why: "The tempting answer is 60. A restore starts the clock again, and without the list of erased IDs she would have stayed for ever. So write a maximum into the contract that includes a restore, and practise the step that applies the list."
+  - id: which-baa
+    type: choice
+    title: Who must sign the BAA?
+    level: 4
+    prompt: "You build a system for a US clinic. It handles PHI. Which of these companies need a business associate agreement? Select all that apply."
+    options:
+      - { t: "A storage provider that holds only encrypted backups, for which you alone have the key", ok: true, why: "HHS says that a provider that stores ePHI is a business associate even if it cannot read it. It still has duties, for example for availability." }
+      - { t: "The error tracker, which receives failed requests with patient names in them", ok: true, why: "It stores PHI, even though nobody planned that. Sign a BAA, or better, remove the PHI before sending." }
+      - { t: "The AI provider that turns visit notes into summaries", ok: true, why: "It receives PHI to do work for the clinic. Without a BAA, this feature cannot go live." }
+      - { t: "The telecom company whose lines carry your encrypted traffic", why: "It only transports data, like the post. This narrow case is called the conduit exception. It does not cover storage." }
+      - { t: "A research company that receives data properly de-identified under the HIPAA rules", why: "Correctly de-identified data is not PHI any more. Removing only the names would not be enough." }
+      - { t: "A fitness app that the patient chose, and to which she asked the clinic to send her records", why: "The app works for the patient, and not for the clinic. The clinic follows her request." }
+    why: "Ask two questions: does it create, receive, store or send PHI, and does it do so **for** the clinic or its vendor? Encryption is not one of the questions."
+  - id: breach-clock
+    type: trace
+    title: Whose clock is running?
+    level: 4
+    prompt: "You host a payroll product for an EU company, NordBau. NordBau is the controller, and you are the processor. The contract says: you inform NordBau **within 24 hours after you confirm** that personal data was affected."
+    setup: |
+      - **Monday 09:00**: an alert shows strange downloads.
+      - **Monday 14:00**: you confirm that salary files of NordBau's staff, with bank details, were copied. They were not encrypted.
+      - **Tuesday 10:00**: you call and email NordBau's agreed emergency contact, who confirms.
+      - **Tuesday 16:00**: NordBau's data protection officer reads the message.
+    steps:
+      - q: "Until when did your contract allow you to inform NordBau?"
+        a: ["Tuesday 14:00"]
+        options: ["Tuesday 09:00", "Tuesday 14:00", "Thursday 14:00"]
+        why: "The contract counts from confirmation, Monday 14:00, plus 24 hours. You were in time by four hours. The GDPR gives you no 72 hours as a processor. It says \"without undue delay\"."
+      - q: "Who reports to the data protection authority?"
+        a: ["NordBau"]
+        options: ["NordBau", "You", "Both, each within 72 hours"]
+        why: "The controller has this duty. You supply the facts that it needs. In some projects the contract lets you do it on the controller's behalf."
+      - q: "According to EU guidance, the controller is aware when its processor informs it. By when must NordBau report?"
+        a: ["Friday 10:00"]
+        options: ["Thursday 14:00", "Friday 10:00", "Friday 16:00", "Next Tuesday 10:00"]
+        why: "72 hours from Tuesday 10:00, when the company was informed. The time at which one officer read the email does not move the clock. Hours count at night too."
+      - q: "On Friday morning, you still do not know how many people are affected. What should NordBau do?"
+        a: ["Report now and add details later"]
+        options: ["Report now and add details later", "Wait until the number is certain", "Report only if it is more than 500 people"]
+        why: "Article 33 allows information in phases. The limit of 500 belongs to HIPAA in the US."
+      - q: "Must the employees themselves be told?"
+        a: ["Yes, without undue delay"]
+        options: ["Yes, without undue delay", "No, the authority is enough", "Only if they ask"]
+        why: "Bank details and salaries in plain text can lead to fraud, so the risk is high (Article 34). If the files had been strongly encrypted and the key was safe, this duty would normally not apply."
+    why: "Know three clocks: your contract, the controller's 72 hours, and the message to people. Your job as the vendor is to make the second one possible."
+  - id: questionnaire
+    type: sim
+    title: "\"Are you SOC 2 certified? Yes or no.\""
+    level: 5
+    role: Founder and engineer of a small AI company
+    prompt: "A video call with the security lead of a Dutch insurer. The contract is worth €240,000 a year. You have a SOC 2 Type 1 report. The Type 2 period ends in March, and the report comes in April."
+    meters:
+      - { id: trust, label: Security lead's trust, start: 50 }
+      - { id: risk, label: Legal risk for you, start: 20 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"I have eleven minutes. Are you SOC 2 certified? Yes or no.\""
+        choices:
+          - { t: "\"We have a Type 1 report from October. The Type 2 period ends in March, and the report comes in April. I can send you the Type 1 today.\"", to: s2, fx: { trust: 20 }, say: "\"Finally someone who knows the difference.\" She writes something down." }
+          - { t: "\"Yes, we are SOC 2 certified.\"", to: s1b, fx: { trust: -5, risk: 30 }, say: "\"Good. Then send me the Type 2 report, please. Which period?\"" }
+          - { t: "\"Not yet, but our cloud provider is.\"", to: s1b, fx: { trust: -20 }, say: "\"I am not buying from your cloud provider. What do *you* have?\"" }
+      s1b:
+        text: "She waits for your answer. There are nine minutes left."
+        choices:
+          - { t: "\"Let me correct myself: we have Type 1 only. Type 2 comes in April. I should have said that at once.\"", to: s2, fx: { trust: 15, risk: -25 }, say: "\"Thank you. I would have found it in the first line of the report.\"" }
+          - { t: "\"The report is confidential. I can show it after you sign.\"", to: caught, fx: { trust: -40, risk: 20 }, say: "\"Every vendor gives it to me under an NDA before signing. Why not you?\"" }
+      s2:
+        text: "\"Next: our policy says that personal data stays in the EU. Your database is in Amsterdam, I saw that. Is that all of it?\" You know that the AI provider's endpoint is global, and that you use a US error tracker."
+        choices:
+          - { t: "\"No. The database and backups are. Two paths are not: the AI endpoint and error tracking. I can show you the map now.\"", to: s3, fx: { trust: 20, risk: -5 }, say: "She leans forward. \"Nobody has ever told me about an error tracker before I asked.\"" }
+          - { t: "\"Yes, everything is hosted in Amsterdam.\"", to: s2b, fx: { trust: -5, risk: 35 }, say: "\"And your subprocessor page, where I see a company in San Francisco?\"" }
+      s2b:
+        text: "She shares her screen. It is your own website, and the page lists the US error tracker."
+        choices:
+          - { t: "\"You are right. I answered for the database only. Here is the complete list, with the two paths outside the EU.\"", to: s3, fx: { trust: 5, risk: -25 }, say: "\"Next time, start with that.\" But she stays in the call." }
+          - { t: "\"That is only metadata, so it does not count.\"", to: caught, fx: { trust: -40, risk: 15 }, say: "\"Names in request bodies are not metadata. Did you check?\" You had not checked." }
+      s3:
+        text: "\"So how do you solve it? Our board meets in three weeks.\""
+        choices:
+          - { t: "\"Error tracking: we remove personal data and move it to the EU this week. AI: EU endpoint within two weeks. Until then, your tenant has the AI feature off. Put the dates in the contract.\"", to: s4, fx: { trust: 20 }, say: "\"I can present that. Dates, and a switch that is already off.\"" }
+          - { t: "\"We will be fully compliant by the board meeting.\"", to: s3b, fx: { trust: -15, risk: 15 }, say: "\"Compliant with what, exactly? Give me something that I can check.\"" }
+          - { t: "\"The standard contract clauses make US transfers legal, so nothing needs to change.\"", to: s3b, fx: { trust: -10 }, say: "\"Perhaps legal. But I asked about **our policy**, and it says EU.\"" }
+      s3b:
+        text: "She looks at the clock. There are two minutes left."
+        choices:
+          - { t: "Name the two paths, one date for each, and offer to keep the AI feature off for them until then", to: s4, fx: { trust: 20, risk: -10 }, say: "\"That I can use.\"" }
+          - { t: "Promise a detailed document next week", to: maybe, fx: { trust: -10 }, say: "\"Then we will talk next week.\" The board's papers are due on Friday." }
+      s4:
+        text: "Last question: \"Until April, I have only a Type 1. What gives me confidence for the months between?\""
+        choices:
+          - { t: "Offer the penetration test summary, live evidence for three controls that she chooses, and a right to leave if the Type 2 is late or has serious exceptions", to: win, fx: { trust: 15 }, say: "She picks offboarding, change approval and backup restore. You show all three in ten minutes. She had only two." }
+          - { t: "Offer a 20 percent discount until April", to: maybe, fx: { trust: -10 }, say: "\"I am not in purchasing. A cheaper risk is the same risk.\"" }
+      win: { text: "The board approves, with your dates in the contract. You sold without the certificate that you did not have, because each of your statements could be checked.", end: win }
+      maybe: { text: "The decision moves to the next quarter. Nothing was wrong, and nothing was checkable.", end: partial }
+      caught: { text: "She ends the call politely. A gap was acceptable to her. A vendor who hides gaps is not. If you had signed it, a false answer could also have been a breach of contract.", end: fail }
+    why: "Security leads must defend their choice to someone else. Give them things that can be checked: scope, exact gaps, dates, and a safe state until then."

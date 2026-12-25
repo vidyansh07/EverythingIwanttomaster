@@ -1,0 +1,368 @@
+id: sd-geo
+track: system-design
+title: Design ride matching and live location
+minutes: 40
+hook: |
+  A concert ends. In four minutes, 9,000 people open the same app in the same street. The nearest driver, 200 metres away, is offered to three riders
+  at once, and all three see "Your driver is coming". He is also on the **other side of a river**, 14 minutes away by road. Two bugs, both hidden in
+  the words "find the nearest driver".
+predict:
+  q: |
+    There are two riders and two drivers. Rider 1 is 1 minute from driver A and 2 minutes from driver B. Rider 2 is 2 minutes from A and 9 minutes from B.
+    Rider 1 asks first and gets the nearest driver. What is the total waiting time, and can you do better?
+  a: |
+    Nearest first gives 1 → A, 2 → B: `1 + 9 = 10` minutes. The other way, 1 → B and 2 → A, gives `2 + 2 = 4`. If you wait a few seconds and
+    solve for both riders together, rider 1 waits one minute more, and rider 2 waits seven minutes less.
+layers:
+  child: |
+    Draw a honeycomb over the city map. Each taxi sits in one cell. When you need a taxi, look in your cell and in the cells around it, not in the
+    whole city. Then ask one driver. If he says no, or says nothing, ask the next.
+  client: |
+    We always know roughly where each car is, because its phone tells us every few seconds. When someone orders, we compare the real driving time of nearby
+    cars, not the distance on the map. We also wait a few seconds to match several people at once, which makes everyone's average wait shorter.
+  engineer: |
+    Keep the latest position per driver in memory, indexed by grid cell, and treat it as disposable. Fetch candidates from a ring of cells, filter, then rank by road travel time.
+    Match in short batches as a weighted bipartite assignment. Reserve the driver and commit the trip in a transactional store, with offers that expire and carry an id.
+diagram:
+  caption: Disposable positions on the left, permanent decisions on the right
+  nodes:
+    - { id: driver, label: Driver phone, x: 0, y: 0, kind: actor }
+    - { id: ingest, label: Location gateway, x: 1, y: 0, kind: service }
+    - { id: stream, label: Location stream, x: 1, y: 2, kind: queue }
+    - { id: index, label: Cell index, sub: latest position only, x: 2, y: 0, kind: store }
+    - { id: match, label: Matcher, sub: one per city, x: 3, y: 0, kind: compute }
+    - { id: eta, label: Travel-time service, x: 4, y: 0, kind: service }
+    - { id: trips, label: Trips database, sub: offers and trips, x: 3, y: 2, kind: store }
+    - { id: rider, label: Rider phone, x: 3, y: 4, kind: actor }
+  edges:
+    - { from: driver, to: ingest, label: every 4 s }
+    - { from: ingest, to: index, label: overwrite }
+    - { from: ingest, to: stream, label: append, dashed: true }
+    - { from: match, to: index, label: nearby cells }
+    - { from: match, to: eta, label: road minutes }
+    - { from: match, to: trips, label: reserve + offer }
+    - { from: rider, to: trips, label: request ride }
+  steps:
+    - { focus: [driver, ingest, index], say: "Each ping overwrites the driver's last position. An old position has no value for matching." }
+    - { focus: [ingest, stream], say: "The same ping goes to a stream for trip history, travel-time models and fraud checks. That path may be slow." }
+    - { focus: [rider, trips], say: "The ride request **is** stored safely. Losing a ping is fine. Losing a request is not." }
+    - { focus: [match, index], say: "Every few seconds the matcher collects open requests, and reads drivers from the cells around each rider." }
+    - { focus: [match, eta], say: "For the remaining candidates it asks for road travel time. The river matters now." }
+    - { focus: [match, trips], say: "It reserves the driver and writes an offer with an id and an expiry, in one transaction. A second matcher would fail here." }
+sections:
+  - h: Two kinds of data
+    md: |
+      Start with numbers. One million online drivers with a ping every 4 seconds make **250,000 writes a second**. Requests are perhaps a thousand a
+      second. These two flows need opposite designs.
+
+      | | Positions | Trips and offers |
+      |---|---|---|
+      | Rate | Very high | Low |
+      | If one is lost | The next arrives in 4 seconds | A customer stands in the rain |
+      | Store | Memory, latest value only | Transactional database |
+      | Consistency | Seconds old is fine | One driver, one trip, always |
+
+      A candidate who writes every ping to PostgreSQL has designed a very expensive way to store data that is useless after 4 seconds.
+  - h: Finding "nearby" with a grid
+    md: |
+      An index on latitude and longitude finds a wide band, not a circle. So geographic systems turn the map into **cells** with ids:
+
+      - **Geohash** cuts the world into rectangles. Nearby points usually share a prefix, but **not always**. Two points one metre apart can lie on both
+        sides of a cell edge and share nothing.
+      - **S2** (Google) uses near-square cells on a cube around the globe, ordered along a curve, so a region becomes a few id ranges.
+      - **H3** (Uber) uses hexagons. All six neighbours are at the same distance from the centre, which suits search rings and demand maps.
+
+      The rule for all of them: never search only the rider's own cell. Search the cell **and its neighbours**, then compute the exact distance.
+
+      ```python
+      def candidates(lat, lng, need=20, max_ring=6):
+          origin, found = h3.latlng_to_cell(lat, lng, 8), []
+          for k in range(max_ring + 1):
+              for cell in h3.grid_ring(origin, k):
+                  found += [d for d in drivers_in(cell) if d.free and d.age_s < 15]
+              if len(found) >= need and k >= 1:
+                  break                       # at least one full ring around the rider
+          return found
+      ```
+
+      Cell size is a trade. Large cells return drivers whom you then discard. Small cells mean many lookups, and many index moves as cars drive.
+    reveal:
+      q: A driver's phone dies. What stops the matcher from offering him for the next hour?
+      a: |
+        Expiry. Store the time of the last ping and ignore anyone older than, for example, 15 seconds. Remove the entry a little later. Do not wait for a clean
+        "going offline" message, because dead phones do not send one.
+  - h: Nearest is not best
+    md: |
+      Rank in two steps. The grid gives 20 to 50 candidates by straight-line distance, almost for free. Then ask the **travel-time service** for road minutes for only those. It
+      knows about rivers, one-way streets and traffic.
+
+      Then decide *when* to match. Giving each request its nearest driver immediately is **greedy**. It can take the only driver near the next rider.
+      Uber and Lyft both say publicly that they collect requests for a few seconds and match them together. Each batch is a **bipartite matching**: riders
+      on one side, drivers on the other, a weight on each possible pair. The weight can hold more than minutes, such as the chance of cancellation, or what the driver could earn elsewhere.
+
+      The batch time is a real trade. Longer batches give better pairs, and leave riders staring at a spinner.
+  - h: One driver, one trip
+    md: |
+      Two matchers, or two retries, must never both win the same driver. Memory is not the place to decide this. The database is:
+
+      ```sql
+      -- a driver can hold at most one open offer or active trip
+      CREATE UNIQUE INDEX one_job ON assignments (driver_id)
+        WHERE state IN ('offered', 'accepted', 'on_trip');
+
+      -- an accept counts only for the offer that is still open
+      UPDATE assignments SET state = 'accepted'
+       WHERE offer_id = $1 AND state = 'offered' AND expires_at > now();
+      ```
+
+      Offers expire after about 15 seconds. The accept names the **offer id**, not only the trip. So a late "yes" to an old offer changes zero rows, even if the same trip is now offered to someone else.
+  - h: Splitting the world, and live tracking
+    md: |
+      Matching is local, so split by **city or region**. One matcher owns a region at a time, through a lease, and can keep its state in memory. If it dies, another reads open requests from the
+      database, and positions refill within seconds.
+
+      Regions have two problems. Edges need an overlap, or a rider at the border sees half of the drivers. And demand is uneven: a stadium can hold more requests than the rest of
+      the city. Split hot regions into finer cells, and limit candidates per rider so that a batch stays small.
+
+      During a trip, the rider's phone receives the driver's position over a WebSocket. Send it only to the riders who watch this trip. Between pings, the app **animates**
+      the car along the road, so 4-second data looks smooth. If the connection fails, polling every few seconds is good enough.
+real:
+  name: Lyft's learning matcher
+  md: |
+    In the paper *A Better Match for Drivers and Riders: Reinforcement Learning at Lyft* (arXiv, October 2023), Lyft describes batches that are matched every few seconds, as a
+    maximum-weight bipartite matching. The new part was the weight. An online model estimates what a driver would earn in the future, from where the trip would leave the car.
+    So the best pair is not always the closest one. Lyft tested it with switchback experiments, in which a whole market changes between the two versions over time. The paper reports
+    millions of additional riders served a year, and more than **$30 million** a year in additional revenue.
+numbers:
+  - { n: "drivers ÷ ping interval", what: "location writes per second: 1 million ÷ 4 s = 250,000" }
+  - { n: "0.74 km²", what: "average area of an H3 cell at resolution 8" }
+  - { n: "1 + 3k(k + 1)", what: "hexagons within k rings: 7, 19, 37 for k = 1, 2, 3" }
+  - { n: "$30M+/year", what: "additional revenue that Lyft reports from its learned matching weights" }
+say: |
+  "I separate two kinds of data. Positions are 250,000 writes a second for a million drivers, and are useless after seconds, so I keep only the latest one in memory, by grid cell.
+  Requests and offers are few and precious, so they live in a transactional database. To match, I read drivers from the rider's cell and its neighbours, drop old positions, and rank
+  the best few by road travel time, not by distance. I collect requests for a few seconds and solve the batch together, because nearest-first can waste the only good driver. A
+  unique index guarantees one job per driver, and each offer has an id and an expiry, so a late accept does nothing."
+traps:
+  - "Writing each ping to the main database. The data is worthless before the disk has finished."
+  - "Searching only the rider's own cell. The best driver may be 20 metres away, across a cell edge."
+  - "Ranking by straight-line distance. Rivers, motorways and one-way streets decide who is near."
+  - "Preventing double assignment with a check in memory. Two matchers, or a failover, will both pass it."
+  - "Saying \"consistent hashing by driver id\" for the index. Nearby drivers would be spread over all nodes."
+cards:
+  - { q: "Why keep driver positions only in memory?", a: "Rate is huge, value lasts seconds, and a lost state refills with the next pings." }
+  - { q: "Why must a grid search include neighbour cells?", a: "Two points can be a metre apart in different cells. A rider near an edge would miss the closest drivers." }
+  - { q: "Why match in batches of a few seconds?", a: "Nearest-first can take the only good driver of the next rider. A joint assignment lowers the total wait." }
+  - { q: "Why does an accept carry the offer id, and not only the trip id?", a: "The trip may already be offered to someone else. An old offer id matches no open row, so a late yes does nothing." }
+  - { q: "How many hexagons are within k rings?", a: "1 + 3k(k + 1): 7 for one ring, 19 for two, 37 for three." }
+  - { q: "Why shard a location index by region and not by driver id?", a: "Every search is local. By region it touches one shard. By driver id it touches all of them." }
+links:
+  - { t: "A Better Match for Drivers and Riders: Reinforcement Learning at Lyft", u: "https://arxiv.org/abs/2310.13810" }
+  - { t: "H3: tables of cell statistics", u: "https://h3geo.org/docs/core-library/restable/" }
+games:
+  - id: where-it-lives
+    type: sort
+    title: Where should this data live?
+    level: 3
+    prompt: "Choose the **main** home of each piece of data. Think about its rate, and about what a loss would cost."
+    buckets: ["In memory, latest only", "Append-only stream", "Transactional database"]
+    items:
+      - { t: "The position that the matcher uses to find free drivers", b: 0, why: "It is replaced every 4 seconds, and refills after a crash." }
+      - { t: "Which driver holds the open offer for a trip", b: 2, why: "Two winners would be a real-world mistake. It needs a unique constraint." }
+      - { t: "Every ping of the last month, to train the travel-time model", b: 1, why: "High volume, never updated, read in bulk." }
+      - { t: "A rider's request that is waiting for a match", b: 2, why: "If the matcher crashes, the request must still exist." }
+      - { t: "The number of open requests per cell in the last minute, for the driver heat map", b: 0, why: "It is a short-lived summary that you can compute again from the requests." }
+      - { t: "The ordered raw pings that a fraud check will read an hour later", b: 1, why: "The check needs the history, not the last point. It is written once and read in order." }
+      - { t: "The driver's rule that he accepts no airport trips this week", b: 2, why: "It looks like driver state, but it does not refill with the next ping. If it is lost, he gets wrong offers for days." }
+      - { t: "The agreed fare of a trip", b: 2, why: "Money needs durability and a clear history of changes." }
+    why: "Ask two questions: how often does it change, and who is hurt if it is lost? Most of the volume in this system may be lost. Most of the value may not."
+  - id: ring-candidates
+    type: estimate
+    title: How many drivers does one search touch?
+    level: 4
+    prompt: |
+      You search the rider's H3 cell and **2 rings** around it, at resolution 8. The average cell has **0.74 km²**. The city centre has **12 drivers per km²**, and
+      **35 percent** of them are free. How many free drivers do you get for one request?
+    calc: "19*0.74*12*0.35"
+    answer: 59.05
+    unit: drivers
+    within: 1.2
+    steps:
+      - "Cells within 2 rings: `1 + 3 × 2 × 3 = 19`."
+      - "Area: `19 × 0.74 = 14.06 km²`."
+      - "Drivers: `14.06 × 12 ≈ 169`. Free: `169 × 0.35 ≈ 59`."
+    why: "59 is slightly more than the travel-time service should get for each request. Sort by straight-line distance, and send the best 20 to 30. In a village, the same search finds nobody, so the number of rings must adapt."
+    hint: "The number of hexagons within k rings is 1 + 3k(k + 1)."
+  - id: jumping-car
+    type: bug
+    title: The car that jumps backwards
+    level: 4
+    lang: python
+    prompt: |
+      A driver leaves a tunnel. His phone sends the stored pings, some over the old connection and some over a new one, so they arrive **out of order**. The car jumps back into the tunnel, and
+      stays there until the next fresh ping. The code tries to drop old pings. Which line fails?
+    code: |
+      def on_ping(p):
+          last = latest.get(p.driver_id)
+          if last and p.received_at <= last.received_at:
+              return
+          cell = h3.latlng_to_cell(p.lat, p.lng, 8)
+          if last and last.cell != cell:
+              cells[last.cell].discard(p.driver_id)
+          cells[cell].add(p.driver_id)
+          latest[p.driver_id] = Position(p.lat, p.lng, cell, p.seq, p.received_at)
+    bug: "    if last and p.received_at <= last.received_at:"
+    fix: |
+      Compare the order in which the **phone** created the pings:
+      ```python
+      if last and p.seq <= last.seq:
+          return
+      ```
+      Keep `received_at` for another purpose: to decide whether the driver is still alive. When the app restarts, begin a new session id, so that the sequence can start again.
+    why: |
+      `received_at` is set by the server on arrival, so it grows with each message, even when the message is old. The check almost never drops anything.
+      Only the sender knows the true order. A counter from the phone is also safer than its clock, which can change.
+    hint: "Which machine sets `received_at`, and when?"
+  - id: late-yes
+    type: trace
+    title: The late yes
+    level: 5
+    prompt: "Follow one trip through an expired offer. For each statement, how many rows change?"
+    setup: |
+      Trip 7 is offered to driver **A** as `offer 1`, at second 0. Offers expire after 15 seconds.
+
+      Accept: `UPDATE assignments SET state='accepted' WHERE offer_id=? AND state='offered' AND expires_at > now()`
+
+      Expire: `UPDATE assignments SET state='expired' WHERE offer_id=? AND state='offered' AND expires_at <= now()`
+
+      A partial unique index allows one row per driver, and one row per trip, in the states `offered`, `accepted` or `on_trip`.
+    steps:
+      - { q: "Second 16. A tapped Yes at second 14, but his message arrives only now. The expiry job has **not** run yet. How many rows does the accept for offer 1 change?", a: ["0"], why: "The state is still `offered`, but `expires_at > now()` is false. The time check protects you even when the job is late." }
+      - { q: "Second 17. A second matcher tries to insert `offer 2` for trip 7 to driver B, before the expiry job runs. What happens?", a: ["The insert fails"], options: ["The insert fails", "Both offers are open", "Offer 1 is overwritten", "Driver B gets the trip at once"], why: "Offer 1 is still in the state `offered`, so the index on the trip refuses a second open row. Expire the first, then insert, in one transaction." }
+      - { q: "Second 18. The expiry job runs for offer 1. How many rows change?", a: ["1"], why: "It moves from `offered` to `expired`. Trip 7 and driver A are both free again." }
+      - { q: "Offer 2 is now created for B. Second 25: B accepts. How many rows change?", a: ["1"], why: "Offer 2 is open and not expired." }
+      - { q: "B's phone did not receive the reply, and sends the same accept again. How many rows change?", a: ["0"], why: "The state is `accepted`, so the condition does not match." }
+      - { q: "What should the API answer to B's second message?", a: ["Success: offer 2 is accepted by you"], options: ["Success: offer 2 is accepted by you", "Error: the offer has expired", "Error: the trip was taken by another driver", "Create a new offer for B"], why: "Zero rows does not always mean failure. Read the row: it is accepted, and it belongs to B. A retry must give the same answer as the first call." }
+    why: "The condition in the `UPDATE` decides the winner, not the order of the messages. After zero rows, read the row to learn whether you lost, or had already won."
+  - id: batch-match
+    type: code
+    title: Match the whole batch
+    level: 5
+    fn: matchBatch
+    prompt: |
+      `minutes[r][d]` is the pickup time of rider `r` with driver `d`, or `-1` if the pair is impossible. Each driver serves at most one rider.
+
+      First match **as many riders as possible**. Among those solutions, find the smallest total pickup time. Return `[matched, total]`.
+      There are at most 10 drivers and 30 riders.
+    starter: |
+      function matchBatch(minutes) {
+        const used = new Set()
+        let matched = 0, total = 0
+        for (const row of minutes) {
+          let best = -1
+          row.forEach((m, d) => { if (m >= 0 && !used.has(d) && (best < 0 || m < row[best])) best = d })
+          if (best >= 0) { used.add(best); matched++; total += row[best] }
+        }
+        return [matched, total]
+      }
+    tests:
+      - { in: [[[1, 2], [2, 9]]], out: [2, 4] }
+      - { in: [[[1, 5], [2, -1]]], out: [2, 7] }
+      - { in: [[[4], [3], [8]]], out: [1, 3] }
+      - { in: [[[-1, -1], [-1, -1]]], out: [0, 0] }
+      - { in: [[]], out: [0, 0] }
+      - { in: [[[3, 1, 2], [1, 4, 6], [2, 1, 9]]], out: [3, 4] }
+      - { in: [[[0, 100], [0, -1]]], out: [2, 100] }
+      - { in: [[[7, 3, 9, 4, 8, 2, 6, 5], [1, 8, 2, 9, 3, 7, 4, 6], [5, 2, 8, 1, 9, 3, 7, 4], [6, 9, 1, 5, 2, 8, 3, 7], [2, 4, 6, 8, 1, 3, 5, 7], [9, 7, 5, 3, 2, 1, 8, 6], [3, 6, 9, 2, 5, 8, 1, 4], [8, 5, 2, 7, 4, 1, 6, 3]]], out: [8, 12] }
+    solution: |
+      function matchBatch(minutes) {
+        const D = minutes.length ? minutes[0].length : 0
+        const better = (a, b) => !b || a[0] > b[0] || (a[0] === b[0] && a[1] < b[1])
+        let dp = Array(1 << D).fill(null)
+        dp[0] = [0, 0]
+        for (const row of minutes) {
+          const next = dp.slice()
+          for (let used = 0; used < dp.length; used++) {
+            if (!dp[used]) continue
+            for (let d = 0; d < D; d++) {
+              if (row[d] < 0 || used & (1 << d)) continue
+              const cand = [dp[used][0] + 1, dp[used][1] + row[d]]
+              if (better(cand, next[used | (1 << d)])) next[used | (1 << d)] = cand
+            }
+          }
+          dp = next
+        }
+        return dp.reduce((best, x) => x && better(x, best) ? x : best, null)
+      }
+    python: |
+      def matchBatch(minutes):
+          D = len(minutes[0]) if minutes else 0
+          dp = {0: (0, 0)}                      # used drivers -> (-matched, total)
+          for row in minutes:
+              nxt = dict(dp)                    # this rider may stay unmatched
+              for used, (neg, total) in dp.items():
+                  for d in range(D):
+                      if row[d] < 0 or used >> d & 1:
+                          continue
+                      key, cand = used | 1 << d, (neg - 1, total + row[d])
+                      if key not in nxt or cand < nxt[key]:
+                          nxt[key] = cand
+              dp = nxt
+          neg, total = min(dp.values())
+          return [-neg, total]
+    hints:
+      - "The starter is the greedy solution. Run it on the first test, and see why it gives 10 instead of 4."
+      - "Go through riders one at a time. The only thing you must remember about the past is **which drivers are used**."
+      - "Use a bitmask of used drivers as the state. Each rider either takes a free driver, or stays unmatched."
+      - "Compare results by matched riders first, and by total minutes second."
+    complexity: "O(R × D × 2^D) time, O(2^D) space"
+    say: "Nearest-first is greedy, and it can use the only driver that a later rider could reach. For a small batch I use dynamic programming over the set of used drivers. For real batches with hundreds of drivers that grows too fast, so I would use a minimum-cost flow or the Hungarian algorithm, which are polynomial. I also remove unlikely pairs first, because most riders can reach only a few drivers."
+    why: "Test 2 is the important one. Greedy gives driver 0 to rider 0, and then rider 1 has nobody. An optimal matching accepts a slower pickup for one rider, to serve both."
+  - id: stadium
+    type: sim
+    title: "Incident: the stadium empties"
+    level: 5
+    role: On-call engineer for matching
+    prompt: "It is 22:40. A concert has just ended. The city's matcher normally runs a batch every 2 seconds."
+    meters:
+      - { id: match, label: Matching health, start: 25 }
+      - { id: trust, label: Rider trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "Batches in this city now take 19 seconds. Riders **everywhere** in the city see endless spinners. CPU of the matcher is at 100 percent. What do you look at first?"
+        choices:
+          - { t: "The number of requests and candidate pairs, by cell", to: s2, fx: { trust: -3 }, say: "Two cells near the stadium hold 6,100 of the 6,900 open requests. Each request considers the same 300 drivers, so there are 1.8 million pairs." }
+          - { t: "Restart the matcher on a machine twice as large", to: s1b, fx: { trust: -20 }, say: "Positions refill in seconds, and so does the queue. Batches now take 11 seconds. The work grows faster than the machine." }
+          - { t: "Search more rings, so that riders find more drivers", to: s1b, fx: { match: -15, trust: -15 }, say: "More drivers for each rider means even more pairs. Batches take 34 seconds." }
+      s1b:
+        text: "Five minutes are gone. Riders across the city are giving up. The matcher is still at 100 percent."
+        choices:
+          - { t: "Break the batch down by cell", to: s2, fx: { trust: 3 }, say: "Now it is clear: two cells hold almost all requests, and each of them considers 300 drivers." }
+          - { t: "Turn batching off, and give each request its nearest driver", to: greedy, fx: { match: 15, trust: -15 }, say: "CPU falls. But far drivers are now sent to the stadium, and quiet districts are left with nobody." }
+      s2:
+        text: "The stadium makes the batch slow for the whole city. You need relief within a minute, through configuration."
+        choices:
+          - { t: "Run the stadium cells as their own batch, and keep only each rider's best 10 drivers", to: s3, fx: { match: 45, trust: 10 }, say: "The rest of the city returns to 2-second batches at once. The stadium batch falls from 1.8 million pairs to 61,000." }
+          - { t: "Refuse new requests in the whole city for ten minutes", to: s2b, fx: { match: 30, trust: -30 }, say: "The matcher recovers. So do your competitors' booking numbers." }
+          - { t: "Extend the batch time to 30 seconds", to: s2b, fx: { trust: -20 }, say: "Longer batches collect even more requests. The next one is the largest yet." }
+      s2b:
+        text: "Riders far away from the stadium still suffer from a local event. What now?"
+        choices:
+          - { t: "Separate the stadium cells, and limit candidates per rider", to: s3, fx: { match: 40, trust: 5 }, say: "Now the problem is local again. The city breathes." }
+          - { t: "Wait. The crowd will go home", to: fail, fx: { trust: -40 }, say: "It does, on foot and with another app." }
+      s3:
+        text: "Matching is fast. But at the stadium, 6,100 people want 300 cars. Each sees \"Finding your driver\", and nothing happens. What do riders see next?"
+        choices:
+          - { t: "Show an honest estimated wait and a place in the queue, and suggest pickup points two streets away", to: s4, fx: { trust: 20 }, say: "Some walk, some wait, some cancel early. All of them know where they stand." }
+          - { t: "Nothing. The matcher works, so the incident is over", to: partial, fx: { trust: -25 }, say: "Technically true. Riders wait 25 minutes without information." }
+      s4:
+        text: "It is 23:20, and calm. There is another concert tomorrow. What must be ready by then?"
+        choices:
+          - { t: "Automatic splitting when a cell passes a load limit, tested tonight by replaying this evening's requests", to: win, fx: { match: 15, trust: 5 }, say: "The replay finds a second problem: riders on the edge of the split see too few drivers. You add an overlap before the doors open." }
+          - { t: "A runbook that tells the next engineer to do the split by hand", to: partial, fx: { match: 5 }, say: "It works tomorrow, nine minutes later than a machine would do it." }
+      win: { text: "You isolated the hot spot, reduced the work, told riders the truth, and **replayed the real load** against the fix. More hardware was never the answer.", end: win }
+      partial: { text: "The system recovered. A person still stands between the next crowd and the next incident, or riders did not know what was happening.", end: partial }
+      greedy: { text: "The graph is green and the city is empty. Nearest-first pulled every free car into one street.", end: fail }
+      fail: { text: "The queue emptied because the customers left.", end: fail }
+    why: "Pairs grow as riders × drivers. Two crowded cells slowed the whole city, because they shared one batch. Isolate, then reduce the candidates, then be honest about the shortage."

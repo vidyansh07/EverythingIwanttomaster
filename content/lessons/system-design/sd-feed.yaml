@@ -1,0 +1,341 @@
+id: sd-feed
+track: system-design
+title: Design a social feed for 300 million people
+minutes: 40
+hook: |
+  A footballer with 40 million followers posts one photo. Your system does what the textbook says and copies the post into every follower's feed. That is 40 million writes for
+  one tap. For the next twenty minutes your workers do nothing else, and a grandmother's photo for her six followers waits in the same queue. **One popular person has
+  made the product slow for everybody else.**
+predict:
+  q: |
+    A user follows 200 accounts and opens the app 10 times a day. An average user posts once every two days and has 200 followers. Per user per day, compare two designs: copy each post
+    to every follower when it is written, or collect posts from the 200 accounts each time the feed is opened. Which does less work, and by how much?
+  a: |
+    Copying: `0.5 posts × 200 followers = 100` inserts per user per day. Collecting: `10 opens × 200 accounts = 2,000` lookups. Copying does about **20 times less**, because people read far
+    more often than they post. But that is the average. For the footballer, one post costs 40 million inserts, so the answer turns around. The best design uses both.
+layers:
+  child: |
+    When Mia draws a picture for her six friends, she puts a copy in each friend's box. When a pop star draws one, making a million copies takes all day. So the star pins one picture to the
+    wall, and everybody looks at the wall on the way to their box.
+  client: |
+    Your feed opens fast because we prepare it before the person arrives. For accounts with a huge audience, we keep one copy and mix it in as the feed opens. That keeps the app quick for
+    everyone and stops one celebrity from delaying ordinary posts.
+  engineer: |
+    Use a hybrid fan-out. Push post ids into bounded per-user inboxes for ordinary authors, and merge high-follower authors at read time. Store ids, not content. Apply blocks and deletions when reading,
+    page with a cursor, and treat the inbox as a cache that can be rebuilt.
+diagram:
+  caption: Hybrid fan-out. Push for ordinary authors, pull for the famous
+  nodes:
+    - { id: author, label: Author, x: 0, y: 0, kind: actor }
+    - { id: post, label: Post service, x: 1, y: 0, kind: service }
+    - { id: posts, label: Post store, sub: the only truth, x: 2, y: 0, kind: store }
+    - { id: queue, label: Fan-out queue, sub: small and large lanes, x: 1, y: 1, kind: queue }
+    - { id: work, label: Fan-out workers, x: 2, y: 1, kind: compute }
+    - { id: graph, label: Follow graph, x: 3, y: 1, kind: store }
+    - { id: inbox, label: Feed inboxes, sub: "800 ids per user", x: 2, y: 2, kind: store }
+    - { id: feed, label: Feed service, sub: "merge, filter, rank", x: 1, y: 3, kind: service }
+    - { id: reader, label: Reader, x: 0, y: 3, kind: actor }
+    - { id: hot, label: Famous authors, sub: recent ids per author, x: 2, y: 3, kind: store }
+  edges:
+    - { from: author, to: post }
+    - { from: post, to: posts, label: save }
+    - { from: post, to: queue, label: event }
+    - { from: queue, to: work }
+    - { from: graph, to: work, label: followers }
+    - { from: work, to: inbox, label: push id }
+    - { from: reader, to: feed }
+    - { from: inbox, to: feed, label: ids }
+    - { from: hot, to: feed, label: pull }
+  steps:
+    - { focus: [author, post, posts], say: "The post is saved once, in the post store. The author gets \"posted\" now, not after the fan-out." }
+    - { focus: [queue], say: "An event goes to a queue with separate lanes, so a huge job cannot block small ones." }
+    - { focus: [work, graph, inbox], say: "Workers read the followers in pages and push only the **post id** into each active follower's inbox." }
+    - { focus: [hot], say: "A famous author is not pushed. Their recent post ids are kept in one list per author." }
+    - { focus: [reader, feed, inbox, hot], say: "To open a feed: read one inbox, plus the few famous authors this person follows, and merge by time or score." }
+    - { focus: [feed, posts], say: "Finally, load the post content by id, and drop anything deleted, private or blocked **now**. An inbox entry is a hint, never permission." }
+sections:
+  - h: Requirements and the numbers that matter
+    md: |
+      Agree on the scope: post, follow, open the home feed. Leave out direct messages, ads and search. Targets: the feed opens in under 300 ms at p99, a normal post reaches followers within 5 seconds, and a feed may be a few
+      seconds old. A **blocked or deleted post must not appear**, and that rule is stricter than freshness.
+
+      For 300 million daily users who open the feed 10 times and post 0.5 times a day, with 200 followers on average:
+
+      - Feed opens: 3 billion a day, about 35,000 a second, perhaps 100,000 at peak.
+      - Posts: 150 million a day, about 1,700 a second. Tiny.
+      - Pushes: `1,700 × 200`, about **350,000 inserts a second**, and three times that at peak.
+      - Inbox memory: 800 ids × 16 bytes × 300 million users is about 4 TB before replicas. That fits in a cluster of memory stores.
+
+      The conclusion: storing posts is easy. *Moving ids* is the system.
+  - h: Push, pull, and where to put the line
+    md: |
+      | | Push (fan-out on write) | Pull (fan-out on read) |
+      |---|---|---|
+      | Opening a feed | One read | One read per followed account |
+      | Posting | One write per follower | One write |
+      | Bad case | Author with millions of followers | Reader who follows thousands |
+      | Wasted work | Copies for people who never return | Repeated merging |
+
+      The hybrid pushes for most authors and pulls for the few with very large audiences. Do not choose the line by habit. The cost of pushing is the number of *active* followers. The cost of pulling is the
+      number of feed opens by those followers, multiplied by one more lookup, and that lookup is very easy to cache. So an author with 5 million followers who posts once a year can be pushed slowly, and one who posts 50 times
+      a day should be pulled.
+
+      Also skip people who have not opened the app for weeks. When they return, build the inbox once from the accounts that they follow. Many accounts are quiet, so this saves both memory and writes.
+    reveal:
+      q: Why not simply pull for everybody, and cache the finished feed?
+      a: |
+        A finished feed is personal, so there is no sharing between users, and it goes out of date whenever any of 200 accounts posts. Between two visits, something has usually changed, so you would rebuild on most opens: 35,000 × 200, or 7 million
+        lookups a second. Pushing ids updates the prepared feed for one small insert.
+  - h: The inbox is a hint
+    md: |
+      Store **ids, not content**. Then an edit changes one row, and a like count is not copied 200 times.
+
+      Store no permissions either. Suppose Ana makes her account private, or blocks Ben, *after* a post was pushed. Ben's inbox still holds the id. If you trust the inbox, he sees it. Removing it from every inbox takes time and can
+      fail. So the feed service checks blocks, privacy and deletion on **each read**, against a fresh source. Asynchronous clean-up is only housekeeping.
+
+      Fetch more than you show. If you need 20 posts and filtering removes 3, ask for 30, or the page comes back short.
+  - h: Paging, ranking and duplicates
+    md: |
+      `OFFSET 20` breaks when new posts arrive at the top: everything moves down, and page two repeats the end of page one. Use a **cursor**: "20 posts older than this one". The cursor must be unique, so use the pair `(created_at, id)`, not the time alone.
+
+      With ranking, "older than" has no meaning, because scores change. A common way: take the newest few hundred candidates, score them once, and store that ordered list for the session for a few minutes. Then page through the
+      stored list. The reader gets a stable order, and refreshing makes a new one.
+
+      Queues deliver twice, and an author can move from push to pull, so the same id can arrive by two routes. **Remove duplicates by post id during the merge.** Keep inbox inserts idempotent too: a sorted set with the post id as the member does this.
+  - h: What happens when it breaks
+    md: |
+      - **Fan-out is behind.** Feeds are old, but they still open. Show the author their own post by adding it at read time.
+      - **An inbox shard is lost.** It is derived data. Rebuild on demand from the follow graph and the authors' recent posts, with a limit on rebuilds at one time, or the post store will be flooded.
+      - **A post goes viral.** Every feed loads the same post row. That is a hot key, so cache it inside each server for a second or two.
+      - **Ranking is slow.** Set a time limit and fall back to newest first. An unranked feed is better than an empty one.
+real:
+  name: Twitter's home timeline, 2013
+  md: |
+    Twitter engineers described this design in public talks, summarised by High Scalability in 2013. With about 150 million active users, home timelines were read about **300,000 times a second**, while only about 6,000 requests a second were
+    writes. Each home timeline was a list of up to 800 entries in Redis, kept on 3 machines, and new tweets were pushed in by a fan-out service. For a user with 31 million followers, delivery could take up to **5 minutes**. Replies
+    could then arrive before the tweet they answered. The described answer was to stop pushing for such accounts, and to merge their tweets when a timeline is read. These figures are historical, but the reasoning still decides the design.
+numbers:
+  - { n: 300K vs 6K, what: "timeline reads against tweets written a second, Twitter, 2013" }
+  - { n: "800", what: "entries kept per home timeline, Twitter, 2013" }
+  - { n: 20 to 1, what: "work saved by push over pull for our average user" }
+  - { n: up to 5 min, what: "time to reach 31 million followers by push, Twitter, 2013" }
+say: |
+  "People read feeds far more often than they post, so I prepare feeds at write time. A post is saved once, and workers push its id into the inbox of each active follower. That makes opening a feed one read. It fails for
+  accounts with millions of followers, so those are not pushed. I merge their recent posts at read time, and that list is easy to cache because everyone reads the same one. The inbox holds ids only, and I treat it as a hint: blocks, privacy and deletion
+  are checked on every read. I page with a cursor of time and id, and remove duplicates in the merge. If fan-out falls behind, feeds get older but still open, and big jobs have their own lane so they cannot delay ordinary posts."
+traps:
+  - "Choosing push or pull for everybody. The interviewer's next words will be \"and a celebrity?\" or \"and at every open?\""
+  - "Copying post content into inboxes, so that every edit becomes another fan-out."
+  - "Relying on asynchronous clean-up to enforce a block. For a while, the blocked person can still see the post."
+  - "Setting the celebrity line by follower count alone, and ignoring posting rate and active followers."
+cards:
+  - { q: "When does push beat pull?", a: "When feeds are read far more often than authors post, and authors have modest numbers of active followers." }
+  - { q: "Why store only ids in an inbox?", a: "Edits touch one row, memory stays small, and current permissions are checked when the post is loaded." }
+  - { q: "Where do you enforce a block?", a: "At read time, against current data. The inbox may still hold the old id." }
+  - { q: "Why is time alone a bad cursor?", a: "Two posts can share a timestamp, so one is skipped or repeated. Use (time, id)." }
+  - { q: "How do you page through a ranked feed?", a: "Score candidates once, store the order for the session, and page through the stored list." }
+  - { q: "What if an inbox shard is lost?", a: "Rebuild from the follow graph and recent posts, with limited concurrency. It is derived data." }
+links:
+  - { t: "High Scalability: the architecture Twitter uses (2013)", u: "https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/" }
+games:
+  - id: fanout-rate
+    type: estimate
+    title: How many inbox inserts at peak?
+    level: 3
+    prompt: |
+      300 million daily users each post **0.5** times a day. A post is pushed to **200** followers on average. You skip the **60 percent** of followers who have been away for a month. Peak is **3×** the average. How many inbox inserts a second at peak?
+    calc: "300e6*0.5*200*0.4/86400*3"
+    answer: 416667
+    unit: inserts/s
+    within: 1.5
+    steps:
+      - "Posts: `300M × 0.5 = 150M` a day."
+      - "Active followers per post: `200 × 0.4 = 80`."
+      - "Inserts: `150M × 80 = 12 billion` a day, about `139,000` a second."
+      - "Peak: `× 3 ≈ 417,000` a second."
+    why: "Without skipping inactive people it would be more than a million a second. One product fact (many accounts are asleep) cut the largest number in the system by 60 percent. At around 100,000 simple operations a second per memory node, you need several nodes, and replicas on top."
+  - id: push-pull-skip
+    type: sort
+    title: Push, pull, or do nothing yet?
+    level: 4
+    prompt: "Decide how each author-to-follower delivery should work in the hybrid design. Assume followers are active unless the line says otherwise."
+    buckets: [Push at write time, Pull at read time, Build only when needed]
+    items:
+      - { t: "A teacher with 340 followers posts twice a week", b: 0, why: "Cheap to push, and each of those followers gets a one-read feed." }
+      - { t: "A news account with 25 million followers posts 80 times a day", b: 1, why: "Pushing costs 2 billion inserts a day for one account. One cached list serves everybody." }
+      - { t: "A follower who has not opened the app for three months", b: 2, why: "Every copy would be wasted. Rebuild their feed once if they return." }
+      - { t: "A singer with 60 million followers announces a tour", b: 1, why: "A push would hold the workers for many minutes, exactly when followers are refreshing." }
+      - { t: "A local shop with 9,000 followers posts daily", b: 0, why: "9,000 inserts is a fraction of a second of work." }
+      - { t: "An inbox shard died, and its 2 million owners are not all online", b: 2, why: "Rebuild each inbox as its owner opens the app. Rebuilding them all at once would flood the post store." }
+      - { t: "A new user follows 30 ordinary accounts, then opens an empty feed", b: 2, why: "Those posts were pushed before the follow. Build the first inbox once from the 30 authors' recent posts." }
+    why: "Push spends work before you know that anyone will look. Pull spends it on each look. Both are fine in the right place. Work for people who are not there is waste."
+  - id: skipped-posts
+    type: bug
+    title: Posts that nobody can scroll to
+    level: 4
+    lang: python
+    prompt: |
+      The feed page is ordered by time, then by id. During a big match, users report that some posts appear in the author's profile but never in their own feed, however far they scroll. Post timestamps have a precision of one second. Which line loses the posts?
+    code: |
+      def feed_page(db, user_id, cursor, limit=20):
+          rows = db.fetch_all(
+              """
+              SELECT p.id, p.created_at, p.author_id, p.body
+                FROM inbox i JOIN posts p ON p.id = i.post_id
+               WHERE i.user_id = %(user)s
+                 AND p.created_at < %(before_ts)s
+               ORDER BY p.created_at DESC, p.id DESC
+               LIMIT %(limit)s
+              """,
+              {"user": user_id, "before_ts": cursor.created_at,
+               "before_id": cursor.id, "limit": limit},
+          )
+          last = rows[-1] if rows else None
+          return rows, last and Cursor(last["created_at"], last["id"])
+    bug: "           AND p.created_at < %(before_ts)s"
+    fix: |
+      Compare the whole sort key, in the same order as `ORDER BY`:
+      ```sql
+      AND (p.created_at, p.id) < (%(before_ts)s, %(before_id)s)
+      ```
+    why: |
+      Page one ends in the middle of a second in which 9 posts were created. It showed 4 of them. The next page asks for posts *strictly older than that second*, so the other 5 are skipped forever. Using `<=` would show 4 of them again. The cursor
+      carries the id, but the query never used it. A row comparison over the full key returns exactly the rows after the last one shown, and an index on both columns can serve it.
+    hint: "What happens to posts that share a timestamp with the last row of the page?"
+  - id: merge-feed
+    type: code
+    title: Merge the inbox with famous authors
+    level: 5
+    prompt: |
+      Write `feedPage(lists, hidden, cursor, limit)` and return the **post ids** of one page.
+
+      - `lists` holds several lists: the user's inbox first, then one list per famous author. Each is sorted newest first. A post is `[ts, id, author]`.
+      - Newest first means higher `ts` first. For equal `ts`, higher `id` first.
+      - `hidden` lists the authors who must not appear (blocked or now private).
+      - `cursor` is `null` or `[ts, id]`. Return only posts strictly after that point in feed order.
+      - The same post can be in several lists. Return it once. A full page has `limit` posts, if enough exist.
+    fn: feedPage
+    starter: |
+      function feedPage(lists, hidden, cursor, limit) {
+        // merge, filter, remove duplicates, stop at limit
+        return lists[0].slice(0, limit).map(p => p[1])
+      }
+    tests:
+      - { in: [[[[9, 1, a], [5, 2, b]], [[7, 3, star]]], [], null, 3], out: [1, 3, 2] }
+      - { in: [[[[9, 1, a], [5, 2, b]], [[7, 3, star]]], [star], null, 3], out: [1, 2] }
+      - { in: [[[[8, 4, a], [8, 3, b], [8, 2, a]], [[8, 5, star]]], [], [8, 4], 10], out: [3, 2] }
+      - { in: [[[[9, 7, star], [6, 1, a]], [[9, 7, star], [4, 6, star]]], [], null, 3], out: [7, 1, 6] }
+      - { in: [[[], []], [], null, 5], out: [] }
+      - { in: [[[[9, 9, x], [8, 8, x], [7, 7, a], [6, 6, b]]], [x], null, 2], out: [7, 6] }
+      - { in: [[[[9, 9, a]], [[9, 8, s]], [[9, 10, t]]], [], [3, 1], 5], out: [] }
+      - { in: [[[[20, 11, a], [18, 12, b], [15, 13, c], [15, 10, a], [9, 4, b]], [[19, 30, s], [15, 12, s], [8, 29, s]], [[20, 12, t], [18, 12, b], [3, 2, t]]], [c], [20, 11], 6], out: [30, 12, 10, 4, 29, 2] }
+    solution: |
+      function feedPage(lists, hidden, cursor, limit) {
+        const blocked = new Set(hidden), seen = new Set(), at = lists.map(() => 0), out = []
+        const newer = (p, q) => p[0] > q[0] || (p[0] === q[0] && p[1] > q[1])
+        while (out.length < limit) {
+          let best = -1
+          for (let i = 0; i < lists.length; i++) {
+            if (at[i] < lists[i].length && (best < 0 || newer(lists[i][at[i]], lists[best][at[best]]))) best = i
+          }
+          if (best < 0) break
+          const post = lists[best][at[best]++]
+          if (cursor && !newer(cursor, post)) continue
+          if (blocked.has(post[2]) || seen.has(post[1])) continue
+          seen.add(post[1])
+          out.push(post[1])
+        }
+        return out
+      }
+    python: |
+      import heapq
+
+      def feedPage(lists, hidden, cursor, limit):
+          blocked, seen, out = set(hidden), set(), []
+          merged = heapq.merge(*lists, key=lambda p: (-p[0], -p[1]))
+          for ts, post_id, author in merged:
+              if len(out) == limit:
+                  break
+              if cursor and (ts, post_id) >= tuple(cursor):
+                  continue
+              if author in blocked or post_id in seen:
+                  continue
+              seen.add(post_id)
+              out.append(post_id)
+          return out
+    hints:
+      - "Each list is already sorted. Keep one position per list, and take the newest head each time."
+      - "Apply cursor, hidden and duplicate checks **before** you count a post towards the limit, so the page comes back full."
+      - "Compare the pair (ts, id), never ts alone."
+    complexity: "O(m × k) for m posts scanned over k lists. With a heap, O(m log k)"
+    say: "It is a k-way merge of sorted lists with three filters. I count towards the limit only after filtering, so a page is not short because of a block. With a handful of famous authors I scan the heads. With hundreds, I would use a heap."
+    why: "The last test holds the traps: posts with the same time, one post in two lists, a hidden author, and a cursor in the middle of a tie."
+  - id: block-late
+    type: choice
+    title: Blocked one second ago
+    level: 4
+    prompt: |
+      Ana posts a photo. It is pushed to 300 inboxes. One second later she blocks Ben, who already has the id in his inbox. The product rule is: **after a block is confirmed, the blocked person must not see the photo.** Which design keeps the rule?
+    options:
+      - { t: "When Ben opens his feed, check each post's author against current blocks before the content is returned", ok: true, why: "The decision uses the truth at the moment of viewing. It does not matter what the inbox still holds." }
+      - { t: "On a block, queue a job that removes all of Ana's post ids from Ben's inbox, with retries until it succeeds", why: "It is good housekeeping, but the rule is broken until the job runs. If the queue is 20 minutes behind, so is the block." }
+      - { t: "Delay every fan-out by ten seconds, so that a quick block can cancel the push before it reaches Ben", why: "It slows each post for everybody, and it fails for a block that comes at second eleven." }
+      - { t: "Give the inbox entries a short expiry time, so that old permissions disappear on their own soon after", why: "\"Soon\" is not \"after the block is confirmed\". It also empties the feeds of people who open the app rarely." }
+    why: "Copies made in the past cannot know about decisions made later. Check permission where the content is served. Keep the block list in a fast store, and send that one read to a copy that is known to be fresh. The clean-up job is still worth having, to save space."
+  - id: goal-celebration
+    type: sim
+    title: "Incident: the footballer posts"
+    level: 5
+    role: Feed team on-call
+    prompt: "21:47, World Cup semi-final. Users say that their friends' posts do not arrive."
+    meters:
+      - { id: fresh, label: Feed freshness, start: 20 }
+      - { id: read, label: Read path health, start: 80 }
+    start: s1
+    nodes:
+      s1:
+        text: "The fan-out queue is 22 minutes behind and growing. Feeds open quickly, but show old posts. What first?"
+        choices:
+          - { t: "Break the queue down by author and job size", to: s2, fx: { fresh: 0 }, say: "One post by an account with 40 million followers holds 80% of the workers. 900,000 small jobs wait behind it." }
+          - { t: "Start ten times as many workers", to: s1b, fx: { fresh: 5, read: -45 }, say: "Inserts hit the inbox stores ten times harder. Their CPU goes to 100%, and now feeds open slowly too." }
+          - { t: "Clear the queue, so that new posts flow again", to: lost, fx: { fresh: -10 }, say: "The queue is empty. So are 900,000 people's announcements." }
+      s1b:
+        text: "You moved the bottleneck onto the read path. Feed p99 is 4 seconds. What now?"
+        choices:
+          - { t: "Return to the old number of workers, and look at what is in the queue", to: s2, fx: { read: 40 }, say: "Reads recover. One 40-million-follower job is eating the workers." }
+          - { t: "Add inbox shards to carry the extra writes", to: slow, fx: { read: -20 }, say: "Moving data to new shards adds load to stores that are already full." }
+      s2:
+        text: "One giant job, 11 million inserts done, 29 million to go. How do you free the workers?"
+        choices:
+          - { t: "Stop the job, mark the author as pull-at-read, and let the small jobs run", to: s3, fx: { fresh: 55 }, say: "The backlog starts to fall at once. The post is still safe in the post store." }
+          - { t: "Give the giant job top priority, so that it finishes sooner", to: s2b, fx: { fresh: -10 }, say: "It gets every worker. Ordinary posts are now 31 minutes behind." }
+      s2b:
+        text: "The giant job is at 60 percent. The author has just posted a second photo."
+        choices:
+          - { t: "Stop pushing this author at all. Merge their posts at read time", to: s3, fx: { fresh: 50 }, say: "Both giant jobs disappear from the queue. Small jobs flow." }
+          - { t: "Let both jobs finish. It will be over in half an hour", to: slow, fx: { fresh: -20 }, say: "He scores again. He posts again." }
+      s3:
+        text: "Freshness is recovering. But one Redis shard is now at 100% CPU: each follower's feed reads this author's list, 250,000 times a second. What do you do?"
+        choices:
+          - { t: "Cache famous authors' lists inside each feed server for two seconds", to: s4, fx: { read: 25 }, say: "Reads of that key fall from 250,000 to a few hundred a second." }
+          - { t: "Add more Redis shards", to: s3b, fx: { read: -20 }, say: "The list is one key. It still lives on exactly one shard." }
+      s3b:
+        text: "The new shards are idle, and the hot one is still at 100 percent."
+        choices:
+          - { t: "Cache the list inside each feed server for two seconds", to: s4, fx: { read: 40 }, say: "The shard drops to 3% CPU." }
+          - { t: "Go back to pushing this author", to: slow, fx: { fresh: -40 }, say: "The queue is 20 minutes behind again. You are where you started." }
+      s4:
+        text: "Reads are healthy. New reports: some users see the photo **twice**. 11 million inboxes already hold it, and the merge adds it again."
+        choices:
+          - { t: "Remove duplicates by post id in the merge, and leave the old copies where they are", to: s5, fx: { fresh: 5, read: 5 }, say: "One line in the feed service. The copies fall out of the 800-entry inboxes on their own." }
+          - { t: "Run a job that deletes the 11 million copies", to: slow, fx: { fresh: -30 }, say: "It runs in the fan-out queue. Ordinary posts are late again." }
+      s5:
+        text: "All green at 22:20. What is the lasting change?"
+        choices:
+          - { t: "Split large fan-outs into small chunks in their own lane, and choose push or pull by active followers × posting rate", to: win, fx: { fresh: 10 }, say: "In the next match, the large lane falls 12 minutes behind. Nobody notices, because small posts have their own lane." }
+          - { t: "Switch every account above 1,000 followers to pull", to: half, fx: { read: -35 }, say: "Now an average feed merges 60 lists instead of 3. Opening the app is slow for everyone." }
+      win: { text: "You found the shape of the work before adding power, moved one author to the other strategy, and isolated large jobs from small ones.", end: win }
+      half: { text: "The incident is over, but the cure is a permanent tax on each read. The threshold must follow cost, not fear.", end: partial }
+      slow: { text: "The outage lasted the whole match. More power or more work in the same queue never fixed the shape of the problem.", end: fail }
+      lost: { text: "Those jobs were the only record of which inboxes still needed the posts. Feeds have silent holes, and a full rebuild takes the night.", end: fail }
+    why: "A queue with one giant job and many small ones is a fairness problem, not a capacity problem. Fix the mix first. Then follow the load to where you moved it."

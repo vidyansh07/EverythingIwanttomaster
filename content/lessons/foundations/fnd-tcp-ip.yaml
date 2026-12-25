@@ -1,0 +1,345 @@
+id: fnd-tcp-ip
+track: foundations
+title: TCP, UDP, QUIC and congestion
+minutes: 35
+hook: |
+  A customer in Singapore must copy 200 GB to your service in Virginia. Both sides have 1 Gbit/s links, so it should take
+  27 minutes. The copy runs at 2.4 Mbit/s and will take almost **eight days**. They buy a 10 Gbit/s link. It still runs at 2.4 Mbit/s.
+  Nothing is broken, no packet is lost, and nobody is limiting them on purpose.
+predict:
+  q: |
+    A sender may have at most 64 KB of unconfirmed data in flight. One round trip from Singapore to Virginia takes 220 ms.
+    What is the highest speed it can reach, and why does a faster link not help?
+  a: |
+    It sends 64 KB, then waits 220 ms for the confirmation. So `65,535 bytes × 8 / 0.22 s ≈ 2.4 Mbit/s`.
+    The link is empty for most of that time. Speed is limited by *window ÷ round trip*, and a wider link changes neither.
+layers:
+  child: |
+    You post pages of a book to a friend, and your friend writes back "got it". If you may only have two pages in the post
+    at a time, you spend all day waiting for letters. A wider road does not help. Being allowed to post more pages does.
+  client: |
+    Speed over a long distance depends on more than the size of the line. The two computers agree how much data may be on
+    its way before they stop and wait. If that limit is small, a bigger line stays mostly empty. We raise the limit or use
+    several connections at once, and the line you already pay for fills up.
+  engineer: |
+    TCP throughput is bounded by `min(cwnd, rwnd) / RTT`. The receive window protects the receiver, the congestion window
+    protects the network. To fill a path you need a window of at least the bandwidth-delay product, and a loss rate that
+    does not keep cutting `cwnd`. QUIC keeps the same limits but removes blocking between streams and merges the TLS handshake.
+diagram:
+  caption: Two limits and one queue decide the speed
+  nodes:
+    - { id: app, label: Sending app, x: 0, y: 1, kind: service }
+    - { id: snd, label: Sender TCP, sub: cwnd and send buffer, x: 1, y: 1, kind: compute }
+    - { id: rtr, label: Slowest router, sub: a queue that can fill, x: 2, y: 0, kind: queue }
+    - { id: rcv, label: Receiver TCP, sub: rwnd = free buffer, x: 3, y: 1, kind: compute }
+    - { id: reader, label: Receiving app, x: 4, y: 1, kind: service }
+  edges:
+    - { from: app, to: snd, label: write }
+    - { from: snd, to: rtr, label: segments }
+    - { from: rtr, to: rcv }
+    - { from: rcv, to: reader, label: read }
+    - { from: rcv, to: snd, label: ACK + rwnd, dashed: true }
+  steps:
+    - { focus: [app, snd], say: "The app writes bytes. TCP numbers every byte, cuts the stream into segments, and keeps a copy until the receiver confirms it." }
+    - { focus: [snd, rtr], say: "The sender may have only `min(cwnd, rwnd)` bytes unconfirmed. `cwnd` is its own guess of what the **network** can carry." }
+    - { focus: [rtr], say: "If data arrives faster than the slowest link can send it, a queue grows. Delay rises first. When the queue is full, packets are dropped." }
+    - { focus: [rcv, reader], say: "If the app reads slowly, the receive buffer fills and `rwnd` shrinks, even to zero. That protects the **receiver**." }
+    - { focus: [rcv, snd], say: "ACKs carry the next byte expected and the free window. Missing or repeated ACKs tell the sender that something was lost." }
+sections:
+  - h: What TCP adds to a network that promises nothing
+    md: |
+      IP moves packets with no guarantee. They can be lost, duplicated, reordered or delayed. UDP adds little more than ports and a
+      checksum. TCP adds four things:
+
+      - **Reliability**: numbered bytes, confirmations (ACKs), and sending again what was lost.
+      - **Order**: the app reads bytes in the order they were written.
+      - **Flow control**: do not drown the receiver.
+      - **Congestion control**: do not drown the network.
+
+      One thing it does **not** add is messages. TCP carries a stream of bytes. Two `send` calls may arrive in one `recv`, and one
+      `send` may need five. Your protocol must mark where a message ends, with a length in front or a separator.
+  - h: Two windows, and the bandwidth-delay product
+    md: |
+      A path holds `bandwidth × round trip` bytes in flight. This is the **bandwidth-delay product**, BDP. For 1 Gbit/s and
+      220 ms it is 27.5 MB. A smaller window leaves the path partly empty.
+
+      The TCP header has only 16 bits for the window, so 65,535 bytes is the most it can say. The *window scale* option,
+      agreed in the first two packets, multiplies that number. If an old firewall removes the option, you get the story above.
+
+      The congestion window starts small, at about 10 segments (RFC 6928), roughly 14 KB. In **slow start** it doubles every round trip.
+      So a new connection is slow even on a fast link, and short transfers may finish before it speeds up.
+      This is the main reason to reuse connections.
+    reveal:
+      q: "A new connection has a 150 ms round trip. The server sends 584 KB, which is 400 segments. How many round trips of data are needed, with no loss?"
+      a: |
+        The rounds carry 10, 20, 40, 80, 160 and then the last 90 segments. That is **6 round trips**, or 900 ms, plus one for the TCP
+        handshake and one for TLS 1.3. On a warm connection with a large window, the same answer could take little more than one.
+  - h: How a sender notices trouble
+    md: |
+      | Signal | Meaning | Reaction |
+      |---|---|---|
+      | Three duplicate ACKs, or SACK showing holes | One packet is lost, but later ones arrive | Resend at once, cut `cwnd` (CUBIC keeps 70 percent) |
+      | Timeout, no ACKs at all | The path may be dead or badly full | Drop `cwnd` to one segment and start again |
+      | Round-trip time rises | A queue is growing | BBR tracks the lowest round trip to keep queues short. CUBIC mostly ignores a rise |
+
+      **CUBIC**, the Linux default, treats loss as the signal of congestion. Two things follow. On a wireless link that loses packets for other reasons, it slows
+      down without need. On a router with a huge buffer, it fills the whole queue before it sees any loss, so everyone's
+      delay rises. This is called **bufferbloat**.
+
+      **BBR**, from Google, estimates the delivery rate and the lowest round trip, and sends at about that rate. It does well on long paths
+      with random loss. Its first version can take more than its fair share from CUBIC flows, so test it before you change a shared fleet.
+  - h: Head-of-line blocking, and why QUIC exists
+    md: |
+      TCP must deliver bytes in order. If packet 5 is lost, packets 6 to 50 wait in the kernel until 5 arrives again, at least one
+      round trip later. If those packets belong to 30 unrelated requests, all 30 wait.
+
+      **QUIC** (RFC 9000) runs over UDP and moves reliability into the library, usually in user space:
+
+      - Each **stream** has its own order. A lost packet delays only the streams that had data in it.
+      - TLS 1.3 is part of the handshake, so a new connection needs one round trip, not two.
+      - A **connection ID** names the connection, so it survives a move from Wi-Fi to mobile data.
+
+      QUIC is not "TCP without congestion control". It still has a congestion window, shared by all streams. It also costs more CPU per byte, and
+      some company networks block UDP, so clients need TCP as a fallback.
+
+      Use plain UDP when late data is useless: voice, video calls, games. An old audio frame that arrives again after 200 ms has no value.
+  - h: How connections end, and leak
+    md: |
+      The side that closes **first** keeps the socket in `TIME_WAIT`, for 60 seconds on Linux, so late packets cannot enter a new connection.
+      With the default 28,232 local ports, one client address can open only about 470 short connections a second to one server address and port.
+      The answer is a connection pool, not a kernel setting.
+
+      `CLOSE_WAIT` is different. The other side closed, and **your program never called close**. A growing count is a leak in your code.
+real:
+  name: "The 1986 congestion collapse"
+  md: |
+    In October 1986, the speed between Lawrence Berkeley Laboratory and UC Berkeley fell from 32 kbit/s to 40 bit/s, about a thousand times slower. The two
+    sites are 400 yards apart. Van Jacobson's 1988 paper *Congestion Avoidance and Control* describes why. Senders resent packets that were only delayed,
+    the copies filled the queues, and the network carried mostly copies. His fixes, slow start, better timeout estimates and cutting the window on loss,
+    are still the base of TCP today. The general lesson is that **retries without back-off turn overload into collapse**, in networks and in your own services.
+numbers:
+  - { n: window ÷ RTT, what: upper limit on the speed of one connection }
+  - { n: 64 KB, what: largest window without the window scale option }
+  - { n: 10 segments, what: "usual initial congestion window, about 14 KB" }
+  - { n: 1 RTT / 2 RTT, what: "setup of a new QUIC connection, against TCP plus TLS 1.3" }
+  - { n: "≈470/s", what: "new connections from one Linux client address to one server port, limited by 60 s of TIME_WAIT" }
+say: |
+  "One TCP connection can go no faster than its window divided by the round trip. The receive window protects the receiver, and the congestion window
+  protects the network. The window starts at about ten segments and doubles each round trip, so new connections are slow, and I reuse them. When a transfer
+  is slow, I ask which limit applies: the receiver, the network or the app itself, and `ss -ti` shows me. TCP also delivers in order, so one lost packet blocks everything behind
+  it. QUIC fixes that by giving each stream its own order over UDP, and it saves a round trip by joining the TLS handshake. It does not remove congestion control."
+traps:
+  - "Saying \"UDP is faster than TCP\". UDP does less. A bulk copy over UDP needs its own acknowledgements and congestion control, or it harms everyone."
+  - "Treating one `recv` call as one message. It works on localhost and fails on real networks."
+  - "Buying bandwidth for a problem caused by round trips."
+  - "Fixing `TIME_WAIT` with kernel settings when the real cause is a new connection for every request."
+cards:
+  - { q: "What is the upper limit on the speed of one TCP connection?", a: "`min(cwnd, rwnd) / RTT`." }
+  - { q: "What does each of the two windows protect?", a: "`rwnd` protects the receiver's buffer. `cwnd` protects the network." }
+  - { q: "What is the bandwidth-delay product?", a: "Bandwidth × round trip: the bytes in flight needed to keep a path full." }
+  - { q: "Why does TCP react more strongly to a timeout than to three duplicate ACKs?", a: "Duplicate ACKs prove that later packets still arrive. A timeout means that nothing is known to arrive." }
+  - { q: "What does QUIC fix that HTTP/2 over TCP cannot?", a: "Loss in one stream no longer blocks the others, because each stream has its own order." }
+  - { q: "Growing CLOSE_WAIT: whose fault is it?", a: "Your program. The other side closed, and you never closed the socket." }
+  - { q: "What is bufferbloat?", a: "Large queues that fill before any packet is dropped, so delay grows for everyone while no loss is seen." }
+links:
+  - { t: "RFC 9293: Transmission Control Protocol", u: "https://www.rfc-editor.org/rfc/rfc9293" }
+  - { t: "RFC 9000: QUIC", u: "https://www.rfc-editor.org/rfc/rfc9000" }
+  - { t: "Jacobson: Congestion Avoidance and Control", u: "https://people.eecs.berkeley.edu/~sylvia/cs268/papers/congavoid.pdf" }
+games:
+  - id: cwnd-trace
+    type: trace
+    title: Follow the congestion window
+    level: 4
+    prompt: "Play the sender. Use the textbook Reno rules below, and count in whole segments."
+    setup: |
+      - `cwnd` starts at 10. The slow start threshold, `ssthresh`, is 40. The receiver's window is huge.
+      - Below `ssthresh`, `cwnd` doubles every round trip, but it does not pass `ssthresh`. At or above it, `cwnd` grows by 1 every round trip.
+      - Three duplicate ACKs: `ssthresh` becomes half of the data in flight, and `cwnd` continues from that value.
+      - Timeout: `ssthresh` becomes half of the data in flight, and `cwnd` becomes 1.
+      - Every round sends exactly `cwnd` segments.
+    steps:
+      - { q: "Rounds 1 and 2 send 10 and 20 segments. How many does round 4 send?", a: ["41"], why: "Round 3 sends 40, which reaches the threshold. From there growth is one segment per round trip, so round 4 sends 41." }
+      - { q: "In round 5, one segment is lost and three duplicate ACKs arrive. What is `ssthresh` now?", a: ["21"], why: "Round 5 had 42 segments in flight, and half of that is 21." }
+      - { q: "How many segments does the next round send?", a: ["21"], why: "After fast recovery, `cwnd` continues at the new threshold. The connection does not start from the beginning, because later packets did arrive." }
+      - { q: "The round after that sends 22 segments, and all are lost. A timeout follows. What are `cwnd` and `ssthresh`?", a: ["cwnd 1, ssthresh 11"], options: ["cwnd 1, ssthresh 11", "cwnd 11, ssthresh 11", "cwnd 10, ssthresh 22", "cwnd 1, ssthresh 21"], why: "Silence is the stronger signal. The sender forgets its estimate of the path and starts from one segment." }
+      - { q: "Counting the round with 1 segment as the first, how many segments does the fifth round after the timeout send?", a: ["11"], why: "The rounds send 1, 2, 4, 8, and then doubling would give 16, but slow start stops at `ssthresh`, which is 11." }
+    why: "One lost packet halves the speed. One timeout costs several round trips to climb back. That is why a small amount of loss hurts most on long paths, where each round trip is slow. CUBIC changes the growth curve, but keeps this structure."
+  - id: read-too-much
+    type: bug
+    title: The reader that breaks in production
+    level: 4
+    lang: python
+    prompt: |
+      Each message is a 4-byte length followed by JSON. The tests send the length, sleep 50 ms, then send the body, and they all pass.
+      In production almost every read fails inside `struct.unpack`. Which line is at fault?
+    code: |
+      def recv_exact(sock, n):
+          parts = []
+          while n > 0:
+              chunk = sock.recv(65536)
+              if not chunk:
+                  raise ConnectionError("closed in the middle of a message")
+              parts.append(chunk)
+              n -= len(chunk)
+          return b"".join(parts)
+
+      def read_message(sock):
+          size = struct.unpack("!I", recv_exact(sock, 4))[0]
+          if size > MAX_MESSAGE:
+              raise ValueError("message too large")
+          return json.loads(recv_exact(sock, size))
+    bug: "        chunk = sock.recv(65536)"
+    fix: |
+      Never ask for more than you still need:
+      ```python
+      chunk = sock.recv(min(n, 65536))
+      ```
+      Or keep a buffer on the connection, and leave the extra bytes there for the next call. That also saves system calls.
+    why: |
+      `recv` returns whatever has arrived, up to the limit. In production, the length and the body arrive together, so the read for 4 bytes returns the header **and**
+      the body. `unpack` then receives more than 4 bytes and fails. The sleep in the tests hid this, because it made the packets look like messages.
+      The loop handles reads that are too *short*. The fault is a read that is too *long*.
+    hint: What does the call that wants 4 bytes return, if the whole message is already in the kernel's buffer?
+  - id: what-limits-it
+    type: sort
+    title: What is limiting this connection?
+    level: 5
+    prompt: "Each line comes from `ss`, a packet capture or a dashboard. Choose the cause of the slowness."
+    buckets: [Receiver too slow, Network path, Sending app, Connection churn]
+    items:
+      - { t: "The capture shows the window field falling to 0, then a pause, then a window update", b: 0, why: "Zero window means that the receive buffer is full. The receiving program is not reading fast enough." }
+      - { t: "`cwnd` is 40, but only 3 segments are ever in flight. `ss` prints `app_limited`", b: 2, why: "The network would carry more. The program does not hand over enough data." }
+      - { t: "The `retrans` counter keeps climbing and `cwnd` stays near 4", b: 1, why: "Repeated loss keeps cutting the congestion window." }
+      - { t: "Ping rises from 20 ms to 400 ms whenever the nightly backup runs. No packets are lost", b: 1, why: "The backup fills a long queue at the slowest link. This is bufferbloat, a path problem with no loss." }
+      - { t: "`connect()` fails with \"cannot assign requested address\". There are 28,000 sockets in TIME_WAIT to one database address", b: 3, why: "The local ports are used up by short connections. Use a pool." }
+      - { t: "On the receiving host, `Recv-Q` stays full while the process uses 100% of one core to parse JSON", b: 0, why: "Bytes have arrived and wait in the kernel. The parser is the limit." }
+      - { t: "The sender's `Send-Q` is empty most of the time, and its process waits on a slow disk", b: 2, why: "TCP has nothing to send." }
+      - { t: "Server CPU is spent on TLS handshakes, and every request arrives from a new client port", b: 3, why: "Each request pays for a new connection and a new slow start." }
+    why: "Ask three questions in order. Does the sender have data? Does the receiver have room? If both are true, look at the path: loss, or a growing queue. Then check whether the connections live long enough to matter."
+  - id: voice-transport
+    type: choice
+    title: Transport for a voice agent
+    level: 5
+    prompt: |
+      A phone app streams the user's voice to an AI agent as one small audio frame every 20 ms. The mobile network has a 150 ms round trip and loses 3 percent of packets.
+      A frame that is more than 100 ms late cannot be used. The speech model can hide a few missing frames. Which designs meet the deadline? **Select all that apply.**
+    options:
+      - { t: "RTP over UDP, with a small jitter buffer and some redundancy between packets", ok: true, why: "This is what WebRTC does. A lost frame is repaired from redundancy or skipped, and the next frame is never delayed." }
+      - { t: "TCP with `TCP_NODELAY`, so that every small frame leaves at once", why: "It removes the delay when sending. But after a loss, the kernel holds all later frames until the resend arrives, more than 150 ms later." }
+      - { t: "QUIC datagrams with your own sequence numbers, and no resending", ok: true, why: "The datagram extension (RFC 9221) gives encryption and congestion control without reliability or order, which is what late audio needs." }
+      - { t: "One long QUIC stream for the whole call, since QUIC has no head-of-line blocking", why: "QUIC removes blocking *between* streams. Inside one stream, bytes are still in order, so a lost frame blocks the ones after it." }
+      - { t: "TCP with BBR, because BBR does not slow down on random loss", why: "BBR keeps the speed high, but speed is not the problem here. The missing bytes still block the later ones for a round trip." }
+    why: "The deadline is shorter than one round trip, so *any* design that waits for a resend fails. Only unordered delivery, with loss that is hidden or repaired in advance, can work."
+    hint: How long does it take, at least, to learn that a packet is lost and receive it again?
+  - id: ack-machine
+    type: code
+    title: Build the receiver's ACK logic
+    level: 4
+    prompt: |
+      Write `receive(start, segments)`. Each segment is `[seq, length]`, in the order of arrival. The receiver keeps data that arrives early. After **every** segment it sends an ACK
+      with the number of the next byte it needs.
+
+      Return `[acks, resends]`:
+      - `acks`: the ACK sent after each segment.
+      - `resends`: the ACK numbers for which the sender sees a **third duplicate** and resends at once. An ACK is a duplicate when it equals the ACK before it. For the first segment, the ACK before it is `start`, from the handshake. A fourth or later duplicate adds nothing.
+
+      Segments may overlap, repeat, or be old data that you already have.
+    fn: receive
+    starter: |
+      function receive(start, segments) {
+        const acks = [], resends = []
+        // keep early data, and move the next expected byte forward
+        return [acks, resends]
+      }
+    tests:
+      - { in: [0, [[0, 100], [100, 100], [200, 100]]], out: [[100, 200, 300], []] }
+      - { in: [0, [[0, 100], [200, 100], [300, 100], [400, 100], [100, 100]]], out: [[100, 100, 100, 100, 500], [100]] }
+      - { in: [1000, [[1100, 50], [1000, 50], [1050, 50]]], out: [[1000, 1050, 1150], []] }
+      - { in: [0, [[0, 100], [50, 100], [0, 100], [120, 10]]], out: [[100, 150, 150, 150], []] }
+      - { in: [0, [[10, 10], [30, 10], [50, 10], [70, 10], [0, 10], [20, 10], [40, 10], [60, 10]]], out: [[0, 0, 0, 0, 20, 40, 60, 80], [0]] }
+      - { in: [5, []], out: [[], []] }
+      - { in: [0, [[300, 100], [100, 250], [0, 100]]], out: [[0, 0, 400], []] }
+      - { in: [0, [[0, 10], [20, 10], [30, 10], [40, 10], [10, 10], [60, 10], [70, 10], [80, 10], [90, 10]]], out: [[10, 10, 10, 10, 50, 50, 50, 50, 50], [10, 50]] }
+    solution: |
+      function receive(start, segments) {
+        const acks = [], resends = []
+        let next = start, dups = 0
+        let early = []
+        for (const [seq, len] of segments) {
+          const before = next
+          early.push([seq, seq + len])
+          early.sort((a, b) => a[0] - b[0])
+          while (early.length && early[0][0] <= next) next = Math.max(next, early.shift()[1])
+          acks.push(next)
+          dups = next === before ? dups + 1 : 0
+          if (dups === 3) resends.push(next)
+        }
+        return [acks, resends]
+      }
+    python: |
+      import heapq
+
+      def receive(start, segments):
+          acks, resends, early = [], [], []
+          nxt, dups = start, 0
+          for seq, length in segments:
+              before = nxt
+              heapq.heappush(early, (seq, seq + length))
+              while early and early[0][0] <= nxt:
+                  nxt = max(nxt, heapq.heappop(early)[1])
+              acks.append(nxt)
+              dups = dups + 1 if nxt == before else 0
+              if dups == 3:
+                  resends.append(nxt)
+          return [acks, resends]
+    hints:
+      - "Keep one number, the next byte you need, and a set of early ranges."
+      - "After each arrival, take the early range with the smallest start. While it starts at or before the next byte, use it."
+      - "An old range may end before the next byte, so use `max` and never move backwards."
+    complexity: "O(n log n) with a heap, O(n) space for early data"
+    say: "I keep the next expected byte and a heap of early ranges ordered by start. Each arrival goes into the heap, and I pop while the smallest range touches the next byte. The ACK is always that number, so a hole produces duplicate ACKs. The third duplicate is the sender's signal to resend without waiting for a timeout."
+    why: "The ACK is cumulative: it says \"I have everything before this byte\". So one hole freezes the number, however much data arrives behind it. SACK improves this by also listing the early ranges, so the sender knows exactly which parts are missing."
+  - id: slow-copy-call
+    type: sim
+    title: "Client call: \"your service is throttling us\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "The copy from Singapore runs at 2.4 Mbit/s on a 1 Gbit/s line. The migration deadline is Monday. It is Thursday."
+    meters:
+      - { id: trust, label: Customer trust, start: 50 }
+      - { id: time, label: Time left, start: 80 }
+    start: s1
+    nodes:
+      s1:
+        text: "Their IT lead says: \"We pay for a gigabit. Your side must be limiting us.\" What do you do first?"
+        choices:
+          - { t: "Ask to run `ss -ti` on the sender during the copy, and measure the round trip", to: s2, fx: { trust: 10, time: -5 }, say: "\"I want to see which limit we are hitting before I blame anyone.\" They agree and share a screen." }
+          - { t: "Suggest that they use their spare 10 Gbit/s line for the weekend", to: s1b, fx: { trust: -15, time: -30 }, say: "They move the traffic overnight. The copy still runs at 2.4 Mbit/s." }
+          - { t: "Show that your servers are idle, and ask them to call their provider", to: s1b, fx: { trust: -25, time: -25 }, say: "You are right about your servers. The provider tests the line, finds a clean gigabit, and closes the ticket." }
+      s1b:
+        text: "It is Friday. Nothing has changed, and their director has joined the call."
+        choices:
+          - { t: "Say that you guessed, and that you now want to measure one live connection", to: s2, fx: { trust: 5 }, say: "The director says: \"Good. Measure.\"" }
+          - { t: "Propose to compress the files first", to: late, fx: { trust: -15, time: -40 }, say: "The dataset is already compressed video. You save 1 percent and lose a day." }
+      s2:
+        text: "Round trip: 220 ms. Retransmissions: 0. `cwnd` is 88 segments, about 128 KB. The receiver's window never goes above 65,535 bytes, and `ss` says the sender is `rwnd_limited`. What do you tell them?"
+        choices:
+          - { t: "\"Only 64 KB may be in flight, so we send 64 KB per round trip. The line is mostly empty.\"", to: s3, fx: { trust: 20 }, say: "`65,535 × 8 / 0.22` is 2.4 Mbit/s, exactly the speed they see. The room goes quiet, in a good way." }
+          - { t: "\"The route is losing packets, so we should change the provider's path.\"", to: s2b, fx: { trust: -15, time: -15 }, say: "Their network engineer points at the screen: zero retransmissions." }
+          - { t: "\"The sender should use BBR for a path this long.\"", to: s2b, fx: { trust: -5, time: -15 }, say: "They switch it. No change, because the congestion window was never the limit." }
+      s2b:
+        text: "The numbers are still on the screen: `cwnd` at twice the data in flight, no loss, receive window stuck at 65,535."
+        choices:
+          - { t: "Correct yourself: the receive window is the limit, and 65,535 is a suspicious number", to: s3, fx: { trust: 5 }, say: "It is the largest value that fits in 16 bits. So window scaling is not active." }
+          - { t: "Raise the initial congestion window on the sender", to: late, fx: { time: -30, trust: -15 }, say: "`cwnd` was already larger than the window that the receiver allows. The weekend passes." }
+      s3:
+        text: "Two captures explain it. Their host sends the window scale option in its first packet. At your side, the option is gone. An old firewall at their site removes it. How do you finish by Monday?"
+        choices:
+          - { t: "Run 64 connections in parallel today, and ask their security team to allow the option as the lasting fix", to: win, fx: { trust: 20, time: 15 }, say: "64 × 2.4 is about 150 Mbit/s. The 200 GB arrive in about three hours. The firewall change goes through their normal process." }
+          - { t: "Ask them to route the copy around the firewall until Monday", to: refused, fx: { trust: -30, time: -20 }, say: "Their security team says no, and asks why a vendor suggested it." }
+          - { t: "Run 64 connections in parallel, and close the ticket", to: patched, fx: { time: 15 }, say: "The data arrives. The firewall still removes the option." }
+      win: { text: "You measured, named the exact limit, met the deadline with a safe workaround, and gave the owner a lasting fix. The customer now trusts your diagnosis.", end: win }
+      patched: { text: "The deadline is met. Next month their video backups to another region hit the same wall, and they learn that you knew the cause.", end: partial }
+      refused: { text: "You found the cause, then asked a customer to bypass a security control for convenience. The copy is late and the relationship is colder.", end: fail }
+      late: { text: "Monday arrives with 30 percent of the data copied. The evidence was on the screen the whole time.", end: fail }
+    why: "Speed = window ÷ round trip. A `cwnd` larger than the data in flight, no loss and a window stuck at 65,535 point to one thing: window scaling is off. Parallel connections multiply the window, which is why many copy tools use them."

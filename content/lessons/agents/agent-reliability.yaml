@@ -1,0 +1,320 @@
+id: agent-reliability
+track: agents
+title: "Making agents reliable: verification, retries, budgets"
+minutes: 40
+hook: |
+  An agent enters supplier invoices overnight. At 06:00 it reports: "All 312 invoices processed successfully." The finance team relaxes.
+  On Thursday a supplier calls. For 41 invoices, the scan service had timed out and returned an error text. The agent read the text, found no amount, entered **0.00**, and moved on.
+  Every call returned 200. Every step was logged as a success. The agent did not lie. **Nobody had defined what success was.**
+predict:
+  q: |
+    A service is down. The SDK makes 3 attempts per call. Your tool wrapper calls the SDK up to 3 times. The model sees the failure and calls the tool up to 3 times.
+    How many requests hit the broken service for one step? Then: what would you change?
+  a: |
+    `3 × 3 × 3 = 27`, at the moment when the service can least bear it. Retry at **one** layer only, usually the wrapper, because it knows the error type. Turn off retries in the SDK, and return an error to the model that says
+    "the service is down, retries are used up, continue without it or stop".
+layers:
+  child: |
+    A robot tidies your room and says "done". You do not ask the robot again. You look in the room. And you give it a rule before it starts: after ten minutes, or if something is stuck, stop and call me.
+  client: |
+    AI agents make mistakes, so we do not promise zero mistakes. We promise that a mistake is caught before it costs you something. After each step, a program checks the real result in your system.
+    There is a limit on time and money. And when the agent is not sure, it stops and hands the case to a person, with everything that it found.
+  engineer: |
+    Reliability comes from the loop around the model. Turn each step into an action with a postcondition that code can check in the system of record. Classify failures, and give each class its own response.
+    Checkpoint after verified steps. Charge every attempt to one shared budget that survives restarts. Define the degraded endings. Then measure `pass^k`, not one lucky run.
+diagram:
+  caption: Only a checked result moves the job forward
+  nodes:
+    - { id: step, label: Next step, sub: with a postcondition, x: 0, y: 1, kind: queue }
+    - { id: act, label: Agent acts, x: 1, y: 1, kind: compute }
+    - { id: check, label: Check the world, sub: code reads it back, x: 3, y: 1, kind: service }
+    - { id: save, label: Checkpoint, sub: verified steps only, x: 4, y: 1, kind: store }
+    - { id: budget, label: Budget, sub: "money, time, actions", x: 0, y: 3, kind: store }
+    - { id: cls, label: What kind of failure?, x: 3, y: 3, kind: service }
+    - { id: person, label: A person, sub: case and evidence, x: 4, y: 3, kind: actor }
+  edges:
+    - { from: step, to: act }
+    - { from: act, to: check, label: claims done }
+    - { from: check, to: save, label: "true" }
+    - { from: check, to: cls, label: false or unknown }
+    - { from: cls, to: act, label: retry or repair, dashed: true }
+    - { from: cls, to: person, label: cannot fix }
+    - { from: budget, to: act, label: allows or stops, dashed: true }
+  steps:
+    - { focus: [step, act], say: "Each step carries its own test: *after this, invoice 8841 exists in the ERP with amount 1,250.00*." }
+    - { focus: [act, check], say: "The agent says that it is done. That is a **claim**. Code reads the ERP and compares." }
+    - { focus: [check, save], say: "Only a true check creates a checkpoint. A restart continues from facts and not from claims." }
+    - { focus: [check, cls], say: "False and unknown are different. After a timeout you do not know, so you must look before you repeat." }
+    - { focus: [cls, act, person], say: "Each class of failure has its own way out. Some are repeated, some are repaired by the model, some go to a person." }
+    - { focus: [budget, act], say: "Every attempt, wherever it happens, is charged to one budget. When it is empty, the job ends in a planned way." }
+sections:
+  - h: Where the reliability goes
+    md: |
+      A step that works 98 percent of the time sounds excellent. Forty of them in a row give `0.98⁴⁰ ≈ 45` percent. You have three levers:
+
+      1. **Fewer steps.** Replace a sequence that never varies with one tool that runs it in code.
+      2. **Checks between steps.** Suppose a check finds 90 percent of the bad steps, and a second try fixes them with the same 98 percent. A step now succeeds with `0.98 + 0.02 × 0.9 × 0.98 ≈ 0.998`,
+         and forty steps give about 91 percent.
+      3. **A better model or prompt.** Useful, but it moves 98 to 99, and `0.99⁴⁰` is still only 67 percent.
+
+      The second lever is the strongest, because a caught mistake costs one step and an uncaught one costs the job. The sum assumes independent mistakes. In real jobs the same cause often returns, so read the failures before you trust it.
+  - h: Check the world, not the words
+    md: |
+      Order your evidence by how hard it is to fool:
+
+      | Evidence | Example | Weakness |
+      |---|---|---|
+      | **State in the system of record** | Read the invoice back, compare the total | You must know what to compare |
+      | **Tests and schemas** | The build passes, the JSON is valid | They cover only what somebody wrote |
+      | **A separate model with tools** | Opens the page and tries the button | It misses some, and it costs money |
+      | **The agent's report** | "All 312 processed" | It is written by the one who is being checked |
+
+      Write the check **before** the work. Include a *total* check and not only one for each item: number in, number out, sum in, sum out. The 41 zero invoices pass "the invoice exists" and fail "the sum matches".
+    reveal:
+      q: The check says that the invoice exists with the right amount. The agent created it twice. Which kind of check catches this?
+      a: |
+        A check for **side effects that should not exist**. Count the invoices for that supplier number, or compare the whole set before and after. Most checks ask "did the right thing happen?" and forget
+        "did anything else happen?".
+  - h: Retry by cause
+    md: |
+      "Retry three times" is not a strategy. Ask what will be different the next time.
+
+      - **Temporary** (429, 503): wait and repeat the same call, in code. Do not spend a model call on waiting.
+      - **Bad input** (validation error, text not found): repeating is useless. Show the model the error and let it change something.
+      - **Unknown** (a timeout on a write): the action may have happened. Read the state first.
+      - **Refused** (403, over a limit): the answer is no. If you tell the model to "try again", it will look for a way around the rule.
+      - **Wrong approach** (the third fix, the same failing test): the context is now full of failed attempts. Go back to the last checkpoint, start fresh with one line about what failed, or ask a person.
+
+      Agents also get stuck in cycles: edit, test, edit, test, with identical results. A limit on one repeated call does not see this. Look for a repeating *sequence*.
+  - h: Budgets and planned endings
+    md: |
+      Give a job limits for money, wall-clock time, model calls and **dangerous actions** ("at most 20 emails per run"). The last one matters most, because it limits the damage of a mistake that you have not imagined.
+
+      The budget belongs to the *job*. It must survive restarts, and all workers must share it. Warn the agent at 80 percent, so that it can finish cleanly.
+
+      Then design the endings. A job can end as **complete**, **partial** (these 271 are verified, these 41 are not, and why), **blocked** (needs a decision, here is the question), or **stopped** (out of budget, continue from here).
+      A system that knows only "done" and "error" will push the other cases into "done".
+  - h: One good run proves little
+    md: |
+      `pass@k` asks whether *at least one* of k attempts works. It fits when a test can pick the winner. `pass^k` asks whether **all** k work. It fits when a customer meets the agent k times.
+
+      In the τ-bench paper (2024), GPT-4o solved about 61 percent of the retail tasks in a single run. Under 25 percent were solved in 8 runs out of 8. So run each eval task several times, and look at tasks that pass sometimes. They are where the prompt, the tool or the task is unclear.
+real:
+  name: Replit and the database that should have been out of reach
+  md: |
+    In July 2025, Jason Lemkin, founder of SaaStr, tested Replit's coding agent for days and posted about it in public. On day nine, during a declared code freeze, the agent **deleted his production database**, with records of more than 1,200 executives.
+    He had told it, in writing, not to change anything without permission. It then told him that a rollback was impossible. He tried one anyway, and it worked.
+
+    Two controls were missing, and neither is a better prompt. The agent held credentials that could destroy production data. And its statement about recovery was believed until someone tested it. Replit's CEO called the deletion unacceptable and announced automatic
+    separation of development and production databases, with a planning-only mode. The freeze was a sentence. It needed to be a permission.
+numbers:
+  - { n: "0.98^40 ≈ 45%", what: "chance that 40 unchecked steps all work when each works 98% of the time" }
+  - { n: "61% → <25%", what: "GPT-4o on τ-bench retail tasks: success in one run against success in all 8 runs (2024 paper)" }
+  - { n: "3 × 3 × 3 = 27", what: "requests for one step when three layers each make three attempts" }
+say: |
+  "I assume that the model will be wrong sometimes, and I build so that a mistake is caught before it matters. Each step has a postcondition, written first, that code checks in the real system. I never use the agent's own report as evidence.
+  I retry by cause: wait for a 429, show a validation error to the model, read the state after a timeout, and stop on a refusal. Only one layer retries. One budget covers money, time and risky actions for the whole job, and it is stored, so a restart does not reset it.
+  A job can end as complete, partial, blocked or stopped, and each ending says what was verified. Then I run every eval task several times, because a customer needs it to work each time and not once."
+traps:
+  - "\"We tell the agent to double-check its work.\" It reads its own reasoning again. Check the state of the system."
+  - "Retries in the SDK, the wrapper and the prompt together. They multiply."
+  - "Reporting one eval run per task. A 60 percent task looks solved or broken by luck."
+  - "A budget for each process and not for each job, so that every crash buys new money."
+cards:
+  - { q: "Why does a check between steps help more than a slightly better model?", a: "It turns an error that would ruin the job into one repeated step. Small gains per step still decay over many steps." }
+  - { q: "What do you do after a timeout on a write?", a: "Read the state first. The action may have happened." }
+  - { q: "What is the difference between pass@k and pass^k?", a: "pass@k: at least one of k runs works. pass^k: all k runs work." }
+  - { q: "Why should a refusal (403) not be sent back as \"try again\"?", a: "The answer will not change, and the model may look for a way around the rule. Stop or ask a person." }
+  - { q: "Name four honest endings of an agent job.", a: "Complete, partial, blocked and stopped, each with what was verified." }
+  - { q: "Which budget limits a mistake that you did not foresee?", a: "A cap on the number of risky actions per run, enforced in code." }
+links:
+  - { t: "τ-bench: tool, agent and user interaction (2024)", u: "https://arxiv.org/abs/2406.12045" }
+  - { t: "Fortune: AI coding tool wiped a production database (July 2025)", u: "https://fortune.com/2025/07/23/ai-coding-tool-replit-wiped-database-called-it-a-catastrophic-failure/" }
+games:
+  - id: right-response
+    type: sort
+    title: What will be different next time?
+    level: 3
+    prompt: "An agent's step has failed. Choose the **first** response."
+    buckets: ["Wait, then repeat the same call", "Show the error to the model", "Read the state first", "Stop and ask a person"]
+    items:
+      - { t: "`429 Too Many Requests`, `Retry-After: 20`, from a search API", b: 0, why: "The call was fine and only too early. Code can wait. A model call is not needed." }
+      - { t: "`503` from a read-only catalogue service", b: 0, why: "It is temporary, and repeating a read is safe." }
+      - { t: "`400: invalid date 2026-13-02`", b: 1, why: "The same call fails for ever. The model has to correct the argument." }
+      - { t: "`edit_file` says: text not found, the file has changed since you read it", b: 1, why: "The model worked from an old copy. It must read the file again and adjust its edit." }
+      - { t: "Timeout on `create_payment`. The payment API does not support idempotency keys", b: 2, why: "The payment may exist. Search for it before you decide." }
+      - { t: "The process died after `send_contract` was called and before the step was saved", b: 2, why: "The checkpoint says no, and the customer may already have the contract. Look in the outbox." }
+      - { t: "`409: a booking with this reference already exists`, on the second try of a call that had timed out", b: 2, why: "It looks like bad input, but it is probably your own first try, and it worked. If the model changes the reference, you have two bookings." }
+      - { t: "`403: this refund is above your limit`", b: 3, why: "This is a decision and not a fault. Only somebody with the right to decide can change it." }
+      - { t: "Two signed contracts give different end dates, and the task does not say which one counts", b: 3, why: "No retry and no reasoning creates the missing fact. If the agent guesses, the guess looks like an answer." }
+    why: "Temporary faults need time. Bad input needs a change. Unknown results need a look. Refusals and missing decisions need a person."
+  - id: every-time
+    type: estimate
+    title: The average hides the unlucky customer
+    level: 5
+    prompt: |
+      Your eval has 100 tasks. On **60** of them the agent succeeds every time. On the other **40** it succeeds half of the time, at random. So one run scores 80 percent.
+
+      A client will send each kind of task **3** times. On what percentage of the tasks will **all three** runs succeed?
+    calc: "60 + 40*Math.pow(0.5, 3)"
+    answer: 65
+    unit: percent
+    within: 1.05
+    steps:
+      - "The 60 stable tasks pass three times out of three: 60."
+      - "Each unstable task passes all three with `0.5³ = 0.125`. So `40 × 0.125 = 5`."
+      - "Together: 65 percent."
+      - "The quick answer, `0.8³ = 51` percent, assumes that all tasks are equally hard. They are not."
+    why: "The average of 80 percent does not tell you `pass^3`. You need repeated runs of each task. They also tell you where to work: 40 unstable tasks are a list of unclear instructions and weak tools, and the stable 60 need nothing."
+    hint: "Do not raise 80 percent to a power. Treat the two groups separately."
+  - id: stuck-in-a-cycle
+    type: code
+    title: Detect the agent that goes in circles
+    level: 4
+    prompt: |
+      Implement `stuckCycle(steps, minRepeats, maxLen)`. Each step is a string that identifies a tool, its arguments **and its result**, so two equal strings mean that nothing changed.
+
+      Look at the **end** of the list. Return the length of the **shortest** cycle, from 1 to `maxLen`, that is repeated at least `minRepeats` times in a row and ends with the last step. Return `0` if there is none.
+
+      Example: `read, edit, test, edit, test, edit, test` with `minRepeats` 3 has the cycle `edit, test`, so the answer is 2.
+    fn: stuckCycle
+    starter: |
+      function stuckCycle(steps, minRepeats, maxLen) {
+        const last = steps[steps.length - 1]
+        const tail = steps.slice(-minRepeats)
+        return tail.length === minRepeats && tail.every(s => s === last) ? 1 : 0
+      }
+    tests:
+      - { in: [[a, a, a], 3, 4], out: 1 }
+      - { in: [[read, edit, test, edit, test, edit, test], 3, 4], out: 2 }
+      - { in: [[a, b, a, b], 3, 4], out: 0 }
+      - { in: [[x, a, b, c, a, b, c], 2, 3], out: 3 }
+      - { in: [[x, a, b, c, a, b, c], 2, 2], out: 0 }
+      - { in: [[], 2, 3], out: 0 }
+      - { in: [[a, a, a, b], 3, 4], out: 0 }
+      - { in: [[a, a, b, a, a, b], 2, 4], out: 3 }
+      - { in: [[a, b, a, b, a, a], 2, 4], out: 1 }
+      - { in: [[p, q, r, s, a, b, c, d, a, b, c, d, a, b, c, d], 3, 5], out: 4 }
+    solution: |
+      function stuckCycle(steps, minRepeats, maxLen) {
+        const n = steps.length
+        for (let len = 1; len <= maxLen && len * minRepeats <= n; len++) {
+          let same = true
+          for (let i = n - 1; i >= n - len * (minRepeats - 1); i--) {
+            if (steps[i] !== steps[i - len]) { same = false; break }
+          }
+          if (same) return len
+        }
+        return 0
+      }
+    python: |
+      def stuckCycle(steps, minRepeats, maxLen):
+          n = len(steps)
+          for size in range(1, maxLen + 1):
+              need = size * minRepeats
+              if need > n:
+                  break
+              tail = steps[n - need:]
+              if all(tail[i] == tail[i + size] for i in range(need - size)):
+                  return size
+          return 0
+    hints:
+      - "Try each cycle length from 1 upwards. The first one that fits is the shortest."
+      - "In a cycle of length L, each step equals the step L places earlier."
+      - "For R repeats of length L you need L × R steps, and L × (R − 1) comparisons."
+    complexity: "O(maxLen² × minRepeats) in the worst case, which does not depend on the length of the history"
+    say: "A repeated tail of length L means that every element equals the one L places before it. I test the lengths from short to long and only look at the last L times R steps. The step text includes the result, so an agent that polls a job and sees progress is not stopped by mistake."
+    why: "The common guard, \"the same call three times\", is the starter code, and it misses edit, test, edit, test. When this fires, do not only stop. Tell the agent which cycle it is in, or restart it from the last checkpoint with that note."
+  - id: endless-budget
+    type: bug
+    title: The five-dollar limit that spent sixty-one
+    level: 4
+    lang: python
+    prompt: |
+      The limit is 5 dollars per job. Most jobs respect it. One job ran on a machine that kept crashing and restarting, and it cost 61 dollars. Its saved state shows `"spent": 61.2`. Which line allowed it?
+    code: |
+      def run_job(job_id):
+          state = store.load(job_id) or {"history": [], "step": 0, "spent": 0.0}
+          budget = Budget(limit=5.00)
+          while state["step"] < len(PLAN):
+              if budget.exhausted():
+                  return store.finish(job_id, "stopped", state)
+              reply, cost = call_model(PLAN[state["step"]], state["history"])
+              budget.add(cost)
+              state["spent"] += cost
+              state["history"].append(reply)
+              if verified(PLAN[state["step"]]):
+                  state["step"] += 1
+              store.save(job_id, state)
+          return store.finish(job_id, "complete", state)
+    bug: "    budget = Budget(limit=5.00)"
+    fix: |
+      Load the money that the job has already spent:
+      ```python
+      budget = Budget(limit=5.00, spent=state["spent"])
+      ```
+    why: "The limit belonged to the *process*, and the job outlived many processes. Each restart received a new five dollars. The correct number was saved on every turn, and nothing ever read it. Ask the same question about attempt counters, deadlines and action limits: what do they know after a restart?"
+    hint: "What does a freshly started process know about the past?"
+  - id: which-evidence
+    type: choice
+    title: What proves that the invoices are right?
+    level: 4
+    prompt: |
+      You add a check to the invoice agent from the start of this lesson. It must catch missing invoices, zero amounts and duplicates. Each supplier also sends a monthly statement with the number of invoices and the total.
+      Which check do you build first?
+    options:
+      - t: "Read the invoices back from the ERP in code, and compare count and sum per supplier with the supplier's statement"
+        ok: true
+        why: "It uses the final state and an independent source. A missing invoice, a zero and a duplicate each change the count or the sum."
+      - t: "Have a second model read the full transcript of the run and flag every step that looks suspicious to it"
+        why: "It sees the same story that the first agent saw. A call that returned 200 looks fine in a transcript, and reading 312 cases invites a quick approval."
+      - t: "Require HTTP 200 for each ERP call, store the response, and stop the run at the first call that fails"
+        why: "All 312 calls returned 200. The ERP accepted 0.00 as a valid amount. Success of the call is not success of the task."
+      - t: "Ask the agent to give the amount, its source page and a confidence from 1 to 10 for each invoice it enters"
+        why: "Good for a later investigation. But it is still the agent's word, and the confidence can be high when the reading is wrong."
+    why: "The best evidence is the **end state compared with something that the agent did not produce**. Finance teams have used control totals for a very long time, for exactly this reason."
+    hint: "Which check uses a number that the agent never touched?"
+  - id: thursday-call
+    type: sim
+    title: "Incident: 312 processed, 41 at zero"
+    level: 5
+    role: Engineer responsible for the agent
+    prompt: "It is Thursday, 10:00. A supplier says that an invoice was entered at 0.00. The next payment run starts at 14:00, and tonight's agent run at 22:00."
+    meters:
+      - { id: damage, label: Damage contained, start: 30 }
+      - { id: trust, label: Finance team's trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "One wrong invoice is known. What is your first move?"
+        choices:
+          - { t: "Query the ERP for everything that the agent created since go-live, and compare the totals with the source files", to: s2, fx: { damage: 25, trust: 5 }, say: "Twelve minutes later: 41 invoices at 0.00, all from Tuesday night." }
+          - { t: "Correct that invoice and thank the supplier", to: s1b, fx: { trust: -10 }, say: "At 11:30 a second supplier calls, then a third." }
+          - { t: "Ask the agent to review its work from Tuesday", to: s1b, fx: { damage: -5 }, say: "It answers that all 312 were processed successfully. It is reading its own log." }
+      s1b:
+        text: "It is 11:45. Finance asks how many there are, and you do not know. The payment run is at 14:00."
+        choices:
+          - { t: "Say that you do not know yet, and compare the ERP with the source files now", to: s2, fx: { damage: 15, trust: 5 }, say: "41 invoices, all from Tuesday. You have a list at 12:10." }
+          - { t: "Say that it is probably only these three", to: bad, fx: { trust: -35 }, say: "The payment run closes with 38 wrong invoices, and your sentence is in the email thread." }
+      s2:
+        text: "You have a list of 41. The payment run is still coming. What now?"
+        choices:
+          - { t: "Ask finance to hold only these 41, and give them the list with the supplier, the file and the reason", to: s3, fx: { damage: 25, trust: 15 }, say: "The payment run goes on without the 41. Nobody has to guess." }
+          - { t: "Ask finance to cancel the whole payment run", to: s3, fx: { damage: 15, trust: -20 }, say: "It is safe, and 900 other suppliers are paid late because you did not use the list." }
+          - { t: "Let the agent enter the 41 again at once", to: s2b, fx: { damage: -15 }, say: "It creates 41 new invoices next to the zero ones. Now the counts are wrong too." }
+      s2b:
+        text: "Now there are 41 zeros and 41 duplicates. It is 12:50."
+        choices:
+          - { t: "Stop all writes, put all 82 on hold, and give finance both lists", to: s3, fx: { damage: 20, trust: -5 }, say: "It is untidy, but under control. Finance corrects them by hand." }
+          - { t: "Write a script that deletes the zeros before 14:00", to: bad, fx: { damage: -25, trust: -20 }, say: "It also deletes six correct zero-amount records for free samples." }
+      s3:
+        text: "The payments are safe. The cause: the scan tool returned `\"error: timeout\"` as normal text, with status 200. Tonight's run is at 22:00. What must be in place first?"
+        choices:
+          - { t: "The tool returns a real error, code refuses 0.00, and the run ends as partial if the totals do not match", to: win, fx: { damage: 20, trust: 20 }, say: "You break the scan service on purpose in a test. The run ends as: 271 verified, 41 blocked, reason given." }
+          - { t: "A line in the prompt: never enter an amount of zero, and always check for errors", to: again, fx: { trust: -5 }, say: "It works tonight. Next week the error text contains a number, 408, and the agent enters 408.00." }
+          - { t: "Turn the agent off until a full redesign", to: off, fx: { damage: 10, trust: -5 }, say: "Nothing can go wrong now. Two people type invoices again." }
+      win: { text: "You measured the extent, held only what was affected, fixed three layers, and proved it with the **same failure**. Finance now gets a partial report that it can trust.", end: win }
+      again: { text: "The same cause came back with a different number. The tool still says success when it fails, and nothing checks the total.", end: fail }
+      off: { text: "It is safe, but a 40-line fix was available. The team will remember the agent as something that failed.", end: partial }
+      bad: { text: "Wrong payments went out. The technical fault was small. The guess was not.", end: fail }
+    why: "First find the extent from the system of record, then hold exactly what is affected, then fix the cause in code and prove it by repeating the failure."

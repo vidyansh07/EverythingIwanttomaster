@@ -1,0 +1,360 @@
+id: db-sql-hard
+track: databases
+title: "Hard SQL: windows, recursion and gaps-and-islands"
+minutes: 45
+hook: |
+  A subscription company pays a bonus to users with a 30-day login streak. The query looks right, and it passes on ten test users.
+  In production, 1,900 users with perfect streaks get nothing. They logged in twice on the same day. The row number moved on, the date
+  did not, and the streak broke in two. **Hard SQL rarely crashes. It returns a believable wrong number.**
+predict:
+  q: |
+    A user logged in on 1, 2, 3, 7 and 8 March. Number these rows 1 to 5 by date, then subtract each row number (in days) from its date.
+    What do you notice, and why does it happen?
+  a: |
+    You get 28 February three times (the 29th in a leap year), and then 3 March twice. While days are consecutive, the date and the row number both
+    grow by one, so the difference stays the same. A gap moves the date forward but not the row number. **The difference
+    names the streak**, and you can group by it.
+layers:
+  child: |
+    Children stand in a line holding day numbers: 1, 2, 3, 7, 8. Count them off as well: 1, 2, 3, 4, 5. While day and count keep the same distance, they
+    belong to one group. When the distance jumps, a new group starts.
+  client: |
+    Many business questions are about order: how long was the longest outage, who was active in an unbroken run, which costs roll up under
+    which department. We answer them inside the database, in one pass, instead of exporting the data and hoping a spreadsheet gets it right.
+  engineer: |
+    A window function computes over related rows without collapsing them. Combined with a running sum or a row number, it turns "consecutive" into
+    a grouping key. A recursive CTE repeats a join against the rows found in the last step until no new rows appear.
+diagram:
+  caption: The logical order of a SELECT. It explains most "why is this not allowed" errors
+  nodes:
+    - { id: from, label: FROM and JOIN, sub: rows may multiply, x: 0, y: 0, kind: store }
+    - { id: where, label: WHERE, sub: filters rows, x: 1, y: 0, kind: compute }
+    - { id: group, label: GROUP BY, sub: collapses rows, x: 2, y: 0, kind: compute }
+    - { id: having, label: HAVING, sub: filters groups, x: 3, y: 0, kind: compute }
+    - { id: window, label: Window functions, sub: rows are kept, x: 3, y: 1, kind: compute }
+    - { id: distinct, label: DISTINCT, x: 2, y: 1, kind: compute }
+    - { id: orderby, label: ORDER BY, x: 1, y: 1, kind: compute }
+    - { id: limit, label: LIMIT, x: 0, y: 1, kind: actor }
+  edges:
+    - { from: from, to: where }
+    - { from: where, to: group }
+    - { from: group, to: having }
+    - { from: having, to: window }
+    - { from: window, to: distinct }
+    - { from: distinct, to: orderby }
+    - { from: orderby, to: limit }
+  steps:
+    - { focus: [from], say: "Joins come first. If one order has 3 items and 2 payments, the join makes 6 rows, and every later `SUM` is wrong." }
+    - { focus: [where, group, having], say: "`WHERE` filters rows before grouping. `HAVING` filters after it." }
+    - { focus: [window], say: "Window functions run **after** `WHERE` and `GROUP BY`. So you cannot write `WHERE row_number() = 1`. Wrap the query and filter outside." }
+    - { focus: [distinct], say: "`DISTINCT` runs after windows. It cannot remove duplicates before `row_number()` counts them." }
+    - { focus: [orderby, limit], say: "`LIMIT` is last. Window functions have already seen every row by then." }
+sections:
+  - h: Windows and the frame nobody mentions
+    md: |
+      `sum(x) OVER (PARTITION BY user_id ORDER BY day)` keeps every row and adds a running total. Three parts matter: the **partition** (which rows
+      belong together), the **order**, and the **frame** (which part of the partition this row can see).
+
+      With `ORDER BY` and no frame, the default is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. Two surprises follow:
+
+      - `last_value(x)` usually returns the current row's value, because the frame ends here.
+      - `RANGE` includes all **ties**. Two payments with the same timestamp both show the total *after both*.
+
+      Write the frame yourself: `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` is seven *rows*, which is seven days only if no day is missing.
+
+      For "top 3 per group", decide what ties mean. `row_number` gives 1, 2, 3, 4. `rank` gives 1, 2, 2, 4. `dense_rank` gives 1, 2, 2, 3.
+  - h: "Gaps and islands: two tools"
+    md: |
+      An **island** is an unbroken run. Two methods solve nearly all of these questions.
+
+      **Subtract a row number** when values step by a fixed amount:
+
+      ```sql
+      WITH days AS (SELECT DISTINCT user_id, login_at::date AS d FROM logins),
+      keyed AS (
+        SELECT user_id, d,
+               d - row_number() OVER (PARTITION BY user_id ORDER BY d)::int AS island
+        FROM days)
+      SELECT user_id, min(d), max(d), count(*) AS days
+      FROM keyed GROUP BY user_id, island;
+      ```
+
+      **Flag and sum** when the rule is anything else, such as "a new session starts after 30 idle minutes". Use `lag` to mark the first row of
+      each island with 1, then take a running `sum` of the marks. The sum is the island's number. This method is more general, so learn it first.
+    reveal:
+      q: "You merge overlapping bookings by comparing each start with the *previous row's* end. Bookings are 09-17, 10-11 and 12-13. What goes wrong?"
+      a: |
+        The third starts at 12, after the previous end of 11, so it opens a false new island. But 09-17 still covers it. Compare with the
+        **latest end seen so far**: `max(ends_at) OVER (ORDER BY starts_at ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`.
+  - h: Recursion is a loop with a working table
+    md: |
+      ```sql
+      WITH RECURSIVE tree AS (
+        SELECT id, 0 AS depth FROM staff WHERE id = 1           -- start
+        UNION ALL
+        SELECT s.id, t.depth + 1 FROM staff s JOIN tree t ON s.manager_id = t.id
+      ) SELECT * FROM tree;
+      ```
+
+      The second part sees only the rows found in the **previous step**, not everything so far. It stops when a step finds nothing.
+
+      A cycle in the data never finds nothing. `UNION` removes repeated rows and can stop a loop, but only if *whole rows* repeat. A growing `depth` column makes every
+      row new. Track the path, or use the `CYCLE` clause (PostgreSQL 14 and later).
+
+      Use `UNION ALL` when quantities matter: two routes to the same part must both count.
+  - h: Three quiet ways to be wrong
+    md: |
+      | Trap | What happens | Safer form |
+      |---|---|---|
+      | `NOT IN (subquery)` with a NULL inside | Returns no rows at all | `NOT EXISTS` |
+      | `LEFT JOIN` plus `WHERE right.x = 1` | Turns into an inner join | Move the condition into `ON` |
+      | Joining two "many" sides, then `SUM` | Totals are multiplied | Aggregate each side first, then join |
+
+      NULL is not a value. It means *unknown*. `5 <> NULL` is unknown, and `WHERE` keeps only rows that are true.
+  - h: When the elegant query is too slow
+    md: |
+      "Latest reading per device" with `row_number()` often reads every reading. With 2 billion rows and 5,000 devices, start from the devices
+      and fetch one row for each through an index on `(device_id, ts DESC)`:
+
+      ```sql
+      SELECT d.id, r.* FROM devices d
+      CROSS JOIN LATERAL (
+        SELECT ts, value FROM readings
+        WHERE device_id = d.id ORDER BY ts DESC LIMIT 1) r;
+      ```
+
+      `LATERAL` lets the inner query use columns from the row on its left. That is 5,000 short index seeks instead of a scan of 2 billion rows.
+      In an interview, give the clear window version first, then this one, and say which numbers would make you switch.
+  - h: Prove it before you trust it
+    md: |
+      Interviewers often hand you a wrong query, or ask how you know that yours is right. Build a tiny table of rows with `VALUES` and check five cases by hand:
+
+      1. **An empty group.** Does a customer with no orders appear with 0, or disappear?
+      2. **A tie.** Two rows with the same timestamp. Is the result the same on each run? If not, add a unique column to the `ORDER BY`.
+      3. **A duplicate.** The same day twice, or the same event delivered twice.
+      4. **A NULL** in each column that you join, filter or subtract.
+      5. **The edge.** A gap of exactly 30 minutes, or an interval that starts when another ends.
+
+      Then compare a total with one you can compute more simply. If the revenue by group does not add up to the plain `SUM`, a join has multiplied or dropped rows.
+real:
+  name: GitLab stores the path instead of recursing
+  md: |
+    GitLab groups contain subgroups, and permission checks need all ancestors or descendants. The first version walked the tree with recursive
+    CTEs. GitLab's developer documentation describes the replacement: each namespace has a `traversal_ids` array with every id from the root down
+    to itself. All descendants of `[1, 2, 3]` have arrays that begin with `1, 2, 3`, so one ordinary condition finds them. The cost is keeping the
+    arrays correct when a group moves, and GitLab's plan listed that as a risk. It trades cheaper reads for more expensive moves.
+numbers:
+  - { n: "RANGE … CURRENT ROW", what: the default frame when a window has ORDER BY. It includes ties }
+  - { n: "date − row_number", what: constant inside an island of consecutive days }
+  - { n: "3 items × 2 payments = 6", what: rows produced when two "many" sides are joined }
+say: |
+  "For a consecutive-days question I turn 'consecutive' into a grouping key. I remove duplicate days first, then subtract the row number from the
+  date. The result is constant inside a streak, so I can group by it. If the rule is more complex, like 30 idle minutes, I flag each start with lag and take a
+  running sum of the flags. I write the window frame explicitly, because the default one includes ties. Then I test with duplicates, NULLs, an empty
+  set and a single row. If it must run on billions of rows, I check whether starting from the small table with LATERAL and an index avoids the full scan."
+traps:
+  - "Trusting `DISTINCT` to remove duplicates before `row_number()`. It runs after it. Remove duplicates in an earlier CTE."
+  - "Using `last_value` without a full frame. Use `first_value` with the opposite order, or write the frame."
+  - "Merging intervals with `lag(end)`. A long early interval can cover several later ones."
+  - "Adding `depth` to a recursive query and expecting `UNION` to stop a cycle."
+cards:
+  - { q: "Why can you not filter on row_number() in WHERE?", a: "WHERE runs before window functions. Filter in an outer query." }
+  - { q: "What is the default frame with ORDER BY, and what surprises people?", a: "RANGE from the start to the current row. It includes all rows tied with the current one." }
+  - { q: "How do you find sessions with a 30-minute idle rule?", a: "Flag rows where the gap from lag(ts) exceeds 30 minutes or is NULL, then take a running sum of the flags." }
+  - { q: "How do you merge overlapping intervals correctly in SQL?", a: "Start a new island only if the start is later than the maximum end of all earlier rows." }
+  - { q: "What does the recursive part of a CTE see?", a: "Only the rows produced by the previous step." }
+  - { q: "Why does NOT IN return nothing when the list has a NULL?", a: "The comparison with NULL is unknown, so no row can be proved absent." }
+links:
+  - { t: "PostgreSQL: Window function calls and frames", u: "https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS" }
+  - { t: "PostgreSQL: WITH queries (recursion and cycles)", u: "https://www.postgresql.org/docs/current/queries-with.html" }
+  - { t: "GitLab: namespaces and traversal_ids", u: "https://docs.gitlab.com/development/namespaces/" }
+games:
+  - id: session-fill
+    type: fill
+    title: Build sessions from raw clicks
+    level: 4
+    prompt: "A session ends after more than 30 idle minutes. Complete the query. It must work for many users, and each user's first session must be number 1."
+    lang: sql
+    text: |
+      WITH flagged AS (
+        SELECT user_id, ts,
+          CASE WHEN ts - ___1___(ts) OVER w ___2___ interval '30 minutes'
+               THEN ___3___ ELSE ___4___ END AS is_start
+        FROM clicks
+        WINDOW w AS (___5___ user_id ORDER BY ts)
+      )
+      SELECT user_id, ts,
+        ___6___(is_start) OVER (PARTITION BY user_id ORDER BY ts, is_start DESC
+          ___7___ BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS session_no
+      FROM flagged;
+    blanks: [[lag], ["<="], ["0"], ["1"], [PARTITION BY], [sum], [ROWS]]
+    bank: [lead, ">", GROUP BY, count, max]
+    why: |
+      Look at the direction of the test. For the first click `lag` is NULL, the comparison is unknown, and `CASE` falls to `ELSE`. So `ELSE` must be the *start*
+      case. Writing `> 30 minutes THEN 1 ELSE 0` gives the first session number 0, which looks fine until you count sessions with `sum(is_start)`: every
+      user loses one. `count(is_start)` would count the zeros as well, so it cannot replace `sum`.
+    hint: "Which branch does CASE take when the condition is NULL?"
+  - id: bom-union
+    type: bug
+    title: The missing 40 screws
+    level: 5
+    lang: sql
+    prompt: |
+      A robot needs a left arm and a right arm. Each arm needs one motor, and each motor needs 40 screws. The report says that the robot needs 40 screws, not 80.
+      The data is correct. Which line is wrong?
+    code: |
+      WITH RECURSIVE needed AS (
+        SELECT child_id, qty
+        FROM parts_list
+        WHERE parent_id = 'robot'
+        UNION
+        SELECT p.child_id, n.qty * p.qty
+        FROM needed n
+        JOIN parts_list p ON p.parent_id = n.child_id
+      )
+      SELECT child_id, sum(qty) AS total
+      FROM needed
+      GROUP BY child_id;
+    bug: "  UNION"
+    fix: |
+      ```sql
+      UNION ALL
+      ```
+      A parts list must not contain cycles, so also enforce that when it is written, or add a `CYCLE` clause.
+    why: |
+      Both arms produce the same row, `(motor, 1)`. `UNION` treats the second as a duplicate and drops it, so everything below the right arm is lost.
+      Developers often choose `UNION` as protection against infinite loops. Here it silently changes the arithmetic. The fault stays hidden while the two arms use different motors
+      or different quantities.
+    hint: "Follow the row for the motor through the left arm, and then through the right arm. Are the two rows different?"
+  - id: null-count
+    type: output
+    title: Three ways to ask who never ordered
+    level: 4
+    lang: python
+    prompt: "Ana has two orders, Ben has none, and one guest order has no customer. What are the three printed lines?"
+    code: |
+      import sqlite3
+      db = sqlite3.connect(":memory:")
+      db.executescript("""
+        CREATE TABLE c(id INT, name TEXT);
+        CREATE TABLE o(cid INT, paid INT);
+        INSERT INTO c VALUES (1,'Ana'),(2,'Ben');
+        INSERT INTO o VALUES (1,1),(1,0),(NULL,1);
+      """)
+      q = lambda s: [r[0] for r in db.execute(s)]
+      print(q("SELECT name FROM c WHERE id NOT IN (SELECT cid FROM o)"))
+      print(q("SELECT count(*) FROM c LEFT JOIN o ON o.cid = c.id"))
+      print(q("SELECT count(*) FROM c LEFT JOIN o ON o.cid = c.id WHERE o.paid = 1"))
+    answer: |
+      []
+      [3]
+      [1]
+    why: |
+      1. The subquery contains NULL. For Ben, `2 <> NULL` is unknown, so he is not returned. `NOT EXISTS` would find him.
+      2. Ana matches twice, and Ben is kept with NULLs: 3 rows. `count(o.cid)` would give 2.
+      3. The `WHERE` runs after the join and rejects Ben's NULL row. The left join has become an inner join.
+  - id: interval-trace
+    type: trace
+    title: Merge outages that hide inside each other
+    level: 5
+    prompt: "Status monitors reported overlapping outages. Find the real periods of downtime."
+    setup: |
+      Rows ordered by start. Times are minutes after midnight. Each outage covers `[start, end)`. Touching outages (end = start) count as one.
+      ```
+      row  start  end
+      A    0      60
+      B    10     20
+      C    30     40
+      D    60     70
+      E    90     100
+      ```
+      `prev_end = lag(end)`, and `max_end` = the maximum end over **all earlier rows**. A row opens a new island if its start is **later** than the value you compare with.
+    steps:
+      - { q: "Using `prev_end`, how many islands do you get? (number)", a: ["4"], why: "New islands open at A, C (30 > 20), D (60 > 40) and E (90 > 70). B stays with A." }
+      - { q: "Using `max_end`, what is `max_end` for row C? (number)", a: ["60"], why: "The earlier rows are A and B. The maximum of 60 and 20 is 60. A is still running." }
+      - { q: "Using `max_end`, how many islands are there? (number)", a: ["2"], why: "Only A and E open islands. D starts at exactly 60, which is not later than 60." }
+      - { q: "What is the total real downtime in minutes?", a: ["80"], why: "The islands are 0 to 70 and 90 to 100. That is 70 + 10. Adding the raw durations gives 100, and an outage report would overstate." }
+      - { q: "Which frame gives `max_end`?", a: ["ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"], options: ["ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING", "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW", "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW", "The default frame"], why: "The current row must be left out. Its own end is always after its start, so including it would mean that no row ever opens an island." }
+      - { q: "For row A, `max_end` is NULL. With `CASE WHEN start <= max_end THEN 0 ELSE 1 END`, what does A get? (number)", a: ["1"], why: "The comparison is unknown, so CASE takes the ELSE branch. A correctly opens the first island." }
+    why: "`lag` remembers one row. Overlap needs the memory of all earlier rows, which is a running maximum."
+  - id: latest-per-device
+    type: choice
+    title: Latest reading per device, at scale
+    level: 5
+    prompt: |
+      `readings` has 2 billion rows from 5,000 devices, with an index on `(device_id, ts DESC)`. `devices` lists all 5,000. About 300 devices have been silent for
+      months. A dashboard needs the latest reading of **every** device in under 100 ms, always fresh. Which query do you choose in PostgreSQL?
+    options:
+      - { t: "devices CROSS JOIN LATERAL (readings of that device, ORDER BY ts DESC LIMIT 1)", ok: true, why: "It makes 5,000 index seeks, one for each device. Silent devices cost the same as active ones." }
+      - { t: "row_number() OVER (PARTITION BY device_id ORDER BY ts DESC), then keep number 1", why: "It is correct and clear, but it must number a huge part of the 2 billion rows before the outer filter applies." }
+      - { t: "The row_number() query, limited to readings from the last hour for speed", why: "Fast, but it drops the 300 silent devices. For a monitoring dashboard those are the important ones." }
+      - { t: "SELECT device_id, max(ts), max(value) FROM readings GROUP BY device_id", why: "`max(value)` is the highest value ever, not the value at the latest time. It also reads everything." }
+      - { t: "A materialized view with DISTINCT ON (device_id), refreshed every five minutes", why: "Reads are quick, but the data is up to five minutes old plus the refresh time. The requirement says always fresh." }
+    why: "The work should grow with the number of answers (5,000), not with the size of the history. The small table drives and the index answers."
+  - id: window-engine
+    type: code
+    title: Implement a running total with ROWS and RANGE
+    level: 4
+    prompt: |
+      Implement `runningSum(rows, mode)`. Each row is `[partition, orderKey, value]`, in any order. Return one sum for each row, **in the input order**.
+
+      - `"ROWS"`: values up to and including this row. Rows with equal keys keep their input order.
+      - `"RANGE"`: the same, but all rows in the partition with an equal `orderKey` are included. This is SQL's default.
+
+      `orderKey` is a number. Ignore `null` values, as `SUM` does. If no non-null value has been seen, the answer is `null`.
+    fn: runningSum
+    starter: |
+      function runningSum(rows, mode) {
+        // rows: [partition, orderKey, value][]
+        return rows.map(() => null)
+      }
+    tests:
+      - { in: [[["a", 1, 10], ["a", 2, 5], ["a", 3, 1]], "ROWS"], out: [10, 15, 16] }
+      - { in: [[["a", 1, 10], ["a", 2, 5], ["a", 2, 7]], "ROWS"], out: [10, 15, 22] }
+      - { in: [[["a", 1, 10], ["a", 2, 5], ["a", 2, 7]], "RANGE"], out: [10, 22, 22] }
+      - { in: [[["a", 3, 1], ["b", 1, 100], ["a", 1, 10], ["b", 0, 7]], "RANGE"], out: [11, 107, 10, 7] }
+      - { in: [[["a", 1, null], ["a", 2, 0], ["a", 3, null]], "ROWS"], out: [null, 0, 0] }
+      - { in: [[["a", 1, null], ["a", 1, 4]], "RANGE"], out: [4, 4] }
+      - { in: [[], "ROWS"], out: [] }
+      - { in: [[["x", 10, 1], ["y", 2, 2], ["x", 9, 3], ["x", 10, 4], ["y", 2, 5], ["x", 11, 6], ["y", 1, -7]], "RANGE"], out: [8, 0, 3, 8, 0, 14, -7] }
+    solution: |
+      function runningSum(rows, mode) {
+        const out = rows.map(() => null), order = rows.map((_, i) => i)
+        const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
+        order.sort((i, j) => cmp(rows[i][0], rows[j][0]) || cmp(rows[i][1], rows[j][1]) || i - j)
+        let sum = null, part
+        for (let s = 0; s < order.length;) {
+          const [p, k] = rows[order[s]]
+          if (s === 0 || p !== part) { sum = null; part = p }
+          let e = s + 1
+          if (mode === 'RANGE') while (e < order.length && rows[order[e]][0] === p && rows[order[e]][1] === k) e++
+          for (let i = s; i < e; i++) { const v = rows[order[i]][2]; if (v !== null) sum = (sum ?? 0) + v }
+          for (let i = s; i < e; i++) out[order[i]] = sum
+          s = e
+        }
+        return out
+      }
+    python: |
+      from itertools import groupby
+
+      def runningSum(rows, mode):
+          out = [None] * len(rows)
+          order = sorted(range(len(rows)), key=lambda i: (rows[i][0], rows[i][1], i))
+          for _, part in groupby(order, key=lambda i: rows[i][0]):
+              total = None
+              tie = (lambda i: rows[i][1]) if mode == "RANGE" else (lambda i: i)
+              for _, peers in groupby(part, key=tie):
+                  peers = list(peers)
+                  for i in peers:
+                      if rows[i][2] is not None:
+                          total = (total or 0) + rows[i][2]
+                  for i in peers:
+                      out[i] = total
+          return out
+    hints:
+      - "Sort the row *indexes* by partition, then key, then input position. Write answers back by index."
+      - "In RANGE mode, find the end of the tie group first. Add all its values, then give every member the same total."
+      - "Start the total as null, not 0, so that a prefix of only nulls stays null."
+    complexity: "O(n log n) time for the sort, O(n) space"
+    say: "I sort by partition and key, then scan once with a running total that resets for each partition. The only difference between ROWS and RANGE is whether tied rows are added one by one or as a group. That is why the default frame shows the same total for two payments with the same timestamp."
+    why: "Databases do the same: one sort, then one pass. Building it once makes the default frame hard to forget."

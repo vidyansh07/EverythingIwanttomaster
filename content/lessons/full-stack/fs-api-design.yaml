@@ -1,0 +1,316 @@
+id: fs-api-design
+track: full-stack
+title: "API design: REST, GraphQL, gRPC, versioning and pagination"
+minutes: 40
+hook: |
+  On Tuesday your team adds one new order status, `partially_refunded`. No field was removed. All tests pass.
+  On Wednesday morning a partner's warehouse has stopped shipping. Their code had a list of five statuses, and the sixth one crashed it.
+  **You did not change your API. You changed their business.**
+predict:
+  q: |
+    A partner copies your 2,000,000 orders each night, 100 at a time, with `LIMIT 100 OFFSET n`. Page 1 takes 2 ms.
+    Is page 20,000 also about 2 ms? And what happens if an order is deleted during the copy?
+  a: |
+    No. To skip 1,999,900 rows, the database must read them first, so the last page can take thousands of times more work.
+    If a row on an earlier page is deleted, everything moves up by one, and the partner **misses a row** without any error.
+layers:
+  child: |
+    An API is a menu. The kitchen can change its ovens at any time, but if it changes what "soup" means, the guests get a surprise.
+  client: |
+    Your partners build their business on the promises in our interface. We can add to it freely, but we never change or remove a promise without a new version, a date, and a list
+    of who is still using the old one. Large lists are delivered in pages that do not lose records.
+  engineer: |
+    Choose the protocol by who calls it. Keep changes additive, and translate old versions at the edge so that the core handles one shape. Paginate by key,
+    not by offset. Make writes safe to repeat with idempotency keys, and safe to run at the same time with version checks.
+diagram:
+  caption: "Many versions outside, one version inside"
+  nodes:
+    - { id: old, label: Partner, sub: pinned to 2024-06, x: 0, y: 0, kind: actor }
+    - { id: new, label: Mobile app, sub: pinned to 2026-12, x: 0, y: 2, kind: actor }
+    - { id: gate, label: Gateway, sub: "auth, limits, sizes", x: 1, y: 1, kind: service }
+    - { id: ver, label: Version layer, sub: small transforms, x: 2, y: 1, kind: compute }
+    - { id: core, label: Core handler, sub: latest shape only, x: 3, y: 1, kind: service }
+    - { id: idem, label: Idempotency keys, x: 3, y: 0, kind: store }
+    - { id: svc, label: Internal services, x: 3, y: 2, kind: service }
+    - { id: db, label: Database, x: 4, y: 1, kind: store }
+  edges:
+    - { from: old, to: gate, label: REST }
+    - { from: new, to: gate, label: REST }
+    - { from: gate, to: ver }
+    - { from: ver, to: core, label: latest version }
+    - { from: core, to: idem }
+    - { from: core, to: svc, label: gRPC }
+    - { from: core, to: db, label: page by key }
+  steps:
+    - { focus: [old, new, gate], say: "Two callers use two versions of the same API. You can update neither of them yourself." }
+    - { focus: [gate], say: "The gateway checks identity, rate and body size before any expensive work." }
+    - { focus: [ver, core], say: "The version layer converts an old request to the latest shape. On the way back, it converts the response from new to old, one small step per version." }
+    - { focus: [core, idem], say: "For a write, the handler first claims the caller's idempotency key. A retry gets the stored answer, not a second order." }
+    - { focus: [core, svc], say: "Inside, you own both ends of the call, so a strict binary contract and short deadlines are a good trade." }
+    - { focus: [core, db], say: "Lists continue from the last key seen, so page 20,000 costs the same as page 1." }
+sections:
+  - h: Choose the protocol by the caller
+    md: |
+      | | REST over JSON | GraphQL | gRPC |
+      |---|---|---|---|
+      | Best caller | Unknown partners, browsers, scripts | Your own apps with many different screens | Your own services |
+      | Contract | OpenAPI document | Typed schema | `.proto` file and generated code |
+      | HTTP caching | Works with URLs and `ETag` | Hard, as most queries are POSTs to one URL | Not used |
+      | Typical failure | Many calls for one screen | One query that costs a fortune | Browsers need a proxy; load balancing |
+
+      Two details show experience. **GraphQL**: a fixed limit of requests per second means little, because one nested query can ask for a million objects. Limit the *cost* of the query, and
+      batch database reads for each level with a loader. **gRPC**: it keeps one HTTP/2 connection open for a long time. A load balancer that balances *connections* sends all of
+      its calls to one server. You need balancing per request, in a proxy or in the client.
+  - h: What counts as breaking
+    md: |
+      A change is breaking if a correct client, written against yesterday's documentation, can stop working. Adding an optional input is safe. Adding an output field is safe if you told
+      clients to ignore unknown fields. These are not safe:
+
+      - a field that was always present can now be null
+      - an optional input becomes required, or validation becomes stricter
+      - the same field now has another unit, order or meaning
+      - a new value appears in an enum that clients branch on
+      - in Protocol Buffers, a field number is used again for something else
+
+      For enums, promise from day one that new values may appear, and tell clients what to do with an unknown one.
+
+      **Hyrum's law** says that with enough users, someone depends on every behaviour you can observe, documented or not. So look at real traffic before you call a change safe.
+    reveal:
+      q: You must remove a field that 3 of 900 clients still read. How do you find out who they are?
+      a: |
+        A server cannot see which JSON fields a client reads. You can see who *calls* the endpoint, on which version, and contact them. A planned short outage of the old version,
+        called a *brownout*, makes hidden users show themselves while you can still turn it back on. GraphQL is better here: each query names its fields.
+  - h: Pages that do not lose rows
+    md: |
+      Offset pagination reads and throws away every row before the page. Keyset pagination, also called cursor pagination, continues from the last row:
+
+      ```sql
+      SELECT id, created_at, total FROM orders
+      WHERE (created_at, id) < ($1, $2)
+      ORDER BY created_at DESC, id DESC
+      LIMIT 101;
+      ```
+
+      With an index on `(created_at, id)`, each page is one index seek. Three details matter:
+
+      1. **A unique tie-breaker.** Without `id`, rows with the same timestamp at a page border are lost or repeated.
+      2. **Fetch one extra row.** Row 101 tells you whether a next page exists, without a `COUNT`.
+      3. **Full precision in the cursor.** PostgreSQL stores microseconds, and a JavaScript `Date` keeps milliseconds. A rounded cursor silently skips rows.
+
+      Make the cursor an opaque string, so that you can change its content later. The price: no jump to page 57, and no exact total.
+  - h: Writes that survive retries and races
+    md: |
+      The network can lose your answer after the work is done. The client must be able to ask again.
+
+      - **Same request twice**: the client sends an `Idempotency-Key`. You store the key and the result together with the write.
+      - **Two people edit at once**: return an `ETag`, and require `If-Match` on update. If the record changed, answer `412` instead of overwriting it.
+      - **Long work**: answer `202 Accepted` with a URL for the status, not a request that stays open for ten minutes.
+
+      Errors are part of the contract. Give a stable machine code, a sentence for humans, and a request id. Say if a retry can help: `429` and `503` with `Retry-After` mean yes, and most
+      other `4xx` codes mean no. Never return `200` with an error inside, because it hides failures from every proxy, client library and dashboard. (GraphQL
+      often does this by design, so monitor its `errors` list.)
+
+      A read with a query too large for a URL now has its own method: `QUERY`, standardised as RFC 10008 in June 2026. It is safe to repeat like `GET`, but it has a body. Check that your proxies support it first.
+real:
+  name: Stripe's rolling versions
+  md: |
+    Stripe wrote in 2017 that an account is pinned to the API version of its first request, and stays there until the owner upgrades. Inside, the code produces the **latest** shape. Each incompatible change is a small
+    *version change module* that knows how to turn new output into the older form. For an old account, the response walks back through these modules, one by one, until it reaches the pinned version. A request can test another
+    version with the `Stripe-Version` header. Since the `2024-09-30.acacia` release, Stripe keeps breaking changes for its major releases, twice a year, and monthly releases contain none.
+numbers:
+  - { n: "n + 1", what: "rows to fetch, so you know whether another page exists" }
+  - { n: "412", what: "Precondition Failed: the record changed since you read it" }
+  - { n: "429", what: "Too Many Requests: send Retry-After" }
+  - { n: "RFC 9457", what: "standard JSON format for HTTP API errors" }
+  - { n: "RFC 10008", what: "the HTTP QUERY method, June 2026" }
+say: |
+  "I start with who calls it. Unknown partners get REST with JSON, because they can cache it, debug it with curl, and keep it for years. My own services get gRPC with deadlines. GraphQL fits when my
+  own apps have many screens, and then I limit query cost, not only request rate. I keep changes additive, and I treat a new enum value as breaking unless we warned clients. For real breaks I use dated versions
+  and translate at the edge, so the core has one shape. Lists use a cursor on created_at plus id, never offset. Writes take an idempotency key for retries and If-Match for concurrent edits. Before
+  I remove anything, I check who still calls it."
+traps:
+  - "Saying \"we will use v2 in the URL\" as the whole answer. The hard part is running both, and getting people to leave v1."
+  - "Choosing GraphQL to avoid many calls, then making one database query per item in the resolvers."
+  - "Paginating by timestamp alone. Bulk imports give thousands of rows the same time."
+  - "Retrying a POST after a timeout without an idempotency key. A timeout means \"unknown\", not \"failed\"."
+cards:
+  - { q: "Give two reasons to avoid OFFSET for large lists.", a: "The database reads and discards all skipped rows. Inserts and deletes during the read cause repeated or missing rows." }
+  - { q: "Why does a keyset cursor need the id as well as the timestamp?", a: "Timestamps can be equal. The id makes the order total, so no row is lost or repeated at a page border." }
+  - { q: "Why can gRPC overload one server behind a TCP load balancer?", a: "Calls share one long-lived HTTP/2 connection, and the balancer distributes connections, not calls." }
+  - { q: "Is a new enum value in a response a breaking change?", a: "Yes, if clients were not told to expect unknown values. They may branch on the full list." }
+  - { q: "`ETag` with `If-Match` solves which problem?", a: "The lost update: two people edit the same version and the second overwrites the first." }
+  - { q: "How should public GraphQL be rate-limited?", a: "By the computed cost of each query, with limits on depth and list size, not only by requests per second." }
+links:
+  - { t: "Stripe: APIs as infrastructure, versioning", u: "https://stripe.com/blog/api-versioning" }
+  - { t: "RFC 9110: HTTP Semantics", u: "https://www.rfc-editor.org/rfc/rfc9110.html" }
+  - { t: "RFC 10008: the HTTP QUERY method", u: "https://www.rfc-editor.org/rfc/rfc10008.html" }
+games:
+  - id: breaking-or-not
+    type: sort
+    title: Would a partner wake up to an outage?
+    level: 4
+    prompt: "Your documentation says only this: clients must ignore unknown response fields, and cursors are opaque. Judge each change for clients that follow the documentation."
+    buckets: [Safe to ship today, Breaking]
+    items:
+      - { t: "Add `loyalty_points` to the customer response", b: 0, why: "Clients agreed to ignore fields they do not know." }
+      - { t: "Add the value `partially_refunded` to the order `status`", b: 1, why: "It is a new *value*, not a new field. Clients that handle each status have no case for it." }
+      - { t: "`phone` was always a string and may now be null", b: 1, why: "Code that calls a string method on it now fails." }
+      - { t: "`middle_name` could be null and is now always a string", b: 0, why: "Clients already handle strings. You only removed a case." }
+      - { t: "Encode different data in the cursor, and still accept cursors made yesterday", b: 0, why: "This is the reason for opaque cursors." }
+      - { t: "List orders newest first instead of oldest first by default", b: 1, why: "No type changed, but a client that keeps the last row as \"latest\" is now wrong." }
+      - { t: "Refuse order notes longer than 500 characters, which were accepted before", b: 1, why: "Stricter input rules reject requests that worked yesterday." }
+      - { t: "Add an optional `currency` filter to the list endpoint", b: 0, why: "Requests without it behave as before." }
+      - { t: "Give Protocol Buffers field number 4, once `discount`, to a new `tax` field", b: 1, why: "On the wire only the number exists. Old clients read tax as a discount. Reserve the number instead." }
+      - { t: "Return `amount` in cents instead of euros, with the same name and type", b: 1, why: "This is the worst kind: every client continues to work and is wrong by a factor of 100." }
+    why: "Loosen what you accept and tighten what you promise to return. The opposite direction breaks someone."
+  - id: keyset-page
+    type: code
+    title: Cursor pagination with ties
+    level: 4
+    fn: page
+    prompt: |
+      Write `page(rows, limit, cursor)`. `rows` is an unsorted list of `{ id, ts }`, and several rows can have the same `ts`. Ids are unique integers.
+
+      The order is newest first: `ts` descending, then `id` descending. `cursor` is `null` for the first page. Otherwise it is `[ts, id]` of the last row already seen, and that row may have been **deleted** since then.
+
+      Return `{ ids, next }`: up to `limit` ids that come after the cursor, and the cursor for the next page. `next` is `null` when nothing is left.
+    starter: |
+      function page(rows, limit, cursor) {
+        const sorted = [...rows].sort((a, b) => b.ts - a.ts)
+        // apply the cursor, then cut the page
+        return { ids: sorted.slice(0, limit).map(r => r.id), next: null }
+      }
+    tests:
+      - { in: [[{ id: 1, ts: 10 }, { id: 2, ts: 20 }, { id: 3, ts: 30 }], 2, null], out: { ids: [3, 2], next: [20, 2] } }
+      - { in: [[{ id: 1, ts: 10 }, { id: 2, ts: 20 }, { id: 3, ts: 30 }], 2, [20, 2]], out: { ids: [1], next: null } }
+      - { in: [[{ id: 1, ts: 5 }, { id: 2, ts: 5 }, { id: 3, ts: 5 }, { id: 4, ts: 5 }], 2, null], out: { ids: [4, 3], next: [5, 3] } }
+      - { in: [[{ id: 1, ts: 5 }, { id: 2, ts: 5 }, { id: 3, ts: 5 }, { id: 4, ts: 5 }], 2, [5, 3]], out: { ids: [2, 1], next: null } }
+      - { in: [[], 10, null], out: { ids: [], next: null } }
+      - { in: [[{ id: 1, ts: 10 }, { id: 3, ts: 30 }], 5, [20, 2]], out: { ids: [1], next: null } }
+      - { in: [[{ id: 9, ts: 1 }, { id: 2, ts: 8 }, { id: 7, ts: 8 }, { id: 5, ts: 3 }, { id: 4, ts: 3 }, { id: 6, ts: 3 }], 3, [8, 2]], out: { ids: [6, 5, 4], next: [3, 4] } }
+      - { in: [[{ id: 1, ts: 10 }], 5, [10, 1]], out: { ids: [], next: null } }
+    solution: |
+      function page(rows, limit, cursor) {
+        const after = (r) => !cursor || r.ts < cursor[0] || (r.ts === cursor[0] && r.id < cursor[1])
+        const found = rows.filter(after).sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, limit + 1)
+        const shown = found.slice(0, limit)
+        const last = shown[shown.length - 1]
+        return { ids: shown.map((r) => r.id), next: found.length > limit ? [last.ts, last.id] : null }
+      }
+    python: |
+      def page(rows, limit, cursor):
+          found = [r for r in rows if cursor is None or (r["ts"], r["id"]) < tuple(cursor)]
+          found.sort(key=lambda r: (r["ts"], r["id"]), reverse=True)
+          found = found[:limit + 1]
+          shown = found[:limit]
+          more = len(found) > limit
+          return {"ids": [r["id"] for r in shown], "next": [shown[-1]["ts"], shown[-1]["id"]] if more else None}
+    hints:
+      - "Do not search for the cursor row, because it may be deleted. Compare each row with the cursor's values."
+      - "\"After the cursor\" means a smaller `ts`, or the same `ts` and a smaller `id`."
+      - "Take `limit + 1` rows. The extra one only tells you that another page exists."
+    complexity: "O(n log n) here because we sort. With a database index on (ts, id), each page is O(log n + limit)."
+    say: |
+      "The cursor is a position in a total order, not a page number. I compare the pair, timestamp then id, so ties are safe and a deleted cursor row does not matter. I fetch one extra row to know whether more exist. In SQL this is a row comparison on a two-column index."
+    why: "Offset asks \"skip how many?\", which changes when rows change. A key asks \"continue after what?\", which does not."
+  - id: offset-bill
+    type: estimate
+    title: The bill for OFFSET
+    level: 4
+    prompt: |
+      A partner copies 2,000,000 orders with `ORDER BY id LIMIT 100 OFFSET n`, one page after another. To serve a page, the database reads all skipped rows and then the 100 it returns.
+      How many rows does the database read for the whole copy? Answer in **billions**.
+    calc: "100 * (20000*20001/2) / 1e9"
+    answer: 20
+    unit: billion rows
+    within: 1.3
+    steps:
+      - "Pages: `2,000,000 / 100 = 20,000`."
+      - "Page k reads `100 × k` rows, because it skips `100 × (k − 1)` and returns 100."
+      - "Total: `100 × (1 + 2 + ... + 20,000) = 100 × 20,000 × 20,001 / 2`, which is about 20 billion."
+      - "Keyset pagination reads each row once: 2 million. That is 10,000 times less."
+    why: "The cost grows with the square of the table size. It is invisible in a demo with 500 rows and becomes an incident at the first large customer."
+  - id: graphql-limit
+    type: choice
+    title: Ten requests a second took down the database
+    level: 5
+    prompt: |
+      Your public GraphQL API lets thousands of outside developers write **their own queries**. The limit is 100 requests a second per key. One developer sends 10 a second, each asking for 100 shops, with 100 products each, with 100 reviews each. The database is overloaded. Loaders already batch the reads.
+      What is the best lasting protection?
+    options:
+      - { t: "Compute the cost of each query from its depth and list sizes before running it, and give each key a budget of cost per minute", ok: true, why: "The cheap and the huge query are now charged differently. The request for a million reviews is refused before it touches the database." }
+      - { t: "Accept only queries from a registered list, and refuse every query text that your own team has not approved before", why: "Persisted queries are excellent when you own all clients. Here outside developers must write their own, so this removes the product." }
+      - { t: "Lower the limit for each key from 100 requests a second to 5, so that heavy users cannot send as many of these queries", why: "Half of the damage remains, since 5 huge queries still ask for 5 million reviews. Normal apps with small queries now suffer." }
+      - { t: "Improve the loaders so that each level of the query is read with one database call, whatever the number of parents", why: "The reads are already batched. Three calls that return a million rows are still a million rows." }
+      - { t: "Cache each response at the CDN using a hash of the query text, so that a repeated query does not reach the database", why: "Outside developers send endless variations and private data. The first run of each huge query still hits the database." }
+    why: "With GraphQL, one request is not one unit of work. Price the work. GitHub's public GraphQL API, for example, limits by points rather than by number of requests."
+  - id: safe-update
+    type: fill
+    title: Two ways to lose an update
+    level: 4
+    prompt: "Two sales people open the same quote, and one of them has a bad connection. Complete the HTTP exchange so that no save is destroyed and no retry is misread."
+    lang: http
+    text: |
+      GET /quotes/42            ->  200 OK
+                                    ___1___: "v7"
+
+      # Ann saves first
+      PATCH /quotes/42          ->  200 OK   (the server now holds "v8")
+      ___2___: "v7"
+
+      # Ben still has v7 on his screen, and sends the same condition
+      PATCH /quotes/42          ->  ___3___
+
+      # A script forgets the condition completely
+      PATCH /quotes/42          ->  ___4___
+
+      # Ann never received her 200. Her app repeats the request with "v7"
+      # and is refused like Ben, although her save worked.
+      # The server could have recognised the repeat if both of her requests had carried
+      ___5___: "ann-save-a1f3"
+    blanks: [[ETag], [If-Match], ["412 Precondition Failed", "412"], ["428 Precondition Required", "428"], [Idempotency-Key]]
+    bank: [Last-Id, If-None-Match, "410 Gone", "304 Not Modified", Retry-After]
+    why: "`If-Match` means \"only if it is still this version\", so it protects against *other people*. It cannot tell Ann's retry from Ben's conflict. The idempotency key does that: the server finds the stored result and returns the original 200. The 428 matters because an optional protection is skipped by exactly the script that needs it."
+  - id: partner-outage
+    type: sim
+    title: "Client call: your change stopped our warehouse"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "It is 07:40. A logistics partner has shipped nothing since midnight. Yesterday your team added the order status `partially_refunded`."
+    meters:
+      - { id: trust, label: Partner trust, start: 40 }
+      - { id: orders, label: Orders moving, start: 5 }
+    start: s1
+    nodes:
+      s1:
+        text: "Their operations lead is on the call: \"Our sync has crashed since your release. What did you break?\" Your changelog says *non-breaking change*."
+        choices:
+          - { t: "\"Your orders are stopped, and our release at midnight fits the time. Can you send me one error line while I check what we changed?\"", to: s2, fx: { trust: 15 }, say: "They paste it: `Unknown status: partially_refunded`. One order in each batch kills the whole batch." }
+          - { t: "\"We only added a value. By our documentation, that is not a breaking change.\"", to: s1b, fx: { trust: -25 }, say: "\"So the warehouse is standing still in a non-breaking way?\"" }
+      s1b:
+        text: "The call is getting worse. Trucks leave at 09:00. The operations lead asks if anyone there can help."
+        choices:
+          - { t: "Apologise for the first answer, and ask for the exact error line", to: s2, fx: { trust: 10 }, say: "`Unknown status: partially_refunded`. Now you have something to work with." }
+          - { t: "Send the link to the changelog and offer to talk again tomorrow", to: lost, fx: { trust: -40 }, say: "They escalate to your chief executive before nine." }
+      s2:
+        text: "Only 14 orders have the new status. Your team can put a filter for this partner live in 10 minutes. The partner's own fix needs a release, at least a day. What now?"
+        choices:
+          - { t: "For this partner's key only, return the old value `refunded` for these orders, and tell them exactly which 14 are affected", to: s2c, fx: { orders: 20, trust: 5 }, say: "Before you ship it, their lead asks what their system does with `refunded`." }
+          - { t: "Roll back the whole release for everybody", to: s3, fx: { orders: 60, trust: 5 }, say: "It works, but the other clients that launched with the new status this morning now fail. You have moved the outage." }
+          - { t: "Help them to add the sixth status to their code right now", to: missed, fx: { orders: -5, trust: -10 }, say: "Their release process needs a day. The trucks leave at nine, empty." }
+      s2c:
+        text: "In their system, `refunded` cancels the shipment. These 14 orders were refunded for one item only, and the rest must still ship. Which old value do you return?"
+        choices:
+          - { t: "`paid`, because it ships the order, plus a list of the 14 orders so that staff can remove the refunded items by hand", to: s3, fx: { orders: 70, trust: 20 }, say: "The batch runs at 08:05. Staff adjust 14 boxes. The trucks leave full." }
+          - { t: "`refunded` anyway, because the word is closest to the truth", to: wrongmap, fx: { orders: 30, trust: -30 }, say: "The sync runs. Fourteen customers never receive the items they paid for." }
+      s3:
+        text: "Orders are moving again. The partner asks: \"How do we know this will not happen next month?\""
+        choices:
+          - { t: "\"From now on, new status values ship only in a new dated version. You stay pinned to yours. I will send you a test order with an unknown status, so that we can check your handling together this week.\"", to: win, fx: { trust: 35 }, say: "\"Good. Put that in writing.\" You do." }
+          - { t: "\"We will be more careful, and announce changes by email.\"", to: soft, fx: { trust: -5 }, say: "They have 300 unread emails from suppliers." }
+      win: { text: "You restored the business first, asked what a value *does* on their side before you mapped it, and changed the rule that allowed the failure.", end: win }
+      soft: { text: "The outage is over and the cause is still there. A promise to be careful is not a mechanism.", end: partial }
+      wrongmap: { text: "No errors, and wrong shipments. A translation must keep the consequence, not the word.", end: partial }
+      missed: { text: "The right long-term fix, too slow for a truck that leaves at nine.", end: fail }
+      lost: { text: "You won the definition of \"breaking\" and lost the partner.", end: fail }
+    why: "Clients depend on behaviour, not on your changelog. Mitigate for the one affected client, check the meaning in their system, then make versions carry the risk."

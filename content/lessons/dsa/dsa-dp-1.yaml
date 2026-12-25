@@ -1,0 +1,382 @@
+id: dsa-dp-1
+track: dsa
+title: "Dynamic programming: state, transition, order"
+minutes: 45
+hook: |
+  "Now make it fast," says the interviewer. Your recursive solution is correct but tries every choice. You know the trick: you add `@cache`, and it runs in a millisecond.
+  It also returns the wrong answer. The function looked at a variable that was **not one of its arguments**, so the cache gave one day's answer to a different situation.
+  You did not fail at caching. You failed to say what the *state* was.
+predict:
+  q: |
+    Each day for 40 days you may buy, sell or do nothing. You hold at most one share. A recursive search tries up to 2^40 paths. How many **different situations** can the search be in at the start of a day?
+  a: |
+    Only **80**: 40 days × holding or not holding. A trillion paths pass through 80 situations. If the best future depends only on the day and on whether you hold a share, solve each situation once.
+    That difference between the number of paths and the number of situations is the whole gain of dynamic programming.
+layers:
+  child: |
+    You climb a long stair and want to know in how many ways you can reach the top. You write on each step the number of ways to get there. For the next step you only read the numbers just below. You never
+    count from the ground again.
+  client: |
+    Some planning problems have more combinations than we could ever test. Often the past matters only through a small summary, for example "it is Tuesday and we have two trucks left". We solve each such summary once, keep the answer,
+    and build the full plan from them. The result is the best plan, not only a good guess.
+  engineer: |
+    DP is a shortest or longest path, or a path count, over a graph of states without cycles. A state is a sufficient summary of the past: everything that affects future choices or costs, and nothing more. Time is states × transitions. Memory is the set of states
+    that later states still read. If the summary is incomplete, the memo is wrong. If it is too large, the solution is slow.
+diagram:
+  caption: "Edit distance: each cell reads three neighbours that are already final"
+  nodes:
+    - { id: diag, label: "(i−1, j−1)", sub: keep or replace, x: 0, y: 0, kind: store }
+    - { id: up, label: "(i−1, j)", sub: delete from a, x: 2, y: 0, kind: store }
+    - { id: left, label: "(i, j−1)", sub: insert from b, x: 0, y: 2, kind: store }
+    - { id: cell, label: "(i, j)", sub: "best for a[:i], b[:j]", x: 2, y: 2, kind: compute }
+    - { id: goal, label: "(n, m)", sub: the answer, x: 4, y: 2, kind: external }
+  edges:
+    - { from: diag, to: cell, label: "+0 or +1" }
+    - { from: up, to: cell, label: "+1" }
+    - { from: left, to: cell, label: "+1" }
+    - { from: cell, to: goal, dashed: true }
+  steps:
+    - { focus: [cell], say: "First the meaning, in one sentence: `D[i][j]` is the fewest edits that turn the first `i` characters of `a` into the first `j` characters of `b`." }
+    - { focus: [diag, cell], say: "Look at the **last** step. Either the last characters are lined up with each other: cost 0 if they are equal, 1 if replaced." }
+    - { focus: [up, left, cell], say: "Or the last character of `a` is deleted, or the last character of `b` is inserted. Each costs 1. There are no other cases." }
+    - { focus: [diag, up, left], say: "All three are above or to the left, so filling row by row is a valid order. Only the previous row is ever read." }
+    - { focus: [goal], say: "The answer is `D[n][m]`. To recover the edits, walk back from there and ask at each cell which neighbour produced it." }
+sections:
+  - h: Six questions, in this order
+    md: |
+      1. **Meaning.** Say what `f(state)` is, in one sentence. "The best profit from day `i` to the end if I hold a share."
+      2. **Choice.** What is the last (or next) decision? List every case once.
+      3. **Transition.** Write `f` using smaller states.
+      4. **Base.** What is the answer when nothing is left?
+      5. **Order.** Which states must be ready first?
+      6. **Answer.** Which state do you return? Often it is not the last cell but the maximum over many.
+
+      Most wrong solutions fail at question 1. If you cannot finish the sentence, do not write code. In an interview, say the sentence aloud. The interviewer can correct it in ten seconds.
+  - h: What belongs in the state?
+    md: |
+      Test it like this: *two histories reach the same state. Is the best future really identical?* If not, something is missing.
+
+      | Rule in the problem | What to add |
+      |---|---|
+      | At most `k` trades | trades left |
+      | One rest day after a sale | "sold yesterday", or a transition that skips a day |
+      | No two neighbours with the same colour | the last colour |
+      | Opening a gap costs extra | whether a gap is open |
+
+      The opposite error is to carry the *result so far* as an argument. `best(i, profit)` creates a new state for each profit. Return the profit of the future instead, and let the caller add its own part.
+
+      ```python
+      @cache
+      def best(day, holding):                    # profit from this day to the end
+          if day == len(price):
+              return 0
+          wait = best(day + 1, holding)
+          if holding:
+              return max(wait, price[day] + best(day + 1, False))
+          return max(wait, -price[day] + best(day + 1, True))
+      ```
+    reveal:
+      q: "The rule changes: after you sell, you must skip one day. Do you need a third value for `holding`?"
+      a: |
+        No. When you sell, go to `best(day + 2, False)` instead of `day + 1`, and let the base case be `day >= len(price)`. Put a rule in the transition when you can, and in the state only when you must.
+  - h: Order, loops and memory
+    md: |
+      Memoised recursion finds the order for you and visits only reachable states. A table is faster, avoids the recursion limit, and lets you drop old rows. Interviewers like to ask you to move from the first to the second.
+
+      Loop order is not a matter of style. It changes the meaning. Take `ways[x]`, the number of ways to pay `x`:
+
+      - Coins in the **outer** loop: each coin type is finished before the next begins. You count *combinations*: `1+2` once.
+      - Amounts in the **outer** loop: any coin can come last. You count *sequences*: `1+2` and `2+1`.
+
+      A second case: with one row and items that you may use **once**, run capacity from high to low. From low to high, `row[c − w]` has already used the item, so you can take it again.
+  - h: "Faster than states × transitions"
+    md: |
+      Sometimes the transition is a search, and a data structure can answer it. For the longest increasing subsequence, the direct method looks back at every earlier item, O(n²).
+      Instead keep `tails[L]`: the smallest last value of any increasing subsequence of length `L + 1`. It is always sorted, so a binary search finds the place of the next value. The time is O(n log n).
+
+      In the same way, "the last job that ends before this one starts" is a binary search when jobs are sorted by end time. First write the slow, correct recurrence. Then look at which part of it repeats a query.
+  - h: When DP is the wrong tool
+    md: |
+      - **States depend on each other in a circle.** In a grid with moves in all four directions, no fill order exists. Use a shortest-path search.
+      - **The state needs the whole history.** "Never visit a city twice" needs the set of visited cities, `2^n` states. For 200 cities, that is over.
+      - **A greedy choice is provably safe.** If all jobs are worth the same, sorting by end time finds the most jobs with no table at all. As soon as jobs have different values, the greedy proof fails and you need DP.
+      - **The numbers are huge.** A table indexed by an amount up to 10^12 is not polynomial in the input length. This is called *pseudo-polynomial*.
+real:
+  name: git diff
+  md: |
+    When `git diff` shows added and removed lines, it solves a form of edit distance: the fewest line insertions and deletions that turn one file into the other. The full table for two files of 50,000 lines has 2.5 billion cells. Eugene Myers' 1986 paper, *An O(ND) Difference Algorithm and Its
+    Variations*, uses the fact that most versions are similar. It explores only cells close to the diagonal, and the work grows with the number of differences `D`, not with the size of the table. Git's documentation names `myers` as its default algorithm. It also offers
+    `--minimal`, which spends extra time to make sure that the diff is the smallest possible. So the default accepts that some diffs are a little longer than necessary, in exchange for speed.
+numbers:
+  - { n: "states × transitions", what: "the time of any DP; say it before you write code" }
+  - { n: "2.5 billion", what: "cells in a full table for two files of 50,000 lines" }
+  - { n: "O(n log n)", what: "longest increasing subsequence with the tails array" }
+say: |
+  "Brute force tries every sequence of choices, but the future depends only on the day and on whether I hold a share. So I define best of day and holding as the most profit from that day to the end. On each day I wait, or I trade. The base case is zero after the last day. That is two n states and
+  constant work for each, so linear time. Each day reads only the next day, so I can keep two variables instead of a table. If the interviewer adds a limit of k trades, I add trades left to the state, and it becomes n times k."
+traps:
+  - "Adding `@cache` to a function that reads a changing outer variable. The key does not contain it, so different situations share one answer."
+  - "Starting with a table and indexes before you can say what a cell means."
+  - "Initialising impossible states to 0 instead of infinity or minus infinity. The DP then happily starts from a situation that cannot happen."
+  - "Returning the last cell when the best subsequence may end anywhere."
+cards:
+  - { q: "What is the test for a complete DP state?", a: "If two histories reach the same state, their best futures must be identical." }
+  - { q: "Coins outside, amounts inside: what does the count mean?", a: "Combinations. With amounts outside, you count ordered sequences." }
+  - { q: "One-row knapsack where each item is used at most once: which direction for capacity?", a: "High to low, so that the cell you read has not used this item yet." }
+  - { q: "What does tails[L] hold in the fast LIS algorithm?", a: "The smallest last value of any increasing subsequence of length L + 1. The array itself need not be a real subsequence." }
+  - { q: "When does a DP over a grid not work?", a: "When moves can go back, so that states depend on each other in a circle. Use BFS or Dijkstra." }
+  - { q: "Why should `profit so far` not be an argument?", a: "It multiplies the states. Return the future profit and let the caller add its own part." }
+links:
+  - { t: "git diff: diff algorithms", u: "https://git-scm.com/docs/git-diff" }
+  - { t: "Python functools.cache", u: "https://docs.python.org/3/library/functools.html#functools.cache" }
+games:
+  - id: smallest-state
+    type: choice
+    title: The smallest state that is still correct
+    level: 5
+    prompt: |
+      A support team plans the next `n` nights. For each night you know the pay `pay[i]` for working it. The rules for one engineer:
+
+      - Never work more than **two nights in a row**.
+      - Over the whole plan, you may work **at most `m`** nights.
+      - The **first** night you work earns a one-time bonus `B`, the same amount whichever night it is.
+
+      You define `best(state)` as the most money from night `i` to the end. The recursion decides **one night at a time**: from night `i` it goes only to night `i + 1`. Which is the smallest state that is always correct?
+    options:
+      - { t: "`(i, streak, nights left)`, where streak is 0, 1 or 2", ok: true, why: "Whether the bonus is still available is already in the state: nights left equals `m` exactly when no night has been worked. That is `n × 3 × (m + 1)` states." }
+      - { t: "`(i, streak, nights left, bonus used)`, with a true or false flag", why: "It is correct but not the smallest. The flag is true exactly when nights left is below `m`, so it doubles the table for nothing." }
+      - { t: "`(i, nights left)`, because the streak can be seen from the last two decisions", why: "The function does not receive the last two decisions. Someone who just worked two nights and someone who rested share this state, but only one of them may work tonight. If a step could jump over a whole block of nights plus a rest, this state would be enough, but here each step is one night." }
+      - { t: "`(i, streak)`, and subtract the cheapest nights at the end if more than `m` were worked", why: "Removing nights afterwards can change which streaks were legal, so a different plan might be best. A global limit must be in the state." }
+      - { t: "`(i, streak, money so far)`, and return the best total at the end", why: "It does not know how many nights are left. It also creates a new state for every amount of money." }
+    why: "Look for facts that you can derive from others. The bonus flag is hidden inside `nights left`. Interviewers enjoy this question, because it separates copying a template from understanding what the state is for."
+    hint: "Which of the three rules is already visible in another part of the state?"
+  - id: tails-trace
+    type: trace
+    title: Longest increasing subsequence with tails
+    level: 4
+    prompt: "Follow the O(n log n) method. A new value replaces the first tail that is greater than or equal to it, or is added at the end."
+    setup: "Response times arrive in this order: `3, 5, 7, 1, 4, 8, 2`. `tails` starts empty. Write lists like `3,5,7`."
+    steps:
+      - { q: "What is `tails` after 3, 5, 7?", a: ["3,5,7", "3, 5, 7", "[3,5,7]", "[3, 5, 7]"], why: "Each value is larger than the last tail, so each one is added." }
+      - { q: "What is `tails` after 1 arrives?", a: ["1,5,7", "1, 5, 7", "[1,5,7]", "[1, 5, 7]"], why: "1 replaces the 3. A subsequence of length 1 can now end with a smaller value. The others do not change." }
+      - { q: "What is `tails` after 4 arrives?", a: ["1,4,7", "1, 4, 7", "[1,4,7]", "[1, 4, 7]"], why: "The first tail that is at least 4 is 5. The pair 1, 4 is a better start than 3, 5." }
+      - { q: "What is `tails` after 8 and then 2 arrive?", a: ["1,2,7,8", "1, 2, 7, 8", "[1,2,7,8]", "[1, 2, 7, 8]"], why: "8 is added. Then 2 replaces the 4." }
+      - { q: "How long is the longest increasing subsequence?", a: ["4"], why: "It is the length of `tails`. A real example is 3, 5, 7, 8." }
+      - { q: "Is `1, 2, 7, 8` itself a subsequence of the input?", a: ["No, only its length is meaningful"], options: ["No, only its length is meaningful", "Yes, tails always holds a real answer", "Yes, but it is not the longest one"], why: "2 arrives after 7 and 8. Each tail is correct for its own length, but together they may come from different subsequences. To rebuild one, store for each item which item came before it." }
+    why: "`tails` stays sorted, and that is what makes binary search legal. For a non-decreasing subsequence, replace the first tail that is strictly greater instead."
+  - id: loop-order
+    type: output
+    title: "Same line, three meanings"
+    level: 4
+    lang: python
+    prompt: "All three functions run the same update. What does this print? Write the three numbers separated by spaces."
+    code: |
+      def coins_outside(coins, total):
+          ways = [1] + [0] * total
+          for c in coins:
+              for x in range(c, total + 1):
+                  ways[x] += ways[x - c]
+          return ways[total]
+
+      def amounts_outside(coins, total):
+          ways = [1] + [0] * total
+          for x in range(1, total + 1):
+              for c in coins:
+                  if c <= x:
+                      ways[x] += ways[x - c]
+          return ways[total]
+
+      def high_to_low(coins, total):
+          ways = [1] + [0] * total
+          for c in coins:
+              for x in range(total, c - 1, -1):
+                  ways[x] += ways[x - c]
+          return ways[total]
+
+      print(coins_outside([1, 2, 5], 5), amounts_outside([1, 2, 5], 5), high_to_low([1, 2, 2, 5], 5))
+    answer: 4 9 2
+    why: |
+      With coins outside, you count combinations: `5`, `2+2+1`, `2+1+1+1`, `1+1+1+1+1`. That is 4. With amounts outside, the order counts: `5` gives 1, `2+2+1` gives 3, `2+1+1+1` gives 4, and five ones give 1. That is 9.
+      From high to low, each list entry can be used only once, so only `5` and `1+2+2` remain. That is 2. None of them is wrong. They answer different questions.
+    hint: "In the second function, can 2+1 and 1+2 both be counted? In the third, has `ways[x - c]` already seen coin `c`?"
+  - id: memo-key
+    type: bug
+    title: Fast, cached and wrong
+    level: 4
+    lang: python
+    prompt: |
+      This should return the most profit with at most `k` buy-and-sell trades and one share at a time. Without the memo it is correct. With the memo, `max_profit([1, 5, 2, 9], 1)` returns 11 instead of 8.
+      Which line is at fault?
+    code: |
+      def max_profit(price, k):
+          memo = {}
+
+          def best(day, holding, left):
+              if day == len(price):
+                  return 0
+              key = (day, holding)
+              if key not in memo:
+                  wait = best(day + 1, holding, left)
+                  if holding:
+                      act = price[day] + best(day + 1, False, left - 1)
+                  elif left > 0:
+                      act = -price[day] + best(day + 1, True, left)
+                  else:
+                      act = 0
+                  memo[key] = max(wait, act)
+              return memo[key]
+
+          return best(0, False, k)
+    bug: "        key = (day, holding)"
+    fix: |
+      ```python
+      key = (day, holding, left)
+      ```
+    why: |
+      The best future also depends on how many trades are left, but the key does not say so. The search first reaches the late days with one trade still left, and stores those answers. After the sale on day 1, `left` is 0, but the lookup returns the answer that was stored for `left = 1`. So the plan makes a second trade that is not allowed: `4 + 7 = 11`.
+      Rule: every argument that changes the result belongs in the key. `@cache` uses all arguments, so it avoids this error, but not the related one, where the function reads an outer variable.
+    hint: "Which arguments of `best` change its result? Compare them with the key."
+  - id: paid-windows
+    type: code
+    title: Best set of paid reservations
+    level: 4
+    prompt: |
+      A GPU cluster can run one reservation at a time. `requests[i] = [start, end, value]` with `start < end` and `value > 0`. After each reservation the cluster needs `gap` minutes of cleaning before the next can start, so the next start must be at least
+      `end + gap`. Return the largest total value. Requests are in no special order.
+
+      There may be 100,000 requests, and times go up to 10^9. `gap` may be 0.
+    fn: bestValue
+    starter: |
+      // requests: [start, end, value][], gap: number
+      function bestValue(requests, gap) {
+        return 0
+      }
+    tests:
+      - {"in": [[[1, 3, 50], [2, 4, 10], [3, 5, 40], [3, 6, 70]], 0], "out": 120}
+      - {"in": [[[1, 3, 50], [2, 4, 10], [3, 5, 40], [3, 6, 70]], 1], "out": 70}
+      - {"in": [[], 0], "out": 0}
+      - {"in": [[[5, 9, 7]], 3], "out": 7}
+      - {"in": [[[0, 10, 10], [0, 3, 4], [3, 6, 4], [6, 10, 4]], 0], "out": 12}
+      - {"in": [[[0, 10, 10], [0, 3, 4], [3, 6, 4], [6, 10, 4]], 1], "out": 10}
+      - {"in": [[[4, 6, 5], [0, 2, 5], [2, 4, 5]], 0], "out": 15}
+      - {"in": [[[1, 1000000000, 9], [1, 2, 4], [999999999, 1000000000, 6]], 5], "out": 10}
+      - {"in": [[[11, 16, 25], [8, 15, 28], [16, 23, 5], [34, 43, 19], [31, 43, 11], [5, 10, 2], [11, 18, 29], [4, 9, 1], [40, 42, 26], [16, 18, 20], [14, 16, 9], [7, 15, 1], [21, 30, 14], [17, 27, 5]], 0], "out": 88}
+      - {"in": [[[11, 16, 25], [8, 15, 28], [16, 23, 5], [34, 43, 19], [31, 43, 11], [5, 10, 2], [11, 18, 29], [4, 9, 1], [40, 42, 26], [16, 18, 20], [14, 16, 9], [7, 15, 1], [21, 30, 14], [17, 27, 5]], 3], "out": 69}
+    solution: |
+      function bestValue(requests, gap) {
+        const jobs = [...requests].sort((a, b) => a[1] - b[1])
+        const best = [0]                                  // best[i]: the most value from the first i jobs
+        for (let i = 0; i < jobs.length; i++) {
+          const [start, , value] = jobs[i]
+          let lo = 0, hi = i                              // count jobs before i with end + gap <= start
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (jobs[mid][1] + gap <= start) lo = mid + 1
+            else hi = mid
+          }
+          best.push(Math.max(best[i], value + best[lo]))
+        }
+        return best[jobs.length]
+      }
+    python: |
+      from bisect import bisect_right
+
+      def bestValue(requests, gap):
+          jobs = sorted(requests, key=lambda job: job[1])
+          ends = [end for _, end, _ in jobs]
+          best = [0]
+          for i, (start, _, value) in enumerate(jobs):
+              compatible = bisect_right(ends, start - gap, 0, i)
+              best.append(max(best[i], value + best[compatible]))
+          return best[-1]
+    hints:
+      - "Sort by end time. Let `best[i]` be the most value that uses only the first `i` requests. What are the two choices for the last one?"
+      - "If you take it, which earlier requests may still be used? In sorted order they form a prefix."
+      - "Find the length of that prefix with a binary search for `end + gap <= start`."
+    complexity: "O(n log n) time, O(n) memory"
+    say: |
+      "I sort by end time and define best of i as the most value from the first i requests. For the last one there are two cases. I skip it and get best of i minus one. Or I take it and add the best of all requests that end at least gap before it starts.
+      Because ends are sorted, those requests are a prefix, so I find it by binary search. Greedy by end time is only right when all values are equal, so here I need DP."
+    why: "The table index is a position in the sorted list, not a time. That is why times up to a billion cost nothing. If you chose *time* as the state, you would need a billion cells."
+  - id: affine-gap
+    type: code
+    title: Align two traces, with an expensive first gap
+    level: 5
+    prompt: |
+      You compare two event traces, written as strings `a` and `b` with one character per event. Line them up from left to right and pay for the differences:
+
+      - Two different characters lined up with each other cost `swap`. Equal characters cost 0.
+      - A **gap** is a run of consecutive characters of one string that have no partner. A gap of length `L` costs `open + extend × L`, because one long outage is more likely than many short ones.
+      - A gap in `a` directly next to a gap in `b` is two gaps, and both pay `open`.
+
+      Return the lowest total cost. Costs are not negative. Strings have up to 2,000 characters.
+    fn: alignCost
+    starter: |
+      // a: string, b: string, swap: number, open: number, extend: number
+      function alignCost(a, b, swap, open, extend) {
+        return 0
+      }
+    tests:
+      - {"in": ["abc", "abc", 3, 2, 1], "out": 0}
+      - {"in": ["abcdef", "abf", 3, 5, 1], "out": 8}
+      - {"in": ["", "aaaa", 3, 5, 1], "out": 9}
+      - {"in": ["", "", 3, 5, 1], "out": 0}
+      - {"in": ["a", "b", 9, 2, 1], "out": 6}
+      - {"in": ["a", "b", 4, 2, 1], "out": 4}
+      - {"in": ["abab", "ab", 3, 5, 1], "out": 7}
+      - {"in": ["kitten", "sitting", 1, 0, 1], "out": 3}
+      - {"in": ["axbxcx", "abc", 4, 3, 1], "out": 12}
+      - {"in": ["loginview", "loginbuyview", 5, 4, 1], "out": 7}
+      - {"in": ["aabbccdd", "bbddaa", 3, 2, 1], "out": 12}
+    solution: |
+      function alignCost(a, b, swap, open, extend) {
+        const m = b.length
+        // For the current prefix of a and every prefix of b, the best cost if the last step was:
+        let pair = new Array(m + 1).fill(Infinity)        // two characters lined up
+        let onlyA = new Array(m + 1).fill(Infinity)       // a character of a without a partner
+        let onlyB = new Array(m + 1).fill(Infinity)       // a character of b without a partner
+        pair[0] = 0
+        for (let j = 1; j <= m; j++) onlyB[j] = open + extend * j
+
+        for (let i = 1; i <= a.length; i++) {
+          const p = new Array(m + 1).fill(Infinity), x = [...p], y = [...p]
+          for (let j = 0; j <= m; j++) {
+            x[j] = extend + Math.min(onlyA[j], open + Math.min(pair[j], onlyB[j]))
+            if (j > 0) {
+              const cost = a[i - 1] === b[j - 1] ? 0 : swap
+              p[j] = cost + Math.min(pair[j - 1], onlyA[j - 1], onlyB[j - 1])
+              y[j] = extend + Math.min(y[j - 1], open + Math.min(p[j - 1], x[j - 1]))
+            }
+          }
+          pair = p; onlyA = x; onlyB = y
+        }
+        return Math.min(pair[m], onlyA[m], onlyB[m])
+      }
+    python: |
+      from math import inf
+
+      def alignCost(a, b, swap, open, extend):
+          m = len(b)
+          pair = [0] + [inf] * m
+          only_a = [inf] * (m + 1)
+          only_b = [inf] + [open + extend * j for j in range(1, m + 1)]
+          for ch in a:
+              p, x, y = [inf] * (m + 1), [inf] * (m + 1), [inf] * (m + 1)
+              for j in range(m + 1):
+                  x[j] = extend + min(only_a[j], open + min(pair[j], only_b[j]))
+                  if j:
+                      cost = 0 if ch == b[j - 1] else swap
+                      p[j] = cost + min(pair[j - 1], only_a[j - 1], only_b[j - 1])
+                      y[j] = extend + min(y[j - 1], open + min(p[j - 1], x[j - 1]))
+              pair, only_a, only_b = p, x, y
+          return min(pair[m], only_a[m], only_b[m])
+    hints:
+      - "Start with edit distance: `D[i][j]` for two prefixes. Two histories reach the same cell, one in the middle of a gap and one not. Is the next deletion equally expensive for both?"
+      - "Keep three tables: the last step lined up two characters, left a character of `a` alone, or left a character of `b` alone."
+      - "To leave a character of `a` alone: pay `extend` if the previous step did the same. Otherwise pay `open + extend`."
+      - "An impossible state must cost infinity, not 0. For example, before the first character, no gap in `a` is open."
+    complexity: "O(n × m) time, O(m) memory"
+    say: |
+      "Plain edit distance is not enough, because the price of the next deletion depends on whether a gap is already open. So I add that to the state: the last step was a pair, a gap in a, or a gap in b. That is three tables, constant work for each cell, and only the previous row is needed.
+      The tempting alternative looks back over every gap length and costs n cubed. Biologists use this three-table method, known as Gotoh's algorithm, to compare DNA sequences."
+    why: "This is the state test in action. The same `(i, j)` can hide two different futures. When a cost depends on what you did *last*, put the last action in the state."

@@ -1,0 +1,334 @@
+id: cmp-ml-compilers
+track: compilers
+title: ML compilers and graph optimisation
+minutes: 35
+hook: |
+  An engineer adds one line, `model = torch.compile(model)`. In the notebook the model gets 35 percent faster. It ships on Friday. On Monday the
+  typical request is faster, and one request in a hundred takes **nine seconds**. The GPU is healthy. The model is correct. The compiler is
+  doing exactly what it was asked to do, again and again, once for each new sentence length.
+predict:
+  q: |
+    A GPU computes `y = relu(x * w + b)` on tensors with 100 million numbers. In normal PyTorch this is three separate operations. The arithmetic is
+    trivial for a GPU. Where does most of the time go, and what would a compiler change?
+  a: |
+    Into moving data. Each operation reads its inputs from GPU memory and writes its whole result back, only for the next one to read it again. A compiler
+    **fuses** the three into one kernel: read `x`, `w` and `b` once, do all the arithmetic while the numbers are in registers, and write `y` once.
+layers:
+  child: |
+    Three cooks make one sandwich. The first adds butter and puts it back in the fridge. The second takes it out, adds cheese, and puts it back. It is much
+    quicker if one cook does all the steps while the bread is on the table. The compiler is the person who notices.
+  client: |
+    Your model spends much of its time moving numbers and not calculating. A compiler rearranges the work to move less, and the same
+    hardware then serves more requests. The price is a preparation step of seconds to minutes, which we do before customers arrive.
+  engineer: |
+    An ML compiler captures a tensor program as a graph, simplifies it, chooses layouts, fuses operations to save memory traffic, and generates kernels for one device. Whether it is
+    correct depends on the assumptions made at capture time: shapes, types, Python values. In `torch.compile` these are guards, and a failed guard means a recompile.
+diagram:
+  caption: "torch.compile: from Python to a fused GPU kernel"
+  nodes:
+    - { id: py, label: Python model, x: 0, y: 1, kind: actor }
+    - { id: dynamo, label: TorchDynamo, sub: reads the bytecode, x: 1, y: 1, kind: compute }
+    - { id: graph, label: Tensor graph, x: 2, y: 1, kind: store }
+    - { id: guards, label: Guards, sub: "shapes, types, flags", x: 1, y: 3, kind: store }
+    - { id: ind, label: TorchInductor, sub: fuses and plans, x: 3, y: 1, kind: compute }
+    - { id: kernel, label: Triton kernels, sub: C++ on a CPU, x: 4, y: 1, kind: compute }
+    - { id: eager, label: Normal Python, sub: after a graph break, x: 0, y: 3, kind: service }
+  edges:
+    - { from: py, to: dynamo }
+    - { from: dynamo, to: graph, label: capture }
+    - { from: dynamo, to: guards, label: assumptions }
+    - { from: graph, to: ind }
+    - { from: ind, to: kernel, label: generate }
+    - { from: dynamo, to: eager, label: cannot capture, dashed: true }
+  steps:
+    - { focus: [py, dynamo], say: "On the first call, TorchDynamo reads the function's Python **bytecode** and follows the tensor operations in it." }
+    - { focus: [graph], say: "The result is a graph with only tensor operations. The Python around them is gone, and so is its overhead." }
+    - { focus: [guards], say: "Everything it assumed is saved as **guards**: data type, shape, the value of a flag. They are checked on each call." }
+    - { focus: [ind, kernel], say: "TorchInductor fuses operations, plans memory and writes Triton code for the GPU. This is the slow step." }
+    - { focus: [eager], say: "If Dynamo meets code it cannot capture, it ends the graph there, runs that part in Python, and starts a new graph. That is a **graph break**." }
+sections:
+  - h: Why ML has its own compilers
+    md: |
+      A normal compiler sees loops over memory. It cannot know that ten thousand lines of loops are "a matrix multiply, then a softmax". An ML compiler starts with
+      **whole-tensor operations**, whose meaning is simple and which have no hidden side effects. So it can do things a C compiler could never prove.
+
+      | Level | Example of what it optimises | Names you will hear |
+      |---|---|---|
+      | Graph | Fuse, simplify, remove, choose layouts | XLA, TorchInductor, TVM |
+      | Loops and tiles | Split work to fit caches and GPU threads | Triton, Halide |
+      | Machine code | Registers and instructions | LLVM, NVIDIA's PTX compiler |
+
+      **MLIR**, from the LLVM project, is a toolkit for building such levels as *dialects* that share one infrastructure. StableHLO is a portable set of tensor operations built with it, so that a
+      framework can hand a model to different compilers.
+  - h: Capture is the hard part
+    md: |
+      The model is a Python program, and a compiler needs a graph. There are two approaches.
+
+      - **Tracing** (JAX's `jit`): run the function once with placeholder values and record the operations. A `print` runs only at trace time. An `if` on a tensor's *value* fails,
+        because there is no value yet, so you use `lax.cond`.
+      - **Bytecode capture** (`torch.compile`): read the Python bytecode, take what is understood, and fall back to Python for the rest. It never refuses, but it can become slow without telling you.
+
+      Your enemy is the **graph break**. `.item()`, a `print`, or a branch on a tensor value cuts the graph in two. No fusion can cross the cut, and the GPU has to finish before
+      Python can continue. Use `fullgraph=True` in tests, to turn a silent slowdown into an error.
+    reveal:
+      q: In JAX, a function under `jit` appends to a Python list on each call. After five calls with the same shapes the list has one element. Why?
+      a: |
+        Python ran only once, during tracing. The other four calls ran the compiled code, which contains tensor operations and nothing else. Side effects are not part of the graph.
+  - h: Fusion, and why memory is the enemy
+    md: |
+      A modern GPU can do many operations in the time it needs to fetch one number from memory. Element-wise operations (add, multiply, activation) do almost no
+      arithmetic per number, so they are **limited by memory bandwidth**. Fusing them removes the intermediate tensors.
+
+      A large matrix multiply does a lot of arithmetic per number, so it is **limited by compute**, and vendor libraries already do it very well. A compiler gains little there. That tells you what to expect: large gains for models with
+      many small operations, small gains for a transformer that already uses a hand-written attention kernel such as FlashAttention. In that case it still helps
+      by removing Python overhead when batches are small.
+  - h: Shapes decide whether you win
+    md: |
+      Compiled code is best when it knows the exact shape. Real traffic has many shapes. There are four ways to live with this:
+
+      1. **Dynamic shapes.** One kernel for a range. Slightly slower, and no recompiles. `torch.compile` tries this after the first change of shape.
+      2. **Buckets.** Pad each input up to 128, 256, 512 and so on. A few compiles, and some wasted work.
+      3. **Pad everything to the maximum.** One compile, and a lot of waste.
+      4. **Recompile for each shape.** Best kernel, terrible tail latency. PyTorch also has a recompile limit. When it is reached, the function runs uncompiled, and the
+         speed-up is gone without an error.
+
+      TPUs with XLA push you strongly toward fixed shapes and buckets. In each case, **compile before traffic arrives**. The vLLM documentation states this as a rule: all compilation finishes before the server
+      accepts requests.
+  - h: The answers will not be bit-identical
+    md: |
+      Fused code adds in another order and uses fused multiply-add, which rounds once and not twice. The last bits change. In a language model with greedy decoding, a tiny change can flip one token when two are almost
+      tied, and the text differs from there on. So test with a numeric tolerance and with **task quality**, never with string equality. Large differences are another matter: check for random layers, precision settings or a real bug.
+real:
+  name: The PyTorch 2 paper
+  md: |
+    The PyTorch 2 paper (ASPLOS 2024) tested TorchInductor on more than 180 real models. On one NVIDIA A100, the geometric-mean speed-up over normal
+    PyTorch was **2.27 times for inference and 1.41 times for training**, better than six other compilers that they tried. The paper gives equal attention to capture. Earlier PyTorch compilers often failed on real
+    Python code, and TorchDynamo's idea was to compile what it can and leave the rest to Python. People used it *because* it was allowed to give up on parts of the program.
+numbers:
+  - { n: 2.27×, what: "geometric-mean inference speed-up over eager on an A100, 180+ models (PyTorch 2 paper, 2024)" }
+  - { n: 1.41×, what: training speed-up in the same paper }
+  - { n: 8 → 4, what: "tensor transfers for `relu(x*w+b)` before and after fusion" }
+say: |
+  "An ML compiler turns the tensor part of a Python program into a graph, then fuses small operations, so that data stays in registers and does not go back to GPU memory each
+  time. That helps most where memory bandwidth is the limit, and least where a tuned matrix kernel already does the work. The risk is in the assumptions. torch.compile guards on types and shapes, and a new shape can trigger a recompile that
+  takes seconds. So in production I use dynamic shapes or a few buckets, warm them up before taking traffic, watch the number of recompiles, and check quality with an
+  evaluation and not with exact text."
+traps:
+  - "Measuring the first call. It includes the compile. Measure after warm-up, and report the compile time separately."
+  - "Forgetting `torch.cuda.synchronize()` when timing. GPU calls return before the work is done, so you time only the launch."
+  - "Promising the paper's 2 times for a model that already spends its time in FlashAttention and large matrix multiplies."
+  - "Treating a graph break as an error message you will see. By default it is silent, and only the speed is gone."
+cards:
+  - { q: "What does fusion save?", a: "Reading and writing intermediate tensors in GPU memory, plus the launch cost of separate kernels." }
+  - { q: "What is a graph break?", a: "Code the compiler cannot capture. The graph is cut there, that part runs in Python, and a new graph starts." }
+  - { q: "What is a guard in torch.compile?", a: "A saved assumption, such as shape, type or a flag's value. If it fails, the function is compiled again." }
+  - { q: "Which operations gain most from an ML compiler?", a: "Chains of element-wise operations, which are limited by memory bandwidth and not by compute." }
+  - { q: "Why might greedy output differ after compiling?", a: "Another order of operations changes the rounding, which can flip a near tie between two tokens." }
+  - { q: "Why does a print inside a JAX jit function appear only once?", a: "Python runs only during tracing. Later calls run the compiled graph." }
+  - { q: "How do you find silent graph breaks in tests?", a: "Compile with `fullgraph=True`, which raises an error at the first one." }
+links:
+  - { t: "PyTorch 2 paper (ASPLOS 2024)", u: "https://pytorch.org/assets/pytorch2-2.pdf" }
+  - { t: "PyTorch docs: dynamic shapes in torch.compile", u: "https://docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html" }
+  - { t: "vLLM docs: torch.compile integration", u: "https://docs.vllm.ai/en/latest/design/torch_compile.html" }
+games:
+  - id: fusion-traffic
+    type: estimate
+    title: What does fusion really save?
+    level: 4
+    prompt: |
+      A model has **24 blocks**. Each computes `y = relu(x * w + b)`, where `x`, `w`, `b` and every result are full tensors of **0.4 GB**. The GPU reads and writes memory at **1,600 GB/s**, and memory
+      traffic is the only limit. How many **milliseconds** does one pass save if each block becomes a single fused kernel?
+    calc: "24 * ((3 + 3 + 2) - 4) * 0.4 / 1600 * 1000"
+    answer: 24
+    unit: ms
+    within: 1.3
+    steps:
+      - "Separate kernels: multiply moves 3 tensors (2 read, 1 written), add moves 3, relu moves 2. Total `8`."
+      - "Fused: read `x`, `w`, `b` and write `y`. Total `4`."
+      - "Saved per block: `4 × 0.4 GB ÷ 1,600 GB/s = 1 ms`."
+      - "24 blocks: `24 ms`."
+    why: "The amount of arithmetic did not change at all. Half of the traffic was intermediate results that nobody outside the block ever needed."
+  - id: hidden-sync
+    type: bug
+    title: The compiled model that got slower
+    level: 5
+    lang: python
+    prompt: |
+      This block is repeated 40 times. After `torch.compile`, the profiler shows many small graphs and long gaps in which the GPU has no work. The code gives correct results. Which line causes it?
+    code: |
+      class Block(nn.Module):
+          def forward(self, x):
+              h = self.attn(self.norm1(x))
+              peak = h.abs().max()
+              if peak.item() > self.limit:
+                  h = h.clamp(-self.limit, self.limit)
+              h = h.masked_fill(self.pad_mask, 0.0)
+              x = x + h
+              return x + self.mlp(self.norm2(x))
+    bug: "        if peak.item() > self.limit:"
+    fix: |
+      Drop the test and always clamp. If the peak is under the limit, `clamp` changes nothing:
+      ```python
+      h = h.clamp(-self.limit, self.limit)
+      ```
+      If the two branches really differ, use `torch.where` or `torch.cond`, so that the choice stays in the graph.
+    why: |
+      `.item()` asks for a real number in Python, and the `if` needs it to choose a path. So the graph has to end there, the GPU has to finish everything in its queue, and the CPU has to wait. Forty blocks mean forty breaks and
+      forty waits. The test was meant to *save* a clamp, which costs almost nothing.
+    hint: "Which line cannot continue until a number has travelled from the GPU to the CPU?"
+  - id: guard-count
+    type: trace
+    title: Count the compiles
+    level: 4
+    prompt: "Seven requests arrive. When does the compiler have to run?"
+    setup: |
+      A simplified compiler with the same default ideas as `torch.compile`:
+
+      1. The first compile fixes the exact batch size.
+      2. If only the batch size differs, it compiles again with a **dynamic** batch size, which then covers every size of 2 or more. Size 1 always gets its own compile.
+      3. Data type and Python flags are guarded by value.
+      4. All compiled versions are kept and checked. A new version for another type or flag uses a dynamic batch size at once.
+
+      Request 1 is `batch=8, float32, train=False`.
+    steps:
+      - { q: "Request 1. How many compiles in total so far?", a: ["1", "one"], why: "Nothing exists yet. It compiles for exactly 8." }
+      - { q: "Request 2: batch 16, the rest unchanged. Total compiles?", a: ["2", "two"], why: "The guard `batch == 8` fails. Now the size becomes dynamic." }
+      - { q: "Request 3: batch 31, the rest unchanged. Total compiles?", a: ["2", "two"], why: "The dynamic version covers it." }
+      - { q: "Request 4: batch 31, `bfloat16`. Total compiles?", a: ["3", "three"], why: "Other data types need other instructions, so a type can never be dynamic." }
+      - { q: "Request 5: batch 1, `float32`. Total compiles?", a: ["4", "four"], why: "Size 1 is special, because a dimension of 1 is stretched (broadcast) in arithmetic. The general code would be wrong for it." }
+      - { q: "Request 6: batch 8, `float32`, `train=False` again. Total compiles?", a: ["4", "four"], why: "The old versions are still there." }
+      - { q: "Request 7: batch 64, `float32`, but a new flag `debug=True`. Total compiles?", a: ["5", "five"], why: "A Python flag can change which operations run, so each value gets its own graph." }
+      - { q: "In production, both data types, `debug` on and off, and batches from 1 to 64 can all occur together. With the general version made dynamic from the start, how many compiles must the warm-up cover?", a: ["8", "eight"], why: "`2 types × 2 flags × 2 size classes` (exactly 1, and 2 or more). Every new Python flag doubles this number, which is a good reason to keep flags out of the compiled function." }
+    why: "Five compiles for seven requests. List the values that vary in production (size, type, flags) and warm up each combination that will really occur, batch size 1 included. Combinations multiply, so remove a dimension before you add hardware."
+  - id: greedy-divergence
+    type: choice
+    title: "\"The compiled model gives different text\""
+    level: 5
+    prompt: |
+      After compiling a language model, a client compares old and new output on 200 prompts, with greedy decoding. 31 differ, usually after a hundred tokens or more. Logits for the same input differ by about 0.00001.
+      Scores on their 1,500-question evaluation are the same within noise. What do you recommend?
+    options:
+      - { t: "Accept it. Make the evaluation and a logit tolerance the release test, and stop using exact text as the test", ok: true, why: "The pattern fits rounding: tiny logit differences, late divergence, equal quality. Exact text would fail again with the next GPU or batch size." }
+      - { t: "Roll back. With greedy decoding there is no randomness, so any change in the text proves a compiler bug", why: "Greedy decoding removes sampling, not rounding. Two tokens that are almost tied can swap when the last bits change." }
+      - { t: "Set the temperature to 0 and fix the random seed, so that both versions choose the same tokens", why: "Greedy decoding already behaves like temperature 0, and a seed affects only sampling. Neither changes rounding." }
+      - { t: "Run the model in float64, so that the rounding differences disappear and both versions agree", why: "It makes the differences smaller but not zero, and it costs several times the memory and time. The compiled model would then be slower than the original." }
+    why: "Look at size, timing and effect. Small differences that appear late and do not change quality are rounding. Differences in the first token, or logits that differ by 0.1, would call for an investigation."
+  - id: greedy-fusion
+    type: code
+    title: Write the fusion pass
+    level: 5
+    prompt: |
+      Write `fuse(ops)`, which groups operations into GPU kernels. Each op is `[name, kind, inputs]`, in an order in which inputs come first. The kinds are `"elem"` (element-wise), `"matmul"` and `"reduce"`. Input names that are not ops are
+      plain tensors.
+
+      An `elem` op joins the kernel of the **first** input in its list that meets both conditions:
+
+      - it is an `elem` or a `matmul` op
+      - this op is its **only consumer** (an op that uses the same input twice counts once)
+
+      Otherwise the op starts a new kernel. `matmul` and `reduce` always start a new one. Return the kernels as arrays of names, in the order in which they were started.
+    fn: fuse
+    starter: |
+      function fuse(ops) {
+        return ops.map(([name]) => [name])
+      }
+    tests:
+      - { in: [[[m, elem, [x, w]], [a, elem, [m, b]], [r, elem, [a]]]], out: [[m, a, r]] }
+      - { in: [[[m, matmul, [x, w]], [a, elem, [m, b]], [s, reduce, [a]], [d, elem, [s]]]], out: [[m, a], [s], [d]] }
+      - { in: [[[h, elem, [x]], [p, elem, [h]], [q, elem, [h]]]], out: [[h], [p], [q]] }
+      - { in: [[[h, elem, [x]], [sq, elem, [h, h]]]], out: [[h, sq]] }
+      - { in: [[[l, matmul, [x, w1]], [r, matmul, [x, w2]], [g, elem, [l, r]]]], out: [[l, g], [r]] }
+      - { in: [[]], out: [] }
+      - { in: [[[n, elem, [x]], [q, matmul, [n, wq]], [k, matmul, [n, wk]], [s, matmul, [q, k]], [sc, elem, [s]], [mx, reduce, [sc]], [o, elem, [sc, mx]], [res, elem, [x, o]], [act, elem, [res]]]], out: [[n], [q], [k], [s, sc], [mx], [o, res, act]] }
+    solution: |
+      function fuse(ops) {
+        const kind = new Map(ops.map(([name, k]) => [name, k]))
+        const consumers = new Map()
+        for (const [, , inputs] of ops)
+          for (const i of new Set(inputs)) consumers.set(i, (consumers.get(i) ?? 0) + 1)
+        const home = new Map(), kernels = []
+        for (const [name, k, inputs] of ops) {
+          const host = k === 'elem' && inputs.find(i => (kind.get(i) === 'elem' || kind.get(i) === 'matmul') && consumers.get(i) === 1)
+          let kernel = host ? home.get(host) : undefined
+          if (!kernel) kernels.push(kernel = [])
+          kernel.push(name)
+          home.set(name, kernel)
+        }
+        return kernels
+      }
+    python: |
+      from collections import Counter
+
+      def fuse(ops):
+          kind = {name: k for name, k, _ in ops}
+          consumers = Counter(i for _, _, inputs in ops for i in set(inputs))
+          home, kernels = {}, []
+          for name, k, inputs in ops:
+              host = None
+              if k == "elem":
+                  host = next((i for i in inputs
+                               if kind.get(i) in ("elem", "matmul") and consumers[i] == 1), None)
+              if host is None:
+                  kernels.append([])
+                  home[name] = kernels[-1]
+              else:
+                  home[name] = home[host]
+              home[name].append(name)
+          return kernels
+    hints:
+      - "Count consumers first, in a separate pass. Use a set for each op's inputs."
+      - "Keep a map from op name to its kernel array, so that joining is one push."
+      - "Check the kind of the *input* as well as the kind of the op. A `reduce` result cannot be a host."
+    complexity: "O(ops + inputs) time and space"
+    say: |
+      "I count consumers, then walk once in dependency order. An element-wise op joins its producer if nobody else needs that result, so the intermediate never has to be written to memory. The single-consumer rule also prevents
+      cycles: nothing outside the kernel can depend on a value in the middle of it. It is a greedy method. Real compilers also use a cost model, may compute a cheap op twice to fuse in two places, and limit kernel size because of registers."
+    why: "The last test looks like an attention block. `n` cannot fuse, because two matrix multiplies read it, and `sc` cannot host `o`, because the reduce also reads it. Shared values are what stops fusion."
+  - id: fast-in-the-notebook
+    type: sim
+    title: "Fast in the notebook, slow in production"
+    level: 5
+    role: AI engineer at a client that runs its own ranking model
+    prompt: "Friday: `torch.compile` cut latency from 40 ms to 26 ms in a notebook. Monday: p50 is 27 ms and p99 is 9 seconds. The limit in the contract is p99 under 200 ms."
+    meters:
+      - { id: users, label: Users happy, start: 45 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: a
+    nodes:
+      a:
+        text: "Customers are complaining now. The old, uncompiled version met the contract with p99 at 90 ms. What do you do first?"
+        choices:
+          - { t: "Switch the flag off and serve the uncompiled version, then investigate", to: b, fx: { users: 35, trust: 5 }, say: "p99 is back to 90 ms in two minutes. You have given up 14 ms and bought time to think." }
+          - { t: "Keep it live and turn on recompile logging, because you need production data", to: b, fx: { users: -20, trust: -5 }, say: "You get the logs. Customers wait another forty minutes for them." }
+          - { t: "Double the number of GPU servers to absorb the slow requests", to: a2, fx: { users: -20, trust: -15 }, say: "The new servers start with nothing compiled. p99 gets worse." }
+      a2:
+        text: "More servers made it worse. That is a clue: whatever is slow happens again on every new process."
+        choices:
+          - { t: "Roll back to the uncompiled version, and follow the clue", to: b, fx: { users: 30, trust: 5 }, say: "The service is stable. Now you know what to look for: work that is done once per process." }
+          - { t: "Wait. The new servers will be warm in an hour", to: fail, fx: { users: -30, trust: -25 }, say: "Each hour brings lengths nobody has sent before." }
+      b:
+        text: "The log for one server shows 340 compiles in three hours, each about 9 seconds. Every line gives the same reason: the guard on sequence length failed. The code uses `dynamic=False` and a very high recompile limit, both copied from the notebook. What is the fix?"
+        choices:
+          - { t: "Pad to a few lengths (128, 256, 512, 1024) and compile only for those", to: c, fx: { trust: 10 }, say: "Four sequence lengths. Median latency is 28 ms, because of a little padding." }
+          - { t: "Pad every input to the maximum of 1,024 tokens", to: pad, fx: { users: -5 }, say: "One compile only. But the median request has 90 tokens, and it now costs as much as the longest." }
+          - { t: "Allow a dynamic sequence length and compile once", to: c, fx: { trust: 10 }, say: "One kernel for all lengths. Median latency is 29 ms, because it is less specialised." }
+      pad:
+        text: "p99 is stable, but p50 went from 40 ms uncompiled to 95 ms compiled. The client asks why the \"optimised\" version is slower than the original."
+        choices:
+          - { t: "\"Short requests now pay for the longest one. I will use a few size buckets.\"", to: c, fx: { trust: 5 }, say: "p50 falls to 28 ms." }
+          - { t: "\"The average includes the worst case, so it is fine.\"", to: fail, fx: { trust: -35 }, say: "They move traffic back to the old version, and move you off the project." }
+      c:
+        text: "Load tests look good, except for the first requests after each deploy, which still take 9 seconds. What do you change in the rollout?"
+        choices:
+          - { t: "Run every expected shape at start-up, and report ready only when that is done. Keep the compile cache between deploys", to: d, fx: { users: 15, trust: 10 }, say: "Start-up takes 40 seconds, and 12 with a filled cache. No customer sees a compile." }
+          - { t: "Nothing. A few slow requests per deploy are normal", to: part, fx: { users: -10 }, say: "They deploy six times a day, on twenty servers." }
+          - { t: "Raise the client's timeout to 15 seconds", to: part, fx: { trust: -15 }, say: "The errors turn into waiting. The contract says 200 ms." }
+      d:
+        text: "p50 is 28 ms and p99 is 60 ms. How do you make sure this does not come back in three months?"
+        choices:
+          - { t: "Alert on any compile after start-up, and add a test that replays real input lengths", to: win, fx: { trust: 15 }, say: "Two months later the alert catches a new feature that adds a Python flag, in staging." }
+          - { t: "Write a wiki page that explains sequence lengths", to: part, fx: { trust: -5 }, say: "It is a good page. Nobody opens it when the next model ships." }
+      win: { text: "You rolled back first, read the reason in the log, limited the shapes, moved the compile to before the traffic, and made any regression visible.", end: win }
+      part: { text: "The typical request is faster, but compiles can still reach customers. The job was to make them impossible to notice.", end: partial }
+      fail: { text: "The contract is broken. The kernels were fast all the time. The compiles were happening in front of the customers.", end: fail }
+    why: "A notebook has one shape and measures the second call. Production has every shape and also measures the first. List the shapes, compile them before traffic, and alert on every compile after that."

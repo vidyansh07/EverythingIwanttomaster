@@ -1,0 +1,339 @@
+id: rag-structured-output
+track: rag-evals
+title: Structured output and tool schemas
+minutes: 40
+hook: |
+  A logistics company uses a model to read supplier invoices. For three weeks every reply is valid JSON, and the dashboard
+  says "100% success". Then finance finds 212 invoices with a purchase order number that does not exist. Those scans never
+  showed one. The schema said `po_number` is a required string, so the model supplied a string.
+  **The schema guaranteed the shape. Nobody had checked the truth.**
+predict:
+  q: |
+    The API forces the model's output to match your schema. A field allows only `"EUR"`, `"USD"` or `"GBP"`. The invoice is in
+    Swiss francs. What comes back?
+  a: |
+    One of the three, and it is wrong. The decoder removes every other token, so the model picks the most likely *permitted*
+    value. No error appears. A strict schema without a way to say "other" or "not found" turns uncertainty into a false
+    fact.
+layers:
+  child: |
+    A form has boxes that only accept certain answers. That makes it easy to read. But if the form asks "cat or dog?" and you
+    have a rabbit, you must tick a wrong box. A good form also has a box for "something else".
+  client: |
+    We make the assistant fill in a fixed form, so your systems can always read its answers. A complete form can still hold a
+    wrong answer. So we let it say "not on the page", check the totals ourselves, and send doubtful invoices to
+    a person.
+  engineer: |
+    Constrained decoding compiles a schema into a grammar and masks illegal tokens at each step, so a completed response has the
+    right syntax and types. It does not guarantee meaning. Design schemas with null and "other", check the stop reason, then
+    validate business rules and evidence in code, with bounded retries and a human path.
+diagram:
+  caption: Shape is guaranteed early, truth is checked later
+  nodes:
+    - { id: schema, label: JSON Schema, sub: also part of the prompt, x: 0, y: 0, kind: store }
+    - { id: doc, label: Invoice scan, x: 0, y: 2, kind: external }
+    - { id: grammar, label: Grammar compiler, sub: allowed next tokens, x: 1, y: 0, kind: compute }
+    - { id: decoder, label: Model + token mask, x: 2, y: 1, kind: compute }
+    - { id: stop, label: Stop reason check, sub: "finished, cut off, refused", x: 3, y: 1, kind: service }
+    - { id: rules, label: Business checks, sub: "totals, dates, lookups", x: 4, y: 1, kind: service }
+    - { id: human, label: Human review, x: 3, y: 3, kind: actor }
+    - { id: ledger, label: Ledger, x: 4, y: 3, kind: store }
+  edges:
+    - { from: schema, to: grammar }
+    - { from: grammar, to: decoder, label: mask }
+    - { from: doc, to: decoder }
+    - { from: decoder, to: stop }
+    - { from: stop, to: rules, label: finished }
+    - { from: stop, to: human, label: refused }
+    - { from: rules, to: ledger, label: passes }
+    - { from: rules, to: human, label: still failing }
+  steps:
+    - { focus: [schema, grammar], say: "The API compiles the schema into a grammar: a machine that knows which characters may come next." }
+    - { focus: [grammar, decoder], say: "At every step, tokens that would break the grammar get probability zero. The model chooses among the rest." }
+    - { focus: [stop], say: "The guarantee covers only *finished* output. A reply can be cut off by the token limit, or refused." }
+    - { focus: [rules], say: "Now your code asks what the schema cannot: do the lines add up, does this supplier exist, is this number on the page?" }
+    - { focus: [human], say: "After a fixed number of attempts, a person decides. An invalid record never reaches the ledger." }
+sections:
+  - h: Three levels of promise
+    md: |
+      | Method | What you get | What can still go wrong |
+      |---|---|---|
+      | "Reply in JSON" in the prompt | Usually JSON | Extra text around it, missing keys, broken syntax |
+      | JSON mode | Valid JSON | Any keys, any types |
+      | Schema-constrained output | The keys, types and allowed values you listed | Wrong values, cut-off output, refusals |
+
+      The last level appears in two places. **Structured output** shapes the final answer. **Strict tool use** shapes the
+      arguments of a function call. The mechanism is the same. Use the first to return data, and the second to act.
+  - h: How the decoder is constrained
+    md: |
+      A model produces a score for every token in its vocabulary, then picks one. **Constrained decoding** adds a step
+      between the two. The schema has been compiled into a grammar. The grammar looks at the output so far and marks which
+      tokens may follow. All others get a score of minus infinity.
+
+      ```text
+      schema: "status": one of "paid", "open"
+      output so far:  {"status": "
+      raw scores:     overdue 0.70   paid 0.20   open 0.10
+      after the mask: overdue 0      paid 0.67   open 0.33
+      ```
+
+      The model wanted to say "overdue". It will now say "paid", in perfect JSON.
+
+      Compiling a new schema takes time, so a first request may be slow. A schema that is different for each request keeps paying
+      that price. Providers also support only part of JSON Schema. In December 2026, for example, Claude's API rejects `minimum`
+      and `maximum`, and it accepts `maxLength` without enforcing it. Check those in your own code.
+    reveal:
+      q: "Why is \"retry until it parses\" a poor substitute for constrained decoding?"
+      a: |
+        Each retry costs a full call, the delay is unpredictable, and a rare input may never parse. Worse, it hides the
+        difference between a syntax slip, which the grammar removes, and a missing fact, which no number of retries repairs.
+  - h: The schema is part of the prompt
+    md: |
+      The model reads your field names and descriptions. Design them as instructions.
+
+      - **Give uncertainty a place.** Make the key required, but let its value be `null`. Claude's documentation warns that
+        a model might invent a value for a required field, and might skip an optional one even when the value is there.
+      - **Add `other` to an enum**, with a second field for the original text. Then count how often it appears.
+      - **Ask for evidence.** A `quote` field lets your code check the value against the page.
+      - **Put evidence before the verdict.** Output is written from left to right. A verdict written first cannot use evidence
+        written after it.
+      - **Describe units and formats**: `total_cents`, not `total`.
+
+      Does strict format harm reasoning? A 2024 study by Tam and colleagues found that it did on reasoning tasks. The team behind
+      the Outlines library repeated some of the tests and disputed the method. The safe design is to let the model think *before*
+      the structured answer, not inside it. Reasoning models do this with a separate thinking phase. Claude may even refuse a
+      field that asks for its step-by-step thinking, so ask for a short explanation or a quote.
+  - h: A ladder of checks
+    md: |
+      Run the cheap checks first, and stop at the first failure.
+
+      1. **Stop reason.** Was the output finished? A cut-off reply needs a higher limit. A refusal needs a different path.
+      2. **Schema.** Validate again with Pydantic or Zod. This also covers the rules the provider ignores.
+      3. **Business rules.** Lines add up to the total. The due date is not before the issue date. The supplier exists.
+      4. **Evidence.** The value, or the quoted sentence, appears in the source.
+      5. **Person.** Anything still failing goes to a queue with the reason attached.
+
+      Retry with the exact error message, two or three times at most. Retrying helps with a misread digit. It cannot help
+      when the fact is not on the page, and pressure to repair an error can push the model to invent one.
+  - h: Tool schemas carry consequences
+    md: |
+      A tool call is structured output that does something. Make bad calls impossible to express.
+
+      ```typescript
+      // Weak: allows a refund with no order, or an unknown action
+      { action: string, order_id?: string, amount?: number }
+
+      // Strong: each action has exactly the fields it needs
+      | { action: 'refund_full',    order_id: string }
+      | { action: 'refund_partial', order_id: string, amount_cents: number }
+      ```
+
+      Even a perfect schema does not give permission. A valid `order_id` may belong to another customer. The server must check
+      identity, limits and repeats, as it would for a request from a browser.
+real:
+  name: OpenAI's Structured Outputs launch
+  md: |
+    In August 2024, OpenAI released Structured Outputs and published the reason. On its own test of following complex JSON
+    schemas, `gpt-4-0613` scored **below 40 percent** with prompting alone. The newer `gpt-4o-2024-08-06` with Structured Outputs
+    scored **100 percent**.
+
+    The company described two parts: training the model to understand schemas better, and constrained decoding with a grammar
+    built from the schema. It also listed the limits. The model can still refuse, output can be cut off by the token limit,
+    and the *values* inside valid JSON can still be wrong. An interviewer wants to hear that last sentence from you.
+numbers:
+  - { n: "<40% → 100%", what: "schema-following on OpenAI's own test, August 2024: GPT-4 with prompting, then GPT-4o with Structured Outputs" }
+  - { n: "2-3", what: "a sensible maximum number of repair attempts before a person looks" }
+  - { n: "0", what: "facts about the real world that a schema can verify" }
+say: |
+  "Structured output uses constrained decoding. The schema becomes a grammar, and at each step the tokens that would break it are
+  masked. So a completed reply has the right shape. It may still be wrong, cut off or refused. I check the stop reason first,
+  then the schema, then business rules such as totals, and then whether the value appears in the source. I
+  design the schema so the model can be honest: required keys that allow null, an 'other' option, and a quote as evidence. I
+  retry two or three times with the exact error, then send it to a person. For tools, I shape the arguments so that nonsense
+  cannot be expressed, and the server still checks permission."
+traps:
+  - "Saying \"structured output prevents hallucination\". It prevents bad syntax. It can hide a hallucination inside clean JSON."
+  - "Making every field a required string. The model must fill the field, so a missing value becomes an invented one."
+  - "Parsing before checking the stop reason. A cut-off or refused reply then looks like a model that cannot write JSON."
+  - "Trusting a valid tool call. Correct types say nothing about whether this user may touch that order."
+cards:
+  - { q: "What does constrained decoding do at each step?", a: "It gives zero probability to every token that would break the grammar built from the schema. The model picks from the rest." }
+  - { q: "What are three things that schema-constrained output does not guarantee?", a: "Correct values, complete output, and an answer at all, because the model may refuse." }
+  - { q: "How should a schema represent a fact that may be missing?", a: "A required key whose value may be null, with a description of when to use null." }
+  - { q: "Why put evidence before the verdict in a schema?", a: "Output is generated from left to right. A verdict written first cannot depend on evidence written later." }
+  - { q: "When does a retry not help?", a: "When the fact is not in the source. A retry adds pressure to invent it." }
+  - { q: "How do you make a tool schema safer than optional fields?", a: "Use a union in which each action lists exactly the fields it needs." }
+  - { q: "What must the server check even when tool arguments are valid?", a: "Identity, permission, limits and repeated calls." }
+links:
+  - { t: "Claude docs: structured outputs", u: "https://platform.claude.com/docs/en/build-with-claude/structured-outputs" }
+  - { t: "OpenAI: Introducing Structured Outputs in the API", u: "https://openai.com/index/introducing-structured-outputs-in-the-api/" }
+  - { t: "Tam et al.: Let Me Speak Freely?", u: "https://arxiv.org/abs/2408.02442" }
+games:
+  - id: mask-by-hand
+    type: trace
+    title: Run the token mask by hand
+    level: 4
+    prompt: "A claims model must output exactly one of three values. Follow the decoder. It always takes the most likely permitted token."
+    setup: |
+      Allowed values: `approve`, `appeal`, `reject`. The letter from the customer is unclear.
+
+      The model's raw probabilities:
+      ```text
+      Step 1, output so far: (empty)
+        maybe 0.50   re 0.30   app 0.15   approve 0.05
+      Step 2, output so far: re
+        view 0.80    ject 0.15   <end> 0.05
+      ```
+    steps:
+      - { q: "Which tokens survive the mask in step 1?", a: ["re, app, approve"], options: ["re, app, approve", "approve only", "maybe, re, app, approve", "re, approve"], why: "A token survives if the output can still become an allowed value. `re` begins `reject`, and `app` begins both `approve` and `appeal`." }
+      - { q: "What is the probability of `re` after the mask?", a: ["0.60"], options: ["0.30", "0.50", "0.60", "0.80"], why: "The survivors add to 0.30 + 0.15 + 0.05 = 0.50. Then 0.30 / 0.50 = 0.60. A weak preference now looks strong." }
+      - { q: "Which token is chosen in step 2?", a: [ject], options: [view, ject, "<end>"], why: "`review` is not an allowed value, so `view` is masked. `re` alone is not a value either, so the output cannot end." }
+      - { q: "What was the model trying to say?", a: ["That the case needs review"], options: ["That the case needs review", "That the case is rejected", "That the case is approved"], why: "`re` followed by `view` at 0.80 means \"review\". The mask changed a request for help into a rejection." }
+      - { q: "What will your JSON validator report?", a: ["Nothing. The output is valid"], options: ["Nothing. The output is valid", "An unknown value", "Low confidence", "A cut-off response"], why: "`reject` is on the list. The harm cannot be seen after this point, unless you also check evidence or examples." }
+      - { q: "Which change repairs the cause?", a: ["Add `needs_review` to the allowed values and say when to use it"], options: ["Add `needs_review` to the allowed values and say when to use it", "Set the temperature to 0", "Retry three times and take the majority", "Make the field optional"], why: "The model needs a permitted way to express doubt. The other changes keep the same three choices, or let the field vanish without a reason." }
+    why: "Constrained decoding always finds a legal answer. Your job is to make an honest answer legal."
+  - id: allowed-tokens
+    type: code
+    title: Build the mask for an enum
+    level: 5
+    prompt: |
+      Write `allowedTokens(values, prefix, vocab)`. `values` are the permitted strings, `prefix` is the output so far, and `vocab`
+      is the list of tokens. Return the tokens that may come next, in `vocab` order. A token may come next if the output after it
+      is still the beginning of a permitted value, or all of one.
+
+      The special token `"<end>"` may come next only if `prefix` is already a complete value. Ignore empty tokens.
+    fn: allowedTokens
+    starter: |
+      function allowedTokens(values, prefix, vocab) {
+        return vocab.filter(t => values.includes(prefix + t))
+      }
+    tests:
+      - { in: [[approve, appeal, reject], "", [maybe, re, app, approve, "<end>"]], out: [re, app, approve] }
+      - { in: [[approve, appeal, reject], re, [view, ject, "<end>"]], out: [ject] }
+      - { in: [[refund, refund_partial], refund, ["_part", "_partial", s, "<end>"]], out: ["_part", "_partial", "<end>"] }
+      - { in: [[paid], paid, ["", d, "<end>"]], out: ["<end>"] }
+      - { in: [[paid, open], pai, [d, dd, "d ", "<end>"]], out: [d] }
+      - { in: [[EUR, USD], eu, [R, r, "<end>"]], out: [] }
+      - { in: [["", none], "", ["<end>", no, "", none, nones]], out: ["<end>", no, none] }
+      - { in: [[in_transit, in_stock, invoiced, delivered], in, ["_", _tran, voice, voiced, _st, del, sit, "<end>"]], out: ["_", _tran, voice, voiced, _st] }
+    solution: |
+      function allowedTokens(values, prefix, vocab) {
+        return vocab.filter(t => {
+          if (t === '<end>') return values.includes(prefix)
+          return t !== '' && values.some(v => v.startsWith(prefix + t))
+        })
+      }
+    python: |
+      def allowedTokens(values, prefix, vocab):
+          def ok(t):
+              if t == "<end>":
+                  return prefix in values
+              return t != "" and any(v.startswith(prefix + t) for v in values)
+          return [t for t in vocab if ok(t)]
+    hints:
+      - "The starter accepts only tokens that finish a value. Which tokens are on the way to one?"
+      - "Compare `prefix + token` with the beginning of each value."
+      - "`refund` is complete, and it is also the beginning of `refund_partial`. Both continuing and ending are legal."
+    complexity: "O(vocab × values × length) for one step"
+    say: "The output so far plus a token must be a prefix of some permitted value. Ending is legal only at a complete value. This direct version checks the whole vocabulary at every step, which is too slow for a hundred thousand tokens. Real engines compile the grammar to a state machine and compute the allowed set per state in advance. That is why the first request with a new schema is slower."
+    why: "Tokens do not line up with words. `app` is legal and names no value, so checking for equality is wrong. This is the core of every constrained decoder."
+  - id: last-attempt
+    type: bug
+    title: The invoice that failed three times
+    level: 4
+    lang: python
+    prompt: |
+      The checks are correct and each failure is logged. Still, a few invoices whose lines do not add up reach the ledger every
+      week. The caller writes whatever `process` returns. Which line lets them through?
+    code: |
+      def problems(inv):
+          errors = []
+          if sum(line.cents for line in inv.lines) + inv.tax_cents != inv.total_cents:
+              errors.append("lines plus tax do not equal the total")
+          if inv.due_date is not None and inv.due_date < inv.issue_date:
+              errors.append("due date is before issue date")
+          return errors
+
+      def process(doc):
+          feedback, inv = "", None
+          for attempt in range(3):
+              reply = call_model(doc, feedback, max_tokens=4000 * (attempt + 1))
+              if reply.stop_reason != "end_turn":
+                  continue
+              inv = Invoice.model_validate_json(reply.text)
+              errors = problems(inv)
+              if not errors: return inv
+              log.warning("attempt %d: %s", attempt, errors)
+              feedback = "\n".join(errors)
+          return inv
+    bug: "    return inv"
+    fix: |
+      Make failure a different result, so that the caller cannot confuse the two:
+      ```python
+      raise NeedsReview(doc.id, feedback)
+      ```
+      The caller sends it to the human queue.
+    why: |
+      After three failed attempts, the loop ends and the function returns the last **invalid** invoice. It has the right type, so
+      nothing complains. Bounded retries always need an answer to "what happens after the last one?".
+    hint: Follow an invoice that fails all three attempts.
+  - id: which-check
+    type: sort
+    title: Which check catches it?
+    level: 4
+    prompt: "Each fault comes from an invoice reader. Name the **first** check that can catch it. The stop reason comes first, then the schema, then business rules in code, then comparison with the source page."
+    buckets: [Stop reason, Schema, Business rule, Comparison with the source]
+    items:
+      - { t: "The JSON ends in the middle of line item 14", b: 0, why: "The token limit was reached. Parsing would also fail, but the stop reason says why and what to do." }
+      - { t: "`quantity` holds the word \"twelve\"", b: 1, why: "The schema asks for an integer, so a string is not allowed." }
+      - { t: "The three lines add to 940.00 and the total is 490.00", b: 2, why: "Every type is right. Only arithmetic shows that two digits were swapped." }
+      - { t: "The bank account has a valid checksum and is not printed anywhere on the invoice", b: 3, why: "It passes every rule about form. Only the page shows that it was invented." }
+      - { t: "`supplier_id` is a well-formed UUID that is not in the supplier table", b: 2, why: "Form is right, existence is not. A lookup finds it." }
+      - { t: "The reply is an apology that it cannot help with this document", b: 0, why: "A refusal has its own stop reason and takes priority over the schema." }
+      - { t: "`status` is \"Aproved\" and the enum has \"Approved\"", b: 1, why: "An enum permits only exact values." }
+      - { t: "`due_date` is plausible, but it was copied from the delivery line", b: 3, why: "It is a real date and it is after the issue date. Only the page shows that it belongs to another label." }
+    why: "The most expensive errors are at the end of the ladder: right shape, right rules, wrong fact. That is why a quote field is worth its tokens."
+  - id: honest-schema
+    type: fill
+    title: Make the schema honest
+    level: 3
+    lang: json
+    prompt: "Complete this strict schema. The purchase order number may be absent from the page, and unusual currencies do occur. The key must always be present."
+    text: |
+      {
+        "type": "object",
+        "additionalProperties": ___1___,
+        "required": ["currency", "currency_text", "___4___"],
+        "properties": {
+          "currency": { "enum": ["EUR", "USD", "GBP", "___2___"] },
+          "currency_text": { "type": "string",
+            "description": "Currency exactly as printed" },
+          "po_number": { "type": ["string", "___3___"],
+            "description": "Copy from the page. Never guess" }
+        }
+      }
+    blanks: [["false"], [other], ["null"], [po_number]]
+    bank: ["true", undefined, "N/A", optional, po_number_or_null]
+    why: "It is tempting to leave `po_number` out of `required` because it may be missing. But then the model may skip it even when it is printed. Keep the key, and `null` means \"looked for and not found\". `other` with the printed text keeps the Swiss franc instead of changing it to euros. The text \"N/A\" would be a legal string, and it would reach the ledger as a purchase order number."
+  - id: explain-valid-but-wrong
+    type: explain
+    title: "You said it was guaranteed"
+    level: 5
+    audience: A finance director who has just found 212 invented purchase order numbers
+    seconds: 90
+    prompt: "\"You told us the output was guaranteed. Why are there 212 numbers that do not exist?\" Answer out loud."
+    rubric:
+      - Accepts responsibility before explaining
+      - Separates a guaranteed format from a guaranteed fact, with one everyday comparison
+      - Names the design fault, a field that did not allow "not found", and does not blame the model
+      - Says what happens to the 212 affected records
+      - Says what changes, and what will still go to a person
+      - Does not promise that errors will never happen again
+    model: |
+      "You are right to be angry, and this was our mistake. What we guaranteed was the format, not the facts. It is like a paper
+      form with a box marked 'required': the form comes back complete, even if somebody had to guess. Some of your invoices have no order
+      number, and our form had no way to say so. The assistant filled the box. Here is what we are doing. The 212 records
+      are blocked from payment, and your team will have the full list today. From tomorrow, 'not on the page' is a normal answer. Every
+      order number is checked against the page and against your order system. If either check fails, a person looks at it. Some
+      invoices will still be misread. The difference is that a doubtful one will wait for your team and not go into the ledger."
+    why: "The director must leave knowing what was guaranteed, what is safe now, and what will still need a person. Overpromising a second time is the failure to avoid."

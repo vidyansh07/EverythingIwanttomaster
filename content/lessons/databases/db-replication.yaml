@@ -1,0 +1,299 @@
+id: db-replication
+track: databases
+title: Replication, lag and failover
+minutes: 45
+hook: |
+  The primary database dies at 03:12. The failover tool promotes a replica in 20 seconds, and the team relaxes. At 09:00 a customer calls. An order was confirmed by email at 03:11, and
+  it does not exist. Then the old primary comes back online and starts to accept writes from two servers with an old address. **Failover worked. The data did not follow.**
+predict:
+  q: |
+    A user changes their address and presses save. The page reloads and shows the old address. They save again, and the same thing happens. The database has both changes. What is going on?
+  a: |
+    The write went to the **primary**, but the reload was served by a **replica** that had not applied the change yet. Nothing is lost. The user needs *read-your-writes*: their own reads must come from a
+    server that has reached their last write.
+layers:
+  child: |
+    A teacher writes on the board, and pupils copy it into notebooks. Some copy slowly. If you read a slow pupil's notebook, you miss the last line. If the teacher leaves, choose the pupil who
+    has copied the most.
+  client: |
+    We keep live copies of your data on other machines, so one failure does not stop you. The copies can be a moment behind. We agree with you in advance how much recent data you could accept losing, and how fast you must be back.
+    Stricter answers cost more, and make each save slower.
+  engineer: |
+    Replicas replay the primary's log. Asynchronous replication gives fast commits and can lose the last ones at failover. Synchronous replication waits for a replica. Failover needs detection, fencing of the old primary,
+    choosing the most advanced replica, and moving clients.
+diagram:
+  caption: One synchronous copy nearby, one asynchronous copy far away
+  nodes:
+    - { id: app, label: Application, x: 0, y: 1, kind: service }
+    - { id: primary, label: Primary, sub: "log position 9000", x: 1, y: 1, kind: store }
+    - { id: sync, label: Standby, sub: "zone B, at 9000", x: 3, y: 0, kind: store }
+    - { id: async, label: Standby, sub: "other region, at 8700", x: 3, y: 2, kind: store }
+    - { id: mgr, label: Failover manager, sub: majority vote + lease, x: 2, y: 4, kind: compute }
+    - { id: reads, label: Read traffic, x: 4, y: 1, kind: actor }
+  edges:
+    - { from: app, to: primary, label: writes }
+    - { from: primary, to: sync, label: "log, wait for ack" }
+    - { from: primary, to: async, label: "log, do not wait" }
+    - { from: reads, to: sync }
+    - { from: reads, to: async }
+    - { from: mgr, to: primary, label: lease, dashed: true }
+    - { from: mgr, to: async, label: health, dashed: true }
+  steps:
+    - { focus: [app, primary], say: "All writes go to one primary. It turns each change into log records with a growing position." }
+    - { focus: [primary, sync], say: "The nearby standby is **synchronous**. The commit waits until this standby has stored the log. It adds about one round trip." }
+    - { focus: [primary, async], say: "The far standby is **asynchronous**. It is 300 positions behind. If the primary's region vanished now, those changes would be lost." }
+    - { focus: [reads, async], say: "Reads from a replica can be old. How old depends on the network, the replay speed and long queries on that replica." }
+    - { focus: [mgr, primary], say: "The primary may write only while it holds a **lease**. When it cannot renew the lease, it must stop. That prevents two primaries." }
+sections:
+  - h: When may the primary say "committed"?
+    md: |
+      Interviewers want the exact moment, not the words sync and async. In PostgreSQL, `synchronous_commit` chooses it:
+
+      | The commit waits until | If the primary is lost | Read on that standby |
+      |---|---|---|
+      | Primary has flushed (`local`) | Recent commits may be lost | May be old |
+      | Standby has **flushed** the log (`on`, with a synchronous standby set) | The commit is on two machines | May be old |
+      | Standby has **applied** it (`remote_apply`) | The commit is on two machines | Shows the commit |
+
+      The middle row surprises people: *safe* on the standby does not mean *visible* there.
+
+      MySQL's semi-synchronous mode has its own surprise. If no replica answers within a timeout (10 seconds by default), the primary *continues asynchronously*. Commits go on, and the guarantee is gone until a replica catches up. Know which way
+      your system fails: PostgreSQL waits, and MySQL gives up waiting.
+
+      With exactly one synchronous standby in PostgreSQL, losing that standby **blocks all commits**. So use a group: `ANY 1 (b, c)` waits for whichever answers first.
+  - h: Where lag comes from
+    md: |
+      Lag has three parts: sending, storing and **replaying**. Replay is the usual problem. The primary ran changes on many connections, while PostgreSQL's physical replication replays them in one process. A bulk update, a
+      large index build or a long query on the replica can all hold replay back.
+
+      Measure lag as a **log position** and as time. Time alone misleads: on an idle system "seconds since the last transaction" grows although nothing is missing. A stopped replica that measures itself can also look healthy.
+
+      Another hidden cost is a **replication slot**. It makes the primary keep log until its consumer has read it. If someone forgets a consumer, the log fills the primary's disk. Set `max_slot_wal_keep_size`,
+      and alert on inactive slots.
+    reveal:
+      q: "A replica cancels your 40-minute report with \"conflict with recovery\". Why, and what does each fix cost?"
+      a: |
+        Vacuum on the primary removed old row versions, and replaying that would pull rows away from the report. Letting the query delay replay (`max_standby_streaming_delay`) costs lag. Letting the replica tell the primary what it still
+        needs (`hot_standby_feedback`) costs bloat on the primary. A separate replica for reports is often the clean answer.
+  - h: Read your own writes
+    md: |
+      Three ways, from simple to precise:
+
+      1. **Read from the primary** for a few seconds after a user writes. It is easy, and right as long as the lag stays below that time.
+      2. **Carry the log position.** Save the position after the write, and read from a replica only when it has reached it. PostgreSQL 19 (November 2026) added a `WAIT FOR LSN` command for this. Earlier versions compare
+         `pg_last_wal_replay_lsn()` with the saved value.
+      3. **`remote_apply`** for the few writes where every synchronous reader must agree.
+
+      A different fault is time moving **backwards**. One request hits a fresh replica and the next hits an old one. Keep a user on one replica, or carry the position.
+
+      Never make a *decision to write* from a replica. Check stock, seats and balances on the primary, in the writing transaction.
+  - h: Failover is five steps, and the second is the one people skip
+    md: |
+      1. **Detect.** Several observers must agree. One observer cannot tell a dead primary from its own broken network.
+      2. **Fence.** Make sure that the old primary cannot accept writes: revoke its lease, cut its power or block its network.
+      3. **Choose** the replica with the most advanced log.
+      4. **Promote** it and move clients. Close old connections and shorten DNS caching.
+      5. **Repair.** The old primary may hold writes that nobody else has. Rewind it or rebuild it. Never just let it join again.
+
+      Without step 2 you get **split brain**: two servers accept different writes, and no tool can merge them for you.
+
+      Two numbers describe the goal. **RPO** (recovery point objective) is how much recent data you may lose. **RTO** (recovery time objective) is how long you may be down. Get both from the business before you draw boxes.
+  - h: What replication does not do
+    md: |
+      A replica copies mistakes in milliseconds. `DELETE` without a `WHERE` arrives everywhere, so you still need backups and point-in-time recovery. Replicas also do not scale *writes*, because each one repeats all of them.
+
+      **Physical** replication copies the log exactly: same version, whole server. **Logical** replication sends row changes: selected tables, across major versions, useful for upgrades. Schema changes and other objects may need separate handling.
+real:
+  name: "GitHub, 21 October 2018: 43 seconds, then 24 hours"
+  md: |
+    Maintenance on network equipment cut GitHub's US East Coast hub off from its main East Coast data centre for 43 seconds. Its failover tool, Orchestrator, had a majority without that data centre and promoted MySQL primaries on the West Coast. East had accepted a few seconds of writes
+    that never reached West, and West then took new ones. Neither side could simply be dropped. GitHub chose data integrity over speed: it restored replicas from backups, let them catch up, and moved back. Service was degraded for 24 hours and 11 minutes. The tool did what it was
+    configured to do. The configuration allowed a promotion that the applications could not work with, across a continent.
+numbers:
+  - { n: 43 s → 24 h 11 min, what: "network cut and degraded service at GitHub, October 2018" }
+  - { n: RPO, what: "how much recent data you may lose. Asynchronous copies mean more than zero" }
+  - { n: RTO, what: "how long you may be down: detection + fencing + promotion + clients moving" }
+  - { n: backlog ÷ spare replay speed, what: time for a replica to catch up }
+say: |
+  "I start with two business numbers: how much data can we lose, and how long can we be down. For zero loss when a zone fails, commits wait for one of two standbys in other zones, so one slow standby does not block us. A copy in another region is asynchronous, because
+  waiting for it would add a cross-region round trip to every commit. Replicas can be behind, so after a user writes, I route their reads by log position, or to the primary. For failover I need a majority to detect it, fencing so the old primary cannot write, and
+  promotion of the most advanced standby. And replication is not a backup, so I keep point-in-time recovery and I test the restore."
+traps:
+  - "Saying \"we have a synchronous replica, so reads there are up to date\". Stored is not the same as applied."
+  - "Promoting the nearest replica instead of the most advanced one."
+  - "Describing failover without fencing. That is the question the interviewer will ask next."
+  - "Counting replicas as backups. A bad delete reaches them in milliseconds."
+  - "Adding read replicas to fix a write bottleneck."
+cards:
+  - { q: "Which failover step prevents split brain?", a: "Fencing: the old primary must be unable to accept writes before a new one is promoted." }
+  - { q: "Why use ANY 1 of two synchronous standbys instead of just one?", a: "If the only synchronous standby fails, every commit blocks. With two, either can confirm." }
+  - { q: "A synchronous standby has flushed a commit. Can a read there miss it?", a: "Yes, until it is replayed. `remote_apply` waits for that." }
+  - { q: "What can an abandoned replication slot do?", a: "It makes the primary keep log for it, until the primary's disk is full." }
+  - { q: "How do you give read-your-writes on replicas?", a: "Keep the log position of the user's last write, and read only from a replica that has replayed past it." }
+  - { q: "RPO or RTO: which one does asynchronous replication affect most directly?", a: "RPO. Unsent changes are lost if the primary is gone." }
+links:
+  - { t: "GitHub: October 21 post-incident analysis", u: "https://github.blog/2018-10-30-oct21-post-incident-analysis/" }
+  - { t: "PostgreSQL: Log-shipping standby servers", u: "https://www.postgresql.org/docs/current/warm-standby.html" }
+  - { t: "PostgreSQL: Hot standby and query conflicts", u: "https://www.postgresql.org/docs/current/hot-standby.html" }
+games:
+  - id: route-reads
+    type: sort
+    title: Where may this read go?
+    level: 4
+    prompt: "Replicas are usually 200 ms behind, and up to 30 s behind during batch jobs. Choose the cheapest place that is still correct."
+    buckets: [Any replica, "Replica, once it has applied one known write", "Primary, in the writing transaction"]
+    items:
+      - { t: "A revenue chart for finished months", b: 0, why: "That data stopped changing long ago." }
+      - { t: "The profile page, right after the user presses save", b: 1, why: "Only this user knows about the change, so only their reads need the position check." }
+      - { t: "Is seat 14C free? If yes, reserve it", b: 2, why: "A write depends on this read. Old data here sells the seat twice." }
+      - { t: "Product search for visitors who are not logged in", b: 0, why: "Nobody can notice, or be harmed by, 30 seconds of delay." }
+      - { t: "A list of comments, shown to the person who has just posted one", b: 1, why: "If their own comment is missing, they will post it again." }
+      - { t: "Has this coupon been used? If not, apply it", b: 2, why: "The check and the change must be one transaction." }
+      - { t: "A background job receives an order id from a queue and loads that order to print a label", b: 1, why: "The message can arrive before the replica has the row, and the job reports \"order not found\". Send the log position in the message." }
+      - { t: "The \"password changed\" date, on the page after the change", b: 1, why: "It is only displayed. It must include the change this user has just made." }
+    why: "Ask who can notice old data. Nobody: any replica. Someone who knows about one particular write, a person or a job: carry the position. A later write that depends on it: the primary."
+  - id: lsn-token
+    type: fill
+    title: Read-your-writes with a log position
+    level: 4
+    prompt: "Complete the routing. A user must always see their own last write. The replica should still take most of the reads. Use PostgreSQL's functions."
+    lang: python
+    text: |
+      def save_profile(user_id, data, session):
+          with primary.transaction():
+              primary.execute(UPDATE_PROFILE, (data, user_id))
+          # the transaction has ___1___ here
+          session["lsn"] = primary.scalar("SELECT ___2___()::text")
+
+      def read_profile(user_id, session):
+          need = session.get("lsn")
+          if need is None:
+              return ___3___.fetch(SELECT_PROFILE, (user_id,))
+          ok = replica.scalar("SELECT ___4___() ___5___ %s::pg_lsn", (need,))
+          source = replica if ok else ___6___
+          return source.fetch(SELECT_PROFILE, (user_id,))
+    blanks: [[committed], [pg_current_wal_lsn], [replica], [pg_last_wal_replay_lsn], [">="], [primary]]
+    bank: [started, pg_last_wal_receive_lsn, "<=", now, session]
+    why: |
+      Read the position **after** the commit. Before it, the commit record is not in the log, and a replica could pass the position without showing the change. Compare with the *replay* position: a replica that has only *received* the log
+      cannot show it yet. The replica check and the read must use the same replica, or a load balancer can send the second query to a slower one.
+    hint: "Received, flushed and replayed are three different positions. Which one makes a row visible?"
+  - id: any-one-promotion
+    type: choice
+    title: Zero data loss, until the promotion
+    level: 5
+    prompt: |
+      A PostgreSQL primary has standbys b, c and d, with `synchronous_standby_names = 'ANY 1 (b, c, d)'` and default commit settings. The primary's machine is destroyed. The failover tool can reach **b and c**, but not d. It must not lose any commit that a
+      client saw as successful. What should it do?
+    options:
+      - { t: "Do not promote automatically. d may be the only standby that confirmed some commits", ok: true, why: "Each commit was confirmed by at least one of three. To be certain, you must see all three. With b and c only, a commit that lives on d alone would vanish silently." }
+      - { t: "Promote whichever of b and c has the higher received log position", why: "This is the right comparison among those you can see. But a commit confirmed only by d would still be lost." }
+      - { t: "Promote either one, because each commit waited for a synchronous standby", why: "Each waited for *any one* of them. Which one it was differs from commit to commit." }
+      - { t: "Promote c if b and c have the same position, since a majority agrees", why: "Agreement between b and c proves nothing about d. A majority of standbys was never required to confirm a commit." }
+      - { t: "Promote b now, and copy the missing rows from d when it returns", why: "b would accept new writes on a different history. Then d's extra log cannot be applied to it." }
+    why: "The groups that confirm and the groups you can see at failover must overlap. With 3 standbys, confirm by 1 means see 3. Confirm by 2 (`ANY 2`) means that seeing any 2 is enough. This is the quorum rule, W + R > N."
+    hint: "For one commit, how many standbys were certain to have it? Which one could that have been?"
+  - id: catch-up
+    type: estimate
+    title: When will the replica be fresh again?
+    level: 4
+    prompt: |
+      A bulk load makes the primary write log at **90 MB/s for 30 minutes**. The replica replays at **60 MB/s** at most. After the load, the primary goes back to its normal **20 MB/s**. The replica started with no lag.
+
+      How many minutes **after the load ends** until the replica has caught up?
+    calc: "((90-60)*30*60)/(60-20)/60"
+    answer: 22.5
+    unit: minutes
+    within: 1.15
+    steps:
+      - "Backlog grows by `90 − 60 = 30 MB/s`."
+      - "After 30 minutes: `30 × 1,800 = 54,000 MB`."
+      - "New log keeps arriving, so the spare speed is `60 − 20 = 40 MB/s`."
+      - "`54,000 ÷ 40 = 1,350 s = 22.5` minutes."
+    why: "Dividing by 60 instead of 40 gives 15 minutes and forgets that the primary does not stop. If you throttle the load to under 60 MB/s, the lag never starts. That is often the best fix."
+  - id: ledger-topology
+    type: design
+    title: A payment ledger that survives a zone
+    level: 5
+    prompt: |
+      A payments client runs PostgreSQL in one region with three zones. A round trip between zones takes 1 ms, and to the second region 70 ms. Commits must stay under 10 ms. Design the replication.
+    budget: 13
+    unit: cost units
+    needs:
+      - "Losing one zone loses no confirmed payment"
+      - "Losing any one standby does not stop payments"
+      - "Losing the region loses at most one minute of data"
+      - "Back in service within a minute of a zone failure, never with two primaries"
+      - "A wrong DELETE, noticed after 20 minutes, can be undone"
+    parts:
+      - { id: quorum, name: "Two standbys in other zones, commit waits for ANY 1", cost: 5, note: Adds about 1 ms to a commit }
+      - { id: single, name: "One synchronous standby in another zone", cost: 3, note: Adds about 1 ms to a commit }
+      - { id: far-async, name: Asynchronous standby in the second region, cost: 3, note: Usually about a second behind }
+      - { id: far-sync, name: Synchronous standby in the second region, cost: 4, note: Every commit waits for it }
+      - { id: managed, name: "Failover manager with majority vote, lease and fencing", cost: 3, note: One voter in each zone }
+      - { id: script, name: Health-check script that promotes a standby, cost: 1, note: Runs on one machine }
+      - { id: pitr, name: Base backups and log archive, cost: 2, note: Restore to any minute }
+      - { id: readers, name: Two extra read replicas, cost: 3, note: Take reporting load }
+      - { id: multi, name: Writable primary in both regions, cost: 7, note: Conflicts are resolved later }
+    checks:
+      - { label: No confirmed payment is lost with a zone, any: [quorum, single, far-sync], why: "Some standby outside the zone must store the commit before the client hears yes." }
+      - { label: A dead standby does not block commits, any: [quorum], none: [single, far-sync], why: "With one required standby, its failure stops every commit. A group needs only one of its members." }
+      - { label: Commits stay under 10 ms, none: [far-sync], why: "A 70 ms round trip breaks the limit on every payment." }
+      - { label: The region can fail, any: [far-async, far-sync], why: "All zones are in one region. A copy must live somewhere else, and one minute of loss allows it to be asynchronous." }
+      - { label: Fast failover without split brain, all: [managed], none: [script], why: "One script cannot tell a dead primary from its own broken network, and it does not fence." }
+      - { label: No conflicting ledger writes, none: [multi], why: "Money needs one order of events. Resolving conflicts later means that a balance was wrong for a while." }
+      - { label: A bad DELETE can be undone, all: [pitr], why: "Every standby replays the DELETE within a second." }
+    model: [quorum, far-async, managed, pitr]
+    why: "The four parts cost exactly 13. The tempting saving is the single synchronous standby: 2 units cheaper, and it turns a standby's failure into a payment outage."
+    hint: "For each part, ask what happens to a commit when *that part* fails."
+  - id: two-histories
+    type: sim
+    title: "Incident: two primaries for four minutes"
+    level: 5
+    role: Database lead on call
+    prompt: "An online shop runs its primary in East, with asynchronous standbys in West. A link between the regions failed, and automation reacted. Protect the data first, then the service."
+    meters:
+      - { id: data, label: Data integrity, start: 70 }
+      - { id: trust, label: Customer trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "The link was down for four minutes and is back. The tool promoted West. East never stopped, so for four minutes both sides took orders. Servers in each region still write to their own side. What first?"
+        choices:
+          - { t: "Stop writes to East now, and keep its disk exactly as it is", to: s2, fx: { data: 10, trust: -5 }, say: "One side is frozen. The damage stops growing. East holds 312 orders that West has never seen." }
+          - { t: "Connect East to West as a replica so that they synchronise", to: s1b, fx: { data: -25 }, say: "The rewind tool prepares to remove East's own changes, to make it match West. The 312 orders are in that list." }
+          - { t: "Leave both sides running while you study the differences", to: s1c, fx: { data: -25, trust: 5 }, say: "Customers notice nothing. Every minute adds more orders to two histories that cannot be joined automatically." }
+      s1b:
+        text: "The tool asks for confirmation before it overwrites East's changes."
+        choices:
+          - { t: "Cancel, stop writes to East, and take a copy of its disk", to: s2, fx: { data: 25 }, say: "Nothing was overwritten. East is frozen, with its 312 unique orders." }
+          - { t: "Confirm, because West is the primary now", to: lost, fx: { data: -60, trust: -30 }, say: "East matches West perfectly. 312 paid orders no longer exist in any database." }
+      s1c:
+        text: "Twenty minutes later there are 1,900 orders on one side only. Order numbers 88120 to 88410 exist twice, for different customers."
+        choices:
+          - { t: "Freeze East now and accept the larger clean-up", to: s2, fx: { data: 5, trust: -15 }, say: "The growth stops. You will also have to renumber the duplicates." }
+          - { t: "Merge the tables with a script during live traffic", to: lost, fx: { data: -50, trust: -30 }, say: "Rows with equal order numbers overwrite each other. Customers receive other people's parcels." }
+      s2:
+        text: "West serves all writes. The manager says: \"East is our main site. Switch back right now.\" East is missing everything that West has taken since the promotion."
+        choices:
+          - { t: "Stay on West, export East's unique orders, and rebuild East as a standby", to: s3, fx: { data: 10, trust: 5 }, say: "The manager accepts it when you say that switching now would hide West's newer orders. Pages in East are slower for a few hours." }
+          - { t: "Switch back to East at once, and repair West's orders later", to: s2b, fx: { data: -25, trust: -20 }, say: "Now West's orders are invisible instead. Customers see their recent orders disappear." }
+      s2b:
+        text: "Support receives 200 calls about missing orders. Both sides now hold unique data, and each switch makes it worse."
+        choices:
+          - { t: "Return to West, freeze East again, and stop switching until the data is compared", to: s3, fx: { data: 15, trust: -5 }, say: "The recent orders are visible again. You announce that there will be no more switches today." }
+          - { t: "Stay on East and tell customers to order again", to: partial, fx: { trust: -30 }, say: "Some customers pay twice. Finance spends a week on refunds." }
+      s3:
+        text: "You have a list of 312 orders from East. How do you bring them into West?"
+        choices:
+          - { t: "Match them with the payment provider, then replay them through the normal order code with new ids", to: s4, fx: { data: 15, trust: 10 }, say: "290 are inserted cleanly. 22 need a decision, because the stock was sold on both sides. People call those customers." }
+          - { t: "Copy the rows with SQL straight into West's tables", to: partial, fx: { data: -20 }, say: "Ids collide, stock counts are wrong, and no confirmation events are sent. Most of the money is right. The warehouse is not." }
+      s4:
+        text: "Everything is reconciled. The review asks for one change that would have prevented the two histories."
+        choices:
+          - { t: "The primary must hold a lease from a majority, and it stops writing when it cannot renew it", to: win, fx: { data: 10, trust: 15 }, say: "You test it by cutting the link on purpose. East stops before West is promoted. The writes that had not been copied yet are a known, small loss, and the business agrees to that number." }
+          - { t: "A longer timeout before West is promoted", to: partial, fx: { trust: -5 }, say: "Four-minute cuts are now harmless. A six-minute cut would produce the same incident." }
+      win: { text: "You froze one history, kept the evidence, reconciled through the business logic, and added **fencing**. That is the full answer.", end: win }
+      partial: { text: "The service is up, but errors remain in the data or the cause is still there.", end: partial }
+      lost: { text: "Confirmed orders are gone. Downtime would have been cheaper.", end: fail }
+    why: "After a split, stop one side first and overwrite nothing. Two histories are joined by business rules, not by replication. Fencing is what prevents the next one."

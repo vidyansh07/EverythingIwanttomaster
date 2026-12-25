@@ -1,0 +1,333 @@
+id: ml-recsys
+track: machine-learning
+title: Recommendation and ranking systems
+minutes: 35
+hook: |
+  A streaming service trains a new ranker on last month's clicks. In the offline test it beats the old one easily. Live, nothing
+  improves, and the home page now shows the same forty titles to everybody. The training data was not a record of what people
+  like. **It was a record of what the old ranker chose to show, and what people clicked among that.**
+predict:
+  q: |
+    A title in slot 1 gets clicked by 8 percent of visitors. Another title, always in slot 5, gets 4 percent. Which one
+    do visitors like more?
+  a: |
+    You cannot tell yet. Many visitors never look at slot 5. If only a quarter of them do, then 4 percent of all visitors
+    is **16 percent of those who saw it**, twice as good as the title in slot 1. Clicks measure interest *multiplied by*
+    the chance of being seen.
+layers:
+  child: |
+    A librarian cannot read every book to you. First she takes a small pile that you might like. Then she looks at each
+    book in the pile and puts the best one on top. Sometimes she adds a new book, to find out if you like something else.
+  client: |
+    We choose a few hundred candidates from millions of items in a few milliseconds, then a more careful model puts them in
+    order, and last your business rules apply. We also show some items on purpose just to learn. Without that, the system
+    only confirms what it already believes, and new products never get a chance.
+  engineer: |
+    A funnel: cheap retrieval with high recall, then an expensive ranker with high precision, then re-ranking for the whole
+    list. The labels come from the system's own past choices, so correct for position and selection, log the probability of
+    showing each item, and keep some exploration. Offline metrics filter ideas, and online tests decide.
+diagram:
+  caption: The funnel, and the loop that makes it hard
+  nodes:
+    - { id: user, label: Viewer, x: 0, y: 1, kind: actor }
+    - { id: tower, label: Two-tower + ANN, sub: millions to 500, x: 1, y: 0, kind: compute }
+    - { id: fresh, label: New items source, sub: adds 50, x: 1, y: 2, kind: compute }
+    - { id: ranker, label: Heavy ranker, sub: scores 550, x: 2, y: 1, kind: compute }
+    - { id: rerank, label: Re-rank rules, sub: diversity and policy, x: 3, y: 1, kind: service }
+    - { id: page, label: Page of 20, x: 4, y: 1, kind: service }
+    - { id: log, label: Impression log, sub: "slot, probability, click", x: 4, y: 3, kind: queue }
+    - { id: train, label: Training, sub: corrects for slot, x: 2, y: 3, kind: compute }
+  edges:
+    - { from: user, to: tower }
+    - { from: user, to: fresh }
+    - { from: tower, to: ranker }
+    - { from: fresh, to: ranker }
+    - { from: ranker, to: rerank }
+    - { from: rerank, to: page }
+    - { from: page, to: log, label: what was shown }
+    - { from: log, to: train }
+    - { from: train, to: ranker, label: new weights, dashed: true }
+  steps:
+    - { focus: [user, tower], say: "**Retrieval** embeds the viewer once and finds near items with an approximate nearest neighbour (ANN) index. It must not miss good items. Their order does not matter yet." }
+    - { focus: [fresh, ranker], say: "Several sources add candidates. A new item has no history, so a separate source gives it a way in." }
+    - { focus: [ranker], say: "The **ranker** sees only hundreds of items, so it can use slow features that combine this viewer *with* this item." }
+    - { focus: [rerank, page], say: "Re-ranking looks at the **list**. Five good episodes of one show can still be a bad page." }
+    - { focus: [page, log, train], say: "The log keeps the slot and the probability of showing the item. Without them, training mistakes \"seen often\" for \"liked\"." }
+    - { focus: [train, ranker], say: "The new model decides what will be in tomorrow's log. That is the feedback loop." }
+sections:
+  - h: Why there is a funnel
+    md: |
+      Scoring 20 million items at 10 microseconds each takes 200 seconds. So each stage buys accuracy for fewer items.
+
+      | Stage | Items in → out | Good at | Judge it by |
+      |---|---|---|---|
+      | Retrieval | 20M → 500 | Not missing good items | Recall@500 |
+      | Ranking | 500 → 100 | Exact order for this viewer | NDCG, log loss, calibration |
+      | Re-ranking | 100 → 20 | The list as a whole | Diversity, policy, online tests |
+
+      The usual retrieval model is the **two-tower**: one network embeds the viewer, another embeds the item, and the score is
+      a dot product. The towers never meet before that product. That is a weakness (it cannot use a feature such as "how
+      often did *this* viewer watch *this* actor") and also the whole point: item vectors can be computed in advance and searched with
+      an index.
+
+      The ranker has no such limit. When a good item is missing from the page, first ask **which stage lost it**. A better
+      ranker cannot rank what retrieval did not return.
+  - h: Popular items are over-punished as negatives
+    md: |
+      Retrieval models often train with in-batch negatives: the other viewers' items serve as wrong answers. Popular items appear in
+      more batches, so they are pushed away more often, just for being popular. The correction
+      subtracts the log of the sampling probability from each logit during training:
+
+      `logit(viewer, item) = dot(viewer, item) / T - log(q(item))`
+
+      `q(item)` is how often the item appears in a batch. Use this in training only. At serving, use the plain dot product.
+      Google described a streaming way to estimate `q` for YouTube in 2019.
+  - h: Predict what you want, not what is easy to count
+    md: |
+      Clicks are plentiful, and they reward misleading thumbnails. So rankers usually predict several outcomes and combine them:
+
+      `value = P(click) × E(minutes watched | click) - cost × P(hide)`
+
+      The weights are a **product decision**, not something to learn silently. Write them down and let the client own them.
+      The formula multiplies probabilities, so they must be calibrated. A ranker trained only to order items can have a
+      perfect order and still break this formula.
+    reveal:
+      q: The team adds `P(share)` with a large weight and shares go up. What would you check before celebrating?
+      a: |
+        What the shares replaced. Check return visits, hides and reports over some weeks. One weight moves the whole
+        catalogue towards one kind of content, and creators then adapt to it. Keep a long-term measure as a limit that
+        may not fall.
+  - h: Your labels are your own past decisions
+    md: |
+      Three biases come with every click log.
+
+      1. **Position bias.** Higher slots are seen more. Fix: train with the slot as an input and set it to one fixed value
+         at serving, or weight each click by `1 / P(seen in that slot)`.
+      2. **Selection bias.** Items that were never shown have no label. "Not shown" is not "not liked".
+      3. **Feedback loop.** The model trains on its own output, so early luck becomes lasting popularity.
+
+      You estimate the chance of being seen by moving things on purpose: swap neighbouring slots for a small share of
+      traffic. Inverse weights are honest on average but noisy, because one click from a rare slot can count fifty times. So
+      cap them, and accept a little bias.
+
+      **Exploration** is the only cure for the second and third. Give a few slots to uncertain items, log the
+      probability of each choice, and count the cost as the price of data.
+  - h: Offline up, online flat
+    md: |
+      Split by **time**, never at random. In a random split the model sees Tuesday's click while it predicts Monday's.
+      Also, an offline test rewards agreement with the old system: if the new model picks something that
+      was never shown, the log counts it as wrong. So use offline scores to reject bad models, then use an online test to
+      choose. Agree on the online measure before the test starts.
+real:
+  name: YouTube's two networks
+  md: |
+    Google's 2016 paper on YouTube describes this funnel: one deep network cuts millions of videos to hundreds, and a second
+    ranks those with many more features. The authors chose expected **watch time** over clicks for ranking, because clicks
+    promote misleading videos that people do not finish. They got it with a simple change to logistic regression: each clicked
+    example is weighted by its watch time, and each unclicked one by 1. The learned odds then approximate expected watch time. For retrieval they predict a user's **next** watch, not
+    a randomly hidden one, and they limit the examples per user so that very active users do not dominate.
+numbers:
+  - { n: millions → hundreds, what: "what retrieval does in YouTube's 2016 design" }
+  - { n: 1 / P(seen), what: "weight of a click under inverse propensity scoring" }
+  - { n: "− log q", what: "training correction for popular items used as in-batch negatives" }
+say: |
+  "I would build a funnel. A two-tower model with an approximate nearest neighbour index cuts millions of items to about five hundred, and I judge it on
+  recall. A heavier ranker scores those with features that cross the user and the item, and a last step handles the list:
+  diversity and business rules. The hard part is the data. Clicks depend on what the old system showed and in which slot, so I
+  log the slot and the probability, correct for position, and keep a small exploration budget, which also solves cold start.
+  I split offline tests by time and use them only to reject bad models. The decision comes from an online test on a measure the
+  business has agreed, such as minutes watched with return visits as a limit."
+traps:
+  - "Starting with the model. Start with the objective, the size of the catalogue and the latency limit."
+  - "Treating items that were never shown as negatives for the ranker, without saying what that assumes."
+  - "Improving the ranker when retrieval lost the item."
+  - "Reporting a random-split offline gain as if it were a business result."
+cards:
+  - { q: "Why can a two-tower model be searched with an index, but a cross-feature ranker cannot?", a: "Its item vector does not depend on the user, so it can be computed in advance. The score is only a dot product." }
+  - { q: "What metric fits retrieval, and why not NDCG at the top?", a: "Recall@k. The ranker sets the order later, so retrieval only has to include the good items." }
+  - { q: "What does the logQ correction fix?", a: "Popular items appear more often as in-batch negatives and are pushed down too much. Subtract log q in training." }
+  - { q: "Name two ways to handle position bias.", a: "Use the slot as a training input fixed at serving, or weight clicks by 1 / P(seen)." }
+  - { q: "Why cap inverse propensity weights?", a: "A few clicks from rarely seen slots get huge weights and add noise. A cap trades a little bias for much less variance." }
+  - { q: "How did YouTube's 2016 ranker predict watch time with logistic regression?", a: "It weighted clicked examples by watch time and others by 1, so the odds approximate expected watch time." }
+links:
+  - { t: "Deep Neural Networks for YouTube Recommendations (2016)", u: "https://research.google/pubs/pub45530/" }
+  - { t: "Sampling-Bias-Corrected Neural Modeling (2019)", u: "https://research.google/pubs/pub48840/" }
+games:
+  - id: funnel-budget
+    type: design
+    title: Fit the funnel into 120 milliseconds
+    level: 5
+    prompt: |
+      A marketplace has 20 million items, and 50,000 new ones arrive each hour. Build the home feed. The parts you choose run **one
+      after another**, and their time must fit in the budget.
+    budget: 120
+    unit: ms
+    needs:
+      - Choose from 20 million items for each buyer
+      - Final order must use features that combine this buyer with this item
+      - Items listed in the last hour must be able to appear
+      - No more than two items per seller next to each other
+      - Learn from clicks without only confirming today's order
+    parts:
+      - { id: tower, name: Two-tower retrieval with an ANN index, cost: 15, note: Returns 500 candidates }
+      - { id: fresh, name: New-listing source, cost: 5, note: "Content vectors, updated within minutes" }
+      - { id: daily, name: Daily precomputed list per buyer, cost: 3, note: Built each night at 02:00 }
+      - { id: heavy, name: Heavy ranker over 550 candidates, cost: 60, note: Cross features of buyer and item }
+      - { id: wide, name: Heavy ranker over 5000 candidates, cost: 480, note: Same model with ten times the work }
+      - { id: light, name: Tower score as the final order, cost: 0, note: Reuses the retrieval score }
+      - { id: llm, name: LLM re-ranks the top 50, cost: 900, note: Reads titles and descriptions }
+      - { id: rules, name: Whole-list re-ranker, cost: 5, note: Spreads sellers and applies policy }
+      - { id: explore, name: Exploration slots with logged probability, cost: 1, note: "Two of twenty slots" }
+      - { id: cache, name: 30-minute cache of finished pages, cost: 2, note: Serves the last page again }
+    checks:
+      - { label: Reaches the whole catalogue, all: [tower], why: "A list built at 02:00 cannot react to today's behaviour, and new-listing search covers only new items. The index over 20 million items is what makes the wide choice possible." }
+      - { label: Order uses buyer-item features, any: [heavy, wide], why: "The tower score never sees the buyer and the item together. The second stage must." }
+      - { label: Items from the last hour can appear, all: [fresh], none: [cache], why: "The main index learns from behaviour, which new items lack. A 30-minute page cache also delays them, on top of all other delays." }
+      - { label: Sellers are spread out, all: [rules], why: "A ranker scores items one at a time. Only a step that sees the list can spread sellers." }
+      - { label: The log can teach something new, all: [explore], why: "Without exploration, tomorrow's training data repeats today's opinion." }
+    model: [tower, fresh, heavy, rules, explore]
+    why: "The model answer takes 86 ms. The LLM and the 5,000-item ranker are tempting for quality, and each breaks the limit alone. The remaining 34 ms is not waste: it covers the slowest requests, feature lookups and the network."
+    hint: "Give each need its own part, then add up the time."
+  - id: slot-five
+    type: trace
+    title: Remove the slot from the click
+    level: 4
+    prompt: "Correct two items for position bias, then see what a weight cap does."
+    setup: |
+      A swap test showed how often visitors look at each slot: **slot 1: 100%**, **slot 5: 25%**.
+
+      | Item | Slot | Impressions | Clicks |
+      |---|---|---|---|
+      | A | 1 | 1,000 | 80 |
+      | B | 5 | 1,000 | 40 |
+    steps:
+      - { q: "What is the raw click rate of B, in percent?", a: ["4", "4%"], why: "`40 ÷ 1,000 = 4%`, half of A's 8%. A naive model learns that B is half as good." }
+      - { q: "What weight does each click on B get under inverse propensity scoring?", a: ["4", "4x", "4.0"], why: "`1 ÷ 0.25 = 4`. One click in slot 5 stands for four visitors who would have clicked if they had looked." }
+      - { q: "What is the corrected click rate of B, in percent?", a: ["16", "16%"], why: "`40 × 4 ÷ 1,000 = 16%`. B is twice as attractive as A." }
+      - { q: "To reduce noise, the team caps all weights at 2. What is B's rate now, in percent?", a: ["8", "8%"], why: "`40 × 2 ÷ 1,000 = 8%`. Now B looks equal to A. The cap reduced the noise and added bias, and here the cap is too low." }
+      - { q: "Item C was never shown last month. What does this method say about C?", a: ["Nothing, because there is no data to weight"], options: ["Nothing, because there is no data to weight", "Its rate is 0%", "Its rate equals the average", "Its weight is infinite, so it ranks at the top"], why: "Weighting can correct data that exists. An item with zero chance of being shown leaves no data. Only exploration can fix that." }
+    why: "Position correction needs two things: an estimate of who looked, and a nonzero chance for every item. A cap trades noise for bias, so choose it by checking against the swap test."
+  - id: vanished-hits
+    type: bug
+    title: The hits have vanished
+    level: 5
+    lang: python
+    prompt: |
+      A team added the correction for popular items to its two-tower training. Retrieval now returns obscure titles, and the
+      big hits that viewers do want are gone. It is worse than with no correction. Which line is the cause?
+    code: |
+      def retrieval_loss(user_vec, item_vec, item_ids, item_prob, temp=0.05):
+          # user_vec, item_vec: [batch, dim]. item_prob: share of batches that contain the item
+          logits = user_vec @ item_vec.T / temp
+          log_q = torch.log(item_prob.clamp(min=1e-9))
+          logits = logits + log_q.unsqueeze(0)
+          same = item_ids.unsqueeze(0) == item_ids.unsqueeze(1)
+          same.fill_diagonal_(False)
+          logits = logits.masked_fill(same, float("-inf"))
+          target = torch.arange(len(user_vec))
+          return F.cross_entropy(logits, target)
+    bug: "    logits = logits + log_q.unsqueeze(0)"
+    fix: |
+      Subtract the log probability:
+      ```python
+      logits = logits - log_q.unsqueeze(0)
+      ```
+    why: |
+      With in-batch negatives, training settles where the logit equals `log P(item | user) - log q`, plus a constant. If the logit is the plain score, the
+      score itself loses `log q`, which hurts popular items. If the logit is `score - log q`, the score becomes `log P`, as
+      wanted. With `+ log q`, the score must become `log P - 2·log q`, so popular items are punished **twice**. The
+      `unsqueeze(0)` is right, because columns are items. Masking repeated items is right as well, since the same title must not be
+      its own negative.
+    hint: "Ask what `score` must become so that the logit ends at `log P(item | user) - log q`. A hit has a large q, so its log q is close to 0."
+  - id: which-stage
+    type: match
+    title: Symptom to cause
+    level: 4
+    prompt: "Match each finding from a recommender review with the cause that explains it best."
+    pairs:
+      - { l: "A title that the ranker scores highest, when given it by hand, never appears for that viewer", r: "Retrieval did not return it" }
+      - { l: "The slot was a training input against position bias. Live, the new ranker mostly repeats the old system's order", r: "The slot input is not fixed to one value at serving" }
+      - { l: "Offline gain is 9% on a random split and 0% on a split by date", r: "Training rows came from after the test rows" }
+      - { l: "The order by click chance is excellent, but `P(click) × price` puts poor items on top", r: "The scores are not calibrated probabilities" }
+      - { l: "Clicks rise 6%, minutes watched fall 4%", r: "The objective rewards misleading thumbnails" }
+      - { l: "Items added this week get almost no impressions, whatever their quality", r: "Features rely on past behaviour, with no exploration" }
+    decoys: ["The index was built with too few dimensions", "The learning rate was too high"]
+    why: "Find the stage before the fix. Test the ranker on a hand-made candidate list: if it likes the lost item, retrieval lost it. The slot case is the subtle one. The model correctly learned that high slots get clicks, so if you pass the old slot live, it copies the old order."
+  - id: spread-creators
+    type: code
+    title: Re-rank so that one creator does not fill the page
+    level: 4
+    prompt: |
+      Write `spread(items, k, w, m)`. Each item is `[id, creator, score]`, in any order. Build a list of up to `k` ids, one slot
+      at a time:
+
+      - Take the highest-scoring unused item for which **no window of `w` consecutive slots** would hold more than `m` items of
+        one creator.
+      - If no unused item satisfies this, take the highest-scoring unused item anyway. A full page is better than a hole.
+      - For equal scores, the item that comes earlier in the input wins.
+    fn: spread
+    starter: |
+      function spread(items, k, w, m) {
+        // return a list of ids
+        return items.slice(0, k).map(i => i[0])
+      }
+    tests:
+      - { in: [[["a", "x", 9], ["b", "x", 8], ["c", "y", 7], ["d", "x", 6], ["e", "z", 5]], 5, 2, 1], out: ["a", "c", "b", "e", "d"] }
+      - { in: [[["a", "x", 9], ["b", "x", 8], ["c", "x", 7]], 2, 3, 1], out: ["a", "b"] }
+      - { in: [[["a", "x", 1]], 5, 2, 1], out: ["a"] }
+      - { in: [[["a", "x", 9], ["b", "x", 8], ["c", "x", 7], ["d", "y", 1]], 4, 3, 2], out: ["a", "b", "d", "c"] }
+      - { in: [[["a", "x", 1], ["b", "y", 5], ["c", "y", 5], ["d", "z", 3]], 3, 2, 1], out: ["b", "d", "c"] }
+      - { in: [[], 3, 2, 1], out: [] }
+      - { in: [[["a", "p", 20], ["b", "p", 19], ["c", "p", 18], ["d", "q", 17], ["e", "q", 16], ["f", "r", 15], ["g", "p", 14], ["h", "s", 1]], 8, 3, 1], out: ["a", "d", "f", "b", "e", "h", "c", "g"] }
+    solution: |
+      function spread(items, k, w, m) {
+        const left = [...items].sort((a, b) => b[2] - a[2])   // stable: input order breaks ties
+        const page = []
+        while (page.length < k && left.length) {
+          const recent = w > 1 ? page.slice(-(w - 1)) : []
+          const fits = it => recent.filter(r => r[1] === it[1]).length < m
+          const i = Math.max(0, left.findIndex(fits))         // -1 means nothing fits: take the best
+          page.push(left.splice(i, 1)[0])
+        }
+        return page.map(it => it[0])
+      }
+    python: |
+      def spread(items, k, w, m):
+          left = sorted(items, key=lambda it: -it[2])          # stable sort keeps input order on ties
+          page = []
+          while len(page) < k and left:
+              recent = [r[1] for r in page[-(w - 1):]] if w > 1 else []
+              i = next((i for i, it in enumerate(left) if recent.count(it[1]) < m), 0)
+              page.append(left.pop(i))
+          return [it[0] for it in page]
+    hints:
+      - "Sort once by score. Then each slot needs the first item in that order which fits."
+      - "A new slot can only break the window that ends at it. So look at the previous `w - 1` slots."
+      - "If the search finds nothing, use index 0. That is the best remaining item."
+    complexity: "O(n log n + k·n·w) time, O(n) space. A heap per creator avoids scanning all items when n is large."
+    say: "Diversity is a property of the list, so I handle it after ranking, with a greedy pass. I check only the last w minus 1 slots, because earlier windows are already settled. If nothing fits I relax the rule, so the page is always full. Greedy is not always optimal, but it is fast and easy to explain to the business."
+    why: "The rule belongs outside the ranker: the business can change it without training a model. The relax step is what most candidates forget."
+  - id: whiteboard-recsys
+    type: explain
+    title: "Interviewer: \"Your offline metric went up. Ship it?\""
+    level: 4
+    audience: A senior machine learning interviewer
+    seconds: 90
+    prompt: |
+      "Your new ranker improves offline NDCG by 5 percent on last month's logs. The product manager wants it live for everybody on Monday.
+      What do you say?" Answer out loud.
+    rubric:
+      - Says that the logs were created by the old ranker, so the offline test favours similar choices
+      - Asks or states how the split was made, and requires a split by time
+      - Names position bias, or items never shown, as a specific gap in the logs
+      - Proposes an online test, and names a main measure and at least one limit measure
+      - Gives the product manager a clear next step with a time, not only objections
+    model: |
+      "Not to everybody on Monday, but to 5 percent on Monday, yes. The 5 percent offline gain says that the model is worth testing. It
+      does not say that users will like it, because those logs only contain what the old ranker showed, in the slots where it
+      put it. If the new model chooses something that was never shown, the log counts that as a mistake. First I would confirm
+      today that we split by date, not at random. Then I start an online test: minutes watched per user is the main measure, and
+      hides and seven-day return visits may not get worse. I would fix the size and the end date now, probably two full
+      weeks. I would also use the test to log slots and probabilities, so that the next offline result is more trustworthy.
+      You get a decision date today, and a safe start on Monday."
+    why: "A strong answer turns doubt into a plan. Explain why the log is biased, then offer the quickest safe way to learn the truth."

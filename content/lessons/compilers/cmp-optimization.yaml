@@ -1,0 +1,345 @@
+id: cmp-optimization
+track: compilers
+title: IR, SSA and the optimiser
+minutes: 35
+hook: |
+  A Linux kernel driver checks a pointer: if it is null, return an error. Reviewers read the check. Tests pass. Then the kernel is
+  compiled, and the check is **not in the machine code**. In 2009 that missing check became a way for a local user to gain
+  root. The compiler had no defect. It followed the rules of C more strictly than the author did.
+predict:
+  q: |
+    A function first reads `tun->sk` and on the next line says `if (!tun) return POLLERR;`. In C, reading through a null pointer is
+    undefined behaviour: the standard promises nothing about such a program. What may the compiler conclude about the `if`?
+  a: |
+    That it can never be true. If `tun` were null, the line above would already have broken the rules, and the compiler may assume that
+    this never happens. So the test is dead code, and removing dead code is the optimiser's job. The fix is to check **before**
+    the read.
+layers:
+  child: |
+    You give a friend a list of chores. The friend is clever: joins two trips to the shop, skips a chore nobody needs, and
+    does the washing up once and not after every plate. The result is the same and takes half the time. But if your list says "nobody here is ever
+    ill", the friend throws away the medicine.
+  client: |
+    Your engineers write code for people to read. The optimiser rewrites it for the machine: it removes repeated work and unused steps, and
+    the visible results stay the same. It relies on the promises in the code. If a promise is false, the behaviour can be surprising, so
+    we test the exact build that we ship.
+  engineer: |
+    The optimiser runs passes over an intermediate representation. In SSA form each name is assigned once, so definition-use facts are
+    sparse and cheap. Every pass needs a proof that observable behaviour is preserved, under the language's as-if rule. Undefined
+    behaviour supplies extra assumptions, which is a source both of speed and of security defects.
+diagram:
+  caption: Many small passes over one intermediate form
+  nodes:
+    - { id: ast, label: Checked tree, x: 0, y: 1, kind: store }
+    - { id: ssa, label: IR in SSA form, sub: one name per value, x: 1, y: 1, kind: store }
+    - { id: inline, label: Inline calls, x: 2, y: 0, kind: compute }
+    - { id: scalar, label: "Fold, reuse, delete", x: 3, y: 1, kind: compute }
+    - { id: loops, label: Loop passes, sub: hoist and vectorise, x: 2, y: 2, kind: compute }
+    - { id: back, label: Back end, sub: registers + schedule, x: 4, y: 1, kind: compute }
+  edges:
+    - { from: ast, to: ssa }
+    - { from: ssa, to: inline }
+    - { from: inline, to: scalar }
+    - { from: scalar, to: loops, label: repeat }
+    - { from: loops, to: ssa, dashed: true }
+    - { from: scalar, to: back }
+  steps:
+    - { focus: [ast, ssa], say: "The tree is lowered to simple instructions in basic blocks. Then each assignment gets its own name." }
+    - { focus: [inline], say: "Inlining comes early. It saves a call, but its real value is that the callee's body becomes visible to every later pass." }
+    - { focus: [scalar], say: "Fold constants, reuse equal expressions, delete results nobody reads. Each pass creates work for the next." }
+    - { focus: [loops], say: "Loops hold most of the running time. Hoist what does not change, then process several elements per instruction." }
+    - { focus: [ssa, inline, scalar, loops], say: "The clean-up passes run several times, because each result opens new chances." }
+    - { focus: [back], say: "The back end picks real instructions, fits many values into a few registers, and orders them for this CPU." }
+sections:
+  - h: Why there is something in the middle
+    md: |
+      Optimising the syntax tree is awkward. `for`, `while` and a list comprehension look different and do the same thing.
+      Optimising machine code is awkward too, because the useful facts are gone. So compilers use an
+      **intermediate representation** (IR): simple instructions, grouped in **basic blocks**. A block is a straight run of code with one way in and one
+      way out. The blocks and the jumps between them form the **control-flow graph**.
+
+      The IR is also a contract. Any front end that produces it gets every pass for free.
+  - h: SSA, the idea that makes it fast
+    md: |
+      In **static single assignment** form, each name is assigned exactly once in the program text.
+
+      ```text
+      x = 1              x1 = 1
+      x = x + a          x2 = x1 + a0
+      if (c) x = 0       if (c0) x3 = 0
+      return x           x4 = phi(x3, x2)
+                         return x4
+      ```
+
+      The question "which assignment does this `x` refer to?" is now answered by the name. Without SSA it needs a data-flow
+      analysis over the whole function.
+
+      Where two paths meet, a **phi** picks a value by *which edge we came from*. It is not a run-time function. The back
+      end usually turns it into a register copy at the end of each path, or into nothing.
+
+      Phis are placed only where different definitions meet, using the *dominance frontier*. Cytron and co-authors published the
+      standard method in 1991. LLVM, GCC, Go and V8's optimising tiers all use SSA.
+    reveal:
+      q: "In SSA, two instructions both compute `add a1, b1`. Why is it safe to replace the second with the first, with one condition?"
+      a: |
+        `a1` and `b1` can never be reassigned, so the results must be equal. The only condition is that the first one
+        **dominates** the second: every path to the second passes through the first. In normal code you would also need to prove
+        that nobody changed `a` or `b` in between.
+  - h: The passes worth knowing by name
+    md: |
+      | Pass | What it does | What it must prove |
+      |---|---|---|
+      | Constant folding | Computes `60 * 60` now | Inputs are known, and the result is the same on the target |
+      | Common subexpression elimination | Reuses an equal result | Same operands, and the first dominates |
+      | Dead code elimination | Removes unused results | No side effect |
+      | Loop-invariant code motion | Moves fixed work out of a loop | The value cannot change; running it is safe even for zero loops |
+      | Inlining | Pastes the callee in | The target is known; size stays reasonable |
+      | Vectorisation | 4 to 16 elements per instruction | Iterations are independent |
+
+      Some results look like magic. Clang at `-O2` turns `for (i = 0; i < n; i++) s += i;` into a formula with no loop. It
+      recognises how `s` changes per step and solves for the final value.
+  - h: What blocks the optimiser
+    md: |
+      When code is slower than expected, it is usually because a proof failed.
+
+      - **Aliasing.** If `out` and `in` might overlap, a store to one can change the other, so loads cannot be moved. C's `restrict` and
+        Rust's `&mut` promise that they do not overlap.
+      - **Opaque calls.** An unknown function may change any memory. Inlining or link-time optimisation opens it.
+      - **Floating point.** `(a + b) + c` can differ from `a + (b + c)`, so a float sum is not vectorised by default. `-ffast-math` permits
+        it, and also permits the compiler to assume there are no NaNs.
+      - **Exceptions and bounds checks.** Each one is a possible exit, and exits must stay in order.
+  - h: Undefined behaviour is an assumption, not a crash
+    md: |
+      C and C++ leave some actions undefined: signed overflow, reading through null, going out of bounds. Many people expect "it
+      wraps" or "it crashes". The compiler hears "this never happens", and reasons backwards from it. So `x + 1 > x` becomes
+      `true` for a signed `x`.
+
+      Defend in three ways. Check **before** the risky operation and not after. Run tests with the sanitizers (`-fsanitize=undefined,address`). And
+      use flags to define the behaviour where you need it: the Linux kernel builds with `-fno-delete-null-pointer-checks`. Safe Rust
+      and Go take another route: they define these cases or reject them.
+real:
+  name: The null check that vanished, CVE-2009-1897
+  md: |
+    In Linux 2.6.30, `tun_chr_poll` in `drivers/net/tun.c` copied `tun->sk` into a variable and *then* tested `if (!tun)`. GCC removed the test, as
+    C allows. A null `tun` should have caused a crash at worst. But on systems where a user could map memory at address zero, the kernel
+    kept going with data that the attacker controlled, and the result was root access. The patch moved the read below the
+    check, and stable kernels added the compiler flag so that this kind of deletion could not happen elsewhere.
+numbers:
+  - { n: "1", what: "assignment per name in SSA form" }
+  - { n: "2.6.30", what: "Linux version with the deleted null check, CVE-2009-1897" }
+  - { n: "8", what: "32-bit floats in one 256-bit AVX2 register" }
+say: |
+  "The front end lowers code to an intermediate form, and most compilers put it into SSA, where each name is assigned once. That makes
+  definition-use questions trivial, so folding, reuse and dead-code removal become cheap. Every pass needs a proof that behaviour stays the same.
+  When code is slow, I ask which proof failed: possible aliasing, an opaque call, floating-point order. In C, undefined behaviour is an
+  assumption the compiler may use. A Linux driver once read a pointer before checking it for null, GCC deleted the check, and it
+  became a root exploit. So I check before I use, and run sanitizers in CI."
+traps:
+  - "Calling phi a function that runs. It is a notation for \"the value depends on the path\", and it becomes a register copy or nothing."
+  - "Saying \"the compiler has a bug\" when only the optimised build fails. Undefined behaviour in the source is far more likely."
+  - "Testing for signed overflow after the addition. The addition is already undefined, so the test may be removed."
+  - "Thinking inlining matters because calls are slow. Its main value is what later passes can now see."
+cards:
+  - { q: "What is the one rule of SSA form?", a: "Each name is assigned exactly once in the program text." }
+  - { q: "What does a phi node do?", a: "Where paths meet, it selects a value according to the edge that was taken." }
+  - { q: "What does \"A dominates B\" mean?", a: "Every path from the start to B goes through A." }
+  - { q: "Why is a float sum not vectorised by default?", a: "Vectorising changes the order of the additions, and float addition is not associative." }
+  - { q: "How should you detect signed overflow in C?", a: "Before adding: `if (extra > INT_MAX - used)`, or use `__builtin_add_overflow`." }
+  - { q: "Why is inlining called the enabling optimisation?", a: "It shows the callee's body to the caller, so folding, dead-code removal and vectorisation can work across the call." }
+  - { q: "What does the as-if rule allow?", a: "Any change that keeps the observable behaviour of a program that follows the language rules." }
+links:
+  - { t: "NVD: CVE-2009-1897", u: "https://nvd.nist.gov/vuln/detail/CVE-2009-1897" }
+  - { t: "LLVM Language Reference (an SSA-based IR)", u: "https://llvm.org/docs/LangRef.html" }
+  - { t: "LLVM blog: What every C programmer should know about undefined behavior", u: "https://blog.llvm.org/2011/05/what-every-c-programmer-should-know.html" }
+games:
+  - id: to-ssa
+    type: trace
+    title: Put a loop into SSA form
+    level: 4
+    prompt: "Rename the variables so that each name is assigned once. Place phis only where they are needed."
+    setup: |
+      ```c
+      i = 0; s = 0;
+      while (i < n) {        // loop head
+        if (i & 1) s = s + i;
+        i = i + 1;           // the two branches have joined
+      }
+      return s;
+      ```
+      Start: `i0 = 0`, `s0 = 0`. In the loop, `s2 = s1 + i1` and `i2 = i1 + 1`.
+    steps:
+      - { q: "Two edges enter the loop head. How many variables need a phi there?", a: ["2", "two"], why: "`i` and `s` change in the loop. `n` never changes, so it needs none." }
+      - { q: "Which phi defines `i1`?", a: ["phi(i0, i2)"], options: ["phi(i0, i2)", "phi(i0, i1)", "phi(i1, i2)", "phi(s0, i2)"], why: "`i0` arrives from the start and `i2` from the end of the previous round." }
+      - { q: "After the `if`, the paths join. `s3` is defined there. How?", a: ["phi(s1, s2)"], options: ["phi(s1, s2)", "phi(s0, s2)", "s1 + s2", "phi(s2, s3)"], why: "If the branch was skipped, `s` is still `s1`. If it was taken, it is `s2`." }
+      - { q: "Which phi defines `s1` at the loop head?", a: ["phi(s0, s3)"], options: ["phi(s0, s3)", "phi(s0, s2)", "phi(s0, s1)", "phi(s2, s3)"], why: "The value that comes back is the joined one, `s3`. Using `s2` would be wrong on rounds where the branch was skipped." }
+      - { q: "Which name does `return` use?", a: ["s1"], options: ["s0", "s1", "s2", "s3"], why: "The loop is left from the head, where the current value is `s1`. This also covers a loop that runs zero times." }
+      - { q: "How many phis are there in total?", a: ["3", "three"], why: "Two at the head and one at the join." }
+    why: "A phi appears exactly where different definitions of one variable meet. The two classic mistakes are returning the last name assigned, and feeding the wrong name back into the loop."
+  - id: vanished-check
+    type: choice
+    title: The check that is not in the binary
+    level: 5
+    prompt: |
+      This is a simplified form of the 2009 kernel code. On a machine where an attacker can map address zero, a null `tun` led to root access
+      and not to an error. What had GCC done?
+    lang: c
+    code: |
+      unsigned int poll(struct tun *tun) {
+          struct sock *sk = tun->sk;
+          if (!tun)
+              return POLLERR;
+          return do_poll(sk);
+      }
+    options:
+      - { t: "Removed the `if`, because the read above it lets the compiler assume that `tun` is not null", ok: true, why: "Reading through null is undefined, so in every program that follows the rules the test is false. A test that is always false is dead code." }
+      - { t: "Moved the read of `tun->sk` above the check, because the CPU could load it sooner there", why: "The author wrote the read first. No reordering was needed to create the problem." }
+      - { t: "Turned `POLLERR` into zero, because the caller ignored the return value of this function", why: "Nothing here lets the compiler change a returned constant, and the caller does use it." }
+      - { t: "Kept the check, but the CPU ran `do_poll` speculatively before the check had finished", why: "Speculation can leak data through timing, as Spectre showed. It does not commit the results of a wrong path, so it does not give control." }
+    why: |
+      The proof runs backwards from line 2 to line 3. It is legal, so the lasting fix is in the source: check first, then read. Not every compiler makes this deduction, and that makes it
+      worse: the code can pass on one compiler and fail on the next version of it.
+  - id: what-must-be-proved
+    type: match
+    title: Which proof unlocks which optimisation?
+    level: 4
+    prompt: "The compiler wants to make each change on the left. Match it with the fact it must establish first."
+    pairs:
+      - { l: "Process eight loop iterations in one instruction", r: "The output array does not overlap the input array" }
+      - { l: "Keep a new object's fields in registers and never allocate it", r: "No reference to the object leaves the function" }
+      - { l: "Replace a virtual method call with the method's body", r: "Only one class can be the receiver at this call" }
+      - { l: "Delete a write to memory", r: "The address is overwritten before anyone reads it" }
+      - { l: "Compute an expression once, before the loop", r: "Its operands are never assigned inside the loop" }
+      - { l: "Delete a call whose result is unused", r: "The function has no side effects and always returns" }
+    decoys: ["The pointer is declared `const`", "The function is marked `inline`"]
+    why: "Both extra answers are tempting and prove nothing. In C, `const` on a pointer means that you do not write through *this* pointer. Somebody else still can. And `inline` is only a hint. Use this table in reverse when you tune code: if an optimisation did not happen, find the fact the compiler could not prove, and then supply it: `restrict`, `final`, a local copy, or a smaller function."
+  - id: overflow-guard
+    type: bug
+    title: The overflow check that checks nothing
+    level: 5
+    lang: c
+    prompt: |
+      `reserve(2000000000, 2000000000, 1000000)` should be refused with -1. The release build returns -294967296, and the caller then treats the
+      request as accepted. `used` and `cap` are never negative. Which line fails to do its job?
+    code: |
+      int reserve(int used, int extra, int cap) {
+          if (extra < 0) return -1;
+          if (used + extra < used) return -1;
+          if (used + extra > cap) return -1;
+          return used + extra;
+      }
+    bug: "    if (used + extra < used) return -1;"
+    fix: |
+      Test before you add, so that nothing overflows:
+      ```c
+      if (extra > INT_MAX - used) return -1;
+      ```
+      Or use `__builtin_add_overflow(used, extra, &total)`, which GCC and Clang define for every input.
+    why: |
+      Signed overflow is undefined, so the compiler assumes that `used + extra < used` means `extra < 0`. The line above has already excluded that, so the
+      check disappears. The sum then wraps to a negative number, which is not greater than `cap`. With `unsigned` the check would work, because unsigned
+      arithmetic is defined to wrap.
+    hint: "Simplify the comparison as you would in algebra. What is left of it?"
+  - id: vector-limit
+    type: estimate
+    title: "\"AVX makes it 8 times faster.\" Does it?"
+    level: 5
+    prompt: |
+      A loop sums **1 billion 32-bit floats** (4 GB) held in RAM. The CPU runs at 4 GHz. In the simple loop each add must wait for the one before it, and an add takes
+      **4 cycles**. The vectorised loop handles 8 floats per add and keeps 4 adds in flight. Memory delivers **20 GB/s** in both cases.
+      How many times faster is the vectorised loop in practice?
+    calc: "Math.max(1e9*4/4e9, 4/20) / Math.max(1e9*4/4e9/32, 4/20)"
+    answer: 5
+    unit: times faster
+    within: 1.3
+    steps:
+      - "Simple loop, computing: `1e9 × 4 cycles ÷ 4e9 = 1.0 s`. Memory needs only 0.2 s, so computing is the limit."
+      - "Vectorised, computing: 8 floats × 4 in flight = 32 times less, so `0.03 s`."
+      - "Memory still needs `4 GB ÷ 20 GB/s = 0.2 s`. Now memory is the limit."
+      - "Speed-up: `1.0 ÷ 0.2 = 5`. Neither 8 nor 32."
+    why: "Fixing one limit reveals the next. After this point better instructions do nothing, and smaller data does: 16-bit floats would double the speed. Also mention that the compiler vectorises this only if you allow it to reorder float additions."
+  - id: mini-optimiser
+    type: code
+    title: Write a two-pass optimiser
+    level: 5
+    prompt: |
+      Write `optimise(code, out)` for straight-line SSA code. Each instruction is `[dest, op, ...args]`:
+
+      - `["a", "const", 5]`
+      - `["c", "add", "a", "b"]` or `["c", "mul", "a", "b"]`. The arguments are names. A name with no definition is an input.
+      - `["_", "print", "c"]` has a side effect and must stay.
+
+      Pass 1, in order: if both arguments are known constants, replace the instruction with a `const`. If one argument of a `mul` is
+      known to be 0, the result is 0, even if the other is unknown (all values are integers). Pass 2: delete every instruction whose result is not needed by `out`, by a `print`, or by
+      something that is itself needed. Return the remaining instructions in their original order.
+    fn: optimise
+    starter: |
+      function optimise(code, out) {
+        return code
+      }
+    tests:
+      - { in: [[["a", "const", 2], ["b", "const", 3], ["c", "add", "a", "b"]], "c"], out: [["c", "const", 5]] }
+      - { in: [[["a", "const", 2], ["b", "add", "a", "x"]], "b"], out: [["a", "const", 2], ["b", "add", "a", "x"]] }
+      - { in: [[["z", "const", 0], ["h", "mul", "x", "y"], ["r", "mul", "h", "z"]], "r"], out: [["r", "const", 0]] }
+      - { in: [[["a", "add", "x", "y"], ["_", "print", "a"], ["b", "const", 7]], "b"], out: [["a", "add", "x", "y"], ["_", "print", "a"], ["b", "const", 7]] }
+      - { in: [[["a", "add", "x", "x"], ["b", "add", "a", "x"], ["c", "add", "b", "x"]], "x"], out: [] }
+      - { in: [[], "x"], out: [] }
+      - { in: [[["n", "const", 60], ["m", "mul", "n", "n"], ["d", "const", 24], ["s", "mul", "m", "d"], ["t", "mul", "s", "days"], ["u", "add", "t", "t"], ["_", "print", "d"]], "t"], out: [["d", "const", 24], ["s", "const", 86400], ["t", "mul", "s", "days"], ["_", "print", "d"]] }
+    solution: |
+      function optimise(code, out) {
+        const known = new Map(), folded = []
+        for (const [dest, op, a, b] of code) {
+          let v
+          if (op === 'const') v = a
+          else if (op !== 'print') {
+            const x = known.get(a), y = known.get(b)
+            if (x !== undefined && y !== undefined) v = op === 'add' ? x + y : x * y
+            else if (op === 'mul' && (x === 0 || y === 0)) v = 0
+          }
+          if (v === undefined) folded.push(b === undefined ? [dest, op, a] : [dest, op, a, b])
+          else { known.set(dest, v); folded.push([dest, 'const', v]) }
+        }
+        const needed = new Set([out]), kept = []
+        for (const ins of folded.reverse()) {
+          const [dest, op, ...args] = ins
+          if (op !== 'print' && !needed.has(dest)) continue
+          if (op !== 'const') args.forEach(n => needed.add(n))
+          kept.push(ins)
+        }
+        return kept.reverse()
+      }
+    python: |
+      def optimise(code, out):
+          known, folded = {}, []
+          for dest, op, *args in code:
+              value = None
+              if op == "const":
+                  value = args[0]
+              elif op != "print":
+                  x, y = known.get(args[0]), known.get(args[1])
+                  if x is not None and y is not None:
+                      value = x + y if op == "add" else x * y
+                  elif op == "mul" and (x == 0 or y == 0):
+                      value = 0
+              if value is None:
+                  folded.append([dest, op, *args])
+              else:
+                  known[dest] = value
+                  folded.append([dest, "const", value])
+          needed, kept = {out}, []
+          for dest, op, *args in reversed(folded):
+              if op != "print" and dest not in needed:
+                  continue
+              if op != "const":
+                  needed.update(args)
+              kept.append([dest, op, *args])
+          return kept[::-1]
+    hints:
+      - "Walk forwards with a map from name to known value. SSA means that an entry never has to be removed."
+      - "Walk backwards with a set of needed names. When you keep an instruction, its arguments become needed."
+      - "Be careful with 0: it is a known value, although it is falsy."
+    complexity: "O(n) time and space: one walk forwards, one backwards"
+    say: |
+      "Folding goes forwards, because values flow forwards. Liveness goes backwards, because need flows backwards. SSA makes both one pass: a
+      name has one definition, so a known value stays valid. The order matters too, since folding a multiply by zero makes its inputs dead, and
+      only then can they be deleted. Zero times anything is safe for integers and not for floats, because of NaN and infinity."
+    why: "The third test is the interesting one: folding created dead code that was not dead before. This is why real optimisers repeat their passes."

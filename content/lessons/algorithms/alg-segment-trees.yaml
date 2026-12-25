@@ -1,0 +1,410 @@
+id: alg-segment-trees
+track: algorithms
+title: Segment trees and Fenwick trees
+minutes: 45
+hook: |
+  An AI team rents out a GPU cluster in five-minute slots, for a year ahead. That is 105,120 slots. Every request asks: "Are 8 GPUs free for this whole week?" An agent sends 2,000 requests a second.
+  The first version loops over the slots. It works in the demo. With real traffic it reads **millions of slots a second**, and each accepted booking rewrites thousands more.
+  One change to how the numbers are stored brings each request down to a few dozen steps.
+predict:
+  q: |
+    You have 1,000,000 counters. Half of the operations change one counter, and half ask for the sum of a range. A plain array updates in 1 step but sums in up to 1,000,000. A table of running totals does the opposite.
+    How could you store the numbers so that **both** take about 20 steps?
+  a: |
+    Store sums of blocks of many sizes: pairs, fours, eights and so on. One counter is inside only about 20 blocks, one for each size, so an update touches 20 numbers. A range can be put together from at most about 40 blocks.
+    `log2(1,000,000)` is about 20.
+layers:
+  child: |
+    A teacher wants to know how many books a long row of children has. Every two children tell their total to a helper, and every two helpers tell a bigger helper. If one child gets a book, only the helpers above that child change their number.
+  client: |
+    We keep small summaries at many levels: per slot, per hour, per day, per month. A question about any period combines a few summaries, and a change updates only a few. That is why the answer stays fast even with years of data.
+  engineer: |
+    A segment tree stores an associative merge over dyadic ranges, so point updates and range queries cost O(log n). Pending marks give range updates at the same price. A Fenwick tree is a smaller version for prefix sums and other operations that can be undone.
+diagram:
+  caption: Peak use of 4 slots, before and after a booking of 2 GPUs for slots 0 to 2
+  nodes:
+    - { id: root, label: "slots 0-3", sub: "peak 3, then 5", x: 2, y: 0, kind: service }
+    - { id: left, label: "slots 0-1", sub: "peak 3, then 5 (+2)", x: 1, y: 1, kind: compute }
+    - { id: right, label: "slots 2-3", sub: "peak 2, then 4", x: 3, y: 1, kind: compute }
+    - { id: s0, label: slot 0, sub: "1", x: 0, y: 2, kind: store }
+    - { id: s1, label: slot 1, sub: "3", x: 1, y: 2, kind: store }
+    - { id: s2, label: slot 2, sub: "2, then 4", x: 3, y: 2, kind: store }
+    - { id: s3, label: slot 3, sub: "0", x: 4, y: 2, kind: store }
+  edges:
+    - { from: root, to: left }
+    - { from: root, to: right }
+    - { from: left, to: s0 }
+    - { from: left, to: s1 }
+    - { from: right, to: s2 }
+    - { from: right, to: s3 }
+  steps:
+    - { focus: [s0, s1, s2, s3], say: "The use per slot is 1, 3, 2, 0. Each node above stores the **peak** of its slots." }
+    - { focus: [root, left, right], say: "Peaks: 3 on the left, 2 on the right, 3 at the top. A booking of 2 GPUs for slots 0 to 2 arrives." }
+    - { focus: [left], say: "Slots 0-1 are fully inside the booking. Raise this node's peak to 5 and leave a note: **+2 for everything below**. Stop here. Slots 0 and 1 are not touched." }
+    - { focus: [right, s2], say: "Slots 2-3 are only partly inside, so go down. Slot 2 becomes 4." }
+    - { focus: [right, root], say: "On the way back up, recompute: the right side is max(4, 0) = 4, and the root is max(5, 4) = 5." }
+    - { focus: [left, s1], say: "A later question about slot 1 passes the note: 3 + 2 = 5. The work was postponed, not lost." }
+sections:
+  - h: Choose the smallest tool that works
+    md: |
+      Interviewers like to see that you do not start with the biggest tool.
+
+      | Tool | Build | Update | Range query | Needs |
+      |---|---|---|---|---|
+      | Prefix sums | O(n) | O(n) | O(1) | Data does not change; the operation can be undone |
+      | Difference array | O(n) | O(1) for a whole range | One pass at the end | All updates come before all reads |
+      | Sparse table | O(n log n) | Rebuild | O(1) | Overlap does no harm: min, max, gcd |
+      | **Fenwick tree** | O(n) | O(log n) | O(log n) | The operation can be undone, such as sum or xor |
+      | **Segment tree** | O(n) | O(log n), also for ranges | O(log n) | Only an associative merge |
+
+      Two questions decide almost every case. *Do updates and queries mix?* If not, use one of the first three. *Can I subtract?* The sum of `l..r` is `prefix(r) − prefix(l − 1)`. There is no such subtraction for a maximum.
+  - h: The Fenwick tree in eight lines
+    md: |
+      Count positions from 1. Cell `i` stores the sum of the last `lowbit(i)` values up to `i`, where `lowbit(i) = i & −i` is the lowest bit that is set. Cell 12 is `1100` in binary, its lowbit is 4, so it covers 9 to 12.
+
+      ```python
+      def add(i, x):
+          while i <= n:
+              tree[i] += x
+              i += i & -i          # next larger block that contains i
+
+      def prefix(i):
+          s = 0
+          while i > 0:
+              s += tree[i]
+              i -= i & -i          # jump over the block just counted
+          return s
+      ```
+
+      It needs one array of `n + 1` numbers and has a tiny constant. Position 0 is a trap: `0 & −0` is 0, so `add(0, x)` never ends.
+
+      It can also find the first position whose prefix reaches a target in `O(log n)`, by trying jumps of 2^k from large to small. With counts per price, score or latency, that is a live percentile.
+    reveal:
+      q: "Can a Fenwick tree support \"add x to a whole range, read one value\"?"
+      a: |
+        Yes. Store **differences**: `add(l, x)` and `add(r + 1, −x)`. The value at `i` is then `prefix(i)`. A second tree gives range add with range sum.
+  - h: "Segment trees: what must a node know?"
+    md: |
+      Each node covers a range and stores a summary. The whole design is one question: *can I compute a parent's summary from its two children alone?* If not, store more.
+
+      For "longest run of free slots", the longest runs of the children are not enough, because a run can cross the middle. Store four numbers: length, free run at the left edge, free run at the right edge, and the best inside. Then
+
+      `best = max(left.best, right.best, left.suffix + right.prefix)`
+
+      The merge must be **associative**, but it need not be commutative. Matrix products, string hashes and the summary above all depend on order. An iterative tree must then collect the left parts and the right parts separately and join them in order. With plain sums, nobody notices this error.
+  - h: Range updates with pending marks
+    md: |
+      To change a whole range, stop at each node that is fully covered, change its summary, and store a **pending mark** for its children. A range splits into at most about `2 log2(n)` such nodes.
+
+      Two designs exist. *Push down*: before you go below a node, hand its mark to both children. *Leave it there*: queries add the marks they pass on the way. The second is shorter, but it works only when the order of marks does not matter, as with "add".
+
+      With two kinds of updates, order matters. "Set to 5, then add 2" is not "add 2, then set to 5". Define how a new mark combines with the one that is already waiting. For the form `x → m × x + a`, a new `(m, a)` after a waiting `(M, A)` gives `(m × M, m × A + a)`.
+      Most wrong solutions fail in this one line, and only when two updates meet before a push.
+  - h: Trade time for order
+    md: |
+      When you know all questions in advance, you may answer them in the order that suits you. "How many different users visited between entries `l` and `r`?" looks hard for a tree, because a union of sets is not a small summary. Sort the questions by `r` instead, and keep a mark only on
+      the **latest** visit of each user. The answer is then a simple sum over marks. This is called working *offline*.
+
+      If positions go up to 10^9 but only 100,000 of them occur, replace each by its rank first. That is *coordinate compression*.
+real:
+  name: Window functions in DuckDB
+  md: |
+    `max(price) OVER (ORDER BY ts ROWS BETWEEN 999 PRECEDING AND CURRENT ROW)` asks for a range maximum for every row. A sum can subtract the row that leaves the window, but a maximum cannot. The paper *Efficient Processing of Window Functions in Analytical SQL Queries*
+    (Leis and others, VLDB 2015) proposed segment trees for this, and DuckDB uses them. The nodes there have more than two children, and the sorted input itself serves as the lowest level, so the extra memory is small. DuckDB's engineers also report where the idea fails: for a moving **median**, a node would have to
+    keep a whole set of values, and in a 2021 post the tree was about 5 percent slower than computing each window from scratch. They used a different method there. A tree is only as good as its summary is small.
+numbers:
+  - { n: "log2(1,000,000) ≈ 20", what: "steps for one update or prefix sum among a million values" }
+  - { n: "2n", what: "cells in an iterative segment tree; recursive ones usually reserve 4n" }
+  - { n: "n + 1", what: "cells in a Fenwick tree" }
+  - { n: "i & −i", what: "the lowest set bit, and the size of the block that cell i covers" }
+say: |
+  "Updates and range questions are mixed, so prefix sums are out. If I needed only sums I would use a Fenwick tree, because it is ten lines and one array. Here I need the peak over a range and I also add to whole ranges, so I use a segment tree. Each node stores the peak below it and a pending amount for its whole range.
+  A booking changes about two log n nodes, so for 100,000 slots that is a few dozen steps. The rule I check is that the parent's value can be computed from its children and its own pending amount. Before I write code I ask whether questions must be answered live, because offline there may be a simpler way."
+traps:
+  - "Using a Fenwick tree for a range maximum when values can go down. You cannot subtract a maximum."
+  - "Calling add(0, x) on a Fenwick tree. The loop never ends."
+  - "Combining the parts in the wrong order when the merge is not commutative. Sums hide the error."
+  - "Forgetting that a waiting mark must be changed when a new kind of update arrives on top of it."
+  - "Storing a sorted list or a set in every node and still claiming O(log n) per update."
+cards:
+  - { q: "Which range does cell i of a Fenwick tree cover?", a: "From i − lowbit(i) + 1 to i, where lowbit(i) = i & −i." }
+  - { q: "Sums or maximum: which one needs a segment tree when values change, and why?", a: "The maximum. A sum over a range is a difference of two prefixes, but a maximum cannot be subtracted." }
+  - { q: "What must be true of a merge for a segment tree?", a: "It must be associative. It does not have to be commutative, if you keep the left-to-right order." }
+  - { q: "Which four numbers find the longest free run under updates?", a: "Length, free prefix, free suffix, and best run inside." }
+  - { q: "How do you do range add and point read with one Fenwick tree?", a: "Store differences: add(l, x), add(r + 1, −x). The value at i is prefix(i)." }
+  - { q: "New update (m, a) on a waiting (M, A), each meaning x → m·x + a. What is the combined mark?", a: "(m × M, m × A + a)." }
+  - { q: "Why does a sparse table answer a range maximum in O(1), but not a range sum?", a: "It covers the range with two overlapping blocks. Counting a value twice does not change a maximum, but it changes a sum." }
+links:
+  - { t: "Windowing in DuckDB (2021)", u: "https://duckdb.org/2021/10/13/windowing" }
+  - { t: "Leis et al.: Efficient Processing of Window Functions in Analytical SQL Queries", u: "https://www.vldb.org/pvldb/vol8/p1058-leis.pdf" }
+games:
+  - id: smallest-tool
+    type: sort
+    title: The smallest tool that works
+    level: 4
+    prompt: "Pick the **simplest** tool that meets every stated need. \"Prefix sums\" includes the difference array, which is their mirror image."
+    buckets: ["Prefix sums", "Sparse table", "Fenwick tree", "Segment tree"]
+    items:
+      - { t: "Total sales between any two days. The data is loaded once each night", b: 0, why: "Nothing changes between loads, and sums can be subtracted." }
+      - { t: "Total requests between any two minutes, while the counters keep changing", b: 2, why: "Sums with mixed updates. A segment tree also works, but it is larger and longer." }
+      - { t: "Highest price in any range of a fixed history. 50 million queries must each take O(1)", b: 1, why: "The data is fixed, and overlapping blocks do no harm to a maximum." }
+      - { t: "Highest current temperature among sensors l to r. Readings go up and down all the time", b: 3, why: "A maximum cannot be subtracted, and old values may fall." }
+      - { t: "Receive a million \"add x to seats l..r\" commands, then print all seats once", b: 0, why: "All updates come before the read. Mark the two ends of each range, then take one running sum." }
+      - { t: "Rank of a player among live scores between 0 and 100,000", b: 2, why: "Count players per score. The rank is a prefix sum, and each score change is two updates." }
+      - { t: "Longest run of free seats in rows l to r, while seats are booked and released", b: 3, why: "The merge needs prefix, suffix and best. It cannot be undone by subtraction." }
+      - { t: "Greatest common divisor of any range of a fixed array, in O(1) merge steps", b: 1, why: "gcd(x, x) = x, so two overlapping blocks give the right answer." }
+      - { t: "Highest score among players 1 to r. It always starts at player 1, and a player's score can only go up", b: 2, why: "This is the exception. Nothing must be subtracted, because every question is a prefix, and values never fall. Each cell just keeps its maximum." }
+    why: "First: do updates mix with queries? Second: can the operation be undone? A segment tree is right when the answers are \"yes\" and \"no\", or when whole ranges are updated and read in a mixed order."
+    hint: "Look for the words \"fixed\", \"once\" and \"while\"."
+  - id: fenwick-by-hand
+    type: trace
+    title: Eight cells by hand
+    level: 4
+    prompt: "Follow a Fenwick tree. The last step is a question that separates people who understand the structure from people who memorised it."
+    setup: |
+      Values at positions 1 to 8: `3, 2, 5, 1, 4, 6, 2, 7`. `tree[i]` holds the sum of the last `i & −i` values up to position `i`.
+    steps:
+      - { q: "Which positions does tree[6] cover?", a: ["5 and 6"], options: ["5 and 6", "Only 6", "1 to 6", "3 to 6"], why: "6 is 110 in binary. Its lowest set bit is 2, so the cell covers two positions." }
+      - { q: "What is tree[4]?", a: ["11"], why: "4 is 100 in binary, so it covers positions 1 to 4: 3 + 2 + 5 + 1 = 11." }
+      - { q: "Which cells does prefix(7) read, in order?", a: ["7, 6, 4"], options: ["7, 6, 4", "7, 5, 3, 1", "7, 8", "4, 6, 7, 8"], why: "Remove the lowest bit each time: 111, 110, 100. The sum is 2 + 10 + 11 = 23." }
+      - { q: "Now add 3 to position 5. Which cells change?", a: ["5, 6, 8"], options: ["5, 6, 8", "5, 4", "5, 6, 7, 8", "Only 5"], why: "Add the lowest bit each time: 5, 6, 8. Cell 7 covers only position 7." }
+      - { q: "After the update, what is the sum of positions 4 to 6?", a: ["14"], why: "prefix(6) − prefix(3) = 24 − 10 = 14. Check: 1 + 7 + 6 = 14." }
+      - { q: "What is the smallest position whose prefix sum is at least 20?", a: ["6"], why: "The prefix sums are now 3, 5, 10, 11, 18, 24, 26, 33. The first that reaches 20 is at position 6." }
+      - { q: "How many tree cells does the fastest search read to find it, if it tries jumps of 8, 4, 2 and 1?", a: ["4"], why: "Jump to 8: the sum 33 is too large. Jump to 4: take 11, and 9 are missing. Jump to 6: tree[6] is 13, not below 9. Jump to 5: tree[5] is 7, take it. The answer is 5 + 1 = 6. A binary search over prefix() would read about log² n cells." }
+    why: "Queries remove the lowest bit, and updates add it. The descent works because each jump of 2^k lands on a cell that covers exactly the 2^k positions you jumped over."
+  - id: block-table
+    type: estimate
+    title: A sparse table that fits in memory
+    level: 5
+    prompt: |
+      A fixed array holds 50,000,000 prices of 4 bytes. You need fast range maximums. A full sparse table has 26 levels of 50,000,000 entries, about 5.2 GB, which is too much.
+
+      Instead, cut the array into blocks of 32 and build a sparse table only over the block maximums. The two ends of a query are scanned directly. The table has `floor(log2(m)) + 1` levels for `m` blocks. Count `m` full entries of 4 bytes per level.
+      How many **MB** (10^6 bytes) does this table need, without the prices themselves?
+    calc: "50e6/32 * (Math.floor(Math.log2(50e6/32)) + 1) * 4 / 1e6"
+    answer: 131
+    unit: MB
+    within: 1.25
+    steps:
+      - "Blocks: `50,000,000 / 32 = 1,562,500`."
+      - "Levels: `2^20 = 1,048,576` fits and `2^21` does not, so `20 + 1 = 21` levels."
+      - "`1,562,500 × 21 × 4 = 131,250,000` bytes, about 131 MB."
+      - "A query scans at most 62 prices at the two ends, which lie next to each other in memory, plus two table lookups."
+    why: "The table shrinks 40 times, and the price is a short scan over neighbouring memory. A segment tree would need about 400 MB, or half if the prices serve as leaves, and makes about 50 jumps. Mixing a coarse index with a small scan is also how databases build many of their indexes."
+    hint: "What is the length of the array of block maximums, and what is the largest power of two that fits in it?"
+  - id: fees-and-deposits
+    type: bug
+    title: Interest that arrives too early
+    level: 5
+    lang: python
+    prompt: |
+      A segment tree stores account balances. An update multiplies a range of accounts by `m` and then adds `a` to each: `x → m·x + a`. `apply` is called on a fully covered node, and `push` runs before any step below a node. Totals of the whole tree are always right.
+      But after "deposit 100", then "multiply by 2" on the same range, single accounts are 100 too low. Which line is at fault?
+    code: |
+      class Balances:
+          def __init__(self, cells):
+              self.total = [0] * cells
+              self.mul = [1] * cells
+              self.add = [0] * cells
+
+          def apply(self, node, size, m, a):
+              self.total[node] = self.total[node] * m + a * size
+              self.mul[node] = self.mul[node] * m
+              self.add[node] = self.add[node] + a
+
+          def push(self, node, size):
+              half = size // 2
+              for child in (2 * node, 2 * node + 1):
+                  self.apply(child, half, self.mul[node], self.add[node])
+              self.mul[node] = 1
+              self.add[node] = 0
+    bug: "        self.add[node] = self.add[node] + a"
+    fix: |
+      The new update also multiplies the amount that is already waiting:
+      ```python
+      self.add[node] = self.add[node] * m + a
+      ```
+    why: |
+      The waiting mark is `x → M·x + A`. After the new update it must be `m·(M·x + A) + a = (m·M)·x + (m·A + a)`. The faulty line keeps `A` as it was, so 100 is not doubled.
+      The node's own total is correct, because it was computed directly. The error appears only below, only after a push, and only when two updates meet in the same node. Random tests against a simple array find it in seconds. A few hand-written tests usually do not.
+    hint: "Two updates wait in the same node. Write the second function applied to the first."
+  - id: gpu-bookings
+    type: code
+    title: Accept or refuse GPU bookings
+    level: 5
+    prompt: |
+      A cluster has `capacity` GPUs and `slots` time slots, numbered from 0. Requests arrive one at a time. `[from, to, units]` asks for `units` GPUs in every slot from `from` up to but **not including** `to`.
+
+      Accept a request only if no slot goes over `capacity`. An accepted booking stays. A refused one changes nothing. Return `true` or `false` for each request, in order.
+
+      There may be 100,000 slots and 100,000 requests. Every range holds at least one slot, and `units` is positive.
+    fn: acceptBookings
+    starter: |
+      // slots: number, capacity: number, requests: [from, to, units][]
+      function acceptBookings(slots, capacity, requests) {
+        return requests.map(() => true)
+      }
+    tests:
+      - {"in": [10, 3, [[0, 5, 2], [4, 8, 2], [5, 8, 2], [0, 10, 1], [9, 10, 2]]], "out": [true, false, true, true, true]}
+      - {"in": [1, 1, [[0, 1, 1], [0, 1, 1]]], "out": [true, false]}
+      - {"in": [8, 4, [[0, 8, 3], [0, 8, 2], [2, 3, 1], [2, 3, 1], [0, 2, 1]]], "out": [true, false, true, false, true]}
+      - {"in": [4, 2, [[0, 2, 3], [0, 2, 2], [2, 4, 2], [1, 3, 1]]], "out": [false, true, true, false]}
+      - {"in": [6, 5, []], "out": []}
+      - {"in": [7, 6, [[0, 7, 1], [0, 4, 2], [3, 7, 2], [3, 4, 1], [3, 4, 1], [4, 7, 3], [0, 1, 4]]], "out": [true, true, true, true, false, true, false]}
+      - {"in": [100000, 10, [[0, 100000, 4], [25000, 75000, 3], [49999, 50000, 3], [0, 50000, 1], [50000, 100000, 3], [75000, 100000, 3], [99999, 100000, 1], [0, 25000, 6]]], "out": [true, true, true, false, true, true, false, true]}
+    solution: |
+      function acceptBookings(slots, capacity, requests) {
+        const peak = new Array(4 * slots).fill(0)       // peak use below this node, including its own pending
+        const pending = new Array(4 * slots).fill(0)    // units that apply to every slot below this node
+
+        function highest(node, lo, hi, from, to) {      // node covers [lo, hi)
+          if (to <= lo || hi <= from) return 0
+          if (from <= lo && hi <= to) return peak[node]
+          const mid = (lo + hi) >> 1
+          return pending[node] + Math.max(
+            highest(2 * node, lo, mid, from, to),
+            highest(2 * node + 1, mid, hi, from, to))
+        }
+        function add(node, lo, hi, from, to, units) {
+          if (to <= lo || hi <= from) return
+          if (from <= lo && hi <= to) {
+            peak[node] += units
+            pending[node] += units
+            return
+          }
+          const mid = (lo + hi) >> 1
+          add(2 * node, lo, mid, from, to, units)
+          add(2 * node + 1, mid, hi, from, to, units)
+          peak[node] = pending[node] + Math.max(peak[2 * node], peak[2 * node + 1])
+        }
+
+        return requests.map(([from, to, units]) => {
+          if (highest(1, 0, slots, from, to) + units > capacity) return false
+          add(1, 0, slots, from, to, units)
+          return true
+        })
+      }
+    python: |
+      def acceptBookings(slots, capacity, requests):
+          peak = [0] * (4 * slots)
+          pending = [0] * (4 * slots)
+
+          def highest(node, lo, hi, a, b):              # node covers [lo, hi)
+              if b <= lo or hi <= a:
+                  return 0
+              if a <= lo and hi <= b:
+                  return peak[node]
+              mid = (lo + hi) // 2
+              return pending[node] + max(highest(2 * node, lo, mid, a, b),
+                                         highest(2 * node + 1, mid, hi, a, b))
+
+          def add(node, lo, hi, a, b, units):
+              if b <= lo or hi <= a:
+                  return
+              if a <= lo and hi <= b:
+                  peak[node] += units
+                  pending[node] += units
+                  return
+              mid = (lo + hi) // 2
+              add(2 * node, lo, mid, a, b, units)
+              add(2 * node + 1, mid, hi, a, b, units)
+              peak[node] = pending[node] + max(peak[2 * node], peak[2 * node + 1])
+
+          answers = []
+          for a, b, units in requests:
+              ok = highest(1, 0, slots, a, b) + units <= capacity
+              if ok:
+                  add(1, 0, slots, a, b, units)
+              answers.append(ok)
+          return answers
+    hints:
+      - "You need two operations: the highest use in a range, and an addition to a whole range. They alternate."
+      - "Let each node store the peak of its slots, and an amount `pending` that applies to its whole range."
+      - "You can leave the pending amount where it is. A query that goes below a node adds that node's `pending` to the result from below."
+      - "After changing the children: `peak[node] = pending[node] + max(peak[left], peak[right])`. Without `pending[node]` you lose earlier bookings."
+    complexity: "O(slots + requests × log(slots)) time, O(slots) space"
+    say: |
+      "Each request is a range maximum, and sometimes a range addition. I keep a segment tree where a node stores its peak including its own pending amount. A query returns the peak of fully covered nodes and adds the pending amounts it passes. An update stops at fully covered nodes.
+      Additions can happen in any order, so I never need to push marks down. That is about 2 times 17 nodes per operation for 100,000 slots."
+    why: "The answer to one request decides which updates happen next, so you cannot sort the requests and process them offline. This is what makes the tree necessary. A typical error is to add the pending amount to nodes outside the range, or to forget it on the way up."
+  - id: distinct-users
+    type: code
+    title: Different users between two log lines
+    level: 5
+    prompt: |
+      `users[i]` is the user of log line `i`. Each query `[l, r]` asks how many **different** users appear in lines `l` to `r`, both included. Return the answers in the order of the queries.
+
+      There may be 200,000 lines and 200,000 queries, all known in advance. A set for each query is too slow.
+    fn: distinctInRanges
+    starter: |
+      // users: string[], queries: [l, r][]
+      function distinctInRanges(users, queries) {
+        return queries.map(() => 0)
+      }
+    tests:
+      - {"in": [["a", "b", "a", "c", "b"], [[0, 4], [0, 2], [2, 4], [1, 1]]], "out": [3, 2, 3, 1]}
+      - {"in": [["x"], [[0, 0]]], "out": [1]}
+      - {"in": [["a", "a", "a", "a"], [[0, 3], [1, 2]]], "out": [1, 1]}
+      - {"in": [["a", "b", "c", "a", "b", "c"], [[0, 2], [1, 3], [2, 5], [0, 5]]], "out": [3, 3, 3, 3]}
+      - {"in": [["a", "b", "c"], []], "out": []}
+      - {"in": [["a", "b", "c", "a"], [[1, 3], [0, 3], [1, 3]]], "out": [3, 3, 3]}
+      - {"in": [["ana", "bo", "ana", "cy", "bo", "di", "ana", "cy", "cy", "eli", "bo", "ana"], [[0, 11], [3, 8], [7, 8], [5, 10], [2, 6], [4, 4], [6, 11]]], "out": [5, 4, 1, 5, 4, 1, 4]}
+    solution: |
+      function distinctInRanges(users, queries) {
+        const n = users.length, tree = new Array(n + 1).fill(0)
+        const add = (i, x) => { for (i++; i <= n; i += i & -i) tree[i] += x }
+        const sum = i => { let s = 0; for (i++; i > 0; i -= i & -i) s += tree[i]; return s }
+
+        const endingAt = users.map(() => [])            // queries grouped by their right end
+        queries.forEach(([l, r], q) => endingAt[r].push([l, q]))
+
+        const last = new Map(), answer = new Array(queries.length).fill(0)
+        for (let r = 0; r < n; r++) {
+          if (last.has(users[r])) add(last.get(users[r]), -1)   // only the latest visit carries the mark
+          add(r, 1)
+          last.set(users[r], r)
+          for (const [l, q] of endingAt[r]) answer[q] = sum(r) - sum(l - 1)
+        }
+        return answer
+      }
+    python: |
+      def distinctInRanges(users, queries):
+          n = len(users)
+          tree = [0] * (n + 1)
+
+          def add(i, x):
+              i += 1
+              while i <= n:
+                  tree[i] += x
+                  i += i & -i
+
+          def total(i):                                 # sum of positions 0..i
+              i += 1
+              s = 0
+              while i > 0:
+                  s += tree[i]
+                  i -= i & -i
+              return s
+
+          ending_at = [[] for _ in range(n)]
+          for q, (l, r) in enumerate(queries):
+              ending_at[r].append((l, q))
+          last, answer = {}, [0] * len(queries)
+          for r, user in enumerate(users):
+              if user in last:
+                  add(last[user], -1)
+              add(r, 1)
+              last[user] = r
+              for l, q in ending_at[r]:
+                  answer[q] = total(r) - total(l - 1)
+          return answer
+    hints:
+      - "You cannot subtract \"different users up to l − 1\" from \"different users up to r\". A user may appear on both sides."
+      - "Read the log from left to right and stop at line `r`. For queries that end here, which visit of each user is the best one to count?"
+      - "Count only the **latest** visit up to `r`. It is inside `[l, r]` if the user appears there at all."
+      - "Group queries by `r`. At each line, move the user's mark to the new position in a Fenwick tree, then answer each query with a range sum."
+    complexity: "O((n + q) log n) time, O(n + q) space"
+    say: |
+      "I know all queries in advance, so I answer them in order of their right end. While I read the log, each user has exactly one mark, on the latest visit. If a user appears between l and r, the latest visit up to r is also in that range, so each user counts once.
+      Moving a mark is two updates in a Fenwick tree, and an answer is one range sum. If the queries came live, I would need a persistent tree. If an estimate is enough, I would store small sketches such as HyperLogLog in the nodes."
+    why: "The hard step is to change the question so that it becomes a sum. The order of the queries was your choice all along."

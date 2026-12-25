@@ -1,0 +1,294 @@
+id: hft-low-latency
+track: trading
+title: "Low-latency engineering: nanoseconds and jitter"
+minutes: 35
+hook: |
+  A trading system answers in 3 microseconds at the median. The team is proud. Yet it loses money, and always at the same moments: when
+  news breaks and thousands of messages arrive together. Then one reply in a thousand takes 900 microseconds. Those are the
+  replies that mattered. **In this work you are not paid for your typical speed. You are paid for your speed at the worst
+  moment.**
+predict:
+  q: |
+    Your program does the same calculation a million times. Most runs take 2 µs. A few take 50 µs, and some take 4 ms. The
+    code has no branches. Where can the extra time come from?
+  a: |
+    From everything around your code. The scheduler gave the core to another thread. An interrupt fired. A page was touched
+    for the first time. Data had left the cache. The CPU was waking from a sleep state. The runtime collected garbage. The
+    work is to **remove those events**, not to make the calculation faster.
+layers:
+  child: |
+    Two friends run to school. One is usually faster but sometimes stops to tie a shoelace. The other is a bit slower but
+    never stops. If being late once means losing the game, choose the one who never stops.
+  client: |
+    Average speed hides the bad moments. We measure the slowest one in a thousand, at the busiest time of day, and we remove
+    the things that cause a pause. That often means doing less, preparing everything beforehand, and giving the critical work
+    its own processor.
+  engineer: |
+    Tail latency comes from queueing and interference. Pre-allocate, keep hot data in cache, pin threads to isolated cores
+    that busy-poll, hand off with single-writer ring buffers, and move all optional work off the path. Measure with
+    hardware timestamps against intended start times, and report percentiles and maximum.
+diagram:
+  caption: A hot path with nothing optional on it
+  nodes:
+    - { id: nic, label: Network card, sub: hardware timestamp, x: 0, y: 1, kind: external }
+    - { id: feed, label: Feed thread, sub: "core 2, busy-polls", x: 1, y: 1, kind: compute }
+    - { id: ring, label: Ring buffer, sub: single writer, x: 2, y: 1, kind: queue }
+    - { id: strat, label: Strategy thread, sub: "core 3, busy-polls", x: 3, y: 1, kind: compute }
+    - { id: out, label: Order out, sub: hardware timestamp, x: 4, y: 1, kind: external }
+    - { id: logq, label: Log ring, sub: drop and count if full, x: 3, y: 3, kind: queue }
+    - { id: disk, label: Logger, sub: ordinary core, x: 4, y: 3, kind: store }
+  edges:
+    - { from: nic, to: feed }
+    - { from: feed, to: ring, label: publish }
+    - { from: ring, to: strat, label: consume }
+    - { from: strat, to: out }
+    - { from: strat, to: logq, label: 32 bytes }
+    - { from: logq, to: disk, dashed: true }
+  steps:
+    - { focus: [nic], say: "The clock starts here. The card stamps the packet, so time spent waiting in the host is counted too." }
+    - { focus: [feed], say: "The feed thread owns one core. It checks for data in a tight loop, so there is no wake-up to wait for." }
+    - { focus: [ring], say: "It hands over through a ring buffer in shared memory. One writer means no lock." }
+    - { focus: [strat], say: "The strategy uses memory allocated at start-up. No allocation, no system call, no lock." }
+    - { focus: [strat, logq, disk], say: "Logging copies a few raw bytes into another ring. Formatting and disk work happen on a different core." }
+    - { focus: [out], say: "The second hardware stamp stops the clock. The difference is the number to publish, as p50, p99.9 and max." }
+sections:
+  - h: Know the size of each cost
+    md: |
+      You cannot plan a budget of a few microseconds without knowing the prices. These are orders of magnitude for a modern
+      server. Measure your own machine.
+
+      | Event | Rough cost |
+      |---|---|
+      | L1 cache hit | about 1 ns |
+      | Mispredicted branch | several ns |
+      | Main memory access | about 100 ns |
+      | Handing a cache line between cores | tens of ns, more across sockets |
+      | Simple system call | from about 100 ns |
+      | Sleep and wake a thread | several µs |
+      | First touch of a memory page (minor fault) | around 1 µs or less, often worse in the tail |
+
+      The message: **twenty cache misses cost 2 µs**. In this range the layout of data matters more than the number of
+      instructions.
+  - h: Rules for the hot path
+    md: |
+      The **hot path** is the code between receiving a message and sending the order.
+
+      1. **Allocate at start-up.** Reuse objects from pools. In Java or Go this also starves the garbage collector of work.
+      2. **Touch every page before the open**, and lock memory so it cannot be swapped out (`mlockall`).
+      3. **No system calls, locks or logging text.** Copy raw values to a ring buffer and format elsewhere.
+      4. **One writer per variable.** Two cores writing to the same 64-byte cache line fight for it, even when they use
+         different fields. This is **false sharing**. Align hot fields to separate lines.
+      5. **Keep the path warm.** Orders are rare, so their code falls out of cache. Many systems run dummy orders that are
+         stopped just before the wire.
+    reveal:
+      q: Why would you run the order-sending code thousands of times when you have nothing to send?
+      a: |
+        Because the order that matters will otherwise be the slowest one. Its instructions, data and branch history have
+        been pushed out by market data code. A regular dry run keeps them in cache.
+  - h: Take the core away from the operating system
+    md: |
+      A general-purpose OS shares cores fairly. You want one core to be unfair.
+
+      - **Isolate cores** at boot and **pin** each critical thread to one.
+      - **Busy-poll** instead of sleeping. The core runs at 100 percent all day, by design.
+      - Move **interrupts** to other cores, and reduce the timer tick on isolated ones.
+      - Turn off deep **sleep states** and avoid frequency changes. Waking a core costs time.
+      - Use memory and network cards on the **same socket** as the core (NUMA).
+      - Leave the hyper-thread sibling idle. It shares the caches and execution units.
+
+      Every item trades efficiency for predictability. That is right for a trading gateway and wrong for a web server fleet. Say
+      so in the interview.
+  - h: Bursts are queues
+    md: |
+      Most tail latency in a tuned system is not slow code. It is **waiting behind other messages**. If a handler needs 400
+      ns per message it can do 2.5 million a second. A burst of 4 million a second lasting 1 ms still builds a queue,
+      although the day's average is tiny.
+
+      So averages lie twice: they hide the tail, and they hide the burst that caused it. You have three honest options: make
+      each message cheaper, split the stream by symbol, or **drop work that is out of date**. If ten updates for one stock are waiting,
+      a strategy may need only the latest book.
+  - h: Measure without fooling yourself
+    md: |
+      **Coordinated omission** is the classic error. Your test sends a request, waits for the reply, then sends the next.
+      When the system stalls for 100 ms, the test politely stops too, and records *one* slow sample. Real traffic would have
+      kept coming, and dozens of requests would have waited. Measure from the time a request **should have started**.
+
+      Also: stamp in the network card or with a passive tap, not only inside the program. Record a histogram, because
+      averaging percentiles from several machines is meaningless. Clocks on two machines need **PTP** (precision time
+      protocol) with hardware stamps to agree within a microsecond. Normal NTP does not promise that.
+real:
+  name: The LMAX Disruptor
+  md: |
+    LMAX engineers found that passing work between threads through ordinary queues cost more than the work itself. Head,
+    tail and size sat on contended cache lines, and locks called into the kernel. Their 2011 paper replaced queues with one
+    pre-allocated ring, one writer per sequence number, and padding against false sharing. For a three-stage pipeline
+    they report a mean latency per hop **three orders of magnitude lower** than Java's `ArrayBlockingQueue`, about 52 ns.
+    It is Java. Design for the hardware mattered more than the language. Their test pipeline has a single
+    producer, so do not expect the same gap with many writers.
+numbers:
+  - { n: 100 ns, what: "order of magnitude for a main memory access, as opposed to about 1 ns for L1" }
+  - { n: 64 bytes, what: "cache line on x86 servers, the unit that cores fight over" }
+  - { n: "≈ 52 ns", what: "mean latency per hop reported for the Disruptor in 2011" }
+  - { n: 5–10 µs, what: "typical length of a latency race in London stocks, in a study by Aquilina, Budish and O'Neill" }
+say: |
+  "I start with the tail, because the slow replies happen at the busy moments that matter. I define the budget from
+  hardware timestamp to hardware timestamp, at p99.9 under a realistic burst. Then I remove interference: threads pinned
+  to isolated cores that busy-poll, no allocation, locks or system calls on the hot path, and logging through a ring to another
+  core. Next I look at cache misses, since one trip to memory is about 100 nanoseconds. I measure from the intended
+  send time to avoid coordinated omission. And I would say when not to do this: for most services a database call dwarfs
+  all of it."
+traps:
+  - "Quoting a mean or a median. Ask for p99.9 and the maximum, during a burst."
+  - "Saying \"rewrite it in C++\" first. Sleeping threads and cache misses are just as slow in C++."
+  - "Pinning threads but leaving interrupts and other processes on the same cores."
+  - "Averaging the p99 of ten servers. Merge the histograms instead."
+cards:
+  - { q: "What is coordinated omission?", a: "A load test that waits for each reply sends nothing during a stall, so it records one slow sample instead of the many that real traffic would suffer." }
+  - { q: "What is false sharing?", a: "Two cores write different variables that sit on the same cache line, so the line bounces between them." }
+  - { q: "Why busy-poll and not block?", a: "Blocking costs microseconds to wake the thread and adds scheduler jitter. Polling spends a whole core to avoid it." }
+  - { q: "Why run dummy orders through the send path?", a: "To keep its code and data in cache, since real orders are rare." }
+  - { q: "Average load is 5 percent. Why is there still a queue?", a: "Arrival is bursty. For a millisecond the arrival rate exceeds the service rate." }
+  - { q: "How do you log on a hot path?", a: "Copy raw values into a pre-allocated ring. Another core formats and writes them." }
+links:
+  - { t: "Martin Fowler: The LMAX Architecture", u: "https://www.martinfowler.com/articles/lmax.html" }
+  - { t: "LMAX Disruptor user guide", u: "https://lmax-exchange.github.io/disruptor/user-guide" }
+games:
+  - id: omitted-latency
+    type: output
+    title: The benchmark that hides the stall
+    level: 4
+    lang: python
+    prompt: |
+      A request is due every 10 ms. Each takes 1 ms, except number 5, which stalls for 100 ms. The program measures latency
+      in two ways. What does it print?
+    code: |
+      t = 0
+      naive, honest = [], []
+      for i in range(20):
+          due = i * 10
+          start = max(t, due)
+          t = start + (100 if i == 5 else 1)
+          naive.append(t - start)
+          honest.append(t - due)
+
+      over = lambda xs: sum(x > 10 for x in xs)
+      print(over(naive), over(honest))
+      print(max(naive), max(honest))
+    answer: |-
+      1 10
+      100 100
+    why: |
+      Request 5 finishes at 150 instead of 51. Requests 6 to 14 were due during the stall and waited behind it: 91, 82, 73, 64, 55, 46, 37, 28
+      and 19 ms. Request 15 waits exactly 10, which is not over 10. The naive method reports 5 percent slow. The truth is 50
+      percent. **The maximum is the same in both**, which is one reason to always print it.
+    hint: "Work out when request 5 ends, then list the due times that passed while it was running."
+  - id: relaxed-publish
+    type: bug
+    title: The order that was half written
+    level: 5
+    lang: cpp
+    prompt: "A single-producer, single-consumer ring passes every test on the x86 laptops. On an ARM server, the consumer sometimes reads an order with the new price and the **old quantity**. Which line is wrong?"
+    code: |
+      template <size_t N>  // N is a power of two
+      class SpscRing {
+        alignas(64) std::atomic<uint64_t> head_{0};  // next slot to read
+        alignas(64) std::atomic<uint64_t> tail_{0};  // next slot to write
+        alignas(64) Order slots_[N];
+       public:
+        bool push(const Order& o) {
+          const uint64_t t = tail_.load(std::memory_order_relaxed);
+          if (t - head_.load(std::memory_order_acquire) == N) return false;
+          slots_[t & (N - 1)] = o;
+          tail_.store(t + 1, std::memory_order_relaxed);
+          return true;
+        }
+        bool pop(Order& o) {
+          const uint64_t h = head_.load(std::memory_order_relaxed);
+          if (h == tail_.load(std::memory_order_acquire)) return false;
+          o = slots_[h & (N - 1)];
+          head_.store(h + 1, std::memory_order_release);
+          return true;
+        }
+      };
+    bug: "    tail_.store(t + 1, std::memory_order_relaxed);"
+    fix: |
+      Publish with release, so that every write to the slot becomes visible before the new tail does:
+      ```cpp
+      tail_.store(t + 1, std::memory_order_release);
+      ```
+    why: |
+      The tail is the signal "this slot is ready". With `relaxed`, the CPU or compiler may show the new tail before all bytes
+      of the order. The consumer's `acquire` needs a matching `release` to pair with. x86 hardware does not reorder two stores, so
+      the fault can hide there, although the compiler is still allowed to reorder them. The two relaxed **loads** are correct: each thread
+      reads an index that only it writes.
+    hint: "Which store tells the other thread that the data is ready?"
+  - id: burst-wait
+    type: estimate
+    title: The last message in the burst
+    level: 4
+    prompt: |
+      A handler needs **400 ns** per message and is idle. Then **4,000 messages** arrive, evenly spread over **1 ms**. How long does the
+      **last** message take, from its arrival to the end of its processing? Answer in microseconds.
+    calc: "4000*0.4 - 1000"
+    answer: 600
+    unit: µs
+    within: 1.15
+    steps:
+      - "All the work: `4,000 × 0.4 µs = 1,600 µs`. The handler never goes idle, because messages arrive every 0.25 µs."
+      - "The last message arrives at about 1,000 µs and finishes at 1,600 µs."
+      - "Its latency is `1,600 − 1,000 = 600 µs`, although processing it takes 0.4 µs."
+    why: "Waiting is 1,500 times larger than work. Making the handler twice as fast (200 ns) removes the queue completely, because it is then faster than arrivals. Near saturation, small improvements in code give large improvements in the tail."
+  - id: jitter-cause
+    type: match
+    title: Diagnose the jitter
+    level: 4
+    prompt: "Each latency chart has one pattern. Match it to the most likely cause."
+    pairs:
+      - { l: "Only the first messages after the open are slow, once per memory region", r: "Pages are touched for the first time" }
+      - { l: "Every thread slows down as more threads update their own separate counters", r: "Counters share a cache line" }
+      - { l: "The first message after each quiet period is slow, at any time of day", r: "The core entered a deep sleep state" }
+      - { l: "Pauses of some milliseconds in a Java service, more often when message rates rise", r: "Garbage is created on the hot path" }
+      - { l: "Everything is steadily slower on half of the servers, which have the network card in another slot", r: "The thread runs on the socket far from the card" }
+      - { l: "The slowest replies come in runs, and depth of the input ring peaks at the same time", r: "Arrivals briefly exceed the service rate" }
+    decoys: [The strategy uses too many instructions]
+    why: "The shape tells you where to look: once only, after silence, in proportion to load, on some hosts only, or with queue depth."
+  - id: tail-or-median
+    type: choice
+    title: Which version do you ship?
+    level: 5
+    prompt: |
+      A market maker posts quotes and must **cancel them** when the price moves. Races for a stale quote last 5 to 10 µs, and happen mainly in bursts.
+      Rivals react in about 6 µs. Both versions cost the same to run. Which would you ship?
+
+      | | p50 | p99 | p99.9 in bursts |
+      |---|---|---|---|
+      | Current | 5.0 µs | 9 µs | 700 µs |
+      | X | 2.5 µs | 8 µs | 900 µs |
+      | Y | 5.2 µs | 5.5 µs | 5.9 µs |
+    options:
+      - { t: "Y, because races happen in bursts, and there only Y answers inside the rivals' 6 µs", ok: true, why: "A lost cancel costs a full bad trade. Y is slightly slower on quiet messages, where little is at stake, and beats rivals when a race happens." }
+      - { t: "X, because halving the median improves the most messages", why: "Most messages have no race. In bursts X takes up to 900 µs, so the quotes are taken before the cancel leaves." }
+      - { t: "X, because the first message of a burst is served at p50 speed", why: "Tempting, but the whole burst counts. Cancels for many symbols queue behind each other, and those late ones are hit." }
+      - { t: "Current, because Y makes the median worse and X makes the tail worse", why: "It avoids a choice by keeping the 700 µs tail. The 0.2 µs lost by Y at the median is irrelevant next to that." }
+    why: "Tie the percentile to the money. An aggressive strategy that races on isolated events might prefer X. A strategy that must cancel in a storm needs the tail. The question is always: what happens at the moments when we lose?"
+  - id: isolate-core
+    type: fill
+    title: Give the thread its own core
+    level: 3
+    lang: bash
+    prompt: "Complete the setup so that the strategy has core 3 to itself, on the same socket as its network card."
+    text: |
+      # kernel boot line: keep the scheduler and the timer tick away from cores 2 and 3
+      ___1___=2,3 nohz_full=2,3 rcu_nocbs=2,3
+
+      # which NUMA node is the card attached to?
+      cat /sys/class/net/eth2/device/___2___
+
+      # move the interrupts of the card's other queues to an ordinary core
+      echo 0 > /proc/___3___/125/smp_affinity_list
+
+      # start the strategy on core 3, with real-time priority and local memory
+      numactl --membind=0 ___4___ -c 3 chrt --fifo 80 ./strategy
+    blanks: [[isolcpus], [numa_node], [irq], [taskset]]
+    bank: [cgroups, cpu_count, softirqs, nice, maxcpus]
+    why: "Isolation needs all four. `isolcpus` stops the scheduler from placing other threads there, and `taskset` puts yours there. Interrupts ignore `isolcpus` for devices already routed to that core, so move them. Memory on the far socket would slow every miss."

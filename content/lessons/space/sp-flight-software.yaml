@@ -1,0 +1,325 @@
+id: sp-flight-software
+track: space
+title: Rocket flight software, redundancy and landing
+minutes: 35
+hook: |
+  On 4 June 1996 the first Ariane 5 lifted off. About 37 seconds later its backup navigation computer hit a number that was too large, and shut itself down.
+  The active one did the same 0.072 seconds later, for the same reason: it ran the same software. The rocket swerved and broke up.
+  **It had two computers, and both were healthy. The redundancy worked, and it protected against nothing.**
+predict:
+  q: |
+    Two identical computers run identical software on identical inputs. Which failures does the second one protect you from, and which not?
+  a: |
+    It covers **independent** failures: a broken chip, a loose cable, one bit flipped by radiation. It does not cover **common-mode** failures, where one cause hits every copy: a
+    software bug, a wrong requirement, a shared power supply, or an input nobody expected. For those you need something different, not something more.
+layers:
+  child: |
+    Three friends do the same sum. If one makes a slip, the other two outvote them. But if the teacher taught all three the wrong rule,
+    all three agree on the wrong answer. Then you need a friend from another school.
+  client: |
+    A rocket cannot pull over. Its software must keep working when a part breaks, inside a fraction of a second, with nobody to help. So we carry spare
+    computers that check each other, one simple backup built in a different way, and we break things on purpose in a simulator thousands of times before
+    the first flight.
+  engineer: |
+    Flight software is a hard real-time control loop: sample, estimate state, run guidance and control, command actuators, before a deadline, every cycle.
+    Replication and voting mask independent hardware faults. Common-mode faults need design diversity, range analysis and closed-loop testing with real trajectories.
+    Faults are handled by phase, because "reset and wait" is safe in orbit and fatal in ascent.
+diagram:
+  caption: Three strings compute, the actuator decides, and a different backup waits
+  nodes:
+    - { id: sens, label: Sensors, sub: "inertial, GPS, radar", x: 0, y: 2, kind: external }
+    - { id: a, label: String A, sub: two cores compared, x: 1, y: 1, kind: compute }
+    - { id: b, label: String B, sub: two cores compared, x: 1, y: 2, kind: compute }
+    - { id: c, label: String C, sub: two cores compared, x: 1, y: 3, kind: compute }
+    - { id: vote, label: Actuator controller, sub: votes on commands, x: 3, y: 2, kind: service }
+    - { id: act, label: Engine and fins, x: 4, y: 2, kind: actor }
+    - { id: bk, label: Backup computer, sub: different software, x: 2, y: 5, kind: compute }
+  edges:
+    - { from: sens, to: a }
+    - { from: sens, to: b }
+    - { from: sens, to: c }
+    - { from: a, to: vote }
+    - { from: b, to: vote }
+    - { from: c, to: vote }
+    - { from: vote, to: act }
+    - { from: sens, to: bk, dashed: true }
+    - { from: bk, to: vote, dashed: true, label: takes over }
+  steps:
+    - { focus: [sens, a, b, c], say: "All three strings read the sensors and run the same control step in the same cycle." }
+    - { focus: [a], say: "Inside each string, two cores do the same work and compare. If they differ, the string **goes silent**. Silence is easier to handle than a wrong answer." }
+    - { focus: [a, b, c, vote], say: "The controller next to the actuator votes on the commands it receives. No single computer can move an engine on its own." }
+    - { focus: [vote, act], say: "The vote happens at the last possible place, so there is no central voter whose failure ends the mission." }
+    - { focus: [bk, vote], say: "If all three fail together, the likely cause is shared software. A backup with **different** code takes over." }
+sections:
+  - h: A loop with a deadline
+    md: |
+      Every cycle, often tens of times a second, the software does the same thing:
+
+      1. **Sense**: read acceleration, rotation, GPS, pressure.
+      2. **Estimate**: combine them into position, velocity and attitude. A Kalman filter weighs each sensor by its uncertainty.
+      3. **Decide**: *guidance* picks a path, *control* works out the engine angles that follow it.
+      4. **Act**: command valves, engines and fins.
+
+      A correct answer that is late is a wrong answer, because the rocket has moved. So the code avoids anything with unbounded time: no memory allocation after start-up,
+      no unbounded loops, no waiting for a lock. What matters is the **worst case**, not the average.
+
+      The estimate must tolerate bad inputs. A sensor can freeze, jump or drift, and each looks different. A frozen value is the worst kind, because it looks perfectly calm.
+  - h: Three kinds of redundancy
+    md: |
+      | Pattern | Handles | Fails when |
+      |---|---|---|
+      | **Self-checking pair** (go silent on mismatch) | One faulty processor | Both copies share a bug |
+      | **Majority vote of three** | One faulty string, with no pause | Two strings fail, or all share a cause |
+      | **Different backup** | A bug or wrong assumption in the main software | The *requirement* itself was wrong |
+
+      SpaceX engineers have described Falcon 9 as using three flight computers built from ordinary dual-core x86 processors, with Linux and C++. The two cores of a string are compared, and
+      the actuator controllers judge the commands. NASA's Orion, which carried a crew around the Moon in April 2026, uses four flight computers, each a self-checking pair. It adds a
+      backup system with separately developed software on a different operating system, for the case where all four fail together.
+
+      Why use cheap processors? Radiation can flip a bit in any chip. You can buy slow radiation-hardened parts, or you can expect flips and **detect, vote, restart and
+      rejoin** in flight. The second choice gives modern speed and normal tools, and moves the difficulty into software and testing.
+    reveal:
+      q: Two strings remain. They disagree, and each is consistent with itself. What can a vote do?
+      a: |
+        Detect, but not decide. With two you know *that* something is wrong, not *who*. You need extra information: a physical model, a third sensor of
+        another type, or a rule chosen before flight, such as "prefer the string with the longer healthy history". Tolerating one fault by voting needs three.
+  - h: The safe reaction depends on the phase
+    md: |
+      On a satellite in orbit, the classic reaction is **safe mode**: point at the Sun, turn off extras, wait for the ground. On a rocket during ascent there is no safe mode. Doing nothing means falling.
+
+      So fault handling is a table of *phase × fault*. The same engine-out event means "burn longer" late in ascent, "abort" early with a crew, and "aim for the water" during a landing.
+
+      Falcon 9 showed this in December 2018, on the CRS-16 mission. A hydraulic pump for the steering fins stalled during descent and the booster started to roll. It came down softly in the
+      sea near the coast. Elon Musk explained that the landing system was not fully redundant, because landing is critical for *ground safety* but not for the *mission*. The trajectory is planned so that a sick
+      booster **misses the land by default**, and turns towards the pad only when everything works.
+  - h: Landing is a problem with one try
+    md: |
+      A nearly empty Falcon 9 booster weighs so little that a single engine, even at minimum thrust, pushes harder than gravity pulls. It **cannot hover**. It must reach zero speed exactly at zero height. Ignite early and it stops in the air and rises. Ignite late and it hits the deck.
+
+      So guidance solves an optimisation problem again and again on the way down: given the current position, speed and fuel, find a path that lands within engine limits. The raw problem is not
+      convex, because the engine has a *minimum* thrust as well as a maximum. Research by Açıkmeşe, Blackmore and colleagues showed how to rewrite it as a **convex** problem with the same solution. That matters because convex solvers
+      find the best answer in a bounded time, which is what a flight computer needs.
+
+      By August 2026 one booster had flown 37 times. In November 2026 a Starship upper stage was caught by its tower for the first time, on a flight whose booster was lost. Landing is routine for one vehicle and still experimental for the other.
+  - h: Test the assumptions, not just the code
+    md: |
+      You cannot canary a rocket with 1 percent of traffic. The replacement is **hardware in the loop**: the real computers, cables and actuators laid out on a table, fed by a physics simulator
+      that believes it is flying. Then you break things: cut a string during engine start, freeze a sensor, delay a message.
+
+      Ask three questions of any reused component. What range of inputs was it *proved* for? Is that code still needed in this phase? What does it do when an assumption fails?
+      Ariane 5 needed any one of those three questions.
+real:
+  name: Ariane 5 flight 501
+  md: |
+    The inquiry board, led by Jacques-Louis Lions, found the cause in the inertial reference system. It was reused from Ariane 4. The code converted a 64-bit floating-point value called horizontal bias to a 16-bit
+    signed integer. Ariane 5 gains horizontal speed faster, so the value overflowed. Three of seven risky conversions had been left unprotected on purpose, to keep the processor load below
+    80 percent, and because Ariane 4 could never reach those values.
+
+    The design assumed that any exception meant broken *hardware*, so each unit shut itself down. The active one put diagnostic data on the bus, and the main computer read it as flight data. The final detail is the hardest: the code that failed was an alignment function that
+    served **no purpose after lift-off** on Ariane 5. No full test had ever run it against the Ariane 5 trajectory.
+numbers:
+  - { n: 72 ms, what: "between the failures of the backup and the active unit on Ariane 501: one cause, two victims" }
+  - { n: "3", what: "copies needed to outvote one faulty copy (2 only detect it)" }
+  - { n: "37", what: "flights of one Falcon 9 booster, B1067, by August 2026" }
+  - { n: v² / 2a, what: "height needed to stop from speed v with net deceleration a" }
+say: |
+  "Flight software is a control loop with a hard deadline: sense, estimate, decide, act. I separate two kinds of failure. Independent faults, like a flipped bit or a dead board, I handle with
+  replication: self-checking pairs that go silent, and a vote at the actuator so that no single computer is trusted. Common-mode faults, like a bug in the software that every copy runs, replication cannot touch.
+  Ariane 501 lost both units 72 milliseconds apart to one unprotected conversion. For those I want a dissimilar backup, range checks on reused code, and hardware-in-the-loop tests with the real trajectory.
+  And I handle faults by phase, because safe mode works in orbit, while in ascent doing nothing is a crash."
+traps:
+  - "Saying \"triple redundancy\" for a software bug. Three copies of a bug are one bug."
+  - "Shutting down on any exception. In ascent, a best estimate marked as degraded is far better than silence from every unit."
+  - "Blaming Ariane 501 on the overflow alone. The board also named the shutdown policy, the needless function and the missing test."
+  - "Using average execution time for a real-time loop. The deadline is broken by the worst case."
+cards:
+  - { q: "What is a common-mode failure?", a: "One cause that defeats every redundant copy at once, such as a shared software bug or a wrong requirement." }
+  - { q: "Why should a faulty computer go silent instead of sending its best guess?", a: "Others can take over from silence at once. A wrong but believable command has to be detected first." }
+  - { q: "How many copies detect one faulty copy, and how many outvote it?", a: "Two detect. Three outvote." }
+  - { q: "Why can a Falcon 9 booster not hover before landing?", a: "Nearly empty, it is lighter than the minimum thrust of one engine, so it must reach zero speed at zero height." }
+  - { q: "Why does convex optimisation matter for landing guidance?", a: "It gives the best solution in a bounded time, which a real-time loop needs." }
+  - { q: "Why did Ariane 501's backup not help?", a: "It ran the same software on the same data and had failed 72 ms earlier." }
+links:
+  - { t: "Ariane 501 inquiry board report", u: "https://www-users.cse.umn.edu/~arnold/disasters/ariane5rep.html" }
+  - { t: "Lars Blackmore: Autonomous Precision Landing of Space Rockets (NAE)", u: "https://www.nationalacademies.org/read/23659/chapter/10" }
+  - { t: "NASA: Orion backup flight software (2023 slides)", u: "https://ntrs.nasa.gov/api/citations/20230002185/downloads/FSW2023_Orion_BFS_Hirsh_final.pptx.pdf" }
+games:
+  - id: lander-touchdown
+    type: bug
+    title: The lander that thinks it has landed
+    level: 5
+    lang: python
+    prompt: |
+      A Mars lander opens its legs at 1,500 m. The jolt makes the leg sensors read "contact" for two or three samples. The engine must stop only on real contact, near the ground.
+      In simulation the lander cuts its engine at 39 m and falls. Which line causes it?
+    code: |
+      ARM_ALTITUDE_M = 40
+
+      class TouchdownMonitor:
+          def __init__(self):
+              self.streak = 0
+              self.touched = False
+
+          def step(self, leg_contact, altitude_m):
+              self.streak = self.streak + 1 if leg_contact else 0
+              self.touched = self.touched or self.streak >= 2
+              if altitude_m > ARM_ALTITUDE_M:
+                  return "BURN"
+              return "CUT_ENGINE" if self.touched else "BURN"
+    bug: "        self.touched = self.touched or self.streak >= 2"
+    fix: |
+      Do not remember contact until the check is armed:
+      ```python
+      armed = altitude_m <= ARM_ALTITUDE_M
+      self.touched = armed and (self.touched or self.streak >= 2)
+      ```
+    why: |
+      The result is latched (stored for ever) from the first moment, but it is only *used* below 40 m. The false contact at 1,500 m waits in memory until the check is armed. The review board for Mars Polar Lander,
+      lost in December 1999, named this kind of premature shutdown as the most probable cause. The two-sample filter looked like protection, but the jolt lasted longer than two samples.
+    hint: "What does the object remember between 1,500 m and 39 m?"
+  - id: who-is-lying
+    type: trace
+    title: Four faults, three strings
+    level: 4
+    prompt: "Follow the vote through one bad flight. Faults stay in place unless the step says otherwise."
+    setup: |
+      Strings A, B and C each run two cores and compare them. If the cores differ, the string sends nothing. The actuator controller takes the majority of the commands it receives. If there is no majority, it holds the last good command.
+      All three strings run the same software. The last good engine angle is **4.0°**.
+    steps:
+      - { q: "Radiation flips a bit in one core of A. B and C both command 4.2°. What does A send?", a: ["Nothing"], options: ["Nothing", "4.2°", "4.0°", "A warning and 4.2°"], why: "A's two cores differ. It cannot know which one is right, so it goes silent." }
+      - { q: "What angle does the actuator use now?", a: ["4.2°"], options: ["4.2°", "4.0°", "0°"], why: "Two equal commands are a majority of what was received. There is no pause." }
+      - { q: "A has not rejoined. B's shared memory is corrupted, so both of its cores compute 9.0°. C commands 4.3°. What angle is used?", a: ["4.2°"], options: ["9.0°", "4.3°", "6.65°", "4.2°"], why: "B agrees with itself, so it does not go silent. One against one is no majority. The controller holds the last good command. Averaging would mix in a lie." }
+      - { q: "A and B restart and rejoin. Now a sensor delivers a value that makes the common software throw an exception. How many strings still send commands?", a: ["0"], options: ["0", "1", "2", "3"], why: "Same software, same input, same exception. This is common mode." }
+      - { q: "Which addition would have helped in that last step?", a: ["A backup with independently written software"], options: ["A backup with independently written software", "A fourth identical string", "Radiation-hardened processors", "Faster voting"], why: "Only a different design can survive a fault in the shared design." }
+    why: "Pairs turn wrong answers into silence, voting hides one bad string, and only difference survives a shared mistake."
+  - id: ariane-fixes
+    type: choice
+    title: Which changes would have saved flight 501?
+    level: 4
+    prompt: |
+      You are in the review in 1995. You may send change requests for the Ariane 5 inertial unit. **Select all** that would have prevented the loss that happened a year later.
+    options:
+      - { t: "Limit the converted value to the 16-bit range and mark it as degraded, instead of raising an exception", ok: true, why: "The value was not needed for flight. A clamped number with a flag keeps both units alive." }
+      - { t: "Stop the alignment function at lift-off", ok: true, why: "The overflow was in that function. After lift-off it had no use on Ariane 5." }
+      - { t: "Run the real unit in a closed loop with a simulated Ariane 5 trajectory before the flight", ok: true, why: "The board pointed out that such a test was possible and would have shown the failure on the ground." }
+      - { t: "Add a third identical inertial unit and take a majority vote", why: "All three would have overflowed within the same moment. Zero out of three is not a majority." }
+      - { t: "Switch from the active unit to the backup within 10 ms instead of one cycle", why: "The backup had already failed 72 ms *before* the active unit. A fast switch to a dead unit does not help." }
+      - { t: "Let the main computer detect impossible inertial data and change over to the other unit", why: "Detecting the bad data is sensible, but there was nothing to change over to. The other unit had already shut down for the same reason." }
+    why: "Sort each proposal: does it address the shared cause, or does it add another copy of it?"
+  - id: late-ignition
+    type: estimate
+    title: What does 200 milliseconds cost?
+    level: 5
+    prompt: |
+      A booster falls at 250 m/s. When its engine burns, it slows by a **net** 20 m/s². The engine should light at the height where speed and altitude reach zero together. It lights **0.2 s late**. Before ignition
+      the booster accelerates at 9.8 m/s². Ignore air drag. How fast is it moving when it reaches the deck?
+    calc: "Math.sqrt(Math.pow(250+9.8*0.2,2) - 2*20*(250*250/(2*20) - 250*0.2 - 0.5*9.8*0.04))"
+    answer: 54.7
+    unit: m/s
+    within: 1.15
+    hint: "Find the perfect ignition height first. Then ask how much of it is left after 0.2 s."
+    steps:
+      - "Perfect ignition height: `v² / 2a = 250² / 40 = 1,562.5 m`."
+      - "In 0.2 s it falls `250 × 0.2 + ½ × 9.8 × 0.2² = 50.2 m`, and reaches 251.96 m/s."
+      - "Height left: `1,512.3 m`. That removes `2 × 20 × 1,512.3 = 60,492` from v²."
+      - "`√(251.96² − 60,492) = √2,992 ≈ 54.7 m/s`, about 197 km/h."
+    why: "A delay of 0.2 s looks tiny, but at 250 m/s it uses up 50 m of braking distance. This is why real vehicles start with thrust to spare and keep correcting: with no margin, timing errors become crash speed."
+  - id: sensor-voter
+    type: code
+    title: Vote, suspect, exclude
+    level: 5
+    fn: voteFrames
+    prompt: |
+      Three sensors send one value each per frame: `frames = [[a, b, c], ...]`. Return one output per frame.
+
+      - **3 active sensors**: output the middle value. Then, for each sensor, if its value differs from that middle value by **more than** `limit`, add 1 to its streak, otherwise set the streak to 0. A sensor whose streak reaches `persist` is excluded **from the next frame on**, for ever.
+      - **2 active sensors**: if they differ by at most `limit`, output their average, otherwise output `null`. Nobody is excluded.
+      - **Fewer than 2 active**: output `null`, because nothing can confirm the value.
+    starter: |
+      function voteFrames(frames, limit, persist) {
+        return frames.map(f => (f[0] + f[1] + f[2]) / 3);
+      }
+    tests:
+      - { in: [[[10, 10, 10], [10, 11, 12]], 5, 2], out: [10, 11] }
+      - { in: [[[10, 10, 99], [10, 12, 99], [10, 14, 99]], 5, 2], out: [10, 12, 12] }
+      - { in: [[[10, 10, 99], [10, 10, 10], [10, 12, 99], [10, 12, 99], [10, 12, 50]], 5, 2], out: [10, 10, 12, 12, 11] }
+      - { in: [[[0, 10, 20], [0, 10, 20]], 5, 1], out: [10, null] }
+      - { in: [[[10, 10, 99], [10, 40, 10], [10, 14, 10]], 5, 1], out: [10, null, 12] }
+      - { in: [[[10, 15, 20]], 5, 1], out: [15] }
+      - { in: [[[10, 15, 20], [10, 15, 20], [30, 15, 16]], 5, 1], out: [15, 15, 16] }
+      - { in: [[], 5, 1], out: [] }
+    solution: |
+      function voteFrames(frames, limit, persist) {
+        const active = [true, true, true], streak = [0, 0, 0];
+        return frames.map(f => {
+          const ids = [0, 1, 2].filter(i => active[i]);
+          if (ids.length < 2) return null;
+          if (ids.length === 2) {
+            const [x, y] = ids.map(i => f[i]);
+            return Math.abs(x - y) <= limit ? (x + y) / 2 : null;
+          }
+          const mid = [...f].sort((p, q) => p - q)[1];
+          for (const i of ids) {
+            streak[i] = Math.abs(f[i] - mid) > limit ? streak[i] + 1 : 0;
+            if (streak[i] >= persist) active[i] = false;
+          }
+          return mid;
+        });
+      }
+    python: |
+      def voteFrames(frames, limit, persist):
+          active, streak, out = [True] * 3, [0] * 3, []
+          for f in frames:
+              ids = [i for i in range(3) if active[i]]
+              if len(ids) < 2:
+                  out.append(None)
+              elif len(ids) == 2:
+                  x, y = (f[i] for i in ids)
+                  avg = (x + y) / 2
+                  out.append((int(avg) if avg == int(avg) else avg) if abs(x - y) <= limit else None)
+              else:
+                  mid = sorted(f)[1]
+                  out.append(mid)
+                  for i in ids:
+                      streak[i] = streak[i] + 1 if abs(f[i] - mid) > limit else 0
+                      if streak[i] >= persist:
+                          active[i] = False
+          return out
+    hints:
+      - "Keep two small arrays across frames: who is active, and each sensor's streak."
+      - "In JavaScript, sort needs a numeric comparator. Copy the frame before you sort it, or you lose track of which sensor is which."
+      - "Two sensors can be excluded in the same frame, one too high and one too low. What is left then?"
+    complexity: "O(n) time for n frames, because each frame has a fixed three values. O(1) extra space besides the output."
+    say: "With three sensors I take the middle value, so one liar cannot move the output beyond the honest range. I do not exclude a sensor on one bad sample, because noise would slowly remove healthy sensors, so it needs several bad frames in a row. With two left I can detect a disagreement but not settle it, so I return null and the caller must use another source. The state is one flag and one counter per sensor."
+    why: "The middle value hides a fault in the same frame, the streak separates noise from failure, and `null` is an honest answer when a vote is impossible."
+  - id: lander-avionics
+    type: design
+    title: Avionics for a crewed lander
+    level: 5
+    prompt: "Design the computing for a lander that carries people to the Moon. The final descent takes 12 minutes, and nobody on Earth can react in time to help. Spend at most 15 points."
+    budget: 15
+    unit: mass and cost points
+    needs:
+      - Survive one failed computer with no pause in engine control
+      - Survive single bit flips in memory from radiation
+      - Survive a bug that stops all copies of the main software
+      - Show, before flight, how the real hardware behaves when parts fail
+    parts:
+      - { id: three, name: Three main computers, cost: 4, note: Same hardware and software }
+      - { id: more, name: Three more of the same, cost: 4, note: Six identical computers in total }
+      - { id: vote, name: Voting at each actuator, cost: 2, note: Needs at least three commands }
+      - { id: central, name: One central voting unit, cost: 1, note: Lighter than voting at each actuator }
+      - { id: ecc, name: Error-correcting memory, cost: 1, note: Repairs single flipped bits }
+      - { id: backup, name: Backup with different software, cost: 4, note: "Simple, and able to land or abort" }
+      - { id: hil, name: Hardware-in-the-loop test rig, cost: 4, note: "Real computers, simulated flight" }
+      - { id: ground, name: Remote control from Earth, cost: 3, note: About 2.6 s for a signal to go and return }
+      - { id: unit, name: More unit tests, cost: 1, note: Runs on developer laptops }
+    checks:
+      - { label: One computer can fail with no pause, all: [three, vote], why: "Three commands and a vote hide one failure in the same cycle." }
+      - { label: No single box can end the flight, none: [central], why: "A single central voter is itself a single point of failure. Vote at the actuators." }
+      - { label: Bit flips are repaired, all: [ecc], why: "Error-correcting memory repairs single flips before they become a disagreement." }
+      - { label: A shared software bug is survivable, all: [backup], why: "Six copies of the same bug all stop together. Only different software keeps running." }
+      - { label: Failure behaviour is proved on real hardware, all: [hil], why: "Unit tests cannot show what happens when a cable is cut during engine start." }
+    model: [three, vote, ecc, backup, hil]
+    why: "The answer costs exactly 15. More identical computers cost as much as the backup and cover nothing new. Control from Earth arrives seconds after it was needed."
+    hint: "For each part, name the failure it covers. Does anything you have already chosen cover it?"

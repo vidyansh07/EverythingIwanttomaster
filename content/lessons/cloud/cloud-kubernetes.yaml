@@ -1,0 +1,348 @@
+id: cloud-kubernetes
+track: cloud
+title: "Kubernetes: scheduler, controllers and networking"
+minutes: 45
+hook: |
+  At 14:51 a small monitoring agent rolls out to every node. Dashboards stay green, so the rollout continues. Twenty minutes later services stop finding each other. The fix is one command: delete the agent.
+  But `kubectl` does not answer, because the agent has flooded the API server that would have to accept the command. **The system you need for the repair is the system that is broken.**
+predict:
+  q: |
+    The Kubernetes API server goes down completely for ten minutes. No node fails. What happens to the pods that are already running, and to the traffic they serve?
+  a: |
+    They keep running, and existing routes keep working, because each node acts on the last state it received. What stops is **change**: no new pods, no rescheduling, no scaling, no updated service addresses. Cached DNS answers hide the problem for a while. New lookups can start to
+    fail once the DNS servers can no longer keep up with changes or restart.
+layers:
+  child: |
+    You write on a board: "I want five cooks." A manager keeps comparing the board with the kitchen. If one cook goes home, the manager calls another. Nobody gives orders about the steps. They only correct the difference.
+  client: |
+    Kubernetes keeps the number of healthy copies of your software that you asked for, moves them when a machine fails, and releases new versions step by step. It needs skilled people to run it. It pays off when you have many services, or must run the same way in several places.
+  engineer: |
+    It is a database of desired state (etcd behind the API server) plus independent control loops that move the real state towards it. The scheduler only picks a node, the kubelet runs the pod, and EndpointSlices plus kube-proxy carry the traffic. Most incidents are wrong requests, wrong probes or an overloaded control plane.
+diagram:
+  caption: Nobody gives orders. Every component watches the API server and corrects its own part.
+  nodes:
+    - { id: dev, label: kubectl apply, x: 0, y: 1, kind: actor }
+    - { id: api, label: API server, sub: the only door, x: 1, y: 1, kind: service }
+    - { id: etcd, label: etcd, sub: desired and actual state, x: 1, y: 0, kind: store }
+    - { id: ctrl, label: Controllers, sub: "Deployment, ReplicaSet", x: 0, y: 3, kind: compute }
+    - { id: sched, label: Scheduler, sub: picks a node, x: 1, y: 3, kind: compute }
+    - { id: kubelet, label: kubelet, sub: one per node, x: 3, y: 1, kind: compute }
+    - { id: pod, label: Pod, sub: has its own IP, x: 4, y: 1, kind: compute }
+    - { id: proxy, label: Service routing, sub: kube-proxy or eBPF, x: 3, y: 3, kind: service }
+    - { id: client, label: Another pod, x: 4, y: 4, kind: actor }
+  edges:
+    - { from: dev, to: api }
+    - { from: api, to: etcd }
+    - { from: ctrl, to: api, label: watch and write }
+    - { from: sched, to: api, label: bind }
+    - { from: kubelet, to: api, label: watch and report }
+    - { from: kubelet, to: pod, label: starts and probes }
+    - { from: proxy, to: api, dashed: true, label: watch addresses }
+    - { from: client, to: proxy }
+    - { from: proxy, to: pod }
+  steps:
+    - { focus: [dev, api, etcd], say: "You send a wish: a Deployment with five replicas. The API server checks it and stores it. Nothing is running yet." }
+    - { focus: [ctrl, api], say: "The Deployment controller creates a ReplicaSet. The ReplicaSet controller creates five Pod *records* that have no node." }
+    - { focus: [sched, api], say: "The scheduler sees pods without a node, filters and scores the nodes, and writes one name into each pod. It starts nothing." }
+    - { focus: [kubelet, api, pod], say: "The kubelet on that node sees its name, pulls the image and starts the containers. It then reports readiness." }
+    - { focus: [proxy, api], say: "Ready pods are listed in an **EndpointSlice**. Every node watches it and updates its local routing rules." }
+    - { focus: [client, proxy, pod], say: "Now traffic flows. The API server is not in this path, which is why running apps survive its absence." }
+sections:
+  - h: One idea explains most of it
+    md: |
+      A **controller** runs a loop: read the desired state, read the actual state, reduce the difference, repeat. It reacts to the *level* (what is true now) and not to the *event* (what just happened). If it misses an event or restarts, it looks again and continues.
+
+      This is why Kubernetes heals, and also why deleting a pod "does not work": the ReplicaSet makes a new one. Change the owner, not the child.
+
+      All components talk only through the **API server**, which stores state in **etcd**, a small consistent database that uses Raft. So the control plane has a clear bottleneck. Operators, agents and scripts that list every object in a large cluster cost more as it grows, and a test in a small cluster will not show it.
+
+      On EKS, GKE and AKS the provider runs this control plane for you. You can still overload it.
+  - h: The scheduler believes your numbers
+    md: |
+      The scheduler works in two steps. **Filter** removes nodes that cannot take the pod: not enough *unrequested* CPU or memory, a taint that the pod does not tolerate, the wrong zone for its disk. **Score** ranks the rest.
+
+      It looks at **requests**, not at real usage:
+
+      | Setting | Used by | If it is wrong |
+      |---|---|---|
+      | Request too high | Scheduler | Pods stay `Pending` beside idle nodes, and you pay for air |
+      | Request too low | Scheduler, eviction | Nodes are overfilled, and pods above their request are evicted first |
+      | CPU limit | Kernel | The container is **paused** until the next period. Latency rises |
+      | Memory limit | Kernel | The container is **killed** (`OOMKilled`, exit code 137) |
+
+      CPU can be shared by waiting, and memory cannot. A common policy is therefore: memory request equal to its limit, a CPU request taken from real measurements, and a CPU limit only where you need strict fairness.
+    reveal:
+      q: |
+        A pod is Pending with "0/12 nodes are available: 12 Insufficient cpu", but the nodes show 15 percent CPU usage. What is happening?
+      a: |
+        Requests add up to nearly all of the capacity while real usage is low. The scheduler counts what is *promised*. Lower the requests to measured values, or let the node autoscaler add a node. Check that no DaemonSet reserves a large share of every node.
+  - h: Networking in four sentences
+    md: |
+      Every pod gets its own IP address, and every pod can reach every other pod without NAT. A **CNI plugin** makes that true. A **Service** is a stable virtual address that nodes rewrite to one ready pod. A **NetworkPolicy** limits who may talk to whom, and does nothing if your CNI does not enforce it.
+
+      Where the pod addresses come from differs, and it causes real tickets:
+
+      - **EKS** by default gives pods real VPC addresses, so a small subnet runs out of IPs before it runs out of CPU.
+      - **GKE** takes them from a secondary range of the subnet.
+      - **AKS** offers an overlay mode, where pods use a private range outside the VNet.
+
+      For traffic from outside, the **Gateway API** is the current direction. The widely used *Ingress NGINX* controller was retired on 24 March 2026 and gets no more security fixes. If a client still runs it, raise that in your first week.
+  - h: Probes and shutdown cause most self-made outages
+    md: |
+      - **Readiness**: should this pod get traffic? Failing removes it from the Service.
+      - **Liveness**: is this process stuck beyond repair? Failing **restarts** it.
+      - **Startup**: do not run the others until a slow start has finished.
+
+      Liveness must test only the process itself. If it checks the database, one slow database restarts every pod at once.
+
+      Shutdown has a race. When a pod is deleted, two things happen **at the same time**: the kubelet starts the termination, and the address is removed from routing on every node. For a moment, new requests still arrive at a process that has already closed. The fix is to wait a few seconds in a
+      `preStop` hook, then stop accepting, finish the open requests, and exit before `terminationGracePeriodSeconds` (30 by default).
+
+      A **PodDisruptionBudget** limits planned evictions, such as a node drain. It does not protect against a crash, and a Deployment's rolling update follows its own `maxUnavailable` instead.
+real:
+  name: OpenAI, 11 December 2024
+  md: |
+    OpenAI's postmortem describes an outage of its API, ChatGPT and Sora from 15:16 to 19:38 Pacific time. A new telemetry service was deployed to all clusters. Its configuration made **every node** run expensive Kubernetes API calls whose cost grew with the size of the cluster, so the API servers of the largest clusters were overwhelmed.
+    Staging had shown no problem. In production, DNS caching hid the failure for about 20 minutes while the rollout went on. Then lookups began to fail, because service discovery depended on the control plane.
+    Engineers knew the cause but were locked out. They scaled clusters down, blocked network access to the admin API and added API server capacity until they could delete the service. The planned fixes include **break-glass access** and less dependence of the data plane on the control plane.
+numbers:
+  - { n: v1.37, what: "current Kubernetes minor version in December 2026, released on 26 August 2026" }
+  - { n: 30 s, what: "default grace period between SIGTERM and SIGKILL" }
+  - { n: 100 ms, what: "default CPU quota period; a container that uses up its share waits for the next one" }
+  - { n: 25% / 25%, what: "default maxSurge (rounded up) and maxUnavailable (rounded down) of a Deployment" }
+  - { n: "137", what: "exit code of a container killed by SIGKILL, typically out of memory" }
+say: |
+  "Kubernetes is a store of desired state with control loops around it. I apply a Deployment, controllers turn it into pod records, the scheduler assigns nodes from requested resources, and the kubelet starts the containers. When readiness passes, the address goes into an EndpointSlice and every node routes to it. The
+  API server is not in the request path, so running services survive its loss, but nothing can change. In production I look at three things first: requests that match measured usage, liveness probes that do not test dependencies, and graceful shutdown that waits for routing to catch up. And I would only choose it for a client with
+  many services and a team to run it. For three containers, Cloud Run, Fargate or Container Apps is the better answer."
+traps:
+  - "Saying that the scheduler starts containers. It only writes a node name. The kubelet starts them."
+  - "Thinking that a Secret is encrypted because it looks scrambled. It is base64. Turn on encryption at rest in etcd and limit who can read it."
+  - "Writing a NetworkPolicy and never testing it. Without a CNI that enforces it, it is only a comment."
+  - "Recommending Kubernetes to every client. The running cost is people, not nodes."
+cards:
+  - { q: "What does the scheduler write, and where?", a: "A node name into the Pod object, through the API server. The kubelet does the rest." }
+  - { q: "Does the scheduler use requests, limits or real usage?", a: "Requests. Real usage matters later, for eviction and autoscaling." }
+  - { q: "What should a liveness probe never check?", a: "A shared dependency such as the database. One slow dependency would restart every pod." }
+  - { q: "Why do requests fail during a clean rollout?", a: "Termination and removal from routing run in parallel. Add a short preStop wait and drain connections." }
+  - { q: "What does a PodDisruptionBudget not protect against?", a: "Crashes, node loss, node-pressure eviction, and the Deployment's own rolling update." }
+  - { q: "The API server is down. Which things stop?", a: "Scheduling, scaling, rollouts and endpoint updates. Running pods and existing routes continue." }
+  - { q: "High CPU latency at low average usage. What do you check?", a: "CPU limit throttling: `container_cpu_cfs_throttled_periods_total`." }
+links:
+  - { t: "OpenAI postmortem, 11 December 2024", u: "https://status.openai.com/incidents/ctrsv3lwd797/write-up" }
+  - { t: "Kubernetes: node-pressure eviction", u: "https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/" }
+  - { t: "Ingress NGINX retirement", u: "https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/" }
+games:
+  - id: apply-to-traffic
+    type: order
+    title: From apply to the first request
+    level: 3
+    prompt: "You run `kubectl apply` with a new Deployment. Put the events in order."
+    items:
+      - "The API server authenticates and validates the request, and stores the Deployment"
+      - "The Deployment controller creates a ReplicaSet"
+      - "The ReplicaSet controller creates Pod objects with an empty node name"
+      - "The scheduler writes a node name into each Pod"
+      - "The kubelet has the pod sandbox created, and the CNI plugin gives it an IP address"
+      - "The application container starts from its image"
+      - "The readiness probe passes, and the kubelet reports the pod as Ready"
+      - "The pod's address is marked ready in an EndpointSlice"
+      - "Nodes update their routing rules, and the Service sends the pod its first request"
+    why: "Every arrow goes through the API server. Knowing the order lets you debug by position. No node name: look at the scheduler. A node but no IP: the CNI. Running but no traffic: readiness or labels."
+  - id: deep-liveness
+    type: bug
+    title: Forty seconds became nine minutes
+    level: 4
+    lang: yaml
+    prompt: |
+      The database failed over in 40 seconds, as designed. All 30 API pods then restarted, and reconnecting at once overloaded the database, so the outage lasted nine minutes. `/health/deps` runs a query. `/health/self` only answers from the process. Which line turned a small failure into a large one?
+    code: |
+      containers:
+        - name: api
+          image: registry.example.com/api:4.2.1
+          startupProbe:
+            httpGet: { path: /health/self, port: 8080 }
+            failureThreshold: 30
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: { path: /health/deps, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 2
+    bug: "      httpGet: { path: /health/deps, port: 8080 }"
+    fix: |
+      Liveness should test only what a restart can repair:
+      ```yaml
+      livenessProbe:
+        httpGet: { path: /health/self, port: 8080 }
+      ```
+      Reconnect with random backoff, and keep a cap on connections.
+    why: |
+      Three failures at 5-second intervals is about 15 seconds, which is shorter than the 40-second failover. So Kubernetes killed every pod for a fault that a restart cannot repair, and lost warm caches and open connections. A longer threshold would only hide it until the next, slower failover.
+      The startup probe is fine: it allows 60 seconds for a slow start.
+    hint: "Ask of each probe: if this fails, will a restart help?"
+  - id: mini-scheduler
+    type: code
+    title: Build the scheduler
+    level: 4
+    prompt: |
+      Place pods one at a time, in the given order. A node is `{name, cpu, mem, taints}` and a pod is `{cpu, mem, tolerates}`. All amounts are requests in whole units.
+
+      - **Filter**: the node needs enough unrequested `cpu` and `mem`, and the pod must tolerate *every* taint of the node.
+      - **Score**: for each node that is left, take the free share after placing the pod: `freeCpu/cpu + freeMem/mem`. The highest wins. On a tie, choose the name that comes first alphabetically.
+
+      Return a list with the chosen node name for each pod, or `null` if it stays Pending. Placed pods use up their requests. Do not change the input.
+    fn: schedule
+    starter: |
+      function schedule(nodes, pods) {
+        return pods.map(() => null)
+      }
+    tests:
+      - in:
+          - [{ name: a, cpu: 4, mem: 8, taints: [] }, { name: b, cpu: 4, mem: 8, taints: [] }]
+          - [{ cpu: 1, mem: 2, tolerates: [] }, { cpu: 1, mem: 2, tolerates: [] }, { cpu: 1, mem: 2, tolerates: [] }]
+        out: [a, b, a]
+      - in:
+          - [{ name: a, cpu: 4, mem: 8, taints: [] }, { name: b, cpu: 4, mem: 8, taints: [] }]
+          - [{ cpu: 2, mem: 2, tolerates: [] }, { cpu: 2, mem: 2, tolerates: [] }, { cpu: 3, mem: 2, tolerates: [] }]
+        out: [a, b, null]
+      - in:
+          - [{ name: gpu1, cpu: 16, mem: 64, taints: [gpu] }, { name: std1, cpu: 4, mem: 8, taints: [] }]
+          - [{ cpu: 2, mem: 4, tolerates: [] }, { cpu: 2, mem: 4, tolerates: [gpu] }, { cpu: 3, mem: 4, tolerates: [] }]
+        out: [std1, gpu1, null]
+      - in:
+          - [{ name: x, cpu: 8, mem: 8, taints: [gpu, spot] }]
+          - [{ cpu: 1, mem: 1, tolerates: [gpu] }, { cpu: 1, mem: 1, tolerates: [spot, gpu] }]
+        out: [null, x]
+      - in:
+          - [{ name: z, cpu: 2, mem: 4, taints: [] }, { name: m, cpu: 2, mem: 4, taints: [] }]
+          - [{ cpu: 1, mem: 1, tolerates: [] }]
+        out: [m]
+      - in:
+          - [{ name: a, cpu: 4, mem: 4, taints: [] }, { name: b, cpu: 8, mem: 32, taints: [] }]
+          - [{ cpu: 4, mem: 4, tolerates: [] }, { cpu: 4, mem: 4, tolerates: [] }, { cpu: 4, mem: 4, tolerates: [] }, { cpu: 1, mem: 1, tolerates: [] }]
+        out: [b, b, a, null]
+      - { in: [[], [{ cpu: 1, mem: 1, tolerates: [] }]], out: [null] }
+    hints:
+      - "Copy the nodes first, with extra fields for free CPU and free memory."
+      - "For each pod, filter, then keep the best score seen so far. Sorting the nodes by name first makes ties easy: replace the best only when the new score is strictly higher."
+      - "Only subtract resources after you have a winner."
+    solution: |
+      function schedule(nodes, pods) {
+        const ns = nodes.map(n => ({ ...n, fc: n.cpu, fm: n.mem }))
+          .sort((a, b) => (a.name < b.name ? -1 : 1))
+        return pods.map(p => {
+          let best = null, top = -1
+          for (const n of ns) {
+            if (n.fc < p.cpu || n.fm < p.mem) continue
+            if (!n.taints.every(t => p.tolerates.includes(t))) continue
+            const score = (n.fc - p.cpu) / n.cpu + (n.fm - p.mem) / n.mem
+            if (score > top) { top = score; best = n }
+          }
+          if (!best) return null
+          best.fc -= p.cpu
+          best.fm -= p.mem
+          return best.name
+        })
+      }
+    python: |
+      def schedule(nodes, pods):
+          ns = sorted(({**n, "fc": n["cpu"], "fm": n["mem"]} for n in nodes), key=lambda n: n["name"])
+          out = []
+          for p in pods:
+              fits = [n for n in ns if n["fc"] >= p["cpu"] and n["fm"] >= p["mem"]
+                      and set(n["taints"]) <= set(p["tolerates"])]
+              if not fits:
+                  out.append(None)
+                  continue
+              best = max(fits, key=lambda n: (n["fc"] - p["cpu"]) / n["cpu"] + (n["fm"] - p["mem"]) / n["mem"])
+              best["fc"] -= p["cpu"]
+              best["fm"] -= p["mem"]
+              out.append(best["name"])
+          return out
+    complexity: "O(p × n) for p pods and n nodes, with small taint lists. Real clusters with many nodes score only a sample of them."
+    say: "Filter removes the impossible, score ranks the possible. I keep free capacity per node and subtract requests, not usage. In the second test, four CPUs are free in total but split two and two, so a pod that needs three stays Pending. That is fragmentation, the price of spreading."
+    why: "Spreading (this scoring, like `LeastAllocated`) is good for failures and bad for cost. Packing (`MostAllocated`) empties nodes so an autoscaler can remove them. Being able to say which one you want, and why, is the real interview question."
+  - id: stuck-rollout
+    type: trace
+    title: The rollout that stops half-way
+    level: 4
+    prompt: "A new image has a bug: it starts, but never becomes Ready. Follow the numbers."
+    setup: |
+      A Deployment with `replicas: 10` and the defaults `maxSurge: 25%` (rounded **up**) and `maxUnavailable: 25%` (rounded **down**).
+      All 10 old pods are Ready when you apply the bad image. The cluster has plenty of space.
+    steps:
+      - { q: "What is the largest number of pods, old and new, that may exist during the rollout?", a: ["13"], why: "25 percent of 10 is 2.5, rounded up to 3 extra pods." }
+      - { q: "How many Ready pods must always remain?", a: ["8"], why: "2.5 rounded down is 2 unavailable at most, so 8 must stay." }
+      - { q: "When the rollout gets stuck, how many **old** pods are still running?", a: ["8"], why: "It removes 2 old pods, then waits for a new one to become Ready. That never happens." }
+      - { q: "How many **new** pods exist at that moment?", a: ["5"], why: "13 in total, minus 8 old ones." }
+      - { q: "After ten minutes `progressDeadlineSeconds` passes. What does Kubernetes do?", a: ["Marks the rollout as failed"], options: ["Marks the rollout as failed", "Rolls back to the old image", "Deletes the new pods", "Removes the remaining old pods"], why: "It only reports the condition. The rollback has to come from you, your pipeline, or a tool such as Argo Rollouts." }
+      - { q: "A PodDisruptionBudget with `minAvailable: 10` existed all the time. Would it have kept the 2 old pods?", a: ["No"], options: ["Yes", "No"], why: "Rolling updates are governed by `maxUnavailable`. The budget applies to evictions, such as a node drain." }
+      - { q: "Which single setting would have kept all 10 old pods until new ones were Ready?", a: ["maxUnavailable: 0"], options: ["maxUnavailable: 0", "maxSurge: 0", "minReadySeconds: 60", "replicas: 13"], why: "With 0 unavailable, an old pod may leave only after a new one is Ready." }
+    why: "Readiness saved this release: 80 percent of capacity survived a completely broken image. Without a readiness probe, the pods would have counted as Ready, and all 10 would have been replaced."
+  - id: throttled
+    type: choice
+    title: p99 is terrible and CPU is at 20 percent
+    level: 5
+    prompt: |
+      A Go service has a CPU limit of 1 core, on nodes with 16 cores that are mostly idle. Average use is 0.2 cores. Median latency is 6 ms and p99 is 95 ms. Every request does the same work: 40 ms of CPU time, split over 8 threads. Requests often arrive in small groups.
+      Garbage collection pauses are under 1 ms. What is the best explanation?
+    options:
+      - { t: "A group of three uses up the 100 ms CPU quota in about 12 ms, and the container is paused until the next period", ok: true, why: "A 1-core limit means 100 ms of CPU time in each 100 ms period, for all threads together. Three requests need 120 ms. The quota is gone after 100 ÷ 8 = 12.5 ms, and the rest waits for up to 87 ms." }
+      - { t: "The nodes are overcommitted, so other pods take the CPU that this container requested", why: "The nodes are mostly idle. A neighbour cannot be the cause when 16 cores have room." }
+      - { t: "The container is close to its memory limit, and the kernel slows it down", why: "Memory over the limit causes a kill and a restart, not a regular delay just below 100 ms." }
+      - { t: "The Service keeps routing requests to pods that have failed their readiness probe", why: "Pods that are not ready are taken out of rotation. A mistake there would show as errors, not as a p99 near the quota period." }
+      - { t: "The horizontal autoscaler reacts too slowly, because its target is 80 percent CPU", why: "Average use is 20 percent, so it has no reason to act. Extra pods would each hit the same quota." }
+    why: "A p99 just under 100 ms is a fingerprint of the quota period. Averages hide it, because the container is idle between bursts. Confirm with the throttled-periods metric. Then raise or remove the CPU limit, keep the request, and match the number of threads to the quota (newer Go versions read the container limit when they start)."
+    hint: "One request uses 40 ms of the quota in 5 ms of real time. What happens to the third request in the same 100 ms period?"
+  - id: locked-out
+    type: sim
+    title: "Incident: the control plane does not answer"
+    level: 5
+    role: Platform on-call
+    prompt: "A made-up company, but the shape is real. You run four clusters. The largest has 3,000 nodes."
+    meters:
+      - { id: ctl, label: Control plane health, start: 25 }
+      - { id: cust, label: Customers served, start: 95 }
+    start: s1
+    nodes:
+      s1:
+        text: "14:20. `kubectl` takes 25 seconds on the largest cluster. A new node agent is rolling out: two clusters are finished, the largest is half-way, the last has not started. Customer graphs are green."
+        choices:
+          - { t: "Stop the rollout everywhere, then look at who is calling the API server", to: s2, fx: { ctl: 5 }, say: "The fourth cluster is safe. The API server's metrics show 1,500 copies of the agent, each listing every pod in the cluster." }
+          - { t: "Customers are fine, so let it finish and keep watching", to: s1b, fx: { ctl: -20, cust: -45 }, say: "Green graphs were cached DNS answers. They are now expiring." }
+          - { t: "Scale up the web tier in case this becomes a problem", to: s1b, fx: { ctl: -10, cust: -35 }, say: "The request is accepted and then nothing happens. Scaling needs the control plane." }
+      s1b:
+        text: "14:40. Services cannot find each other. `kubectl` times out completely. The agent now runs on all 3,000 nodes."
+        choices:
+          - { t: "Stop all rollouts and find the noisy client in the API server or load balancer logs", to: s2, fx: { ctl: 5 }, say: "Late, but clear: one user agent makes 94 percent of the calls." }
+          - { t: "Reboot all nodes to clear the problem", to: dead, fx: { ctl: -25, cust: -50 }, say: "3,000 kubelets reconnect together, and the agents start again with them." }
+      s2:
+        text: "You know the cause. `kubectl delete daemonset node-agent` times out, because the agents fill the API server. How do you get in?"
+        choices:
+          - { t: "Block the agent's traffic to the API server at the network, and add API server capacity", to: s3, fx: { ctl: 45 }, say: "The load falls within a minute. The API server answers you again." }
+          - { t: "Run the delete command in a loop until it works", to: s2b, fx: { cust: -20 }, say: "It is one request among tens of thousands. Fifteen minutes pass." }
+          - { t: "Restart the API servers one by one", to: s2b, fx: { ctl: -10, cust: -15 }, say: "Each one is flooded as soon as it returns, and now every client lists everything again." }
+      s2b:
+        text: "Still locked out. Someone asks: \"Can we make the crowd smaller instead of pushing through it?\""
+        choices:
+          - { t: "Yes. Block the agents at the network and remove some nodes to cut the load", to: s3, fx: { ctl: 40, cust: -5 }, say: "Fewer callers, same capacity. The API server recovers." }
+          - { t: "Build a new cluster and move everything", to: slow, fx: { cust: -30 }, say: "It works, after three hours." }
+      s3:
+        text: "`kubectl` answers. DNS and controllers are catching up on a large backlog. What now?"
+        choices:
+          - { t: "Delete the agent, wait for controllers and DNS to settle, then let traffic back in steps", to: s4, fx: { ctl: 20, cust: 40 }, say: "Recovery is smooth, and no second peak appears." }
+          - { t: "Remove the network block to see whether the agent behaves now", to: dead, fx: { ctl: -45, cust: -30 }, say: "Every agent lists everything at the same moment. You are locked out again." }
+      s4:
+        text: "Resolved. In the review, which action do you fight for?"
+        choices:
+          - { t: "Roll out by cluster with a pause and a control-plane health gate, and create an emergency path to the API server", to: win, fx: { ctl: 10 }, say: "One stops the spread and the other lets you repair it. Together they would have ended this at 14:25." }
+          - { t: "Add an alert on API server latency", to: part, fx: { ctl: 2 }, say: "Useful. But you noticed at 14:20 already. What you lacked was a brake and a door." }
+      win: { text: "You cut the load before you pushed harder, and you fixed both the spread and the lock-out. Green customer graphs never meant that the system was healthy.", end: win }
+      part: { text: "Service is back. Next time you will know sooner, and still be unable to get in.", end: partial }
+      slow: { text: "Customers came back after three hours. The old cluster could have been saved in minutes by removing the load.", end: partial }
+      dead: { text: "The control plane collapsed under a synchronised reconnect. Total outage, and a rebuild from backups.", end: fail }
+    why: "Reduce the load, regain control, remove the cause, restore slowly. Data plane health can hide a dying control plane for as long as the caches last."

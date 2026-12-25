@@ -1,0 +1,312 @@
+id: dist-gossip-membership
+track: distributed
+title: Gossip, membership and failure detectors
+minutes: 35
+hook: |
+  A 500-node cluster is healthy until someone starts a video encoding job on node 212. Its CPU is full, so it reads its
+  network messages ten seconds late. Node 212 pings its peers, sees no answer in time, and tells the cluster that forty of them are
+  dead. Traffic moves away from forty healthy machines and overloads the rest.
+  **The only sick node in the cluster was the one that was making the accusations.**
+predict:
+  q: |
+    In a 1,000-node cluster, every node sends a heartbeat to every other node each second. How many messages a second is that? If each node
+    checks just *one* random peer each second, how many is it, and what do you lose?
+  a: |
+    All-to-all is `1,000 × 999`, about **one million** a second. One random check each is 1,000 pings and 1,000 replies: **2,000**.
+    You might expect detection to become very slow, but some node picks the dead one after about 1.6 seconds on average, at any
+    cluster size. What you lose is that everyone learns at the same moment. The news has to spread.
+layers:
+  child: |
+    In a big school, nobody can check on every child. So each child checks on one random friend every minute. If someone is missing,
+    the news passes from friend to friend, and soon the whole school knows.
+  client: |
+    Your servers constantly check on each other and share the news, so no central monitor can fail and blind us. We cannot know at once whether
+    a silent machine is dead or just slow. So we choose how long to wait: a shorter wait means faster recovery and more false alarms.
+  engineer: |
+    Gossip spreads membership in O(log N) rounds at constant load per node. SWIM separates *detection* (random ping, then indirect
+    pings) from *dissemination* (updates carried on those same messages), and adds suspicion with incarnation numbers so a live node can
+    refute. The result is an eventually consistent view. It is a hint about liveness and never proof of ownership.
+diagram:
+  caption: One SWIM probe, where silence is checked from other viewpoints before anyone is accused
+  nodes:
+    - { id: m, label: Node M, sub: the checker, x: 0, y: 2, kind: service }
+    - { id: h1, label: Helper 1, x: 2, y: 0, kind: compute }
+    - { id: h2, label: Helper 2, x: 2, y: 4, kind: compute }
+    - { id: t, label: Node T, sub: no reply yet, x: 4, y: 2, kind: service }
+    - { id: rest, label: Rest of cluster, x: 0, y: 5, kind: external }
+  edges:
+    - { from: m, to: t, label: 1. ping }
+    - { from: m, to: h1, label: 2. ping-req T }
+    - { from: m, to: h2, label: 2. ping-req T }
+    - { from: h1, to: t, label: 3. ping }
+    - { from: h2, to: t, label: 3. ping }
+    - { from: m, to: rest, label: "4. suspect T, inc 7", dashed: true }
+  steps:
+    - { focus: [m, t], say: "Each period, M picks one random member, T, and pings it. No answer comes within the timeout." }
+    - { focus: [m, h1, h2], say: "M does not accuse T yet. The path between M and T may be broken, so it asks a few random helpers to try." }
+    - { focus: [h1, h2, t], say: "The helpers ping T over their own network paths. One answer is enough to clear T." }
+    - { focus: [m, rest], say: "If all fail, M spreads \"**suspect** T, incarnation 7\". It rides on ordinary pings, so it costs no extra messages." }
+    - { focus: [t, rest], say: "If T is alive, it hears the rumour, raises its own incarnation to 8 and spreads \"alive, 8\". Only T may do that." }
+    - { focus: [m, rest], say: "If no denial comes before the suspicion timeout, T is declared dead." }
+sections:
+  - h: How rumours spread
+    md: |
+      In each round, every node that knows something tells a random peer. The number who know roughly doubles each round, so news
+      reaches a whole cluster in a number of rounds that grows with `log N`. For 1,000 nodes and one message per round, it takes about 17
+      rounds: about 10 to reach most, and about 7 more for the last few, because late messages mostly go to nodes that already know.
+
+      Three things make this attractive. Load per node is constant. There is no central part to lose. Lost messages do
+      not matter much, because the same news travels many paths.
+
+      The weakness is the other side of the same coin: **wrong information spreads just as well as right information**. So updates need
+      a version, a check for corruption, and a cluster name, so that two clusters do not merge by accident.
+  - h: SWIM, and who may say what
+    md: |
+      SWIM is the protocol behind HashiCorp's memberlist, which Consul and Nomad use. Every period, a node pings one random
+      peer. If there is no reply, it asks `k` helpers to ping for it. If those fail too, it marks the peer as *suspect*.
+
+      Messages arrive late and out of order, so each node has an **incarnation number**. The rules in the SWIM paper:
+
+      | New message | Replaces |
+      |---|---|
+      | `alive(i)` | alive or suspect with a *lower* incarnation than `i` |
+      | `suspect(i)` | suspect with a lower incarnation, or alive with a lower *or equal* one |
+      | `dead` | everything. The node must rejoin as a new member |
+
+      At the same incarnation, suspect beats alive. Otherwise an old "alive" message would cancel a fresh suspicion. Only the node itself may raise its
+      incarnation, so a denial proves that it was running after it heard the accusation.
+    reveal:
+      q: "Node T is alive, but its reply to M was lost. Why is suspicion better than declaring T dead at once?"
+      a: |
+        It gives T time to answer. The price is a slower reaction to real deaths. A wrong death causes data movement, new leaders and
+        extra load, so waiting a few more seconds is usually cheaper.
+  - h: From yes or no to a level of suspicion
+    md: |
+      A fixed timeout suits one network. Two seconds is too long inside a rack and too short across an ocean on a bad day.
+
+      The **phi accrual** detector learns the usual gap between heartbeats from each peer and outputs a number:
+
+      `phi = -log10(probability that a heartbeat this late is still on its way)`
+
+      At phi 1, you are wrong about 1 time in 10. At phi 8, 1 in 100 million, *if* future delays look like past ones. Cassandra's
+      `phi_convict_threshold` is 8 by default. With a simple exponential model and one heartbeat a second, phi 8 is reached after
+      about 18 seconds of silence.
+
+      The other gain is that callers can choose. A router may avoid a node at phi 3, and data is moved only at phi 12.
+  - h: You cannot detect failure perfectly
+    md: |
+      In a network with no limit on delay, a dead node and a slow one look the same. A detector balances two goals: **completeness**, where every
+      dead node is found, and **accuracy**, where no live node is accused.
+
+      Two failures defeat simple detectors:
+
+      - **The checker is sick.** A starved node sees everyone else as silent. HashiCorp's *Lifeguard* work makes a node that misses expected
+        replies trust itself less and wait longer. The paper reports more than 50 times fewer false alarms.
+      - **Gray failure.** The node answers pings, but its disk hangs. The ping tests the wrong thing. Test the path that users
+        need, or use the error rate that callers see.
+  - h: A membership list is not an agreement
+    md: |
+      During a partition, both sides mark each other dead, and both lists look reasonable. If "the lowest live node owns
+      shard 7" is computed from gossip, **two nodes own shard 7**.
+
+      So divide the work. Gossip answers "who is probably here?" for hundreds of nodes. A small consensus group of 3 or 5 answers "who
+      owns this?" and hands out leases with fencing tokens. Consul is built this way: gossip across all agents, and Raft among the
+      servers. A wrong gossip view may cost performance. It must never cost correctness.
+real:
+  name: Amazon S3, 20 July 2008
+  md: |
+    S3 servers used gossip to share the state of the system. On that Sunday morning, a few messages had a **single corrupted bit**. They could still be
+    read, but the state inside was wrong. Customer data was protected by MD5 checksums. These internal messages were not. The
+    bad state spread, servers spent most of their time gossiping, and by 08:50 Pacific time very few requests succeeded. Restarting
+    single servers could not help, because their peers would tell them the bad state again. Amazon had to stop **all** communication between servers,
+    clear the state and start again. Afterwards it added checksums to these messages, so that corrupted state is detected, and alarms on gossip activity.
+numbers:
+  - { n: O(log N), what: rounds for gossip to reach a cluster of N nodes }
+  - { n: ~1.6 periods, what: "average time until some node first pings a dead one in SWIM, at any large size" }
+  - { n: phi 8, what: Cassandra's default threshold for marking a node down }
+  - { n: ">50×", what: "fewer false positives reported in HashiCorp's Lifeguard paper" }
+say: |
+  "For hundreds of nodes I would use SWIM-style gossip. Each node pings one random peer per period, so load per node stays constant, and
+  news spreads in a logarithmic number of rounds. If a ping fails, it asks other nodes to try before it accuses anyone. The accused node
+  can deny it by raising its own incarnation number. You cannot tell slow from dead with certainty, so the timeout is a business choice between
+  recovery time and false alarms. The accuser may be the sick one, so I would use local health checks as Lifeguard does. And I would
+  never decide ownership from gossip, because a partition gives two views. A small Raft group would hand out leases with fencing tokens."
+traps:
+  - "Choosing a leader or a shard owner from a gossip view. Both sides of a partition will choose one."
+  - "Setting a very short timeout to \"detect failures faster\", without mentioning false alarms and the load of failover."
+  - "Assuming that the accused node is the broken one."
+  - "Saying that gossip is always eventually right. It also spreads bad data faithfully, as S3 found in 2008."
+cards:
+  - { q: "How many messages a second does all-to-all heartbeating need for 1,000 nodes, and SWIM?", a: "About a million, against about 2,000 for a ping and a reply per node." }
+  - { q: "What does an indirect ping rule out?", a: "A fault only on the path between the checker and the target." }
+  - { q: "Who may raise a node's incarnation number, and when?", a: "Only the node itself, to refute a suspicion." }
+  - { q: "What does phi 8 mean?", a: "If delays follow the learned pattern, the chance that the node is still alive and merely late is about 1 in 100 million." }
+  - { q: "What is a gray failure?", a: "Health checks pass but real work fails, for example when pings are answered while the disk hangs." }
+  - { q: "Gossip or consensus: which one decides who owns a shard?", a: "Consensus, with a lease and a fencing token. Gossip only suggests who is alive." }
+links:
+  - { t: "SWIM (Das, Gupta, Motivala, DSN 2002)", u: "https://courses.grainger.illinois.edu/cs425/fa2022/dsn02-SWIM.pdf" }
+  - { t: "Lifeguard: Local Health Awareness for More Accurate Failure Detection", u: "https://arxiv.org/abs/1707.00788" }
+games:
+  - id: rumour-rules
+    type: trace
+    title: Late messages about node B
+    level: 5
+    prompt: "You are node C. Apply the rules of the original SWIM paper to each message, in the order it arrives."
+    setup: |
+      C's current view: **B is alive, incarnation 4**. The rules:
+
+      - `alive(i)` replaces alive or suspect with a lower incarnation.
+      - `suspect(i)` replaces alive with a lower or equal incarnation, or suspect with a lower one.
+      - `dead` replaces everything.
+    steps:
+      - { q: "`suspect(B, 4)` arrives. C's view of B?", a: [suspect 4], options: [alive 4, suspect 4, alive 5, dead], why: "At an equal incarnation, suspect beats alive." }
+      - { q: "`alive(B, 4)` arrives from a slow peer. C's view?", a: [suspect 4], options: [alive 4, suspect 4, alive 5, dead], why: "It is not newer than the suspicion. It was probably sent before the problem, so it proves nothing." }
+      - { q: "Node D pinged B successfully and wants to clear it at once. May D send `alive(B, 5)`?", a: ["no"], options: ["yes", "no"], why: "Only B may raise B's number. If others could, B and D might both use 5 for different facts, and the order would mean nothing." }
+      - { q: "`alive(B, 5)` arrives, sent by B. C's view?", a: [alive 5], options: [alive 4, suspect 4, alive 5, dead], why: "B heard the rumour and answered with a higher incarnation." }
+      - { q: "A second `suspect(B, 4)` arrives, delayed by a slow link. C's view?", a: [alive 5], options: [suspect 4, alive 5, suspect 5, dead], why: "4 is lower than 5. B has already answered this accusation." }
+      - { q: "`dead(B, 4)` arrives from a node that never heard the denial. C's view?", a: [dead], options: [suspect 4, alive 5, dead], why: "In the paper, dead beats everything, even though B is running. B must rejoin as a new member. Some implementations, such as memberlist, instead let a higher incarnation win." }
+    why: "The incarnation number orders facts about one node without any clock. The last step shows the cost of a final verdict: the suspicion timeout must be long enough for a denial to reach everyone."
+  - id: false-suspicions
+    type: estimate
+    title: False alarms per day
+    level: 5
+    prompt: |
+      Every node is healthy, but each message is lost with probability 1 percent, independently. There are 2,000 nodes, and each probes one peer a second.
+      A direct probe needs 2 messages. If it fails, 3 helpers try, and each helper route needs 4 messages (request, ping, reply, report).
+      How many healthy nodes are **suspected per day**?
+    calc: "(1-Math.pow(0.99,2)) * Math.pow(1-Math.pow(0.99,4),3) * 2000 * 86400"
+    answer: 210.4
+    unit: false suspicions
+    within: 1.6
+    steps:
+      - "A direct probe fails with probability `1 − 0.99² ≈ 0.0199`."
+      - "One helper route fails with probability `1 − 0.99⁴ ≈ 0.0394`. All three: `0.0394³ ≈ 0.0000612`."
+      - "Both together: about `1.22 × 10⁻⁶` per probe."
+      - "Probes per day: `2,000 × 86,400 = 172.8 million`. So about **210** a day."
+    why: "Without helpers, it would be about 3.4 million a day. Helpers remove nearly all of them, but 210 wrongly removed machines a day is still too many. So suspicion with a chance to deny is not optional. Real loss also comes in bursts, which makes this estimate optimistic."
+    hint: "Work out the chance that one probe fails completely, then multiply by the number of probes per day."
+  - id: phi-detector
+    type: code
+    title: Build an adaptive failure detector
+    level: 4
+    prompt: |
+      Implement `suspects(history, now, windowSize, threshold)`. `history` maps a node name to its heartbeat arrival times in seconds, in
+      increasing order. For each node:
+
+      1. Take the gaps between arrivals, and keep only the last `windowSize` gaps.
+      2. `phi = (now - lastArrival) / (meanGap × ln 10)`. This is phi for an exponential model.
+      3. The node is suspect if `phi >= threshold`.
+
+      Skip nodes with fewer than two arrivals. Return the suspect names in alphabetical order.
+    fn: suspects
+    starter: |
+      function suspects(history, now, windowSize, threshold) {
+        // a fixed timeout treats a slow link and a dead node the same
+        return Object.keys(history).filter(n => now - history[n].at(-1) > 10).sort()
+      }
+    tests:
+      - { in: [{ a: [0, 1, 2, 3], b: [0, 1, 2, 3] }, 21, 10, 8], out: [] }
+      - { in: [{ b: [0, 1, 2, 3], a: [0, 1, 2, 3] }, 22, 10, 8], out: [a, b] }
+      - { in: [{ far: [0, 10, 20, 30], near: [27, 28, 29, 30] }, 60, 10, 8], out: [near] }
+      - { in: [{ n: [0, 100, 101, 102, 103] }, 125, 3, 8], out: [n] }
+      - { in: [{ n: [0, 100, 101, 102, 103] }, 125, 4, 8], out: [] }
+      - { in: [{ new: [5] }, 500, 10, 8], out: [] }
+      - { in: [{}, 500, 10, 8], out: [] }
+      - { in: [{ x: [0, 2, 4, 6, 8], y: [0, 1, 2, 3, 4], z: [0, 5, 10] }, 22, 4, 3], out: [x, y] }
+    solution: |
+      function suspects(history, now, windowSize, threshold) {
+        const out = []
+        for (const [node, times] of Object.entries(history)) {
+          if (times.length < 2) continue
+          const gaps = times.slice(1).map((t, i) => t - times[i]).slice(-windowSize)
+          const mean = gaps.reduce((a, b) => a + b, 0) / gaps.length
+          const phi = (now - times[times.length - 1]) / (mean * Math.LN10)
+          if (phi >= threshold) out.push(node)
+        }
+        return out.sort()
+      }
+    python: |
+      import math
+
+      def suspects(history, now, windowSize, threshold):
+          out = []
+          for node, times in history.items():
+              if len(times) < 2:
+                  continue
+              gaps = [b - a for a, b in zip(times, times[1:])][-windowSize:]
+              mean = sum(gaps) / len(gaps)
+              phi = (now - times[-1]) / (mean * math.log(10))
+              if phi >= threshold:
+                  out.append(node)
+          return sorted(out)
+    hints:
+      - "`n` arrivals give `n - 1` gaps. Apply the window to the gaps and not to the arrivals."
+      - "Compare each node with its own history, never with a shared timeout."
+    complexity: "O(total arrivals) here. With a ring buffer and a running sum, each heartbeat and each check is O(1)."
+    say: "Instead of one timeout, I keep a sliding window of gaps for each peer and ask how surprising the current silence is. A peer that reports every ten seconds gets more patience than one that reports every second. The window matters: too short and it reacts to noise, too long and one old outage makes it slow to notice the next."
+    why: "The two tests that differ only in window size show the hidden risk. One old 100-second gap raises the mean, and a dead node goes unnoticed."
+  - id: detector-symptoms
+    type: match
+    title: Diagnose the cluster
+    level: 4
+    prompt: "Match each symptom to the cause that explains it best."
+    pairs:
+      - { l: "A node that crashed and restarted in 5 seconds is ignored by its peers for minutes, although it announces itself", r: "The restarted node counts its incarnation from zero again" }
+      - { l: "A node answers every ping, but all its reads time out", r: "The health check does not use the failing path" }
+      - { l: "After a partition heals, two nodes have both written to shard 7", r: "Ownership was computed from the membership view" }
+      - { l: "A dead node keeps coming back as alive for a few minutes at a time", r: "Old alive messages are accepted without comparing versions" }
+      - { l: "Nodes in the far region go down and up all day. Nodes in the same rack never do", r: "One fixed timeout is used for very different links" }
+      - { l: "A test node with a copied config appears in the production member list", r: "Join requests are not checked for cluster name or key" }
+    decoys: ["Gossip fanout is too high for the number of nodes"]
+    why: "Before you tune a timeout, ask which question went wrong: whose version is newer, what the check really tests, whether one timeout fits every link, or whether gossip should have decided this at all."
+  - id: shard-control-plane
+    type: design
+    title: Run 600 workers that own shards
+    level: 5
+    prompt: "600 workers process 5,000 shards. A shard processed by two workers at once corrupts customer data. Build membership and ownership."
+    budget: 12
+    unit: complexity points
+    needs:
+      - Background load per worker stays flat as the fleet grows
+      - No shard accepts writes from two owners, even during a partition or a long pause
+      - A worker that pauses for 3 seconds is not removed
+      - The system survives the loss of any one machine
+    parts:
+      - { id: swim, name: SWIM gossip on all workers, cost: 3, note: One random ping per period }
+      - { id: suspicion, name: Suspicion with incarnations, cost: 1, note: 10 seconds to deny an accusation }
+      - { id: raft5, name: 5-node Raft registry, cost: 4, note: Holds the shard-to-owner map }
+      - { id: fencing, name: Leases with fencing tokens, cost: 3, note: Storage rejects old tokens }
+      - { id: alltoall, name: All-to-all heartbeats, cost: 2, note: Every worker pings every worker }
+      - { id: raftall, name: Raft with all 600 as voters, cost: 4, note: Everyone votes on each change }
+      - { id: ringown, name: Owner from local member list, cost: 1, note: Hash ring over the gossip view }
+      - { id: fast, name: Dead after 500 ms of silence, cost: 1, note: Very fast failover }
+    checks:
+      - { label: Load per worker stays flat, all: [swim], none: [alltoall, raftall], why: "All-to-all grows with N squared. With 600 voters, a leader must reach 300 machines for each change." }
+      - { label: One agreed owner per shard, all: [raft5], none: [ringown], why: "Each side of a partition computes its own ring from its own list. Ownership needs one agreed record." }
+      - { label: A paused old owner cannot write, all: [fencing], why: "A worker can pause, lose its lease and wake up in the middle of a write. Only the storage can stop it, by rejecting an old token." }
+      - { label: A 3-second pause is tolerated, all: [suspicion], none: [fast], why: "A 500 ms limit turns each garbage collection pause into a shard move." }
+      - { label: One machine can die, any: [raft5, raftall], why: "Five voters keep a majority with one or even two machines lost." }
+    model: [swim, suspicion, raft5, fencing]
+    why: "Total 11. Gossip finds likely deaths cheaply, five Raft nodes decide, and the token enforces the decision at the storage. The cheap local ring is tempting because it works on every day without a partition."
+    hint: "Which part protects the data if a worker sleeps for a minute and then continues in the middle of a write?"
+  - id: one-second-failover
+    type: explain
+    title: "\"Why not fail over in one second?\""
+    level: 4
+    audience: A client's head of infrastructure who wants failover in under one second
+    seconds: 90
+    prompt: "They say: \"Your cluster waits about 15 seconds before it replaces a node. Our old vendor promised one second. Why are you slower?\" Answer out loud."
+    rubric:
+      - Says plainly that a slow machine and a dead one look the same from outside
+      - Names the cost of a false alarm in their terms, such as extra load or a second outage
+      - Gives one concrete example of a healthy pause that lasts longer than a second
+      - Separates routing around a node, which can be fast, from replacing it, which should be slow
+      - Offers a next step with a measurement, and does not argue about the vendor
+    model: |
+      "When a machine goes quiet, nobody can tell at once whether it is dead or just busy. A Java service can pause for two seconds to clean up its
+      memory and then carry on. If we replaced it after one second, we would copy its data and move its traffic for nothing, on a busy
+      day, and that extra work could take down a healthy machine. So we do two things at different speeds. After about one second of silence, we stop
+      sending new requests to that machine, so your users should barely notice. We wait about fifteen seconds before we move its data,
+      because that is expensive to undo. I suggest we measure the pauses in your system this week. If the longest is three seconds, we can
+      safely bring the fifteen down, and I can show you the numbers behind it."
+    why: "A strong answer splits one demand into two decisions. Cheap, reversible actions can be fast. Expensive ones need more evidence."

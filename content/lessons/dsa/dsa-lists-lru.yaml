@@ -1,0 +1,462 @@
+id: dsa-lists-lru
+track: dsa
+title: Linked lists and designing LRU and LFU caches
+minutes: 40
+hook: |
+  "Design an LRU cache," says the interviewer. You have practised it, and it takes twelve minutes. Then she continues: "It runs on 64 threads. 95 percent of the calls are reads. Can the reads run in parallel?"
+  You want to say yes, because reads do not change anything. But look at your own `get`. It moves the entry to the front of a list. **In an LRU cache, every read is a write.** The real interview starts here.
+predict:
+  q: |
+    An LRU cache needs a hash map and a list. Why must the list be *doubly* linked? The map already takes you directly to the node.
+  a: |
+    To remove a node in O(1), you must change the `next` pointer of the node **before** it. In a singly linked list you can find that node only by walking from the head, which is O(n). The `prev` pointer is what makes "remove from the middle" constant.
+    (You could store the predecessor in the map instead, but then each move must also repair the map entries of the neighbours.)
+layers:
+  child: |
+    You have a small shelf for ten toys. When you play with a toy, you put it back on the left end. When a new toy comes and the shelf is full, you give away the toy at the right end. That is the toy that you have not touched for the longest time.
+  client: |
+    Fast memory is limited, so we must choose what to keep. One rule removes what nobody has used for the longest time. Another rule removes what was used the fewest times. The first adapts quickly when interests change. The second protects steady favourites.
+    The right choice depends on your traffic, and we can test both on a recording of it.
+  engineer: |
+    LRU is a hash map from key to node plus a doubly linked list in order of use, with O(1) get and put. LFU keeps one such list for each frequency plus the lowest frequency in use, and is also O(1). In production the hard part is not the algorithm but contention, because a hit changes shared order. Real caches therefore approximate:
+    they sample, batch or delay the updates.
+diagram:
+  caption: "LRU cache: the map finds the node, the list knows the order"
+  nodes:
+    - { id: map, label: Hash map, sub: key → node, x: 2, y: 0, kind: store }
+    - { id: head, label: Head sentinel, sub: never removed, x: 0, y: 2, kind: external }
+    - { id: a, label: Node A, sub: least recent, x: 1, y: 2, kind: service }
+    - { id: b, label: Node B, x: 2, y: 2, kind: service }
+    - { id: c, label: Node C, sub: most recent, x: 3, y: 2, kind: service }
+    - { id: tail, label: Tail sentinel, sub: never removed, x: 4, y: 2, kind: external }
+  edges:
+    - { from: map, to: a, dashed: true }
+    - { from: map, to: b, dashed: true }
+    - { from: map, to: c, dashed: true }
+    - { from: head, to: a }
+    - { from: a, to: b }
+    - { from: b, to: c }
+    - { from: c, to: tail }
+  steps:
+    - { focus: [map, b], say: "`get(B)`: the map leads directly to the node. No walking." }
+    - { focus: [a, b, c], say: "**Unlink**: A's next becomes C, and C's prev becomes A. Two pointer writes, because B knows both neighbours." }
+    - { focus: [b, c, tail], say: "**Insert** B before the tail sentinel. Now B is the most recent." }
+    - { focus: [head, a], say: "`put(D)` when full: the victim is always `head.next`. Here that is A." }
+    - { focus: [map, a], say: "Remove A from the list **and** from the map. The node must store its key, or you cannot find its map entry in O(1)." }
+    - { focus: [head, tail], say: "The sentinels mean that every real node always has two neighbours. The code needs no special case for an empty list, the first node or the last one." }
+sections:
+  - h: Three pointer habits
+    md: |
+      Linked lists are rare in daily work, but they show whether you can keep an invariant while the structure is changing.
+
+      1. **Use a dummy node** when the head may change. Then "insert at the front" and "delete the first node" are ordinary cases.
+      2. **Save before you overwrite.** In a reversal, the line `node.next = prev` destroys your only way forward. Say the invariant aloud: "`prev` is the head of the part that is already reversed, and `node` is the head of the rest."
+      3. **Fast and slow.** One pointer moves two steps, the other one step. When the fast one reaches the end, the slow one is in the middle. If they meet, there is a cycle.
+
+      A list costs you locality. Every node is a separate object, and each step may be a cache miss of around 100 ns. An array is usually faster, even for some inserts in the middle. Choose a linked list when you hold a direct reference to a node and must remove it in O(1).
+    reveal:
+      q: "Fast and slow meet inside a cycle. Why does a pointer from the head then meet the slow pointer exactly at the start of the cycle, if both move one step at a time?"
+      a: |
+        Let `a` be the distance from the head to the start of the cycle, `b` the distance from there to the meeting point, and `L` the length of the cycle. The fast pointer walked twice as far, so `2(a + b) = a + b + mL`, which gives `a = mL − b`. So walking `a` steps from the meeting point ends at the start of the cycle.
+  - h: LRU in one screen
+    md: |
+      ```python
+      class LRU:
+          def __init__(self, cap):
+              self.cap, self.map = cap, {}
+              self.head, self.tail = Node(), Node()          # head side: oldest
+              self.head.next, self.tail.prev = self.tail, self.head
+
+          def get(self, key):
+              node = self.map.get(key)
+              if node is None: return None
+              self._unlink(node); self._push(node)
+              return node.value
+
+          def put(self, key, value):
+              if key in self.map: self._unlink(self.map[key])
+              node = self.map[key] = Node(key, value)
+              self._push(node)
+              if len(self.map) > self.cap:
+                  old = self.head.next
+                  self._unlink(old); del self.map[old.key]
+      ```
+
+      Write `_unlink` and `_push` as two small functions, then the rest reads like the specification. Python's `OrderedDict` (`move_to_end`, `popitem(last=False)`) and the insertion order of a JavaScript `Map` give you the same behaviour in a few lines. Mention the shortcut, and then ask which version the interviewer wants to see.
+  - h: LFU, and the trick with the lowest frequency
+    md: |
+      LFU evicts the entry with the fewest uses and breaks ties by least recent use. A heap gives O(log n). For O(1), keep for each frequency a list of keys in order of use, and one number `minFreq`.
+
+      - **Hit**: move the key from list `f` to the end of list `f + 1`. If list `f` is now empty and `f` was `minFreq`, then `minFreq` becomes `f + 1`. The key that just moved is there.
+      - **New key**: evict from list `minFreq` if full, then insert with frequency 1 and set `minFreq = 1`.
+
+      So `minFreq` never needs a search. It moves up by exactly one, or it is reset to 1.
+    reveal:
+      q: "Why must you evict before you insert the new key?"
+      a: "The new key has frequency 1. If you insert first and then evict the lowest frequency, the victim can be the new key itself, or `minFreq` can already point to the wrong list."
+  - h: Which one is better?
+    md: |
+      | Traffic | LRU | LFU |
+      |---|---|---|
+      | A nightly job reads every row once | Bad: the scan pushes out all useful entries | Good: scanned rows have count 1 |
+      | Yesterday's news was read a million times | Good: it ages out | Bad: the old count protects it for a long time |
+      | New entry that will become popular | Good | Bad: it is the first victim |
+
+      Real systems mix the two. They let counts fade over time, or give new entries a small trial area first. Redis does not keep a full list at all: by default it samples five keys and evicts the best candidate among them, because pointers for each key cost memory.
+  - h: The follow-up about threads
+    md: |
+      A hit changes the list, so it needs an exclusive lock. A reader-writer lock does not help, because `get` is a writer. Useful answers all make the order a little less exact:
+
+      - **Shard** by hash of the key: 64 small caches with 64 locks. Each evicts its own oldest entry, not the global one.
+      - **Bump rarely**: move an entry only if its last move was long enough ago. An entry that is read 10,000 times a second does not need 10,000 moves.
+      - **Buffer hits**: each thread writes hits to a small buffer, and one thread applies them in batches. The Java library Caffeine does this.
+
+      Also never hold the lock while you *load* a missing value. Python's `functools.lru_cache` releases its lock before it calls your function, so two threads can calculate the same value at the same time. It accepts double work to avoid blocking everyone.
+real:
+  name: How memcached stopped moving entries on every read
+  md: |
+    Early memcached had one LRU list for each size class, and reads moved entries to the front under a lock. To reduce this, an entry was moved at most once every 60 seconds (`ITEM_UPDATE_INTERVAL` in its source code). The later design splits each list into HOT, WARM and COLD parts. New entries start in HOT. An entry is active if it was hit at least twice.
+    Most reads take no list lock. They leave a mark, and entries are moved later, when they reach the end of a part, largely by a background thread. Its design notes name two goals. The first is to protect active entries from scans that read many things once. The second is lower latency, because most reads no longer wait for the lock.
+numbers:
+  - { n: "4", what: "pointer writes to insert a node into a doubly linked list; removing one takes 2" }
+  - { n: "60 seconds", what: "memcached's minimum time between two moves of the same entry in the classic design" }
+  - { n: "5", what: "keys that Redis samples by default for each eviction" }
+say: |
+  "I use a hash map from key to node, and a doubly linked list in order of use. Get unlinks the node and pushes it at the recent end. Put does the same, and if we are over capacity it removes the node next to the head sentinel. The node stores its key so I can also delete the map entry. Everything is O(1).
+  With many threads, the problem is that every hit changes the list. I would first shard by key, then move an entry only if it has not been moved recently. We lose exact LRU order, which nobody needs, and reads stop waiting for each other."
+traps:
+  - "Proposing a reader-writer lock for an LRU cache. A read changes the order, so it needs the write lock."
+  - "Forgetting to store the key in the node. At eviction you hold the node and need the key."
+  - "Updating an existing key without moving it to the recent end, or evicting something although the size did not grow."
+  - "Finding the new `minFreq` with a loop over all frequencies. It is always `minFreq + 1` or 1."
+cards:
+  - { q: "Why does LRU need a doubly linked list?", a: "To unlink a node from the middle in O(1), you need its predecessor." }
+  - { q: "Why does each LRU node store its key?", a: "At eviction you start from the list and must delete the entry from the map." }
+  - { q: "In O(1) LFU, how does minFreq change?", a: "It rises by one when its list becomes empty after a hit, and it is 1 after each insert of a new key." }
+  - { q: "Which traffic ruins LRU?", a: "A long scan of entries that are read once. It pushes out everything useful." }
+  - { q: "Which traffic ruins plain LFU?", a: "A change of interest. Old favourites keep high counts, and new entries are evicted first." }
+  - { q: "Name three ways to reduce lock contention in an LRU cache.", a: "Shard by key, move entries only occasionally, or buffer hits and apply them in batches." }
+  - { q: "What do sentinel nodes remove?", a: "All special cases for an empty list and for the first or last node." }
+links:
+  - { t: "memcached: segmented LRU design notes", u: "https://github.com/memcached/memcached/blob/master/doc/new_lru.txt" }
+  - { t: "CPython functools: lru_cache source", u: "https://github.com/python/cpython/blob/main/Lib/functools.py" }
+games:
+  - id: reverse-the-middle
+    type: fill
+    title: Reverse the middle of a list
+    level: 3
+    lang: python
+    prompt: |
+      Reverse only the nodes from position `left` to position `right` (counted from 1), in one pass. In each round, take the node after `tail` and move it to the front of the section.
+    text: |
+      def reverse_between(head, left, right):
+          dummy = Node(0, head)
+          before = dummy
+          for _ in range(left - 1):
+              before = before.next
+          tail = before.next                 # will end up last in the section
+          for _ in range(right - left):
+              moved = ___1___.next
+              tail.next = ___2___.next
+              moved.next = ___3___
+              before.next = ___4___
+          return ___5___
+    blanks: [[tail], [moved], [before.next], [moved], [dummy.next]]
+    bank: [before, tail.next, head, dummy]
+    why: |
+      `tail` never changes, but it moves back one place in each round. The tempting error in blank 3 is `tail`: it is right in the first round only. After that, the front of the section is `before.next`, not `tail`. Returning `head` fails when `left` is 1, because the head has changed. That is the reason for the dummy node.
+    hint: "Draw 1 → 2 → 3 → 4 with left = 2 and right = 4. Do two rounds on paper."
+  - id: evicts-the-new-one
+    type: bug
+    title: The cache that forgets new entries
+    level: 4
+    lang: python
+    prompt: |
+      Tests that never fill the cache pass. Once it is full, each newly added key is a miss on the next read, and the keys that should have been evicted are still found. Which line is at fault? (`get` is not shown and is correct.)
+    code: |
+      class LRU:
+          def __init__(self, cap):
+              self.cap, self.map = cap, {}
+              self.head, self.tail = Node(None, None), Node(None, None)
+              self.head.next, self.tail.prev = self.tail, self.head
+
+          def put(self, key, value):
+              if key in self.map:
+                  self._unlink(self.map[key])
+              node = Node(key, value)
+              self.map[key] = node
+              self._push_recent(node)
+              if len(self.map) > self.cap:
+                  oldest = self.head.next
+                  self._unlink(oldest)
+                  del self.map[key]
+    bug: "            del self.map[key]"
+    fix: |
+      ```python
+      del self.map[oldest.key]
+      ```
+    why: |
+      The list correctly drops the oldest node, but the map drops the *new* key. So the new entry stays in the list and cannot be found, while the old key still leads to a node that is no longer in the list. A later `get` of that old key would unlink it a second time and damage the list.
+      List and map must always hold the same keys. This is why every node stores its key.
+    hint: "At eviction, which two structures must change, and for which key?"
+  - id: lfu-trace
+    type: trace
+    title: Follow an LFU cache
+    level: 4
+    prompt: "Capacity is 3. The victim is the key with the fewest uses. Ties go to the least recently used key. A `put` of a new key counts as its first use."
+    setup: |
+      `put a`, `put b`, `put c`, `get a`, `get b`, `get a`
+    steps:
+      - { q: "What is the frequency of a?", a: ["3"], why: "One put and two gets." }
+      - { q: "What is minFreq now?", a: ["1"], why: "c has been used only once, by its put." }
+      - { q: "`put d`. Which key is evicted?", a: ["c"], why: "c is the only key with frequency 1. LRU would also choose c here, so this step alone does not show the difference." }
+      - { q: "`get d`. What is minFreq afterwards?", a: ["2"], why: "d moves from list 1 to list 2. List 1 is empty and was the lowest, so minFreq goes up by one. No search is needed." }
+      - { q: "`put e`. Which key is evicted?", a: ["b"], why: "b and d both have frequency 2. b was used less recently." }
+      - { q: "`get b` returns a miss. What is minFreq?", a: ["1"], why: "The insert of e set it to 1. A miss changes nothing." }
+      - { q: "`put f`. Which key is evicted, and what does this show?", a: ["e: a new key is the first victim"], options: ["e: a new key is the first victim", "d: it has been in the cache longest without a hit", "a: it was used least recently", "f: it is not stored, because the cache is full"], why: "e has frequency 1. Under plain LFU, new keys push each other out while an old favourite stays. This is why real caches let counts fade, or give new entries a trial area." }
+    why: "At the last step, LRU would evict a, because its last use is the oldest. LFU keeps a for its three uses. Whether that is good depends on whether a is still popular."
+  - id: sixty-four-threads
+    type: choice
+    title: 64 threads and one list
+    level: 5
+    prompt: |
+      An in-process LRU cache has a hash map, a linked list and one mutex. 95 percent of the calls are hits. With 64 threads, a profile shows that most of the time is spent waiting for the mutex. An eviction order that is only *roughly* least recently used is acceptable.
+      Which changes really reduce the waiting and stay correct? Select all that apply.
+    options:
+      - { t: "Split it into 64 independent caches by hash of the key, each with its own mutex", ok: true, why: "Threads that use different keys rarely meet. One very hot key still sends everyone to one shard, so say that too." }
+      - { t: "Keep a timestamp in each entry, and move the entry in the list only if its last move was over a minute ago", ok: true, why: "A popular entry is moved once a minute instead of on every read. The other hits need only a safe map lookup, for example under a shared lock." }
+      - { t: "Write each hit to a small buffer for the thread, and let one thread apply the buffers in batches", ok: true, why: "One lock covers many moves. If a buffer is full, you may even drop hits, because the order is approximate anyway." }
+      - { t: "Replace the mutex with a reader-writer lock, and take the read lock in get", why: "`get` unlinks and pushes a node. Two threads that do this under a shared lock corrupt the list." }
+      - { t: "Replace the hand-written list with a library's ordered map that supports move-to-end", why: "It is less code, but each hit still changes one shared order and still needs the exclusive lock." }
+      - { t: "Double the capacity, so that fewer calls miss", why: "95 percent are hits already, and the hits are the calls that wait. More hits do not shorten the queue for the lock." }
+    why: "The cause is that a hit writes to shared state. Good answers make this write rarer, smaller, or private to a shard or thread. All of them give up some accuracy in the order, and the prompt allows that."
+    hint: "For each option ask: how many exclusive lock operations does one hit still need?"
+  - id: lru-by-size
+    type: code
+    title: LRU cache with a size limit
+    level: 4
+    prompt: |
+      A cache for images is limited by total **size**, not by the number of entries. Run a list of operations and return the results of the `get` calls in order, with `null` for a miss.
+
+      - `["get", key]` returns the value and makes the entry the most recent.
+      - `["put", key, value, size]` stores the entry and makes it the most recent. An existing entry with this key is replaced. Then remove least recent entries until the total size is at most `capacity`.
+      - If `size > capacity`, the new entry is not stored. An old entry with the same key is still removed, because it is out of date. Other entries stay.
+
+      Sizes are at least 1. Each operation must be O(1) on average over the whole run. Build the list yourself: in an interview, you will be asked to.
+    fn: runCache
+    starter: |
+      // capacity: number, ops: ["get", key] | ["put", key, value, size]
+      function runCache(capacity, ops) {
+        return []
+      }
+    tests:
+      - {"in": [3, [["put", "a", 1, 1], ["put", "b", 2, 1], ["put", "c", 3, 1], ["get", "a"], ["put", "d", 4, 1], ["get", "b"], ["get", "a"]]], "out": [1, null, 1]}
+      - {"in": [5, [["put", "a", 1, 2], ["put", "b", 2, 2], ["put", "c", 3, 1], ["put", "d", 4, 3], ["get", "a"], ["get", "b"], ["get", "c"], ["get", "d"]]], "out": [null, null, 3, 4]}
+      - {"in": [4, [["put", "a", 1, 2], ["put", "b", 2, 2], ["put", "a", 9, 3], ["get", "b"], ["get", "a"]]], "out": [null, 9]}
+      - {"in": [3, [["put", "a", 1, 1], ["put", "b", 2, 1], ["put", "a", 5, 7], ["get", "a"], ["get", "b"]]], "out": [null, 2]}
+      - {"in": [2, [["get", "x"]]], "out": [null]}
+      - {"in": [3, [["put", "a", 0, 1], ["put", "b", 0, 1], ["get", "a"], ["put", "c", 0, 2], ["get", "a"], ["get", "b"], ["get", "c"]]], "out": [0, 0, null, 0]}
+      - {"in": [4, [["put", "a", 1, 1], ["put", "b", 2, 1], ["put", "a", 3, 1], ["put", "c", 4, 3], ["get", "a"], ["get", "b"], ["get", "c"]]], "out": [3, null, 4]}
+      - {"in": [7, [["put", "a", 0, 2], ["put", "a", 1, 3], ["get", "a"], ["put", "c", 3, 2], ["get", "c"], ["get", "f"], ["put", "c", 6, 3], ["get", "a"], ["put", "f", 8, 2], ["get", "e"], ["get", "d"], ["get", "f"], ["put", "d", 12, 4], ["get", "e"], ["put", "b", 14, 3], ["put", "b", 15, 2], ["put", "d", 16, 1], ["get", "b"], ["put", "f", 18, 3], ["get", "d"], ["put", "a", 20, 4], ["put", "e", 21, 3], ["get", "e"], ["get", "c"], ["get", "b"], ["get", "d"], ["put", "c", 26, 3], ["get", "b"], ["get", "c"], ["get", "b"], ["get", "d"], ["put", "c", 31, 2], ["put", "b", 32, 1], ["get", "a"], ["get", "a"], ["get", "e"], ["get", "a"], ["get", "f"], ["put", "e", 38, 2], ["put", "f", 39, 4]]], "out": [1, 3, null, 1, null, null, 8, null, 15, 16, 21, null, null, null, null, 26, null, null, null, null, 21, null, null]}
+    solution: |
+      function runCache(capacity, ops) {
+        const map = new Map()
+        const head = {}, tail = {}                      // sentinels: head side is the least recent
+        head.next = tail; tail.prev = head
+        let used = 0
+
+        const unlink = node => { node.prev.next = node.next; node.next.prev = node.prev }
+        const push = node => {
+          node.prev = tail.prev; node.next = tail
+          tail.prev.next = node; tail.prev = node
+        }
+        const remove = node => { unlink(node); map.delete(node.key); used -= node.size }
+
+        const out = []
+        for (const [op, key, value, size] of ops) {
+          const node = map.get(key)
+          if (op === 'get') {
+            if (!node) { out.push(null); continue }
+            unlink(node); push(node)
+            out.push(node.value)
+          } else {
+            if (node) remove(node)
+            if (size > capacity) continue
+            const fresh = { key, value, size }
+            map.set(key, fresh); push(fresh); used += size
+            while (used > capacity) remove(head.next)
+          }
+        }
+        return out
+      }
+    python: |
+      class Node:
+          def __init__(self, key=None, value=None, size=0):
+              self.key, self.value, self.size = key, value, size
+              self.prev = self.next = None
+
+      def runCache(capacity, ops):
+          nodes, used, out = {}, 0, []
+          head, tail = Node(), Node()                   # head side is the least recent
+          head.next, tail.prev = tail, head
+
+          def unlink(node):
+              node.prev.next, node.next.prev = node.next, node.prev
+
+          def push(node):
+              last = tail.prev
+              node.prev, node.next = last, tail
+              last.next = tail.prev = node
+
+          def remove(node):
+              nonlocal used
+              unlink(node)
+              del nodes[node.key]
+              used -= node.size
+
+          for op, key, *rest in ops:
+              node = nodes.get(key)
+              if op == "get":
+                  if node:
+                      unlink(node)
+                      push(node)
+                  out.append(node.value if node else None)
+                  continue
+              if node:
+                  remove(node)
+              value, size = rest
+              if size > capacity:
+                  continue
+              nodes[key] = Node(key, value, size)
+              push(nodes[key])
+              used += size
+              while used > capacity:
+                  remove(head.next)
+          return out
+    hints:
+      - "Write two helpers first: `unlink(node)` and `push(node)`. With a sentinel at each end, neither needs an `if`."
+      - "One put may evict many entries. Why is the cost per operation still O(1) on average?"
+      - "Check the replace case: subtract the old size before you add the new one."
+      - "Can the eviction loop ever remove the entry that you just added?"
+    complexity: "O(1) amortised per operation, O(entries) memory"
+    say: |
+      "I keep a map to nodes, a doubly linked list with two sentinels, and the used size. Get is unlink and push. Put removes any old entry, adds the new one, and evicts from the head until the size fits. One put can evict many entries, but each entry is evicted at most once, so it is constant amortised.
+      I reject an entry that is larger than the whole cache first, otherwise it would empty the cache and still not fit."
+    why: "The stale case is the real test. If an oversized `put` left the old value in place, readers would get an image that the caller had already replaced. Also test values such as `0`: a check like `if (!value)` would turn a hit into a miss."
+  - id: lfu-constant-time
+    type: code
+    title: LFU cache in constant time
+    level: 5
+    prompt: |
+      Run a list of operations on an LFU cache that holds at most `capacity` entries. Return the results of the `get` calls in order, with `null` for a miss.
+
+      - `["get", key]` counts as a use if the key exists.
+      - `["put", key, value]` updates an existing key, which also counts as a use. A new key starts with one use. If the cache is full, first evict the key with the **fewest uses**. If several have the same count, evict the **least recently used** of them.
+      - `capacity` may be 0. An evicted key loses its count.
+
+      Each operation must be O(1). A heap or a scan over the frequencies is too slow.
+    fn: runLfu
+    starter: |
+      // capacity: number, ops: ["get", key] | ["put", key, value]
+      function runLfu(capacity, ops) {
+        return []
+      }
+    tests:
+      - {"in": [2, [["put", "a", 1], ["put", "b", 2], ["get", "a"], ["put", "c", 3], ["get", "b"], ["get", "c"], ["put", "d", 4], ["get", "a"], ["get", "c"], ["get", "d"]]], "out": [1, null, 3, null, 3, 4]}
+      - {"in": [0, [["put", "a", 1], ["get", "a"]]], "out": [null]}
+      - {"in": [1, [["put", "a", 1], ["get", "a"], ["get", "a"], ["put", "b", 2], ["get", "a"], ["get", "b"]]], "out": [1, 1, null, 2]}
+      - {"in": [2, [["put", "a", 1], ["put", "b", 2], ["put", "a", 3], ["put", "c", 4], ["get", "b"], ["get", "a"], ["get", "c"]]], "out": [null, 3, 4]}
+      - {"in": [3, [["put", "a", 1], ["put", "b", 2], ["put", "c", 3], ["get", "a"], ["get", "b"], ["get", "c"], ["put", "d", 4], ["get", "a"], ["get", "b"], ["get", "c"], ["get", "d"]]], "out": [1, 2, 3, null, 2, 3, 4]}
+      - {"in": [2, [["put", "a", 0], ["get", "a"], ["put", "b", 0], ["get", "b"], ["put", "c", 7], ["get", "a"], ["get", "b"], ["get", "c"]]], "out": [0, 0, null, 0, 7]}
+      - {"in": [2, [["get", "z"]]], "out": [null]}
+      - {"in": [3, [["put", "c", 0], ["get", "d"], ["put", "e", 2], ["put", "a", 3], ["put", "e", 4], ["get", "e"], ["put", "e", 6], ["put", "e", 7], ["put", "a", 8], ["put", "e", 9], ["get", "b"], ["get", "a"], ["put", "c", 12], ["put", "d", 13], ["get", "e"], ["put", "a", 15], ["get", "b"], ["get", "a"], ["put", "a", 18], ["put", "e", 19], ["put", "a", 20], ["put", "a", 21], ["get", "d"], ["put", "a", 23], ["put", "b", 24], ["get", "b"], ["get", "d"], ["get", "d"], ["put", "c", 28], ["put", "e", 29], ["get", "b"], ["get", "b"], ["put", "c", 32], ["get", "b"], ["get", "a"], ["put", "a", 35], ["get", "d"], ["get", "e"], ["get", "d"], ["put", "a", 39], ["get", "e"], ["put", "a", 41], ["get", "a"], ["put", "a", 43], ["put", "d", 44], ["get", "d"], ["get", "b"], ["get", "a"], ["get", "e"], ["get", "c"], ["get", "e"], ["put", "a", 51], ["get", "b"], ["get", "d"], ["get", "b"], ["put", "d", 55], ["get", "d"], ["get", "b"], ["get", "d"], ["get", "c"]]], "out": [null, 4, null, 8, 9, null, 15, 13, 24, null, null, null, null, null, 23, null, 29, null, 29, 41, 44, null, 43, 29, null, 29, null, 44, null, 55, null, 55, null]}
+    solution: |
+      function runLfu(capacity, ops) {
+        const value = new Map(), uses = new Map()
+        const byUses = new Map()                         // uses -> Set of keys, oldest use first
+        let min = 0
+
+        const add = (key, n) => {
+          if (!byUses.has(n)) byUses.set(n, new Set())
+          byUses.get(n).add(key)
+          uses.set(key, n)
+        }
+        const touch = key => {
+          const n = uses.get(key), group = byUses.get(n)
+          group.delete(key)
+          if (group.size === 0) {
+            byUses.delete(n)
+            if (min === n) min = n + 1                   // the key moves there now
+          }
+          add(key, n + 1)
+        }
+
+        const out = []
+        for (const [op, key, val] of ops) {
+          if (op === 'get') {
+            if (!value.has(key)) { out.push(null); continue }
+            touch(key)
+            out.push(value.get(key))
+          } else if (value.has(key)) {
+            value.set(key, val)
+            touch(key)
+          } else if (capacity > 0) {
+            if (value.size === capacity) {
+              const group = byUses.get(min), victim = group.values().next().value
+              group.delete(victim)
+              if (group.size === 0) byUses.delete(min)
+              value.delete(victim); uses.delete(victim)
+            }
+            value.set(key, val)
+            add(key, 1)
+            min = 1
+          }
+        }
+        return out
+      }
+    python: |
+      from collections import OrderedDict, defaultdict
+
+      def runLfu(capacity, ops):
+          value, uses, out = {}, {}, []
+          by_uses = defaultdict(OrderedDict)             # uses -> keys, oldest use first
+          low = 0
+
+          def touch(key):
+              nonlocal low
+              n = uses[key]
+              del by_uses[n][key]
+              if not by_uses[n]:
+                  del by_uses[n]
+                  if low == n:
+                      low = n + 1
+              uses[key] = n + 1
+              by_uses[n + 1][key] = True
+
+          for op, key, *rest in ops:
+              if op == "get":
+                  if key in value:
+                      touch(key)
+                  out.append(value.get(key))
+              elif key in value:
+                  value[key] = rest[0]
+                  touch(key)
+              elif capacity > 0:
+                  if len(value) == capacity:
+                      victim, _ = by_uses[low].popitem(last=False)
+                      if not by_uses[low]:
+                          del by_uses[low]
+                      del value[victim], uses[victim]
+                  value[key], uses[key], low = rest[0], 1, 1
+                  by_uses[1][key] = True
+          return out
+    hints:
+      - "Group keys by number of uses. Inside a group, keep them in order of last use. Which JavaScript structure keeps insertion order and deletes in O(1)?"
+      - "Keep one number for the lowest use count. After a hit empties the lowest group, where must the next lowest be?"
+      - "Evict before you insert the new key, then set the lowest count to 1."
+      - "If you delete a key and add it again to a `Set`, it goes to the end of the order."
+    complexity: "O(1) expected per operation, O(capacity) memory"
+    say: |
+      "I keep three maps: key to value, key to use count, and use count to an ordered set of keys. A hit moves the key from group n to the end of group n plus one. I also keep the lowest count. When a hit empties the lowest group, the new lowest is exactly one more, because the key that moved is there. When I insert a new key, the lowest is one. So I never search.
+      The weakness is that old counts never fade, so in production I would let them decay."
+    why: "Each group is a small LRU cache, built from an ordered set instead of a hand-written list. The proof that `min` never needs a search is what the interviewer wants to hear. Without it, the code looks like luck."

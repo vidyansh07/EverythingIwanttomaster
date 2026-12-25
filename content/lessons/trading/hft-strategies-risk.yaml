@@ -1,0 +1,305 @@
+id: hft-strategies-risk
+track: trading
+title: Market making, risk checks and kill switches
+minutes: 35
+hook: |
+  A trading program offers to buy at 10.00 and to sell at 10.01, all day, in 3,000 stocks. It earns a fraction of a cent on each
+  share. Then the price of oil jumps. For 40 microseconds its old quotes are still standing, and faster firms take
+  every one. A week of small gains is gone in less time than a blink. **Making the money is a pricing problem. Keeping
+  it is an engineering problem.**
+predict:
+  q: |
+    A trading firm wants a big red button that stops everything. Where should that button act: inside each trading program, or
+    somewhere else? What must it do besides stopping new orders?
+  a: |
+    Outside the programs, at the gateway that every order passes. The program is the thing that has gone wrong, so you
+    cannot rely on it to stop itself. It must also **cancel the orders that are already waiting** at the exchanges. And it leaves
+    you with whatever you already bought, which people must then handle.
+layers:
+  child: |
+    You run a stall that buys toys for 9 coins and sells them for 10. It is a good job, until someone hears before you
+    do that a toy is now worth 5 and sells you a whole bag for 9 each. So you watch the news, never hold too many of one
+    toy, and have a rule that closes the stall if something looks wrong.
+  client: |
+    A market maker earns a little for always being ready to trade. The danger is an old price, too large a position, or a
+    program that repeats a mistake thousands of times a second. So each order passes a checkpoint that the trading program
+    cannot skip, and a separate switch can stop everything.
+  engineer: |
+    Expected profit per share is half the spread plus rebates, minus adverse selection, fees and inventory risk. Controls sit in layers with
+    independent failure modes: strategy limits, an inline gateway check on worst-case exposure, venue-side
+    protections, and an out-of-band monitor fed by the exchange's own copy of the fills.
+diagram:
+  caption: No order reaches the exchange without passing the gate
+  nodes:
+    - { id: strat, label: Strategies, sub: own soft limits, x: 0, y: 1, kind: compute }
+    - { id: gate, label: Risk gate, sub: inline hard limits, x: 2, y: 1, kind: service }
+    - { id: exch, label: Exchanges, sub: "bands, cancel on drop", x: 4, y: 1, kind: external }
+    - { id: drop, label: Drop copy, sub: independent fill feed, x: 4, y: 3, kind: queue }
+    - { id: mon, label: Risk monitor, sub: firm-wide position, x: 2, y: 3, kind: compute }
+    - { id: human, label: Risk officer, x: 0, y: 3, kind: actor }
+  edges:
+    - { from: strat, to: gate, label: every order }
+    - { from: gate, to: exch, label: allowed only }
+    - { from: exch, to: drop, label: fills }
+    - { from: drop, to: mon }
+    - { from: mon, to: gate, label: auto kill }
+    - { from: human, to: mon, label: manual kill }
+  steps:
+    - { focus: [strat], say: "Each strategy has its own limits. They are useful, but they share the strategy's bugs." }
+    - { focus: [gate], say: "The gate checks price, size, rate and worst-case position. It is a separate process with no way around it." }
+    - { focus: [exch], say: "Venues add their own protection, such as price bands and cancelling a client's orders when its session drops." }
+    - { focus: [drop, mon], say: "The exchange also sends a separate copy of each fill. The monitor builds positions from that, not from what strategies claim." }
+    - { focus: [mon, gate], say: "If positions, losses or fill counts pass a limit, the monitor tells the gate to stop. No strategy has to agree." }
+    - { focus: [human, mon], say: "A person can do the same with one action, and does not need a meeting first." }
+sections:
+  - h: How a market maker earns and loses
+    md: |
+      A market maker keeps a **bid** and an **ask** in the market and hopes to be hit on both sides equally. For each share:
+
+      `profit ≈ half the spread + rebate − fees − adverse selection − cost of inventory`
+
+      **Adverse selection** is the important term. The people who trade with you are not random. When your quote is
+      wrong, everyone who knows it trades with you at once. When it is right, you wait.
+
+      **Inventory** is what you hold after uneven trading. If you have bought too much, you do not argue with the market. You **skew**:
+      lower both quotes a little, so that your ask looks attractive and your bid does not. The next trades bring you back towards zero.
+    reveal:
+      q: Two firms have the same pricing model. One cancels in 5 µs and the other in 50 µs. Can the slower one quote the same spread?
+      a: |
+        Not for long. Its old quotes stand ten times longer after each price jump, so it is hit by informed traders more often.
+        It must quote a wider spread or less size to survive. That is how speed turns into price.
+  - h: Other strategies in one table
+    md: |
+      | Strategy | Idea | Main risk |
+      |---|---|---|
+      | Market making | Earn the spread on both sides | Old quotes, inventory |
+      | ETF or index arbitrage | A fund and its parts should have the same value | One leg fills and the other does not |
+      | Cross-venue latency arbitrage | React to a price on one venue before another updates | Losing the race, very high fixed cost |
+      | Statistical arbitrage | Related prices usually return to a normal gap | The relation breaks, and everyone leaves together |
+
+      A study of the London Stock Exchange by Aquilina, Budish and O'Neill found latency races about once a minute in each large
+      stock. The typical race lasted 5 to 10 microseconds, and races held about 20 percent of volume.
+  - h: Checks before the order leaves
+    md: |
+      US brokers with market access must have controls under **SEC Rule 15c3-5**. They include limits set in advance and applied
+      **before** an order goes out, under the broker's direct and exclusive control. A sensible gate checks:
+
+      - **Price collar**: is the price close to a fresh reference price? If the reference is old, reject.
+      - **Size and value** of a single order, for typing errors and unit errors.
+      - **Position**, counting *open orders that could still fill*, not only what you hold.
+      - **Order rate and repetition**, per strategy and for the whole firm. Runaway loops send orders that are all small and valid.
+      - **Restricted list and permissions**.
+
+      Done well, this takes well under a microsecond in software and less in hardware. Keep the counters in local memory. A
+      gate that calls a remote database is too slow, and it fails when the network does.
+  - h: Limits of the exchange's own protection
+    md: |
+      Venues protect the market, not your firm. In the US, **limit up, limit down** bands stop trades too far from a stock's recent average price: 5 percent for
+      large stocks above $3 during most of the day. If the price stays at the band for 15 seconds, trading pauses for five
+      minutes. For the whole market, falls of 7, 13 and 20 percent in the S&P 500 stop trading.
+
+      A runaway program can ruin you far inside those bands. It needs only to pay a one-cent spread millions of times. So treat venue controls as the last
+      layer and never as the first.
+  - h: Kill switches that work
+    md: |
+      Design it for the day when things are already broken.
+
+      1. **It acts outside the faulty process**, at the gate and at the exchange.
+      2. **It cancels resting orders** as well as blocking new ones.
+      3. **It fails safe.** Strategies must renew a permission every second or so. If the monitor dies, permissions run out. This is
+         a dead man's switch. Exchanges offer something similar, *cancel on disconnect*.
+      4. **It has levels**: strategy, trader, whole firm. A tool that only stops everything will be used too late.
+      5. **It is rehearsed.** A button nobody has pressed is a guess.
+
+      After the kill you still hold a position. Stopping is not the same as being safe: block orders that *increase* risk, and leave a
+      controlled route to reduce it.
+real:
+  name: The flash crash of 6 May 2010
+  md: |
+    At 2:32 pm a large fund started a program to sell **75,000 E-mini S&P 500 futures**, worth about $4.1 billion. The joint SEC and
+    CFTC report says that it aimed for 9 percent of the last minute's volume, **without regard to price or time**. Fast
+    firms bought, then sold to each other. In 14 seconds they traded 27,000 contracts while adding only about 200 to their
+    net position. That activity raised volume, so the program sold faster. At 2:45:28 the exchange's automatic check paused
+    trading for **5 seconds**. Prices then began to recover. A feedback loop had taken volume as proof of buyers, and a short pause broke it.
+numbers:
+  - { n: 5 seconds, what: "CME pause that ended the slide in the E-mini on 6 May 2010" }
+  - { n: "0.42 bp", what: "of all trading value goes to latency-arbitrage profits, in the London study (1 bp = 0.01 percent)" }
+  - { n: "7 / 13 / 20 %", what: "S&P 500 falls that trigger the three US market-wide circuit breakers" }
+say: |
+  "A market maker earns half the spread and loses to adverse selection, so its main risk is a stale quote, then inventory.
+  For the engineering, I assume the strategy will go wrong. So hard limits sit in a separate gate that every order must pass:
+  price collar, size, order rate and worst-case position including open orders. A separate monitor rebuilds positions
+  from the exchange's drop copy and can close the gate without the strategy's help. The kill switch also cancels
+  resting orders and fails safe if its own heartbeat stops. Then people reduce the position under control. I would rehearse it
+  every month."
+traps:
+  - "Checking filled positions only. A thousand open orders can all fill in the same millisecond."
+  - "Putting the kill switch in the strategy process, which is the part you no longer trust."
+  - "Thinking small orders are harmless. The rate is the danger, so limit counts and total value too."
+  - "Talking about how to beat the market in an interview for an engineering role. Talk about failure and control."
+cards:
+  - { q: "What is adverse selection?", a: "Your quote is hit most often when it is wrong, because informed traders choose when to trade with you." }
+  - { q: "A market maker holds too many shares. How does it skew its quotes?", a: "It lowers both bid and ask, so that selling becomes more likely and buying less." }
+  - { q: "Why must a position check include open orders?", a: "All of them could fill before the next check. The limit must hold in the worst case." }
+  - { q: "Why take positions from a drop copy?", a: "It comes from the exchange, so it stays right even when the strategy's own records are wrong." }
+  - { q: "What makes a kill switch fail safe?", a: "Permission to trade expires unless it is renewed, so a dead monitor stops trading." }
+  - { q: "What is left after a successful kill?", a: "The position you already have. You need a controlled way to reduce it." }
+  - { q: "Which feedback loop drove the 2010 flash crash?", a: "The sell program followed volume, and its own selling plus fast trading raised the volume." }
+links:
+  - { t: "SEC and CFTC: findings on the events of 6 May 2010", u: "https://www.sec.gov/files/marketevents-report.pdf" }
+  - { t: "Quantifying the High-Frequency Trading Arms Race (NBER)", u: "https://www.nber.org/papers/w29011" }
+  - { t: "17 CFR 240.15c3-5, the market access rule", u: "https://www.ecfr.gov/current/title-17/chapter-II/part-240/subject-group-ECFRc8401dcba174f73/section-240.15c3-5" }
+games:
+  - id: toxic-share
+    type: estimate
+    title: How much informed flow can you survive?
+    level: 4
+    prompt: |
+      You quote a **1-cent** spread around the fair price and get a rebate of **$0.0020** a share when your quote is hit. After most fills the
+      fair price stays where it is. After an **informed** fill it moves **2 cents** against you. Ignore other costs. What percentage of your
+      fills can be informed before you lose money on average?
+    calc: "(0.005+0.002)/0.02*100"
+    answer: 35
+    unit: "%"
+    within: 1.1
+    steps:
+      - "Each fill earns half the spread plus the rebate: `$0.0050 + $0.0020 = $0.0070`."
+      - "An informed fill also loses `$0.0200`. On average you lose `p × 0.0200`."
+      - "Break even: `0.0070 = p × 0.0200`, so `p = 0.35`, or 35 percent."
+      - "Without the rebate it would be 25 percent, so the exchange's price list changes who can afford to quote."
+    why: "If your cancels get slower, p goes up, because you are hit after more of the price jumps. This formula connects microseconds to money."
+  - id: position-check
+    type: bug
+    title: The limit that was passed anyway
+    level: 5
+    lang: python
+    prompt: "The position limit is 10,000 shares. The account ended the morning long 50,000. Releasing `open_qty` after a cancel is handled elsewhere and works. Which line allows it?"
+    code: |
+      class RiskGate:
+          def check(self, order):
+              if not 0 < order.qty <= self.max_order_qty:
+                  return "REJECT size"
+              if self.ref.age_ms() > 500 or abs(order.price - self.ref.price) > self.collar:
+                  return "REJECT price"
+              signed = order.qty if order.side == "BUY" else -order.qty
+              worst = self.position + signed
+              if abs(worst) > self.max_position:
+                  return "REJECT position"
+              self.open_qty[order.side] += order.qty
+              return "OK"
+
+          def on_fill(self, side, qty):
+              self.open_qty[side] -= qty
+              self.position += qty if side == "BUY" else -qty
+    bug: "        worst = self.position + signed"
+    fix: |
+      Assume that every open order on the same side fills:
+      ```python
+      worst = self.position + signed
+      worst += self.open_qty["BUY"] if order.side == "BUY" else -self.open_qty["SELL"]
+      ```
+    why: |
+      Ten buys of 5,000 pass one after another, because each compares only itself with the current position of 0. Then they all fill.
+      The gate even keeps `open_qty`, but never reads it. Do not subtract open sells from open buys: in the worst case only one side
+      fills.
+    hint: "What does the gate know about the orders it approved a millisecond ago?"
+  - id: control-to-failure
+    type: match
+    title: Which control catches it?
+    level: 3
+    prompt: "Each accident passes most checks. Match it to the control that stops it first."
+    pairs:
+      - { l: "A trader types 1000000 shares, not 10000, at the correct price", r: Maximum size per order }
+      - { l: "A loop sends the same valid 100-share order 40,000 times in a minute", r: Order rate limit }
+      - { l: "A price sent in cents is read as dollars", r: Price collar around a fresh reference }
+      - { l: "The strategy server loses power with 900 quotes in the market", r: Cancel on disconnect }
+      - { l: "Six strategies each stay inside their limit and all buy the same stock", r: Firm-wide position limit }
+      - { l: "A strategy's own records miss half of its fills", r: Reconciliation with the drop copy }
+    decoys: [Larger server]
+    why: "No single check covers this list. The controls are useful because they fail in different ways."
+  - id: risk-stack
+    type: design
+    title: Build the safety layer
+    level: 5
+    prompt: "A firm runs 40 strategies written by different teams. Design controls that still work when a strategy is wrong, frozen or cut off."
+    budget: 10
+    unit: engineering weeks
+    needs:
+      - A wrongly priced order never leaves the building
+      - A loop of small valid orders stops within a second
+      - Total position is known even if a strategy's records are wrong
+      - Trading can be stopped without help from the strategy
+      - A server that loses its connection leaves no quotes behind
+    parts:
+      - { id: gate, name: Inline gateway checks, cost: 3, note: "Price, size and position before sending" }
+      - { id: rate, name: Per-strategy order throttle, cost: 1, note: "Counted at the gateway, per second" }
+      - { id: drop, name: Drop-copy position monitor, cost: 3, note: Uses the exchange's record of fills }
+      - { id: kill, name: Gateway kill switch, cost: 2, note: "Blocks, then cancels all" }
+      - { id: cod, name: Cancel on disconnect, cost: 1, note: Exchange feature that must be switched on }
+      - { id: lib, name: Shared limits library, cost: 2, note: Each team links it into its strategy }
+      - { id: dash, name: Live profit dashboard, cost: 2, note: Watched by the trading desk }
+      - { id: ml, name: Anomaly model, cost: 4, note: Learns normal order patterns }
+    checks:
+      - { label: Bad prices are blocked before sending, all: [gate], why: "A dashboard or model sees the order after it has left. A library can be skipped or outdated in one of 40 programs." }
+      - { label: A runaway loop is stopped, all: [rate], why: "Every order in the loop is small and well priced, so only a count over time reveals it." }
+      - { label: Independent view of position, all: [drop], why: "If the strategy's records are wrong, any control built on them is wrong too." }
+      - { label: Stop without the strategy's help, all: [kill], why: "A frozen or faulty program cannot be asked to stop." }
+      - { label: No orphaned quotes, all: [cod], why: "If the link is cut, your own kill switch cannot reach the exchange. Only the exchange can cancel." }
+    model: [gate, rate, drop, kill, cod]
+    why: "It uses all 10 weeks. The shared library looks efficient, but it lives inside the 40 programs you have decided not to trust. The anomaly model may be useful later, as an alert and not as a limit."
+    hint: "For each part, ask whether it still works when the strategy process is lying."
+  - id: remove-the-gate
+    type: sim
+    title: "Client call: \"your risk check costs us 300 nanoseconds\""
+    level: 5
+    role: Forward deployed engineer at a trading technology vendor
+    prompt: "You installed a risk gate at a small trading firm. The head of trading calls. The desk is losing races and wants the gate removed before tomorrow's open."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: safety, label: Firm safety, start: 85 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"Your check adds 300 nanoseconds. We lost 60 percent of our races this week. I want it off by tomorrow.\" How do you start?"
+        choices:
+          - { t: "Ask for the timestamps of the lost races, to see how much they were lost by", to: data, fx: { trust: 10 }, say: "\"Fine. My analyst has them.\" You have moved from opinion to evidence without saying no." }
+          - { t: "Say that the rule requires the check, so it cannot be discussed", to: wall, fx: { trust: -20 }, say: "You are right about the need for controls. He hears that you will not help him, and starts to call his own developers." }
+          - { t: "Offer a switch that lets one strategy skip the gate", to: bypass, fx: { trust: 15, safety: -40 }, say: "He is delighted. You have just built the way around the control that the control exists to prevent." }
+      wall:
+        text: "\"Then my team will send orders directly tonight.\" He means it."
+        choices:
+          - { t: "Ask for one hour with the race data before anyone changes anything", to: data, fx: { trust: 10 }, say: "He agrees to one hour. You owe him a finding, not a lecture." }
+          - { t: "Email the compliance team and end the call", to: cold, fx: { trust: -40 }, say: "Compliance blocks the change. The desk now sees you as an enemy, and the lost races are still a mystery." }
+      bypass:
+        text: "It is evening. The switch exists in a test build. His deputy asks which limits apply to orders that use it."
+        choices:
+          - { t: "Say none do, withdraw the switch, and ask for the race data", to: data, fx: { trust: -5, safety: 40 }, say: "Awkward, but honest. \"I would rather hear it tonight,\" the deputy says." }
+          - { t: "Say the strategy's own limits are enough, and ship it", to: boom, fx: { safety: -45 }, say: "The strategy's limits run in the same process as the strategy's bugs." }
+      data:
+        text: "The data: the desk loses by 4 to 9 microseconds. The gate adds 0.3. Another trace shows the strategy waiting up to 8 microseconds for a lock shared with its logger. What do you present?"
+        choices:
+          - { t: "\"The gate is not what loses these races. The logger lock is. Here is the trace, and a fix we can test tomorrow\"", to: plan, fx: { trust: 25 }, say: "Silence, and then: \"Why did nobody show me this before?\"" }
+          - { t: "\"The numbers prove that you were wrong about our product\"", to: cold, fx: { trust: -30 }, say: "Every word is true, and the call ends early." }
+      plan:
+        text: "He likes the fix. \"But can we still make the gate faster?\" What do you propose?"
+        choices:
+          - { t: "Fix the lock first, measure, then move the same checks to hardware if the gate still matters", to: win, fx: { trust: 10 }, say: "He gets the speed in the right order, and no check disappears." }
+          - { t: "Run the checks after sending, so they cost nothing", to: boom, fx: { safety: -50 }, say: "The check now reports accidents. It no longer prevents them." }
+      win: { text: "Lost races fall by half after the lock is removed. The gate stays, with every check in place. The client asks you to review two more strategies.", end: win }
+      cold: { text: "The gate stays, because compliance insists. The desk stops sharing data with you, and the contract is not renewed.", end: partial }
+      boom: { text: "Three weeks later a bad price file reaches the strategy. Thousands of orders leave in seconds with nothing in the way. The report names your change.", end: fail }
+    why: "Measure before you negotiate. He asked for a removal, but his need was to win races. Keep the control, find the real microseconds, and offer an order of work."
+  - id: over-the-limit
+    type: choice
+    title: The gate is closed and you hold too much
+    level: 4
+    prompt: |
+      A risk officer lowers a hard limit during the day, and a real position is now at **104 percent** of it. The position is correct, and the strategy behaves
+      normally. Now the gate rejects **every** order in that stock, including sales that would reduce the position. The price is falling. What
+      should the gate's rule be?
+    options:
+      - { t: "Reject orders that could increase the position, and allow those that reduce it, up to flat", ok: true, why: "The limit exists to stop risk from growing. Selling part of a long position lowers it. \"Up to flat\" prevents a flip into a large short position." }
+      - { t: "Raise the limit automatically by 10 percent whenever it is exceeded", why: "A limit that moves when it is reached is not a limit. A runaway program would push it up step by step." }
+      - { t: "Reject everything until a risk officer has reviewed the case", why: "It is right when you do not trust the position or the program. Here both are known to be good, and the wait costs money while the price falls." }
+      - { t: "Send a market order at once to sell the whole position", why: "It turns a 4 percent excess into a large forced sale in a falling market. The gate should judge orders, not create them." }
+    why: "Good controls are not symmetrical. Ask of each order whether the worst case after it is closer to zero. If you do not trust the position itself, then blocking everything becomes right."

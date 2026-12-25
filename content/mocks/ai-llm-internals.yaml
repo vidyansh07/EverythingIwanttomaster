@@ -1,0 +1,185 @@
+id: ai-llm-internals
+title: "LLM internals: from the Enter key to the GPU bill"
+round: ai
+level: 5
+minutes: 50
+brief: |
+  A technical depth round for an AI engineer role. There is no product to design. The interviewer starts with one simple question and goes one level deeper after every answer, until you reach the end of what you know.
+
+  You may draw and calculate. You may say "I do not know", and then reason aloud. In the second half, the same facts are used on a real serving problem: a 70-billion-parameter model that your company hosts itself.
+interviewer: "Inference engineer who maintains a serving stack. Cheerful, fast, and allergic to words that are used without a mechanism behind them."
+stages:
+  - minutes: 8
+    ask: "I type a question into a chat app and press Enter. The first word appears after 700 milliseconds. Tell me what happened inside the model server in that time. Start at the text."
+    nudges:
+      - "What does the model output, exactly? A word?"
+      - "Which part of this happens once, and which part repeats for every token?"
+      - "Where do 700 milliseconds go? Is it all computation?"
+    listen:
+      - Goes in order through chat template, tokens, embeddings, layers, scores for the vocabulary and sampling
+      - Says that the model outputs one score per vocabulary entry for the next position, not a word
+      - Separates prefill, which processes the whole prompt in parallel, from decode, one token per step
+      - Mentions waiting in the queue and network time as part of the 700 milliseconds
+      - Explains temperature as dividing the scores before softmax
+    strong: |
+      "The server first wraps my message in a chat template, with the system prompt and markers for each role. A tokenizer cuts that text into pieces from a fixed list of perhaps 100,000 entries. Each piece becomes a number, and each number looks up a vector.
+
+      Then the request may wait. If the GPU is busy, some of the 700 milliseconds is only the queue.
+
+      Next is **prefill**. All prompt tokens go through the layers together. In each layer, attention lets a token collect information from the tokens before it, and then a feed-forward network changes each position on its own. Position enters in attention, usually by rotating the queries and keys. During prefill, the server also stores the keys and values of
+      every token.
+
+      At the last position, the final vector is compared with every vocabulary entry. This gives one score per entry. We divide the scores by the temperature, softmax turns them into probabilities, and the sampler picks one, perhaps only from the most likely group. That is the first token. It becomes text and is streamed to me.
+
+      After that comes **decode**. The new token goes in alone, uses the stored keys and values, and produces the next one. That repeats until an end token.
+
+      So time to first token is network, queue and prefill. A long prompt or a busy server makes it worse. How fast the text then flows is a separate number."
+    redflags:
+      - Says that the model searches a database or stores sentences
+      - Says that the whole prompt is processed again for each new token, as if that were normal
+      - Skips the queue completely
+  - minutes: 10
+    ask: "You said attention collects information. Write the formula and give me the shapes. Then tell me: why the square root, why the mask, and why not simply one big head?"
+    nudges:
+      - "Say it for a sequence of n tokens and a head of size d. What is the size of the score matrix?"
+      - "What happens to softmax if the numbers get large?"
+      - "Doubling the prompt: what happens to the compute in attention? And to the KV cache?"
+    listen:
+      - Writes softmax of Q K-transpose over the square root of d, times V, with an n by n score matrix
+      - Explains the scaling through the variance of a dot product, which grows with d, and through small gradients when softmax saturates
+      - Explains that the mask stops a position from seeing later tokens, which allows training on all positions at once
+      - Explains heads as several different patterns at similar total cost
+      - Says that attention compute grows with the square of n in prefill, while the KV cache grows linearly
+    strong: |
+      "Each token makes three vectors: a query, what I look for, a key, what I offer, and a value, what I pass on. For n tokens and a head of size d, Q, K and V are each n by d. The formula is softmax of Q times K transposed, divided by the square root of d, times V. The scores are n by n, and the output is n by d again.
+
+      The square root: a dot product adds d terms. If the parts are independent with variance one, the sum has variance d, so typical values grow with the square root of d. For d of 128, that is about 11. Large differences push softmax to almost one and almost zero, and then its gradient nearly disappears. Dividing brings the variance back to one.
+
+      The mask: when we predict token five, we must not see token five. So we set the scores for later positions to minus infinity before softmax. This also makes training efficient, because one pass gives a prediction at every position. In decoding, it is the reason that the cache is valid. Old tokens never look at new ones, so their keys and values do not change.
+
+      Heads: one head gives one set of weights per token, so it must average its interests. Several smaller heads can follow different relations at about the same total cost.
+
+      If I double the prompt, the score matrix becomes four times as large, so attention compute in prefill grows by four. The feed-forward part and the KV cache only double."
+    redflags:
+      - Recites the formula but cannot give the shapes
+      - Says that the square root is "for normalisation" and stops there
+      - Says that KV cache memory grows with the square of the length
+  - minutes: 10
+    ask: |
+      "Now numbers. We host a 70B model: 80 layers, 8 key-value heads, head size 128, everything in 16-bit. The server has 8 GPUs with 80 gigabytes each. How many users can be active at once? Sales has promised a context of 32,000 tokens."
+    nudges:
+      - "Start with bytes per token in the KV cache."
+      - "What else needs memory besides the cache?"
+      - "Do all users really use 32,000 tokens?"
+      - "This model has 64 query heads. Why are there only 8 key-value heads?"
+    listen:
+      - Calculates 2 × 80 × 8 × 128 × 2, about 328 kilobytes per token
+      - Gets about 10.7 gigabytes for one user with 32,768 tokens
+      - Subtracts about 140 gigabytes of weights and some reserve from 640
+      - Reaches roughly 40 users at full context, and roughly four times as many at 8,000 live tokens
+      - Plans with the real length distribution, and has an answer for when memory runs out
+      - Explains grouped-query attention as several query heads that share one key-value head
+    strong: |
+      "Per token, the cache holds a key and a value, for each layer and each KV head. So 2 times 80 layers, times 8 heads, times 128, times 2 bytes. That is 327,680 bytes, about 328 kilobytes per token.
+
+      One user with 32,768 tokens needs about 10.7 gigabytes.
+
+      The server has 640 gigabytes. The weights take 70 billion times 2 bytes, so 140. I keep about 10 percent of the memory for working space, 64. That leaves about 436 for the cache. 436 divided by 10.7 is about 40 users at full context.
+
+      But few conversations are that long. If the average *live* length is 8,192 tokens, one user takes 2.7 gigabytes, and we fit about 160. So sales sells a maximum, and memory follows the average. Paged allocation makes this possible, because we give out small blocks when they are needed and do not reserve 32,000 tokens for everyone.
+
+      The risk is that many users become long together. Then the server must preempt someone and compute the cache again later. So I would admit new requests by free blocks, not by a fixed number of users, and watch the preemption count.
+
+      The 8 heads are grouped-query attention. 64 query heads share 8 pairs of keys and values. With 64 pairs, the cache would be eight times larger, and we would have 5 users at full context, not 40. The quality loss is small, so most open models do something like this.
+
+      One more limit: this is what fits in memory. Whether 160 streams are fast enough is a separate test."
+    redflags:
+      - Uses 64 heads for the cache, and does not notice the difference
+      - Forgets the weights
+      - Reports the memory limit as if it were the speed limit
+  - minutes: 10
+    ask: |
+      "It is Tuesday. Time to first token at p95 went from 0.8 seconds to 9 seconds. Time per output token went from 30 to 34 milliseconds. Requests per second did not change. GPU utilisation says 100 percent, and it said 100 percent last week too. What do you think, and how do you check it?"
+    nudges:
+      - "What does the difference between the two numbers tell you?"
+      - "Requests did not change. What could have changed inside the requests?"
+      - "A new customer started on Monday. Which chart shows whether it is them?"
+    listen:
+      - Reads the pattern as waiting or prefill trouble, because decoding is almost normal
+      - Says that GPU utilisation does not show useful work
+      - Lists input token count per request, prefix cache hit rate, queue time and preemptions as the first charts
+      - Gives at least two causes that would look different on those charts
+      - Offers a quick mitigation, such as limits per customer or a separate pool, before the lasting fix
+      - Mentions chunked prefill, and says what it does and does not improve
+    strong: |
+      "Decoding is almost unchanged, 30 to 34, so the model and the GPUs are healthy. The time is lost before the first token: in the queue or in prefill. GPU utilisation cannot help me. It says that something was running, not that it was useful.
+
+      Requests per second are the same, so I ask what is *inside* them. I would look at four charts. One, queue time and prefill time, separately. Two, prompt tokens per request, p50 and p95, by customer. Three, the prefix cache hit rate, in tokens. Four, preemptions and free cache blocks.
+
+      I have three theories. If a new customer sends 60,000-token prompts, prompt tokens jump and the queue grows for everybody. If someone put a timestamp at the top of the shared system prompt, prompt length stays the same, but the prefix hit rate falls to almost zero, so we compute everything again. If answers became longer, slots and memory
+      stay busy, the queue grows, and preemptions rise.
+
+      Suppose it is the new customer. For today, I limit prompt tokens per minute for each customer, not requests, and move their traffic to a separate pool. Then the others recover.
+
+      For the longer term, chunked prefill stops a long prompt from blocking the other streams. But I would be careful: it protects time per token more than time to first token, and it adds no capacity. If prompt tokens per second are truly higher, we need prefix caching for their shared documents, or more GPUs. Then I add an alert on queue time, because 9 seconds
+      should not be found by a customer."
+    redflags:
+      - Adds GPUs before looking at a chart
+      - Uses 100 percent GPU utilisation as proof of anything
+      - Gives one theory and no way to disprove it
+  - minutes: 8
+    ask: "Finance wants the cost per token halved. Someone on the team says: 'Use 4-bit weights, that makes the model four times smaller, so we serve four times the users. And add speculative decoding for another two times.' Is that right?"
+    nudges:
+      - "Use your own numbers from before. How many users after the weights shrink?"
+      - "Where does speculative decoding get its speed from? Is that resource free at our load?"
+      - "How would you prove that quality did not fall?"
+    listen:
+      - Recalculates and finds about 24 percent more cache space, not four times
+      - Separates shrinking the weights from shrinking the KV cache
+      - Says that speculative decoding uses idle compute, so it helps little or hurts at high load
+      - Suggests better levers, such as cached prefixes, shorter prompts and output, a smaller model or batch work
+      - Demands an eval on the company's own tasks, with attention to rare failures, before release
+      - Measures cost per successful task at the agreed latency
+    strong: |
+      "Half of it is right, and the conclusion is wrong. The weights do go from 140 to about 35 gigabytes. But in our server, users are limited by the cache, not by the weights. We had 436 gigabytes for the cache, and now we have about 541. At 2.7 gigabytes per user, that is from about 160 to about 200. So 24 percent more, not four times.
+
+      If I want more users, I shrink the *cache*. An 8-bit cache halves the bytes per token and doubles the users that fit, if quality holds.
+
+      Speculative decoding has a hidden condition. A small model guesses some tokens, and the large one checks them in one pass. That is fast because, with few users, the compute units are idle while memory is busy. At full load, the units already have work, and wrong guesses waste it. So it can make one user faster at night, and reduce total capacity at noon. It does not change the output distribution, if it is implemented correctly.
+
+      To halve the cost, I would first look at the traffic. How many prompt tokens repeat and can be cached? How many requests would a smaller model answer equally well? What can run at night in batches? These often give more than changing the precision.
+
+      Then I test each change alone, on our own tasks, at our latency limit. Quantization often looks fine on average and hurts long reasoning or rare languages. The number that I give finance is cost per *successful* answer."
+    redflags:
+      - Agrees with four times two is eight
+      - Says that speculative decoding lowers quality, or that it is always faster
+      - Offers no quality check
+  - minutes: 4
+    ask: "Last question, and I am now a product manager. 'If the model is so good, why does it sometimes invent things? And can we not just set the temperature to zero?' You have one minute."
+    nudges:
+      - "So what should I do in the product?"
+    listen:
+      - Says that the model continues text in a likely way, and that likely is not the same as true
+      - Says that temperature zero removes most of the randomness, not the errors
+      - Gives product actions, such as sources, checks and a way to say "I do not know"
+      - Uses no jargon and stays near one minute
+    strong: |
+      "The model learned to write what is likely to come next. Usually, the likely sentence is also the true one, because true things are written often. But when it has not seen something, or saw it only rarely, it still writes a sentence that *sounds* right. There is no red light inside that tells you. Part of the reason is how we
+      train and test it: a confident guess often scores better than 'I do not know'.
+
+      Temperature controls how much chance there is in choosing each word. At zero, it takes the most likely word each time. So you get the same mistake more reliably. It helps when you want steady output. It does not make anything more true.
+
+      In the product, we can do three things. Give it the right document before it answers, and show the user where the answer came from. Check with ordinary software whatever can be checked, such as totals, dates and order numbers. And allow it to say that it does not know, and count how often that is the right answer. Then we
+      choose together where a mistake is acceptable, and where a person must look first."
+    redflags:
+      - Says that temperature zero stops invented answers
+      - Says that the next model version will solve it
+      - Falls back into words like logits
+debrief: |
+  Depth rounds are not trivia. The facts of the first three stages (prefill and decode, linear cache growth, 328 KB per token) are the tools for the last three. If stage 5 was hard, repeat stage 3 until you can do the arithmetic without notes.
+
+  Remember the chain: `2 × 80 × 8 × 128 × 2 = 327,680` bytes per token, about 10.7 GB for 32K tokens, about 436 GB free, about 40 users at full length or 160 at 8K.
+
+  When you reach the end of your knowledge, say so and reason from a mechanism: "I have not tuned that, but it moves the limit from memory to compute, so I would expect..." Interviewers in this round score that sentence highly.
+
+  One extra fact for a follow-up: even at temperature zero, a server can return different texts for the same prompt. Requests are computed in batches of different sizes, floating-point sums depend on their order, and a tiny difference can change which of two almost equal tokens wins.

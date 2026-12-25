@@ -1,0 +1,310 @@
+id: dist-2pc
+track: distributed
+title: Two-phase commit, Spanner and global transactions
+minutes: 40
+hook: |
+  A bank moves 500 euros from an account on database A to an account on database B. Both databases promise that they are ready.
+  Then the service that was about to say "commit" is replaced by a deploy. Forty minutes later, both accounts are still
+  locked. Every card payment on them hangs. **Neither database may give up, because each one promised.**
+  The on-call engineer is about to type `ROLLBACK`. That could destroy 500 euros.
+predict:
+  q: |
+    A database has voted "yes" in a two-phase commit and now hears nothing from the coordinator. After a timeout, may it abort alone
+    and release its locks? What if it had not voted yet?
+  a: |
+    After a yes vote, **no**. The coordinator may have collected all the votes and told another participant to commit. Aborting alone
+    could leave half a transfer. Before it votes, **yes**: without its vote nobody can commit, so aborting is always safe. The yes vote
+    is the moment when a participant gives up its freedom to decide.
+layers:
+  child: |
+    Two friends agree to swap toys at the same moment. A teacher asks each, "Are you ready?" Both say yes and hold out their
+    toys. Now they must wait for the teacher to say "swap". If the teacher leaves the room, they stand there with their arms out.
+  client: |
+    When one action changes two systems, such as taking money here and adding it there, both must happen or neither. There is a
+    standard method, but if the machine in charge stops at the wrong moment, the records stay locked. We either keep a
+    backup of that machine that takes over within seconds, or design the steps so that each can be safely undone.
+  engineer: |
+    Two-phase commit gives atomic commitment across participants: a durable prepare from everyone, then one durable decision.
+    It blocks if the coordinator is lost after the votes. Spanner makes the coordinator and each participant a Paxos group, so a role
+    survives machine loss, and uses TrueTime with commit wait so that timestamp order matches real-time order.
+diagram:
+  caption: Two-phase commit where each role is a replicated group, as in Spanner
+  nodes:
+    - { id: client, label: Client, x: 0, y: 2, kind: actor }
+    - { id: coord, label: Coordinator leader, sub: also a participant, x: 1, y: 2, kind: service }
+    - { id: clog, label: Coordinator log, sub: Paxos group, x: 1, y: 4, kind: store }
+    - { id: a, label: Shard A leader, x: 3, y: 1, kind: service }
+    - { id: b, label: Shard B leader, x: 3, y: 3, kind: service }
+    - { id: ar, label: A replicas, sub: Paxos group, x: 4, y: 1, kind: store }
+    - { id: br, label: B replicas, sub: Paxos group, x: 4, y: 3, kind: store }
+  edges:
+    - { from: client, to: coord, label: commit }
+    - { from: coord, to: a, label: prepare / commit }
+    - { from: coord, to: b, label: prepare / commit }
+    - { from: a, to: ar, label: log prepare }
+    - { from: b, to: br, label: log prepare }
+    - { from: coord, to: clog, label: log decision }
+  steps:
+    - { focus: [client, coord], say: "The client asks to commit a transaction that touches several shards. One of them acts as coordinator." }
+    - { focus: [coord, a, b], say: "**Phase 1.** Each participant takes its write locks and checks that it can commit." }
+    - { focus: [a, ar, b, br], say: "Each writes a *prepare* record to a majority of its replicas, then votes yes. From now on it cannot change its mind." }
+    - { focus: [coord, clog], say: "The coordinator writes **commit** to its own replicated log. This one write *is* the decision." }
+    - { focus: [coord, a, b], say: "**Phase 2.** It tells everyone. If a message is lost, it is sent again until it is confirmed. Participants then release their locks." }
+    - { focus: [coord, clog], say: "If the coordinator machine dies, another replica becomes leader, reads the log and finishes the job. That removes the usual blocking." }
+sections:
+  - h: The protocol is about who may still say no
+    md: |
+      **Phase 1, prepare.** The coordinator asks each participant to prepare. A participant writes everything it needs to
+      commit to disk, keeps its locks and votes yes. Or it votes no and aborts.
+
+      **Phase 2, decide.** If all vote yes, the coordinator writes a commit record to disk and then tells everyone. Otherwise it aborts.
+
+      The commit record is the single point of truth. The rules for a crash follow from it:
+
+      | Crash | What happens on recovery |
+      |---|---|
+      | Participant, before voting | It aborts alone. Nobody could have committed |
+      | Participant, after voting yes | It must ask for the result. It cannot guess |
+      | Coordinator, before the commit record | Abort. No record means abort, a rule called *presumed abort* |
+      | Coordinator, after the commit record | Commit. It repeats the message until all confirm |
+
+      After the decision, "the participant did not answer" is never a reason to abort. It is a reason to retry.
+  - h: Blocking, and what it looks like at 3 a.m.
+    md: |
+      A participant between its yes vote and the result is **in doubt**. If the coordinator and its log are gone, and every
+      reachable participant is also in doubt, nobody can decide safely. The locks stay.
+
+      In PostgreSQL, `PREPARE TRANSACTION 'id'` creates this state. It survives a restart, because that is its job. It is not in
+      `pg_stat_activity` as a running query. You find it in `pg_prepared_xacts`. It holds locks and stops `VACUUM` from cleaning
+      up. The PostgreSQL manual advises keeping `max_prepared_transactions` at zero unless an external transaction manager tracks
+      and finishes these transactions.
+
+      Three-phase commit adds a round to avoid blocking, but it assumes that the network has bounded delays. With a real partition, the two
+      sides can decide differently. The practical fix is to replicate the coordinator.
+    reveal:
+      q: "Participant B is in doubt and the coordinator is dead. B can reach participant A, which says \"I never voted\". Is B still stuck?"
+      a: |
+        No. If A promises never to vote yes, commit is impossible, so both can abort. B is stuck only if everyone it can reach also voted yes and
+        does not know the result.
+  - h: Two-phase commit on top of Paxos
+    md: |
+      People say that 2PC and Paxos compete. They answer different questions. Paxos makes **copies of the same data** agree, and a majority is
+      enough. 2PC makes **different data** change together, and *every* shard must say yes.
+
+      Spanner stacks them. Each shard is a Paxos group. "Participant A" is a leader with a replicated log and not one machine. If
+      the leader dies, a new one takes over with the locks and prepare records. 2PC still blocks when a whole group loses its
+      majority, which is much rarer than losing one machine.
+
+      The price is latency. Each prepare and each decision is a majority write. If the replicas are far apart, locks are held for
+      several long round trips. On one hot row, the best throughput is about `1 / lock time`.
+  - h: TrueTime and commit wait
+    md: |
+      Spanner promises **external consistency**: if T1 finishes before T2 starts, in real time, T1's timestamp is smaller. Clocks on
+      two machines never match exactly, so TrueTime returns an interval, `[earliest, latest]`, that contains the true time.
+
+      1. Choose a commit timestamp `s` no lower than `TT.now().latest` and no lower than any prepare timestamp.
+      2. Wait until `TT.now().earliest > s`. Only then make the result visible.
+
+      Now `s` is in the past on every clock, so any later transaction gets a larger timestamp. The wait is roughly twice the average
+      uncertainty and runs while Paxos is replicating, so it is often hidden. The benefit is that a reader anywhere can read a consistent snapshot
+      at a timestamp **without locks**.
+
+      Without such clocks, CockroachDB uses hybrid logical clocks. If a read meets a value whose timestamp is within the maximum clock error, it moves
+      its own timestamp up and may have to retry. Writers do not wait, and readers sometimes do extra work.
+  - h: When not to use it
+    md: |
+      First try to need no distributed transaction. Put data that changes together on one shard, for example everything for one tenant.
+
+      You cannot run 2PC with Stripe or an email provider, because they offer no "prepare". For those, use a **saga**: local
+      transactions with undo steps, an outbox so that messages are not lost, and idempotency keys so that retries are safe. The cost is that
+      other users can see the state in between. If the client says "nobody may ever see a half-finished transfer", a saga needs an explicit
+      *pending* state, or you need a database with real distributed transactions.
+real:
+  name: Google Spanner and the ads database
+  md: |
+    Spanner's 2012 paper describes F1, the system behind Google's ads business. It had run on sharded MySQL, and the last
+    resharding took over two years. The team needed transactions across shards, so they did not choose an eventually
+    consistent store. The paper reports TrueTime uncertainty moving between about 1 and 7 ms, because machines synchronised every 30 seconds and
+    allowed for drift between. It also reports that 2PC stayed reasonable up to about 50 participants and slowed noticeably at 100.
+numbers:
+  - { n: 1 to 7 ms, what: "TrueTime uncertainty in the 2012 Spanner paper" }
+  - { n: ~50, what: "2PC participants before latency grew noticeably, in the same paper" }
+  - { n: 1 / lock time, what: highest transaction rate on a single hot row }
+  - { n: 1 record, what: "the coordinator's durable commit record decides the whole transaction" }
+say: |
+  "Two-phase commit makes several shards commit together. Everyone durably prepares and votes, then the coordinator durably
+  writes one decision. The weak point is that after a yes vote, a participant cannot decide alone, so a lost coordinator leaves locks in
+  place. Spanner fixes that by making the coordinator and every participant a Paxos group, so losing one machine does not lose the role. For
+  ordering it uses TrueTime. It picks a timestamp and waits out the clock uncertainty, a few milliseconds, before it shows
+  the commit. My first choice is still to keep related data on one shard. If an outside API is involved, 2PC is impossible,
+  so I would use a saga with an outbox, idempotency keys and a visible pending state."
+traps:
+  - "Saying a prepared participant can time out and abort. That is exactly what it promised not to do."
+  - "Mixing up 2PC and consensus. Consensus needs a majority of copies. 2PC needs a yes from every participant."
+  - "Saying that commit wait makes clocks exact. It waits until the uncertainty no longer matters."
+  - "Proposing 2PC across a database and a third-party API that has no prepare step."
+cards:
+  - { q: "At which moment is a 2PC transaction committed?", a: "When the coordinator's commit record is durable, even if no participant has heard yet." }
+  - { q: "The coordinator restarts and finds no commit record. What does it do?", a: "Abort. This is presumed abort. Nobody can have been told to commit." }
+  - { q: "Why does Spanner run 2PC over Paxos groups?", a: "So that the coordinator and participants survive machine loss. A new leader continues from the replicated log." }
+  - { q: "What are the two rules of Spanner's commit wait?", a: "Pick `s` at or above `TT.now().latest`, and show nothing until `TT.now().earliest` is greater than `s`." }
+  - { q: "Where does PostgreSQL show an orphaned prepared transaction?", a: "In `pg_prepared_xacts`. It survives restarts, holds locks and holds back VACUUM." }
+  - { q: "Why not use 2PC with a payment provider?", a: "It has no prepare step. Use a saga with an outbox, idempotency keys and compensation." }
+links:
+  - { t: "Spanner: Google's Globally-Distributed Database (OSDI 2012)", u: "https://www.cs.princeton.edu/courses/archive/fall15/cos518/papers/spanner.pdf" }
+  - { t: "Google Cloud: TrueTime and external consistency", u: "https://docs.cloud.google.com/spanner/docs/true-time-external-consistency" }
+  - { t: "PostgreSQL: PREPARE TRANSACTION", u: "https://www.postgresql.org/docs/current/sql-prepare-transaction.html" }
+  - { t: "CockroachDB: transaction layer", u: "https://www.cockroachlabs.com/docs/stable/architecture/transaction-layer" }
+games:
+  - id: in-doubt
+    type: trace
+    title: "Commit, abort or stuck?"
+    level: 5
+    prompt: "A transfer touches databases A and B. For each separate situation, what may **A** safely do now?"
+    setup: |
+      Standard 2PC with presumed abort. "Prepared" means the participant durably voted yes. If a machine or log is not mentioned as reachable, it is
+      not reachable. Participants are honest and may talk to each other.
+    steps:
+      - { q: "A has done its work but has not voted. The coordinator is silent.", a: [abort alone], options: [commit, abort alone, stay blocked], why: "Without A's vote nobody can commit, so aborting is safe. A must then refuse to vote yes later." }
+      - { q: "A is prepared. The coordinator is silent. A reaches B, which is also prepared and knows nothing.", a: [stay blocked], options: [commit, agree with B to abort, stay blocked], why: "The coordinator may have written commit, or may not. Two in-doubt participants have no way to know. Even agreeing to abort together is wrong if the client was already told \"done\"." }
+      - { q: "A is prepared. The coordinator is silent. A reaches B, which has **not** voted and promises never to.", a: [abort], options: [commit, abort, stay blocked], why: "Commit needs a yes from everyone. B's promise makes commit impossible, so abort is the only outcome left." }
+      - { q: "A is prepared. The coordinator is silent. A reaches B, which has already **committed**.", a: [commit], options: [commit, abort, stay blocked], why: "B commits only after a commit decision. That decision covers A too." }
+      - { q: "A is prepared. The coordinator restarts with its log intact and finds **no** record for this transaction.", a: [abort], options: [commit, abort, stay blocked], why: "The commit record is forced to disk before any commit message leaves. No record means nobody was told to commit." }
+      - { q: "A is prepared. A new coordinator starts with an **empty disk**, because the old volume was lost, and finds no record.", a: [stay blocked], options: [commit, abort, stay blocked], why: "This looks like the last case, but \"no record\" now proves nothing. Presumed abort depends on the log surviving. This is why the log must be replicated." }
+    why: "Always ask: could anyone already have been told to commit? If that is impossible, abort. If it is certain, commit. If you cannot tell, you must wait."
+  - id: spanner-commit
+    type: order
+    title: Order a Spanner commit across shards
+    level: 4
+    prompt: "Put a read-write commit that touches several shards in order, as in the 2012 paper. The client has finished its reads and buffered its writes."
+    items:
+      - "The client picks a coordinator group and sends its buffered writes to all participant leaders"
+      - "Each non-coordinator participant leader takes its write locks"
+      - "Each non-coordinator leader chooses a prepare timestamp and logs a prepare record through Paxos"
+      - "The prepare timestamps are sent to the coordinator leader"
+      - "The coordinator leader chooses a commit timestamp at or above every prepare timestamp and above `TT.now().latest`"
+      - "The coordinator leader logs the commit record through Paxos"
+      - "The coordinator leader waits until the commit timestamp is certainly in the past"
+      - "The commit timestamp is sent to the client and the other participant leaders"
+      - "Each non-coordinator leader logs the outcome through Paxos, applies it and releases its locks"
+    why: "Prepare timestamps come first because the commit timestamp must not be lower than any of them. The wait comes before anyone is told, because telling the client is what lets a later transaction start. In practice the wait overlaps with the Paxos write, so often little of it is left."
+    hint: "The coordinator cannot choose the final timestamp until it has heard from everyone."
+  - id: hot-account
+    type: estimate
+    title: How fast can one global account go?
+    level: 4
+    prompt: |
+      A company account is one row, and every sale updates it. Replicas are in Virginia, Frankfurt and Tokyo. The nearest majority costs one 90 ms
+      round trip. Every sale also touches another shard. The row's lock is held for **two** majority writes in sequence (prepare, then decision) plus 5 ms
+      of remaining work. What is the highest number of sales **per second** on this row?
+    calc: "1000 / (2*90 + 5)"
+    answer: 5.4
+    unit: transactions/s
+    within: 1.3
+    steps:
+      - "The lock is held for `2 × 90 + 5 = 185 ms`."
+      - "Transactions on one row run one after another: `1,000 / 185 ≈ 5.4` a second."
+      - "Adding machines or shards changes nothing. The limit is lock time on one row."
+    why: "Global transactions are fine for a billion different rows and terrible for one shared row. Fixes: append a ledger entry per sale and add them up later, split the balance into sub-accounts, or place the majority of replicas in one area."
+    hint: Transactions that need the same lock cannot overlap.
+  - id: timeout-after-yes
+    type: bug
+    title: Half a transfer
+    level: 4
+    lang: python
+    prompt: "Once or twice a week, always during a short network fault, reconciliation finds a transfer that was debited and never credited. The decision log and the database drivers are correct. Which line is wrong?"
+    code: |
+      def commit_transfer(tx_id, participants, decision_log):
+          try:
+              votes = [p.prepare(tx_id, timeout=2) for p in participants]
+          except Timeout:
+              votes = [False]
+          if not all(votes):
+              for p in participants:
+                  abort_until_acked(p, tx_id)
+              return "aborted"
+          decision_log.append_and_fsync(tx_id, "COMMIT")
+          for p in participants:
+              try:
+                  p.commit(tx_id, timeout=2)
+              except Timeout:
+                  p.rollback(tx_id)
+          return "committed"
+    bug: "                p.rollback(tx_id)"
+    fix: |
+      Keep trying until the participant confirms. Commit must be idempotent, because the first call may have worked:
+      ```python
+      retry_queue.put(("COMMIT", tx_id, p))
+      ```
+      A background worker sends it again, also after a restart, by reading the decision log.
+    why: |
+      After the commit record is on disk, the result is fixed. A timeout says nothing about whether the participant is willing. It
+      already promised. The `except Timeout` in the first phase is right, because no decision exists yet and abort is still allowed. The same
+      exception needs the opposite reaction on each side of the decision.
+    hint: "There are two `except Timeout` blocks. Which one runs after the outcome is already decided?"
+  - id: commit-wait
+    type: fill
+    title: Write the commit wait
+    level: 4
+    lang: python
+    prompt: "Complete the coordinator's side of a Spanner-style commit. `TT.now()` returns an interval with `.earliest` and `.latest`."
+    text: |
+      def finish_commit(tx, prepare_timestamps):
+          s = max(TT.now().___1___ + 1, ___2___(prepare_timestamps))
+          paxos_log(tx, "COMMIT", s)
+          while TT.now().___3___ <= s:      # not yet certainly in the past
+              sleep_a_little()
+          ___4___(tx, s)
+    blanks: [[latest], [max], [earliest], [reply_and_release]]
+    bank: [min, midpoint, start_paxos_log, choose_new_timestamp]
+    why: "Use `latest` to choose, so that `s` is not below the true time. Use `earliest` to wait, so that even the slowest correct clock has passed `s`. If you waited on `latest`, the loop would end almost at once and a later transaction elsewhere could get a smaller timestamp."
+    hint: "One end of the interval protects the choice, and the other end protects the wait."
+  - id: orphaned-prepare
+    type: sim
+    title: "Incident: the lock that nobody holds"
+    level: 5
+    role: On-call engineer at a payments company
+    prompt: "Transfers use two-phase commit across two PostgreSQL databases, `ledger` and `wallet`. At 09:40, payments for some merchants hang."
+    meters:
+      - { id: money, label: Ledger correctness, start: 90 }
+      - { id: trust, label: Customer trust, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "Updates on 14 merchant rows in `ledger` wait for a lock. `pg_stat_activity` shows the waiting sessions, but no session that is working and holding the lock. What do you do?"
+        choices:
+          - { t: "Look in `pg_prepared_xacts` on both databases", to: s2, fx: { trust: -2 }, say: "`ledger` has one entry, `tx-8841`, prepared at 08:48. `wallet` has none." }
+          - { t: "Restart `ledger` to clear stuck sessions", to: s1b, fx: { trust: -20 }, say: "It comes back after 90 seconds. The same 14 rows are still locked." }
+          - { t: "Fail over to the standby", to: s1b, fx: { trust: -15 }, say: "The standby takes over with the same locks. The lock was replicated too." }
+      s1b:
+        text: "The lock survived. The team lead says: \"What kind of lock survives that?\""
+        choices:
+          - { t: "A prepared transaction. Check `pg_prepared_xacts`", to: s2, fx: { trust: 3 }, say: "One entry on `ledger`: `tx-8841`, prepared at 08:48. `wallet` has none." }
+          - { t: "Set `lock_timeout` to 1 second so that payments fail quickly", to: s1c, fx: { trust: -15 }, say: "The rest of the site recovers, which helps. Those 14 merchants now get errors at once instead of hanging." }
+      s1c:
+        text: "The damage is contained, but 14 merchants cannot be paid. The lock is now over an hour old."
+        choices:
+          - { t: "Look for prepared transactions", to: s2, fx: { trust: 3 }, say: "There it is: `tx-8841` on `ledger`, prepared at 08:48. `wallet` has none." }
+          - { t: "Move the 14 merchants to new account rows", to: patched, fx: { money: -25, trust: -10 }, say: "Payments move again. The old balances are now stuck in rows that nobody can change." }
+      s2:
+        text: "`tx-8841` is prepared on `ledger`, and `wallet` no longer lists it. The coordinator that ran it was replaced by a deploy at 08:48. You can clear the lock with one command."
+        choices:
+          - { t: "`ROLLBACK PREPARED 'tx-8841'`, since it is an hour old and its owner is gone", to: lost, fx: { money: -70 }, say: "The lock clears and payments flow. At 11:00, finance reports a credit in `wallet` with no debit." }
+          - { t: "`COMMIT PREPARED 'tx-8841'`, since `wallet` must have finished", to: lucky, fx: { money: -10, trust: 5 }, say: "The lock clears. But `wallet` would look the same if it had aborted. You guessed." }
+          - { t: "Find the old coordinator's decision log first", to: s3, fx: { trust: -5 }, say: "The volume is detached but still there. Mounting it takes four minutes." }
+      s3:
+        text: "The log says `tx-8841 COMMIT`, written at 08:48:07. The `wallet` table has the credit row for `tx-8841`. Support asks why you have not acted yet."
+        choices:
+          - { t: "`COMMIT PREPARED 'tx-8841'` on `ledger`, and write down the evidence", to: s4, fx: { trust: 15 }, say: "The lock clears, and both sides match to the cent." }
+          - { t: "Roll back `ledger`, then remove the credit from `wallet` by hand", to: patched, fx: { money: -30, trust: -10 }, say: "The merchant had already spent the credit. Now you must explain a negative balance." }
+      s4:
+        text: "Payments are flowing. How do you stop it from happening again?"
+        choices:
+          - { t: "Keep the decision log on replicated storage, make each new coordinator finish old transactions at start, and alert on any prepare older than 1 minute", to: win, fx: { money: 10, trust: 10 }, say: "You test it by killing the coordinator between the two phases. The next one finishes the work in 6 seconds." }
+          - { t: "Add a cron job that rolls back any prepared transaction older than 10 minutes", to: cron, fx: { money: -50 }, say: "It works quietly for weeks. Then a 12-minute network fault leaves a committed credit without its debit." }
+      win: { text: "You found the lock, **proved** the decision before acting, and gave the coordinator a memory that survives a deploy.", end: win }
+      lucky: { text: "The books balance, but by luck. A missing entry in `wallet` means \"finished\", and finished can be commit or abort. Next time, check the log or the data.", end: partial }
+      patched: { text: "The merchants can work again, but the ledger now needs days of manual correction.", end: partial }
+      cron: { text: "A timer cannot know the decision. You automated the same guess that the protocol exists to prevent.", end: fail }
+      lost: { text: "The coordinator had decided commit, and `wallet` had applied it. The rollback broke the promise and created money.", end: fail }
+    why: "Age is not evidence. An in-doubt transaction is resolved from the decision log or from another participant's known result, never from a timeout."

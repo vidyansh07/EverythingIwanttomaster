@@ -1,0 +1,371 @@
+id: sd-multi-tenant
+track: system-design
+title: Design a multi-tenant SaaS platform for enterprises
+minutes: 45
+hook: |
+  Your product has 4,000 small customers in one database. Then a bank wants to sign for $2 million a year. Its security team asks four questions:
+  *Can another customer ever see our data? Can your staff? Can you restore only us, to yesterday at 14:00? Can we hold the key?*
+  Your honest answers today are "we filter by `tenant_id`", "yes", "no" and "no". **The deal now depends on your architecture.**
+predict:
+  q: |
+    All customers share one database. An engineer writes a report query and forgets `WHERE tenant_id = ?`. Code review misses it.
+    What could make this query return nothing, instead of everybody's data?
+  a: |
+    A rule **below** the application code. With row-level security, the database itself adds the tenant condition to each query, and reads the
+    tenant from the current transaction. If no tenant is set, no rows match. A forgotten filter becomes an empty report, not a data breach.
+layers:
+  child: |
+    Many families live in one building. They share the stairs and the lift, which is cheap. But each door has its own lock, and one family's
+    party must not turn off everyone's lights. A very important family may ask for its own house.
+  client: |
+    Most customers share our platform, which keeps prices low and updates fast. Three locks keep your data apart: in our software, in the
+    database, and in the encryption. If your rules demand more, you can have your own database or your own installation. It costs more, and we will
+    show you exactly what you gain.
+  engineer: |
+    Separate the control plane from the data plane. Carry a verified tenant identity in every request, job, cache key and log line, and enforce it again at
+    the storage layer. Pool by default, and silo by contract. Split the fleet into cells to limit blast radius, and add per-tenant quotas, keys and restore paths.
+diagram:
+  caption: One control plane, many cells, and a few private ones
+  nodes:
+    - { id: user, label: Tenant user, x: 0, y: 1, kind: actor }
+    - { id: idp, label: Customer IdP, sub: SSO and SCIM, x: 0, y: 3, kind: external }
+    - { id: router, label: Router, sub: tenant to cell map, x: 1, y: 1, kind: service }
+    - { id: control, label: Control plane, sub: "tenants, plans, keys", x: 1, y: 3, kind: service }
+    - { id: ca, label: Cell A, sub: "2,000 small tenants", x: 3, y: 0, kind: compute }
+    - { id: cb, label: Cell B, sub: "2,000 small tenants", x: 3, y: 1, kind: compute }
+    - { id: bank, label: Bank stack, sub: own database and key, x: 3, y: 3, kind: compute }
+    - { id: dba, label: Shared DB with RLS, x: 4, y: 0, kind: store }
+    - { id: dbb, label: Bank's DB, x: 4, y: 3, kind: store }
+  edges:
+    - { from: user, to: router }
+    - { from: idp, to: control, label: users and groups }
+    - { from: control, to: router, label: pushes map }
+    - { from: router, to: ca }
+    - { from: router, to: cb }
+    - { from: router, to: bank }
+    - { from: control, to: bank, label: deploys, dashed: true }
+    - { from: ca, to: dba }
+    - { from: bank, to: dbb }
+  steps:
+    - { focus: [user, router], say: "The tenant comes from the **verified login token**, never from a header or a URL that a user can edit." }
+    - { focus: [router, ca, cb], say: "The router looks up the tenant's cell in a local copy of the map. If the control plane is down, traffic continues." }
+    - { focus: [ca, dba], say: "Inside a shared cell, the application filters by tenant, and the database checks again with row-level security." }
+    - { focus: [bank, dbb], say: "The bank's contract asks for more, so it gets its own database and its own key. It runs the **same code version**." }
+    - { focus: [control, idp], say: "The control plane creates tenants, sets plans, and receives user changes from the customer's identity system." }
+    - { focus: [cb], say: "If a bad release breaks Cell B, only half of the small tenants notice. That is the purpose of cells." }
+sections:
+  - h: Isolation is a dial, not a switch
+    md: |
+      AWS's SaaS guidance names three models. You can choose a different one for each **layer** and each **customer tier**.
+
+      | Model | What is shared | Good for | The price |
+      |---|---|---|---|
+      | **Pool** | Everything; rows carry `tenant_id` | Thousands of small tenants | Noisy neighbours; one bug reaches all |
+      | **Bridge** | Compute is shared, the database is separate | Own restore, own key | Many databases to migrate and connect to |
+      | **Silo** | Nothing | Regulated or very large tenants | Cost and slow releases for each tenant |
+
+      The trap is a silo that becomes a **fork**. If the bank runs a special version, you now have two products. Keep one code version and one
+      deployment tool, and express every difference as configuration.
+  - h: The tenant must travel with everything
+    md: |
+      A leak rarely starts in the main query. It starts where someone forgot the tenant:
+
+      - **Cache keys:** `user:42` must be `t:7:user:42`.
+      - **Background jobs:** the message must carry the tenant, and the worker must set it before it touches data.
+      - **Object storage, search and vector indexes:** a filter in the prompt is not a filter. It must be in the query.
+      - **Logs and traces:** without a tenant label, you cannot answer "who was affected?"
+
+      Then let the database refuse mistakes:
+
+      ```sql
+      ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE invoices FORCE ROW LEVEL SECURITY;   -- applies to the table owner too
+      CREATE POLICY by_tenant ON invoices
+        USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::bigint);
+      ```
+
+      The application must set the tenant **inside the transaction**: `SELECT set_config('app.tenant_id', '7', true)`. Connections
+      are reused, and a plain `SET` stays on the connection for the next customer. Also check the role. Superusers and roles with `BYPASSRLS`
+      skip every policy. Start indexes with `tenant_id`, because every query now filters on it.
+    reveal:
+      q: You have separate schemas for 5,000 tenants in one PostgreSQL. What hurts first?
+      a: |
+        Not the data, but the catalogue. 5,000 schemas × 80 tables is 400,000 tables. Each migration runs 5,000 times and may fail
+        halfway. Each connection caches metadata for the tables it touches. Schema-per-tenant looks like a cheap middle way, and works for
+        dozens or hundreds of tenants, not for many thousands.
+  - h: Noisy neighbours
+    md: |
+      In a pool, one tenant's import can slow everyone. Limits must exist at each shared resource:
+
+      1. **Requests:** a rate and a concurrency limit per tenant.
+      2. **Queues:** one shared first-in-first-out queue is the classic mistake. 200,000 jobs from one tenant make everyone wait. Use
+         **fair scheduling**: take turns between tenants, and weigh jobs by cost.
+      3. **Database:** statement timeouts, and heavy reports on a replica.
+      4. **Money:** record usage per tenant. You will need it for billing and to find who is unprofitable.
+  - h: Cells limit the damage
+    md: |
+      A **cell** is a complete copy of the stack that serves a fixed group of tenants. With 10 cells, a bad migration or a poisoned queue reaches 10 percent of
+      customers. Releases go to an internal cell first, then to a small one, then to the rest.
+
+      The router and the tenant map are now the shared part, so keep them simple. Each router holds a local copy of the map, and works when the
+      control plane does not.
+
+      Cells also need **tenant moves**: copy, stream the changes, stop writes for a few seconds, switch. If you build this early, one tenant
+      can outgrow a cell without a crisis.
+  - h: What enterprise buyers ask for
+    md: |
+      | They ask for | They mean | Build |
+      |---|---|---|
+      | "SSO and SCIM" | A dismissed employee loses access today | SAML or OIDC login, plus SCIM to remove users |
+      | "Our own key" | We can end your access to our data | Envelope encryption with a key in their KMS |
+      | "Audit logs" | We can prove who did what | An append-only log, exported to their SIEM |
+      | "Residency" | Data stays in the EU | Regional cells, **including** backups, logs and AI providers |
+      | "Restore only us" | Your mistake must not cost us a week | Per-tenant export, soft delete and a tested restore |
+
+      Say the cost of each. With a customer-held key, their outage or mistake becomes yours: if they disable the key, their service stops.
+real:
+  name: Atlassian deletes 775 customers
+  md: |
+    On 5 April 2022, an Atlassian maintenance script was given the wrong ids. It should have removed an old app. Instead it deleted whole customer sites:
+    **883 sites of 775 customers, in 23 minutes**. The last customers were restored up to **14 days** later. Backups existed. But the deleted data was only
+    *part* of data stores that other customers were still using, so engineers had to extract and restore each tenant by hand. Contact details for the affected customers were
+    lost with the sites. Atlassian's review concludes that soft deletes should be universal, and that multi-tenant restores must be automated and practised.
+numbers:
+  - { n: "883 sites / 23 min / 14 days", what: "Atlassian 2022: deleted, how fast, and how long the full restore took" }
+  - { n: "1 / number of cells", what: "share of tenants that one bad release can reach" }
+  - { n: "tenants × tables", what: "catalogue size with one schema per tenant" }
+say: |
+  "I treat isolation as a dial. Small tenants share a pool. The tenant comes from the verified token, travels through jobs, caches and logs, and
+  the database enforces it again with row-level security, so a forgotten filter returns nothing. I limit noisy neighbours with quotas and fair
+  queues. I split the fleet into cells, so a bad release reaches one group, and I can move a tenant between cells. A bank can buy its own database, key and
+  region, but it runs the same code. I also practise restoring **one** tenant, because Atlassian showed in 2022 that a full backup is not
+  the same as a tenant restore."
+traps:
+  - "Reading the tenant from a request header or the URL. A user can edit those."
+  - "Offering the bank a custom branch of the code. You now maintain two products."
+  - "Forgetting caches, search indexes, job queues and AI retrieval. Row-level security protects only the tables."
+  - "Saying \"we have backups\" when you are asked about restoring one tenant."
+  - "Building one silo for each free-tier customer, because it sounds safest. The cost ends the business."
+cards:
+  - { q: "Pool, bridge, silo: what is shared in each?", a: "Pool: everything. Bridge: some layers, usually compute, with separate databases. Silo: nothing." }
+  - { q: "Which roles skip PostgreSQL row-level security?", a: "Superusers and BYPASSRLS roles always. The table owner too, unless FORCE is set." }
+  - { q: "Why set the tenant per transaction, not per session?", a: "Pooled connections are reused. A session setting stays, and the next user inherits it." }
+  - { q: "What is a cell, and what does it buy?", a: "A full copy of the stack for a fixed group of tenants. Failures and bad releases stay inside it." }
+  - { q: "Why did Atlassian's restore take up to 14 days, although it had backups?", a: "The deleted tenants shared data stores with live ones, so each had to be extracted and restored separately." }
+  - { q: "SSO without SCIM: what is missing?", a: "Automatic removal. SSO controls login. SCIM removes or disables the account, and with it sessions and API tokens, if you connect them." }
+links:
+  - { t: "AWS SaaS Lens: silo, pool and bridge models", u: "https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/silo-pool-and-bridge-models.html" }
+  - { t: "PostgreSQL: Row Security Policies", u: "https://www.postgresql.org/docs/current/ddl-rowsecurity.html" }
+  - { t: "Atlassian: Post-Incident Review, April 2022", u: "https://www.atlassian.com/engineering/post-incident-review-april-2022-outage" }
+games:
+  - id: which-isolation
+    type: sort
+    title: Which level of isolation does the contract need?
+    level: 4
+    prompt: "Choose the **cheapest** model that satisfies each requirement completely."
+    buckets: ["Shared tables", "Own database, shared compute", "Dedicated stack in the customer's account"]
+    items:
+      - { t: "25,000 self-service trials, most of them abandoned within a week", b: 0, why: "Anything per tenant costs money 25,000 times." }
+      - { t: "\"Restore only our data to yesterday 14:00, within one hour.\" Sharing servers is acceptable", b: 1, why: "A separate database has its own point-in-time restore. In shared tables, you would have to extract one tenant from a full restore." }
+      - { t: "\"Our data may never leave our own cloud account. Your staff connect only through our approval gateway\"", b: 2, why: "The compute that processes the data must be inside their boundary as well." }
+      - { t: "\"We must hold the key of our database's storage, and be able to disable it.\" Shared application servers are fine", b: 1, why: "One key per database covers their storage without affecting others." }
+      - { t: "9,000 small clinics that need a new column in tonight's release", b: 0, why: "One migration covers all of them. With 9,000 databases, it is 9,000 migrations, with some failures." }
+      - { t: "A government agency's network has no route to the internet", b: 2, why: "Your shared compute cannot be reached from there at all." }
+      - { t: "A mid-size customer wants SSO, audit export and a fixed request limit", b: 0, why: "All three are features of the product. None of them needs separate infrastructure." }
+    why: "Translate the demand into the exact property: restore, key, network or feature. Many \"we need our own\" requests are satisfied by a feature."
+    hint: "For each line, ask what would break if this tenant's rows were in a shared table."
+  - id: leaky-setting
+    type: bug
+    title: The report with someone else's invoices
+    level: 5
+    lang: python
+    prompt: |
+      Row-level security is on and correct. A nightly report job forgot to set a tenant, so its queries should return no rows. Instead, it sometimes returns
+      invoices of a **random** customer. The job shares the connection pool with the API code below. Which line makes that possible?
+    code: |
+      def run_for_tenant(tenant_id, sql, args):
+          conn = pool.getconn()
+          try:
+              with conn.cursor() as cur:
+                  cur.execute("SET app.tenant_id = %s", (str(tenant_id),))
+                  cur.execute(sql, args)
+                  rows = cur.fetchall()
+              conn.commit()
+              return rows
+          except Exception:
+              conn.rollback()
+              raise
+          finally:
+              pool.putconn(conn)
+    bug: '            cur.execute("SET app.tenant_id = %s", (str(tenant_id),))'
+    fix: |
+      Limit the setting to the transaction:
+      ```python
+      cur.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+      ```
+      `SET LOCAL` does the same. The value disappears at commit, so the next user of the connection has no tenant and sees no rows.
+    why: |
+      A plain `SET` that is committed lives as long as the **session**, and in a pool the session is reused. The report job receives a connection that still says
+      "tenant 812". The safety net worked exactly as configured, with someone else's identity. The same problem appears with PgBouncer in transaction mode.
+    hint: What state does the connection still carry after `putconn`?
+  - id: rls-does-nothing
+    type: choice
+    title: The policy that protects nobody
+    level: 4
+    prompt: |
+      In a staging test you set tenant 7 and run `SELECT DISTINCT tenant_id FROM invoices`. You get **all** tenants. The migration below ran without errors.
+      Migrations and the application use the same login, `app`. It is not a superuser. What is the cause?
+    code: |
+      CREATE TABLE invoices (id bigint PRIMARY KEY, tenant_id bigint NOT NULL, total bigint);
+      ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY by_tenant ON invoices
+        USING (tenant_id = current_setting('app.tenant_id')::bigint);
+      GRANT SELECT ON invoices TO reporting;
+    lang: sql
+    options:
+      - { t: "`app` created the table, so it is the owner, and owners skip policies unless FORCE is set", ok: true, why: "Create tables with a separate migration role, and let the application be an ordinary user. `FORCE ROW LEVEL SECURITY` closes the gap as well." }
+      - { t: "The policy has no `WITH CHECK` clause, so it does not apply to reads", why: "Reads use `USING`. If `WITH CHECK` is missing, PostgreSQL uses the `USING` expression for writes too." }
+      - { t: "The `GRANT` to another role after the policy makes the table use privileges only", why: "Privileges and policies are separate layers. A grant lets you query the table, and policies still filter the rows." }
+      - { t: "There is no index on `tenant_id`, so the planner scans the table and skips the filter", why: "A missing index makes the query slow. It never changes which rows are returned." }
+      - { t: "The setting is text, so the comparison with a bigint is always true", why: "The value is cast to bigint. A failed cast would raise an error, not return everything." }
+    why: "The policy was correct and was never applied. Test isolation from the **application's own role**, with an automated test that tries to read another tenant."
+  - id: move-tenant
+    type: order
+    title: Move a tenant to another cell, losing nothing
+    level: 5
+    prompt: "A growing tenant must move from cell A to cell B. A few seconds of read-only time are acceptable. Lost or split writes are not. The router caches its map, so different routers can switch at slightly different moments."
+    items:
+      - "Record the position in cell A's change stream, then copy a snapshot of the tenant to cell B"
+      - "Apply changes from the recorded position to cell B, until it is only seconds behind"
+      - "Make the tenant read-only in cell A"
+      - "Apply the last changes, then compare row counts and checksums"
+      - "Point the router map to cell B, and allow writes there"
+      - "Wait until all routers have confirmed the new map, while cell A still refuses writes"
+      - "Delete the tenant's data from cell A, after the rollback period"
+    why: "The write block in A comes **before** the last changes are copied, and stays until every router has switched. A slow router can then cause only a refused write, never a write to the old copy. With the block after the switch, both cells would accept writes for a moment."
+    hint: "At which moment could two cells both accept a write for this tenant?"
+  - id: fair-queue
+    type: code
+    title: Stop one tenant from blocking the queue
+    level: 4
+    fn: fairOrder
+    prompt: |
+      Implement **deficit round robin**. `jobs` is a list of `[tenant, id, cost]` in arrival order, where cost is, for example, model tokens.
+
+      Tenants take turns, in the order of their first job. On each turn a tenant's credit grows by `quantum`. While the tenant's oldest job costs at most its credit, run that job
+      and subtract the cost. Credit is kept for the next turn. A tenant with no jobs left leaves the rotation. Return the ids in the order in which they run.
+      All jobs are known at the start.
+    starter: |
+      function fairOrder(jobs, quantum) {
+        return jobs.map(([tenant, id]) => id)
+      }
+    tests:
+      - { in: [[["a", 1, 10], ["a", 2, 10], ["a", 3, 10], ["b", 4, 10]], 10], out: [1, 4, 2, 3] }
+      - { in: [[["big", 1, 100], ["big", 2, 100], ["s", 3, 20], ["s", 4, 20], ["s", 5, 20]], 50], out: [3, 4, 1, 5, 2] }
+      - { in: [[["a", 1, 5], ["b", 2, 5], ["a", 3, 5], ["b", 4, 5]], 10], out: [1, 3, 2, 4] }
+      - { in: [[], 10], out: [] }
+      - { in: [[["a", 1, 35]], 10], out: [1] }
+      - { in: [[["a", 1, 7], ["a", 2, 7], ["b", 3, 1], ["b", 4, 20], ["c", 5, 10]], 10], out: [1, 3, 5, 2, 4] }
+      - { in: [[["a", 1, 0], ["b", 2, 3], ["a", 3, 30]], 10], out: [1, 2, 3] }
+      - { in: [[["x", 1, 60], ["y", 2, 10], ["x", 3, 10], ["y", 4, 10], ["y", 5, 10], ["z", 6, 30], ["y", 7, 10]], 20], out: [2, 4, 5, 7, 6, 1, 3] }
+    solution: |
+      function fairOrder(jobs, quantum) {
+        const queues = new Map()
+        for (const [tenant, id, cost] of jobs) {
+          if (!queues.has(tenant)) queues.set(tenant, { list: [], next: 0, credit: 0 })
+          queues.get(tenant).list.push([id, cost])
+        }
+        let ring = [...queues.values()]
+        const out = []
+        while (ring.length) {
+          for (const q of ring) {
+            q.credit += quantum
+            while (q.next < q.list.length && q.list[q.next][1] <= q.credit) {
+              const [id, cost] = q.list[q.next++]
+              q.credit -= cost
+              out.push(id)
+            }
+          }
+          ring = ring.filter(q => q.next < q.list.length)
+        }
+        return out
+      }
+    python: |
+      from collections import deque
+      def fairOrder(jobs, quantum):
+          queues = {}
+          for tenant, i, cost in jobs:
+              queues.setdefault(tenant, deque()).append((i, cost))
+          credit = {t: 0 for t in queues}
+          ring, out = list(queues), []
+          while ring:
+              for t in ring:
+                  credit[t] += quantum
+                  q = queues[t]
+                  while q and q[0][1] <= credit[t]:
+                      i, cost = q.popleft()
+                      credit[t] -= cost
+                      out.append(i)
+              ring = [t for t in ring if queues[t]]
+          return out
+    hints:
+      - "Group the jobs into one queue per tenant. A Map keeps the order of the first job."
+      - "A job that is too expensive is not skipped. The tenant saves credit until it can pay."
+      - "Remove empty tenants after each full round, not while you loop over the ring."
+    complexity: "O(n + rounds × tenants) time, O(n) space"
+    say: "Plain round robin is fair by number of jobs, so a tenant with huge jobs still wins. Deficit round robin is fair by cost. Each turn adds credit, and a big job waits until its tenant has saved enough, so nobody starves. To give a paid plan more, I would give it a larger quantum. In production I would also cap how many jobs of one tenant run at the same time."
+    why: "This algorithm comes from network routers, where packets have different sizes. The same problem returns with AI jobs, where one request can cost a thousand times more than another."
+  - id: bank-wants-silo
+    type: sim
+    title: "\"We need our own installation\""
+    level: 5
+    role: Forward deployed engineer in a call with a bank
+    prompt: "The bank's security architect joins a 30-minute call. The deal is worth $2 million a year. You have one platform team of six people."
+    meters:
+      - { id: trust, label: Bank's trust, start: 50 }
+      - { id: health, label: Your team's future, start: 80 }
+    start: s1
+    nodes:
+      s1:
+        text: "The architect opens: \"We do not share databases with anyone. We need a private installation in our data centre. Can you do that by March?\""
+        choices:
+          - { t: "Ask which risks a private installation should remove", to: s2, fx: { trust: 15 }, say: "\"Good question. Three things: other customers reading our data, your staff reading it, and your bad day becoming ours.\" Now you have requirements, not a solution." }
+          - { t: "Say yes, March is possible", to: s1b, fx: { trust: 10, health: -40 }, say: "They write it down. Nobody on your team has ever installed the product in a data centre." }
+          - { t: "Explain that shared databases are standard and safe", to: s1c, fx: { trust: -25 }, say: "\"Our regulator does not accept 'standard' as an argument.\" The room is colder." }
+      s1b:
+        text: "They ask for the hardware list and the upgrade procedure. You have neither."
+        choices:
+          - { t: "Admit that you answered too quickly, and ask which risks they must remove", to: s2, fx: { trust: 5, health: 20 }, say: "\"I appreciate that. We need three things: no access for other customers, none for your staff, and protection from your outages.\"" }
+          - { t: "Promise both documents by Friday", to: fork, fx: { health: -30 }, say: "Four of your six engineers now write an installer." }
+      s1c:
+        text: "The architect says: \"Then show me why another customer cannot read our rows.\""
+        choices:
+          - { t: "Describe the layers: token, application filter, row-level security and an automated cross-tenant test", to: s2, fx: { trust: 20 }, say: "\"Better. But I also care about your staff, and about your outages.\" Now you know all three concerns." }
+          - { t: "Say that no customer has ever complained", to: lost, fx: { trust: -40 }, say: "\"They would not know,\" she answers." }
+      s2:
+        text: "The three risks: other tenants, your staff, and your outages. What do you propose?"
+        choices:
+          - { t: "Own database, own cell in our cloud, their key in their KMS, and staff access only with their approval and a log", to: s3, fx: { trust: 25, health: -5 }, say: "She maps each part to a risk, and nods. \"And if you have a bad release?\"" }
+          - { t: "Shared database, with a stronger contract and a penalty clause", to: s2b, fx: { trust: -15 }, say: "\"A penalty pays us after the breach. I need to prevent it.\"" }
+          - { t: "A private branch of the product, maintained for them", to: fork, fx: { trust: 10, health: -50 }, say: "They like it. In a year, every feature must be built twice." }
+      s2b:
+        text: "She waits. You still have the other options."
+        choices:
+          - { t: "Offer their own database and cell, with their key and approved staff access", to: s3, fx: { trust: 20, health: -5 }, say: "\"That is an answer I can take to my committee. What about your releases?\"" }
+          - { t: "Say that the contract is your final offer", to: lost, fx: { trust: -30 }, say: "The call ends ten minutes early." }
+      s3:
+        text: "She asks: \"With your cell, who decides when our version changes? We want to stay on one version for a year.\""
+        choices:
+          - { t: "Same version for everyone, but their cell is last in each rollout, with two weeks of notice and a test environment", to: s4, fx: { trust: 10, health: 5 }, say: "\"So we see problems before they reach us. Acceptable, if security fixes come faster.\"" }
+          - { t: "Agree to a frozen version for a year", to: frozen, fx: { trust: 10, health: -35 }, say: "She is happy today. In month five, a security fix does not apply to the old version." }
+      s4:
+        text: "Last question: \"Can you restore only our data, to a chosen minute?\" The design allows it. Your team has never tested it."
+        choices:
+          - { t: "Say that the design supports it, it is untested, and offer a joint restore test before signing", to: win, fx: { trust: 20 }, say: "\"You are the first vendor to say 'untested'. Put the test in the plan.\"" }
+          - { t: "Say yes, and test it later", to: caught, fx: { trust: -20 }, say: "\"Good. Please send last quarter's restore report.\" There is none." }
+      win: { text: "They sign with a restore test as a milestone. You moved from *an installation* to *three risks*, and gave each one a control. The team keeps one product.", end: win }
+      caught: { text: "The deal survives, with three more months of audit. One honest word would have cost nothing.", end: partial }
+      frozen: { text: "You won the deal, and a second product to maintain. Two engineers now work only on the old version.", end: partial }
+      fork: { text: "The installer slips to August. Other customers wait for features, and the bank waits as well.", end: fail }
+      lost: { text: "The bank chooses a competitor that answered the question behind the question.", end: fail }
+    why: "\"Our own installation\" is a solution. Ask for the risks behind it, give each risk a control, and never accept a fork."

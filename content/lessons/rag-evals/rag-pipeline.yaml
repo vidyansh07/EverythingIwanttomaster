@@ -1,0 +1,378 @@
+id: rag-pipeline
+track: rag-evals
+title: "RAG end to end: chunking, retrieval, reranking"
+minutes: 45
+hook: |
+  A property company loads 40,000 leases into a vector database. A manager asks: "What is the notice period for the Rotterdam
+  warehouse?" The system finds 20 passages that say "The notice period is 90 days", "is 30 days", "is six months". They
+  are all about notice periods. None of them says which building it belongs to, because the building's name was on page 1
+  and the clause was on page 9. **The search worked. The cutting destroyed the answer.**
+predict:
+  q: |
+    Your search puts the needed passage among the results 85 percent of the time. When the passage is there, the model answers
+    correctly 95 percent of the time. When it is missing, assume the answer is wrong. What is the accuracy, and which half should you
+    improve?
+  a: |
+    `0.85 × 0.95 = 81 percent`. A *perfect* model would bring it to 85 percent. Perfect search would bring it to 95. The
+    first stage sets the ceiling, so measure retrieval on its own before you change the model or the prompt.
+layers:
+  child: |
+    A helper answers questions using a huge library. First we cut the books into cards. For each question, a fast helper grabs
+    a pile of cards, a careful helper picks the best few, and the last helper writes the answer. If a card says "it is 90 days"
+    and nobody wrote what "it" is, all the helpers are stuck.
+  client: |
+    The assistant looks up your own documents before it answers, and it shows the page it used. We measure the lookup
+    separately from the writing, so when an answer is wrong we know which part to repair. People only get answers from documents
+    they are allowed to open.
+  engineer: |
+    RAG is two pipelines. Indexing parses, splits, enriches and embeds documents. Querying rewrites, filters, retrieves
+    broadly, reranks narrowly, assembles and generates with citations. Each stage can only lose evidence, so measure
+    recall after every stage. The index is derived data and needs identity, versioning and deletion.
+diagram:
+  caption: Two pipelines that meet at the index
+  nodes:
+    - { id: docs, label: Source documents, sub: with permissions, x: 0, y: 0, kind: store }
+    - { id: split, label: Parse and split, sub: add titles and context, x: 1, y: 0, kind: compute }
+    - { id: embed, label: Embed, sub: one model version, x: 2, y: 0, kind: compute }
+    - { id: index, label: Index, sub: vectors + words + metadata, x: 2, y: 1, kind: store }
+    - { id: user, label: Question + user, x: 0, y: 2, kind: actor }
+    - { id: retrieve, label: Retrieve 150, sub: filter by access, x: 2, y: 2, kind: service }
+    - { id: rerank, label: Rerank to 20, x: 3, y: 2, kind: compute }
+    - { id: model, label: Model, sub: cite or decline, x: 4, y: 2, kind: compute }
+    - { id: check, label: Citation check, x: 4, y: 3, kind: service }
+  edges:
+    - { from: docs, to: split }
+    - { from: split, to: embed }
+    - { from: embed, to: index }
+    - { from: user, to: retrieve, label: standalone question }
+    - { from: retrieve, to: index, label: search }
+    - { from: retrieve, to: rerank, label: wide and fast }
+    - { from: rerank, to: model, label: narrow and careful }
+    - { from: model, to: check }
+  steps:
+    - { focus: [docs, split], say: "Parsing keeps headings and tables. Splitting follows them, and each chunk carries its document title and section." }
+    - { focus: [embed, index], say: "Each chunk becomes a vector. The index also stores the words, document id, version and access groups." }
+    - { focus: [user, retrieve], say: "\"And for Rotterdam?\" is rewritten as a full question. The access filter runs **inside** the search." }
+    - { focus: [retrieve, rerank], say: "The first stage must not miss. It takes 150 candidates and accepts a lot of noise." }
+    - { focus: [rerank, model], say: "The reranker reads the question and each passage together, and keeps the best 20." }
+    - { focus: [model, check], say: "The model answers from numbered passages or says that they do not contain the answer. Code confirms that each cited passage exists." }
+sections:
+  - h: Each stage can only lose evidence
+    md: |
+      RAG means **retrieval-augmented generation**: find relevant text, then let the model answer from it. Think of a funnel.
+      Nothing after a stage can bring back what that stage dropped.
+
+      | Stage | How it loses the answer | Measure |
+      |---|---|---|
+      | Parse | A table becomes a line of loose numbers | Read 30 parsed pages yourself |
+      | Split | A clause is separated from its subject | Can a stranger understand the chunk alone? |
+      | Retrieve | The right chunk is at rank 300 | Recall at 150 |
+      | Rerank | The right chunk drops below the cut | Recall at 20 |
+      | Generate | Evidence is present and ignored | Correct answers *given* the evidence |
+
+      **Recall at k** is the share of relevant chunks found in the first *k*. You need questions with known source passages to
+      measure it. Fifty questions written with the people who do the work are a good start.
+  - h: Splitting decides what can be found
+    md: |
+      A **chunk** is the unit you search. Large chunks mix topics, so their vector matches everything a little. Small chunks
+      match precisely and lose their subject.
+
+      1. **Follow the structure.** Split at headings and clauses. Keep a table with its header row.
+      2. **Carry the context.** Put "Rotterdam warehouse lease 2024 > Termination" in front of the clause before you
+         embed it.
+      3. **Search small, read large.** Match on a paragraph, then give the model the whole section around it. This is called
+         parent-child retrieval.
+
+      Overlap repeats the end of one chunk at the start of the next. It protects sentences at a border and costs storage. With
+      400-token chunks and 80 tokens of overlap, each chunk adds only 320 new tokens, so you store 25 percent more. Overlap
+      does not solve a missing subject eight pages away.
+    reveal:
+      q: "Is there a best chunk size?"
+      a: |
+        No. It depends on the documents and the questions. Start with natural sections of a few hundred tokens, then test two or
+        three alternatives on your own questions. In an interview, "I would measure recall for 200, 400 and 800" is stronger than
+        any single number.
+  - h: Retrieve wide, then rerank narrow
+    md: |
+      An **embedding** model turns the question and each chunk into vectors *separately*. Chunk vectors are prepared in advance,
+      so search over millions takes milliseconds. The cost is detail: the chunk was summarised before anyone knew the question.
+
+      A **reranker** (cross-encoder) reads question and chunk *together* and scores the pair. It can see that "30 days" refers
+      to payment and not to notice. It must run once per pair at query time, so you cannot run it over the whole index.
+
+      So use both: 150 candidates from the fast stage, 20 after the careful one. Embeddings are weak on exact strings such as
+      part numbers and error codes. Add keyword search (BM25) for those. The next lesson covers how to combine them.
+  - h: Filter before you rank
+    md: |
+      Access rights, version and region are facts, not similarities. Put them in the search as filters.
+
+      If you filter *after* taking the top 150, a user who may open 1 percent of the documents may be left with one or two
+      results, or none. If you do not filter at all, the assistant shows them a colleague's salary. Permissions also
+      change, so update them in the index quickly or check them again at read time.
+
+      Then give the model a contract: numbered passages with title and date, "answer only from these", "say which passage", and
+      "if they do not contain the answer, say so". Check in code that every citation points to a passage you sent.
+  - h: The index is a copy, and copies go stale
+    md: |
+      An index is derived data, like a cache. Treat it with the same discipline.
+
+      - **Identity.** Store document id, version and a hash of the content, so unchanged pages are not embedded again.
+      - **Deletion.** If a document shrinks from 12 chunks to 9, remove the last 3. Otherwise old text keeps answering.
+      - **Model version.** Vectors from two embedding models cannot be compared. A new model means a new index, built beside
+        the old one, tested, then switched.
+
+      And ask whether you need it. In September 2024, Anthropic advised that a knowledge base under 200,000 tokens, about 500
+      pages, could go directly into the prompt with caching. Limits have grown since then. For one contract, RAG is often
+      extra machinery.
+real:
+  name: Anthropic's contextual retrieval
+  md: |
+    In September 2024, Anthropic tested a repair for chunks that lose their subject. A small model read the full document and
+    wrote 50 to 100 tokens of context for each chunk, which was placed in front before indexing. The team measured how often
+    relevant passages were missing from the top 20:
+
+    - Plain embeddings: **5.7 percent**
+    - With context added: **3.7 percent**
+    - Plus keyword search over the same enriched text: **2.9 percent**
+    - Plus a reranker, from 150 candidates to 20: **1.9 percent**
+
+    Together this removed about two thirds of the failures. The enrichment was a one-time cost of $1.02 per million document
+    tokens at that time, using prompt caching. The biggest single step came from repairing the chunks, not from a better model.
+numbers:
+  - { n: "5.7% → 1.9%", what: "missed passages in the top 20, from plain embeddings to context, keywords and reranking (Anthropic, 2024)" }
+  - { n: "150 → 20", what: "candidates before and after reranking in the same test" }
+  - { n: "recall × answer rate", what: "the ceiling on accuracy when evidence is required" }
+  - { n: "size ÷ (size − overlap)", what: "how many times more text you store when chunks overlap" }
+say: |
+  "I think of RAG as two pipelines around an index. When indexing, I parse with the structure kept, split at headings, and put
+  the title and section on each chunk, because a clause without its subject cannot be found. When querying, I rewrite the question so it stands alone, filter by
+  permission and version inside the search, take about 150 candidates with embeddings plus keywords, and rerank to about 20.
+  The model answers from numbered passages, or says they do not contain the answer. Each stage can only lose evidence, so I
+  measure recall after each one, on real questions, before I touch the prompt. The index is a copy, so I plan for updates,
+  deletions and embedding upgrades."
+traps:
+  - "Changing the model or the prompt when recall was never measured. The answer may not have been in the context at all."
+  - "Naming one perfect chunk size. The strong answer is a starting point and a test."
+  - "Filtering by permission after the top-k search. People with narrow access get empty results."
+  - "Embedding new documents with a new model into the old index. The distances between the two sets mean nothing."
+cards:
+  - { q: "Why does first-stage recall set the ceiling for RAG accuracy?", a: "Later stages only remove passages. If the evidence was never retrieved, neither the reranker nor the model can restore it." }
+  - { q: "What is the difference between an embedding model and a reranker?", a: "An embedding model encodes question and chunk separately, so chunks are prepared in advance. A reranker reads each pair together: more accurate, but one run per pair." }
+  - { q: "What is parent-child retrieval?", a: "Match on small chunks for precision, then give the model the larger section around the match." }
+  - { q: "Why must access filters run inside the vector search?", a: "Filtering after top-k can remove every result for a user with narrow access." }
+  - { q: "What happens to the index when you change the embedding model?", a: "Everything must be embedded again. Build a new index beside the old one, compare, then switch." }
+  - { q: "How do you calculate accuracy if a missing passage means a wrong answer?", a: "Retrieval recall × the rate of correct answers when the evidence is present." }
+  - { q: "What does contextual retrieval add to a chunk?", a: "A short text that places the chunk in its document, added before embedding and keyword indexing." }
+links:
+  - { t: "Anthropic: Contextual Retrieval", u: "https://www.anthropic.com/news/contextual-retrieval" }
+  - { t: "Lewis et al. (2020): Retrieval-Augmented Generation", u: "https://arxiv.org/abs/2005.11401" }
+  - { t: "Chroma: Evaluating Chunking Strategies", u: "https://research.trychroma.com/evaluating-chunking" }
+games:
+  - id: down-the-funnel
+    type: trace
+    title: Follow three passages down the funnel
+    level: 4
+    prompt: "One question needs three passages, and the answer is only correct if all three reach the model. Work out what each stage does."
+    setup: |
+      ```text
+      Passage   Rank from embedding search   Rank after reranking the first 150
+      A                 2                              1
+      B                37                              4
+      C               180                              -
+      ```
+      The model receives the **top 5** passages.
+    steps:
+      - { q: "Without a reranker, what is recall at 5?", a: ["1/3"], options: ["0/3", "1/3", "2/3", "3/3"], why: "Only A is in the first 5." }
+      - { q: "What is recall at 150 for the embedding search?", a: ["2/3"], options: ["0/3", "1/3", "2/3", "3/3"], why: "A and B are in. C is at rank 180, so it is dropped before the reranker sees it." }
+      - { q: "With the reranker, what is recall at 5?", a: ["2/3"], options: ["0/3", "1/3", "2/3", "3/3"], why: "The reranker moves B from 37 to 4. This is what it is for: turning recall at 150 into recall at 5." }
+      - { q: "You buy a perfect reranker and still pass it 150 candidates. What is recall at 5 now?", a: ["2/3"], options: ["1/3", "2/3", "3/3"], why: "It is still 2/3. No reranker can score a passage that it never receives." }
+      - { q: "Which single change could bring C to the model?", a: ["Rerank the first 200 candidates"], options: ["Rerank the first 200 candidates", "Give the model the top 20 reranked passages", "Use a stronger model to write the answer", "Lower the model's temperature"], why: "C must first enter the candidate set. The top 20 come from the same 150, so C is still missing." }
+      - { q: "C holds an exact part number that the question also contains. What is the better long-term repair?", a: ["Add keyword search to the first stage"], options: ["Add keyword search to the first stage", "Rerank 1,000 candidates for every question", "Increase the overlap between chunks", "Tell the model to look harder for part numbers"], why: "Embeddings are weak on exact strings, and keyword search is built for them. Reranking 1,000 pairs treats the symptom and slows every question." }
+    why: "Find the first stage that lost the passage. Every improvement after that stage is wasted on this question."
+  - id: empty-results
+    type: bug
+    title: "\"I found nothing\", but only for some people"
+    level: 5
+    lang: python
+    prompt: |
+      Head office gets good answers. Staff at small branches often get "no information found", even about documents they can open.
+      `index.search` can filter on any metadata field. Which one line must change?
+    code: |
+      def retrieve(question, user, k=20):
+          vector = embed_query(question)
+          current = {"status": "current"}
+          hits = index.search(vector, top_k=150, where=current)
+          visible = [h for h in hits if user.groups & set(h.groups)]
+          if not visible:
+              return []
+          scores = reranker.score(question, [h.text for h in visible])
+          ranked = sorted(zip(scores, visible), key=lambda p: p[0], reverse=True)
+          return [h for _, h in ranked[:k]]
+    bug: "    hits = index.search(vector, top_k=150, where=current)"
+    fix: |
+      Send the access groups with the search, so that all 150 candidates are readable:
+      ```python
+      hits = index.search(vector, top_k=150,
+                          where={**current, "groups": {"any_of": list(user.groups)}})
+      ```
+      Keep the check on `visible` as a second safety net.
+    why: |
+      The search takes the 150 nearest chunks from the *whole company*, and only then removes those the user may not open. If a branch
+      may read 1 percent of the chunks, about 1 or 2 of the 150 remain, and often none. Head office may read almost everything, so it never
+      sees the problem. The access check itself is correct and safe. It comes too late to help recall.
+    hint: Of the 150 hits, how many can a person see who may open 1 percent of the documents?
+  - id: index-size
+    type: estimate
+    title: How big is the index?
+    level: 4
+    prompt: |
+      40,000 leases, 12 pages each, 600 tokens a page. You use chunks of 400 tokens with 80 tokens of overlap, and vectors of
+      1,024 numbers stored as 4-byte floats. How many **gigabytes** do the raw vectors take? Use 1 GB = 10^9 bytes, and ignore the
+      index structure and the text.
+    calc: "40000*12*600/(400-80)*1024*4/1e9"
+    answer: 3.6864
+    unit: GB
+    within: 1.3
+    steps:
+      - "Tokens: `40,000 × 12 × 600 = 288 million`."
+      - "Each chunk moves forward by `400 − 80 = 320` new tokens, so there are `288M / 320 = 900,000` chunks."
+      - "One vector: `1,024 × 4 = 4,096` bytes."
+      - "Total: `900,000 × 4,096 ≈ 3.7 GB`."
+    why: "It fits in the memory of one ordinary server. A client who fears that 40,000 documents need a large cluster should hear this number. The hard parts are parsing, permissions and freshness."
+  - id: structure-chunker
+    type: code
+    title: Write a chunker that keeps the subject
+    level: 5
+    prompt: |
+      Write `chunkByHeading(blocks, max)`. A block is either a heading `{ h: level, text }` or a paragraph `{ p: text, tokens }`.
+
+      - Join paragraphs that follow each other under the same heading while the total stays at or below `max`.
+      - Never join paragraphs across a heading.
+      - A paragraph larger than `max` becomes its own chunk. Do not cut it.
+      - Each chunk is `{ path, text, tokens }`. `path` lists the headings above it, joined with `" > "`. A new heading replaces
+        every open heading of the same or a deeper level. `text` joins the paragraphs with a newline.
+      - Headings do not count as tokens. A heading without paragraphs makes no chunk.
+    fn: chunkByHeading
+    starter: |
+      function chunkByHeading(blocks, max) {
+        const chunks = []
+        // keep a stack of open headings and a current chunk
+        return chunks
+      }
+    tests:
+      - in: [[{ h: 1, text: Rotterdam lease }, { h: 2, text: Termination }, { p: Notice is 90 days., tokens: 5 }], 100]
+        out: [{ path: "Rotterdam lease > Termination", text: Notice is 90 days., tokens: 5 }]
+      - in: [[{ h: 1, text: A }, { p: one, tokens: 40 }, { p: two, tokens: 60 }, { p: three, tokens: 1 }], 100]
+        out: [{ path: A, text: "one\ntwo", tokens: 100 }, { path: A, text: three, tokens: 1 }]
+      - in: [[{ h: 1, text: A }, { h: 2, text: B }, { p: x, tokens: 5 }, { h: 2, text: C }, { p: y, tokens: 5 }], 100]
+        out: [{ path: "A > B", text: x, tokens: 5 }, { path: "A > C", text: y, tokens: 5 }]
+      - in: [[{ p: before, tokens: 3 }, { h: 1, text: A }, { p: small, tokens: 10 }, { p: huge, tokens: 500 }, { p: after, tokens: 10 }], 100]
+        out: [{ path: "", text: before, tokens: 3 }, { path: A, text: small, tokens: 10 }, { path: A, text: huge, tokens: 500 }, { path: A, text: after, tokens: 10 }]
+      - in: [[], 100]
+        out: []
+      - in: [[{ h: 1, text: A }, { h: 3, text: Deep }, { p: d, tokens: 1 }, { h: 2, text: Mid }, { p: m, tokens: 1 }, { h: 1, text: Z }, { p: z, tokens: 1 }], 10]
+        out: [{ path: "A > Deep", text: d, tokens: 1 }, { path: "A > Mid", text: m, tokens: 1 }, { path: Z, text: z, tokens: 1 }]
+      - in: [[{ h: 1, text: Lease }, { h: 2, text: Rent }, { p: r1, tokens: 30 }, { p: r2, tokens: 30 }, { p: r3, tokens: 30 }, { h: 2, text: Empty }, { h: 2, text: Notice }, { p: n1, tokens: 50 }, { p: n2, tokens: 20 }], 60]
+        out: [{ path: "Lease > Rent", text: "r1\nr2", tokens: 60 }, { path: "Lease > Rent", text: r3, tokens: 30 }, { path: "Lease > Notice", text: n1, tokens: 50 }, { path: "Lease > Notice", text: n2, tokens: 20 }]
+    solution: |
+      function chunkByHeading(blocks, max) {
+        const chunks = [], open = []
+        let cur = null
+        for (const b of blocks) {
+          if (b.h !== undefined) {
+            while (open.length && open[open.length - 1].level >= b.h) open.pop()
+            open.push({ level: b.h, text: b.text })
+            cur = null
+          } else if (cur && cur.tokens + b.tokens <= max) {
+            cur.text += '\n' + b.p
+            cur.tokens += b.tokens
+          } else {
+            cur = { path: open.map(o => o.text).join(' > '), text: b.p, tokens: b.tokens }
+            chunks.push(cur)
+          }
+        }
+        return chunks
+      }
+    python: |
+      def chunkByHeading(blocks, max):
+          chunks, open_, cur = [], [], None
+          for b in blocks:
+              if "h" in b:
+                  while open_ and open_[-1][0] >= b["h"]:
+                      open_.pop()
+                  open_.append((b["h"], b["text"]))
+                  cur = None
+              elif cur and cur["tokens"] + b["tokens"] <= max:
+                  cur["text"] += "\n" + b["p"]
+                  cur["tokens"] += b["tokens"]
+              else:
+                  cur = {"path": " > ".join(t for _, t in open_), "text": b["p"], "tokens": b["tokens"]}
+                  chunks.append(cur)
+          return chunks
+    hints:
+      - "Keep a stack of open headings. When a level 2 heading arrives, remove every open heading with level 2 or more."
+      - "A heading must close the current chunk, even if there is room left."
+      - "Add a new chunk to the result at once, and keep a reference to it so that you can extend it."
+    complexity: "O(n) stack operations over n blocks, because each heading is added and removed at most once"
+    say: "I walk through the document once with a stack of open headings. Paragraphs fill the current chunk until the limit, and any heading closes it. The path is the important output. I put it in front of the text before embedding, so a clause that says 'notice is 90 days' also says it belongs to the Rotterdam lease. An oversized paragraph is kept whole here, and I would log it, because it often means that the parser missed a structure."
+    why: "Fixed-size splitting would be three lines shorter, and it creates the orphan clauses from the start of this lesson. The path costs a few tokens per chunk and repairs them."
+  - id: new-embedding-model
+    type: choice
+    title: Upgrade the embedding model
+    level: 5
+    prompt: |
+      A new embedding model finds more relevant passages in your tests. It has the same vector size as the old one. The live index
+      holds 900,000 chunks and changes all day. Users must not see a drop in quality. What is the plan?
+    options:
+      - { t: "Build a second index with the new model, send updates to both, compare on test questions, then switch queries and index together", ok: true, why: "Each index stays consistent, both stay fresh, and going back takes one setting." }
+      - { t: "Embed questions with the new model now, and re-embed the stored chunks in the background over the week", why: "Until the week ends, new question vectors are compared with old chunk vectors. The distances mean nothing, so quality collapses on day one." }
+      - { t: "Use the new model for new and changed chunks, and let the old vectors be replaced naturally over time", why: "The index then mixes two vector spaces for months. The equal size hides it, because the database raises no error." }
+      - { t: "Build a second index from last night's snapshot, compare it on test questions, then switch when it wins", why: "Close, but the second index lacks every change since the snapshot. Deleted documents return and new ones are missing after the switch." }
+      - { t: "Keep the old index and put a stronger reranker behind it, because rerankers do not need a new index", why: "Cheap to try, but a reranker sees only what the first stage found. It cannot deliver the gain you measured in the first stage." }
+    why: "Vectors are only comparable within one model version. Treat this like a database migration: build beside, write to both, compare, switch, and keep the way back."
+  - id: service-manuals
+    type: design
+    title: Answers for lift engineers
+    level: 5
+    prompt: |
+      A lift company has 60,000 service manuals as PDFs, full of tables. Engineers ask from a phone, often with an exact part
+      number. Partners may see only their own models. New manuals can wait until the next morning, but a withdrawn safety
+      notice cannot. Build the pipeline.
+    budget: 14
+    unit: engineer-weeks
+    needs:
+      - "Find \"KDL-32A brake\" as well as \"the door closes too hard\""
+      - Keep torque tables and safety warnings readable and with their subject
+      - "Put the right procedure in the top 10, although manuals for similar models are almost identical"
+      - Never show a partner another partner's manual
+      - Stop using a withdrawn safety notice within 15 minutes
+      - Find a new manual by the next morning
+      - Let the engineer open the exact page
+    parts:
+      - { id: layout, name: Layout-aware parser, cost: 2, note: "Keeps tables, headings and page numbers" }
+      - { id: rawtext, name: Plain text extraction, cost: 1, note: Fast and loses table structure }
+      - { id: struct, name: Heading-based chunks with path, cost: 2, note: "Model, chapter and section on every chunk" }
+      - { id: fixed, name: 400-token fixed chunks, cost: 1, note: "Simple, with 80 tokens of overlap" }
+      - { id: dense, name: Embedding search, cost: 2, note: Matches meaning }
+      - { id: bm25, name: Keyword search, cost: 2, note: Matches exact words and codes }
+      - { id: rerank, name: Reranker, cost: 2, note: "150 candidates to 10" }
+      - { id: acl, name: Access filter in the search, cost: 1, note: Partner groups on every chunk }
+      - { id: promptacl, name: Access rule in the prompt, cost: 0, note: "\"Do not reveal other partners' manuals\"" }
+      - { id: feed, name: Change feed with deletes, cost: 3, note: Updates the index within minutes }
+      - { id: block, name: Withdrawn list, cost: 1, note: "Read at query time, removes listed documents from results" }
+      - { id: nightly, name: Nightly index rebuild, cost: 1, note: Simple and consistent by morning }
+      - { id: cite, name: Page links checked in code, cost: 1, note: Every citation must point to a sent passage }
+      - { id: tune, name: Fine-tuned embedding model, cost: 5, note: Trained on lift vocabulary }
+      - { id: graph, name: Knowledge graph of parts, cost: 6, note: Extracted from all manuals }
+    checks:
+      - { label: Exact codes and vague descriptions both work, all: [dense, bm25], why: "Embeddings blur part numbers. Keyword search misses \"closes too hard\" when the manual says \"excessive closing force\"." }
+      - { label: Tables survive, all: [layout], why: "Plain extraction separates torque values from their row and column. A wrong torque value is a safety problem." }
+      - { label: Every passage names its lift model, all: [struct], why: "Manuals are almost identical. Without the model name, the engineer may get the right procedure for the wrong lift." }
+      - { label: Right procedure in the top 10, all: [rerank], why: "Many near copies match equally well in the first stage. Reading question and passage together separates them." }
+      - { label: Partners stay separated, all: [acl], why: "A sentence in the prompt is not access control. The text must never reach the model." }
+      - { label: A withdrawn notice is gone within 15 minutes, any: [feed, block], why: "A nightly rebuild alone can serve a withdrawn notice for a whole working day." }
+      - { label: New manuals can be found by morning, any: [feed, nightly], why: "A withdrawn list only removes. Something must also add new documents to the index." }
+      - { label: Engineers can check the page, all: [cite], why: "A person will act on this with tools in their hands. They need the source." }
+    model: [layout, struct, dense, bm25, rerank, acl, nightly, block, cite]
+    why: "The model answer uses all 14 weeks. The change feed looks like the obvious choice, but at 3 weeks it goes over budget. Only the *withdrawal* is urgent, so a short list checked at query time plus a nightly rebuild does the job for 2. The fine-tuned model and the graph sound advanced, but nobody has measured a failure that needs them."
+    hint: Two needs are about freshness, with very different deadlines. Must one part serve both?

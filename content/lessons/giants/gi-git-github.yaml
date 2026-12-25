@@ -1,0 +1,354 @@
+id: gi-git-github
+track: giants
+title: "Git and GitHub: content-addressed collaboration"
+minutes: 40
+hook: |
+  On 23 April 2026, GitHub's merge queue produced wrong merge commits for about four and a half hours. When several pull requests were squashed in one
+  group, code that had already been merged disappeared from the main branch. GitHub counted 658 repositories and 2,092
+  pull requests. Yet **no commit was lost**: every missing line was still stored. To see how both of these can be true, you need to know what
+  Git really stores.
+predict:
+  q: |
+    A repository holds 1 GB in 10,000 files. You change one line in `services/pay/app.py` and commit. How many new objects does
+    Git create, and roughly how big is the change to the repository?
+  a: |
+    **Five** objects: the new file content, the `pay` folder, the `services` folder, the root folder, and the commit. The other
+    9,999 files are reused, because their content, and so their names, did not change. The repository grows by a few kilobytes.
+layers:
+  child: |
+    Imagine a library where a book's name is made from every letter inside it. If you change one letter, it gets a new name
+    and becomes a new book. The old book never changes. A small sticky note says "this is today's version". Moving the note is
+    the only thing that anybody ever changes.
+  client: |
+    Git keeps a complete, tamper-evident history of your software. Nobody can quietly alter an old version, because its identity
+    would change. Many people work at the same time on their own lines of work, and then combine them. GitHub adds the parts that
+    a company needs: access rules, review, automatic checks and copies of your code in several places.
+  engineer: |
+    Git is a content-addressed store of immutable objects (blobs, trees, commits, tags) plus a small set of mutable names, the
+    refs. Objects can be copied anywhere without coordination. Refs need an atomic compare-and-swap. A merge is a function of three
+    trees. Hosting Git at scale means separating the easy half, objects, from the hard half, refs.
+diagram:
+  caption: A push copies immutable objects, then swaps one pointer
+  nodes:
+    - { id: dev, label: Your clone, sub: "full object store", x: 0, y: 1, kind: actor }
+    - { id: front, label: Git front end, sub: "auth, push rules", x: 1, y: 1, kind: service }
+    - { id: objects, label: Object storage, sub: "immutable packs", x: 2, y: 0, kind: store }
+    - { id: refs, label: Reference store, sub: "main = 9f2c...", x: 2, y: 2, kind: store }
+    - { id: quorum, label: Quorum of voters, sub: "one order per ref", x: 3, y: 2, kind: compute }
+    - { id: read1, label: Read replica, sub: "warms from storage", x: 3, y: 0, kind: compute }
+    - { id: ci, label: CI and agents, sub: "clone and fetch", x: 4, y: 0, kind: actor }
+  edges:
+    - { from: dev, to: front, label: push pack }
+    - { from: front, to: objects, label: "1. store objects" }
+    - { from: front, to: refs, label: "2. old to new" }
+    - { from: refs, to: quorum, label: agree }
+    - { from: objects, to: read1, label: copy freely, dashed: true }
+    - { from: read1, to: ci, label: serve }
+  steps:
+    - { focus: [dev, front], say: "Your Git compares notes with the server: \"I want to send this commit, you already have that one\". Only the missing objects travel, in one **pack**." }
+    - { focus: [front, objects], say: "The objects are stored first. Nobody can see them yet, because no name points to them. If the push dies here, nothing is broken." }
+    - { focus: [front, refs], say: "Now one small request: \"move `main` from `41ab` to `9f2c`\". If `main` is no longer `41ab`, the push is refused." }
+    - { focus: [refs, quorum], say: "This tiny step is the only one that needs agreement between machines." }
+    - { focus: [objects, read1, ci], say: "Readers can be added freely. A copied object is either complete and correct, or its hash does not match. It can never be out of date." }
+sections:
+  - h: Four objects, and names made from content
+    md: |
+      Git stores four kinds of object, and names each one by a hash of its bytes:
+
+      - A **blob** is the content of a file. It does not know its own name.
+      - A **tree** is one folder: a list of names, modes and hashes.
+      - A **commit** points to one root tree and to its parent commits, with author and message.
+      - An **annotated tag** points to another object, with a message and perhaps a signature.
+
+      ```bash
+      $ echo hello | git hash-object --stdin
+      ce013625030ba8dba906f756967f9e9ca394464a   # on any machine, for ever (SHA-1 repository)
+      ```
+
+      Three powerful results follow. Identical content is stored **once**. Two folders with the same hash are equal, so Git can
+      compare huge trees and skip whole branches of them. And a commit hash fixes the whole history behind it, as in a Merkle tree.
+
+      A commit is a **snapshot, not a diff**. Diffs are calculated when you ask. Git does store similar objects as small deltas
+      inside packs, but that is compression. A delta's base need not be the previous version of the file.
+  - h: The only thing that changes is a ref
+    md: |
+      A branch is a name that holds one commit hash. Creating a branch in a huge repository costs one tiny write. A push has two parts: send
+      the missing objects, then ask the server to move the ref from an **old** value to a **new** one. This is a
+      compare-and-swap.
+
+      The check explains the daily messages. "Rejected, non-fast-forward" means that the server's branch holds commits you do not have.
+      `--force` skips the protection. `--force-with-lease` keeps it: overwrite only if the branch is still where I last saw it.
+      One warning: if your editor fetches in the background, "where I last saw it" moves without you noticing.
+  - h: A merge looks at three trees, not at history
+    md: |
+      To merge, Git finds the **merge base**, the best common ancestor, and compares three versions of each part:
+
+      | Base | Ours | Theirs | Result |
+      |---|---|---|---|
+      | A | A | B | B, only they changed it |
+      | A | B | A | B, only we changed it |
+      | A | B | B | B, both made the same change |
+      | A | B | C | Conflict |
+
+      Read the second row again. If you **reverted** a line and they never touched it, your revert wins. So if you merge a
+      feature, revert the merge, fix the feature and merge again, only the *fix* arrives. The original work is already part of the
+      history and has been "changed" by your revert. You must revert the revert first.
+
+      A **squash** copies the result into a new commit with one parent and forgets where it came from. The next merge from the same branch
+      therefore starts from an old base and can conflict with itself. The base is an input to the function. The April 2026 incident
+      was reported to come from a change in how that base was calculated for groups.
+    reveal:
+      q: "Two pull requests both pass their tests and have no text conflict. Merged together, main breaks. How?"
+      a: |
+        One renames a function. The other adds a new call to the old name, in another file. Git merges text, not meaning. A **merge
+        queue** solves this by testing the *combined* result of main plus every request ahead in the queue, before it moves the ref.
+  - h: Making a huge repository feel small
+    md: |
+      - **Commit-graph**: a file with parents and generation numbers, so history questions do not unpack every commit.
+      - **Reachability bitmaps**: for selected commits, one bit for each object that they reach. A clone can then list its
+        objects without walking the whole history.
+      - **Partial clone** (`--filter=blob:none`): take all commits and trees now, and fetch file contents when needed.
+      - **Sparse checkout**: write only some folders to disk.
+
+      A shallow clone (`--depth=1`) is different: it cuts the *history*. It is fine for a one-time build and wrong for anything that
+      needs a merge base.
+  - h: Why hosting Git is a distributed systems problem
+    md: |
+      GitHub's **Spokes** system, described in 2016, keeps complete copies of each repository on several file servers.
+      A ref update uses a three-phase commit and needs a majority. It prefers to refuse a push rather than accept one that it might lose.
+
+      The cost: each copy that you add for readers must also take part in every write. That was a fair trade when humans pushed. It
+      is a poor one when thousands of agents push to one repository.
+
+      The way out is hidden in Git's own design. Objects never change, so they need durability but no agreement. Only refs need
+      agreement, and two different branches do not need to agree *with each other*.
+real:
+  name: GitHub takes its storage apart, October 2026
+  md: |
+    GitHub's Octoverse report for October 2025 to September 2026 counted 34.3 billion commits and 17.9 billion pushes, and said that
+    agents opened more than 40% of September's pull requests. In October and November 2026, GitHub's engineering blog described a new
+    design to replace Spokes' five full copies. Each write goes once to Azure Blob Storage, which does its own replication. The
+    quorum shrinks from a whole repository to a **single reference**. Read replicas fill themselves from object storage and do
+    not vote. GitHub reports up to 35 times more write throughput, but that is its own internal test, and the migration
+    was still in progress.
+numbers:
+  - { n: "5", what: "new objects when you change one file two folders deep" }
+  - { n: 40 hex digits, what: "a SHA-1 object name; SHA-256 names have 64" }
+  - { n: "3, later 5", what: "full copies of each repository in GitHub's Spokes design, by default" }
+  - { n: 17.9 billion, what: "pushes to GitHub from October 2025 to September 2026, from Octoverse 2026" }
+say: |
+  "Git is two systems. The first is a store of immutable objects named by their hash: file contents, folders and commits. Because the
+  name comes from the content, equal things are stored once and any copy can be checked. The second is a small set of mutable
+  names, the branches. A push uploads objects, which nobody sees, and then does a compare-and-swap on one name. That split
+  also tells you how to scale it. Objects need durability but no agreement, so they belong in object storage with as many read copies as you
+  like. Only the refs need a quorum, and only per branch. GitHub's old design made every full copy vote on every write. Its new one,
+  described in October 2026, separates the two, because agents now push far more often than people did."
+traps:
+  - "Saying that Git stores diffs. It stores snapshots. Deltas inside packs are compression and need not follow history."
+  - "Deleting a leaked key in a new commit, or force-pushing over it. The old object may live on in clones, forks and caches. Revoke the key."
+  - "Saying \"SHA-1 is broken, so Git is broken\". A collision attack exists, and Git uses a version that detects the known one. SHA-256 repositories exist, but the two formats cannot push to each other."
+  - "Merging a feature again after a revert and expecting all of it to return."
+cards:
+  - { q: "What are Git's four object types?", a: "Blob (content), tree (folder), commit (snapshot plus parents), annotated tag." }
+  - { q: "What is a branch, physically?", a: "A mutable name that holds one commit hash. Moving it is a compare-and-swap." }
+  - { q: "What three inputs does a merge use?", a: "The merge base, our version and their version. The steps in between are ignored." }
+  - { q: "`--force` or `--force-with-lease`: what is the difference?", a: "The lease overwrites only if the remote branch is still at the commit you last fetched." }
+  - { q: "What does a merge queue test that a pull request check does not?", a: "The combined result with everything ahead of it in the queue, not the branch alone." }
+  - { q: "Shallow clone or partial clone: what does each one leave out?", a: "Shallow leaves out old history. A blobless partial clone keeps all commits and trees, and fetches file contents when needed." }
+  - { q: "Why can Git objects be copied without coordination?", a: "They are immutable and named by their hash, so a copy is never stale and any damage can be detected." }
+links:
+  - { t: "Pro Git: Git Internals, Git Objects", u: "https://git-scm.com/book/en/v2/Git-Internals-Git-Objects" }
+  - { t: "GitHub: Building resilience in Spokes", u: "https://github.blog/engineering/infrastructure/building-resilience-in-spokes/" }
+  - { t: "GitHub: Building Git infrastructure for agent-scale development", u: "https://github.blog/engineering/building-git-infrastructure-for-agent-scale-development/" }
+games:
+  - id: count-objects
+    type: output
+    title: How many objects are in the store?
+    level: 4
+    prompt: "This is a tiny Git. Two commits are made. What are the two numbers that it prints?"
+    lang: python
+    code: |
+      import hashlib
+
+      store = {}
+
+      def put(kind, body):
+          key = hashlib.sha1(f"{kind}:{body}".encode()).hexdigest()
+          store[key] = body
+          return key
+
+      def snapshot(node):
+          if isinstance(node, str):
+              return put("blob", node)
+          entries = [(name, snapshot(child)) for name, child in sorted(node.items())]
+          return put("tree", repr(entries))
+
+      v1 = {
+          "LICENSE": "MIT",
+          "api": {"LICENSE": "MIT", "app.py": "v1"},
+          "web": {"LICENSE": "MIT", "app.py": "v1"},
+      }
+      c1 = put("commit", snapshot(v1) + " parent=none")
+      print(len(store))
+
+      v2 = {**v1, "web": {"LICENSE": "MIT", "app.py": "v2"}}
+      c2 = put("commit", snapshot(v2) + " parent=" + c1)
+      print(len(store))
+    answer: |-
+      5
+      9
+    why: |
+      First commit: blobs `MIT` and `v1`, **one** tree for both `api` and `web` because their content is equal, the root tree, and the
+      commit. That makes 5. Second commit: blob `v2`, a new `web` tree, a new root tree and a new commit. That makes 9. Folder and
+      file names are stored in the *parent*, so two equal folders with different names share one object.
+    hint: "Does a tree object know its own name?"
+  - id: merge-bases
+    type: code
+    title: Find the merge bases
+    level: 5
+    prompt: |
+      `parents` maps each commit to a list of its parents. Return **all best common ancestors** of `a` and `b`, sorted by name.
+
+      A common ancestor is *best* if it is not an ancestor of another common ancestor. A commit counts as its own ancestor, so if
+      `a` is behind `b`, the answer is `[a]`. Return `[]` for unrelated histories.
+
+      Histories with criss-cross merges can have two best ancestors, so do not stop at the first one you find.
+    fn: mergeBases
+    starter: |
+      function mergeBases(parents, a, b) {
+        // parents: { commit: [parent, ...] }
+        return []
+      }
+    tests:
+      - { in: [{ r: [], x: [r], y: [r] }, x, y], out: [r] }
+      - { in: [{ r: [], x: [r], z: [x] }, x, z], out: [x] }
+      - { in: [{ r: [], a1: [r], b1: [r], a2: [a1, b1], b2: [b1, a1] }, a2, b2], out: [a1, b1] }
+      - { in: [{ r: [], q: [] }, r, q], out: [] }
+      - { in: [{ r: [], x: [r] }, x, x], out: [x] }
+      - { in: [{ r: [], s: [r], t: [s], x: [t, r], y: [t] }, x, y], out: [t] }
+      - { in: [{ r: [], m1: [r], f1: [m1], m2: [m1, f1], f2: [f1], m3: [m2], f3: [f2] }, m3, f3], out: [f1] }
+      - { in: [{ r: [], a1: [r], b1: [r], a2: [a1, b1], b2: [b1, a1], a3: [a2], b3: [b2], a4: [a3, b3] }, a4, b3], out: [b3] }
+    solution: |
+      function mergeBases(parents, a, b) {
+        const ancestors = start => {
+          const seen = new Set([start]), stack = [start]
+          while (stack.length) for (const p of parents[stack.pop()] ?? []) if (!seen.has(p)) { seen.add(p); stack.push(p) }
+          return seen
+        }
+        const A = ancestors(a), B = ancestors(b)
+        const common = [...A].filter(c => B.has(c))
+        const covered = new Set(), stack = []
+        for (const c of common) for (const p of parents[c] ?? []) if (!covered.has(p)) { covered.add(p); stack.push(p) }
+        while (stack.length) for (const p of parents[stack.pop()] ?? []) if (!covered.has(p)) { covered.add(p); stack.push(p) }
+        return common.filter(c => !covered.has(c)).sort()
+      }
+    python: |
+      def mergeBases(parents, a, b):
+          def walk(starts):
+              seen, stack = set(starts), list(starts)
+              while stack:
+                  for p in parents.get(stack.pop(), []):
+                      if p not in seen:
+                          seen.add(p)
+                          stack.append(p)
+              return seen
+          common = walk([a]) & walk([b])
+          covered = walk({p for c in common for p in parents.get(c, [])})
+          return sorted(common - covered)
+    hints:
+      - "Collect all ancestors of `a`, and all ancestors of `b`. The answer is somewhere in the overlap."
+      - "In the overlap, remove each commit that can be reached from the parents of another commit in the overlap."
+      - "Every ancestor of a common ancestor is also common. So it is enough to remove the direct parents of common commits."
+    complexity: O(V + E) time and space
+    say: |
+      "I walk back from both commits and intersect the two sets. Then I remove everything that is an ancestor of something else in
+      the set, because a nearer base gives fewer false conflicts. I return a list, because criss-cross merges have two equally good
+      bases. Git then merges the bases into a temporary one first. On long histories Git avoids the full walk with generation numbers
+      in the commit-graph."
+    why: "The base decides what counts as \"changed\". A base that is too old makes finished work look like new edits, which creates false conflicts or brings back removed code."
+  - id: revert-trap
+    type: trace
+    title: The feature that will not come back
+    level: 5
+    prompt: "Follow two files through a merge, a revert and a second merge. Use only the three-way rule."
+    setup: |
+      1. `main` and `feature` start at commit **B**. There, `tax.py` holds `old` and `log.py` holds `quiet`.
+      2. `feature` changes `tax.py` to `new`.
+      3. `main` merges `feature` with a normal merge commit. This is commit **M**.
+      4. The new tax is wrong for some customers, so `main` reverts the merge. `tax.py` on `main` is `old` again.
+      5. On `feature`, someone adds the real fix, only in `log.py`: it now holds `loud`. `tax.py` is not touched.
+      6. `main` merges `feature` a second time.
+    steps:
+      - q: "What is the merge base for the second merge?"
+        a: ["The tip of feature at step 2"]
+        options: ["The tip of feature at step 2", "Commit B, where the branches started", "The revert commit on main", "Commit M"]
+        why: "M has that tip as a parent, so it is now an ancestor of both branches. It is nearer than B. M itself is not an ancestor of `feature`."
+      - q: "What does `tax.py` hold in the merge base?"
+        a: [new]
+        options: [new, old, loud, quiet]
+        why: "The base already contains the feature's first change."
+      - q: "What does `tax.py` hold on `main` after the second merge?"
+        a: [old]
+        options: [old, new, "A conflict that must be solved by hand"]
+        why: "Base `new`, ours `old`, theirs `new`. Only we changed it, so our version wins. Git reports no conflict, which is why teams miss this."
+      - q: "What does `log.py` hold on `main` after the second merge?"
+        a: [loud]
+        options: [loud, quiet, "A conflict that must be solved by hand"]
+        why: "Base `quiet`, ours `quiet`, theirs `loud`. Only they changed it. So `main` now has the fix without the feature."
+      - q: "What should the team do on `main` so that the whole feature arrives?"
+        a: ["Revert the revert commit, then merge feature"]
+        options: ["Revert the revert commit, then merge feature", "Merge feature again with a different merge strategy", "Delete the feature branch, recreate it from its tip, and merge", "Rebase main onto feature and push normally"]
+        why: "Reverting the revert makes ours `new` again, and then the merge adds `loud`. A new name for the same commits changes nothing, because history lives in commits and not in branch names."
+    why: "The revert undid the *content*, but it did not undo the *history*. Git believes that `main` has seen the feature and chose to remove it, which is exactly what happened."
+  - id: needs-agreement
+    type: sort
+    title: What really needs a quorum?
+    level: 4
+    prompt: "You are designing Git hosting. Put each piece of data in the group that decides how it must be stored."
+    buckets: ["Immutable: copy it anywhere", "Mutable: one agreed order", "Derived: rebuild if lost"]
+    items:
+      - { t: "The blob that holds `app.py` as it was last Tuesday", b: 0, why: "Its name is its hash. A copy is right or detectably wrong, never stale." }
+      - { t: "The commit that `main` points to", b: 1, why: "Two people may push at the same time. Exactly one may win." }
+      - { t: "The commit-graph file", b: 2, why: "It repeats parents and dates from the commits, in a form that is quick to read." }
+      - { t: "Whether pull request 812 is open or merged", b: 1, why: "This is a product record that changes. It is not in the Git objects." }
+      - { t: "A signed, annotated tag **object** for release 4.0", b: 0, why: "The object never changes. Its hash covers the message and the signature." }
+      - { t: "The **ref** `refs/tags/v4.0`", b: 1, why: "It is a pointer, and it can be deleted or moved by force. This is why builds should pin to a commit hash." }
+      - { t: "The reachability bitmap for a repository", b: 2, why: "It is an index that speeds up clones. A slow walk through the history can create it again." }
+      - { t: "The root tree of a commit that two forks share", b: 0, why: "Same content, same name, one stored copy." }
+    why: "This sorting is the architecture. Immutable data goes to cheap object storage. Mutable data gets a small quorum. Derived data needs no backup. The tag is the tricky one: an annotated tag is two things, a fixed object and a movable name."
+    hint: "Ask two questions. Can two correct copies differ? If it disappears, can something else recreate it?"
+  - id: one-lock-per-repo
+    type: estimate
+    title: 300 agents, one lock
+    level: 4
+    prompt: |
+      A made-up Git host keeps replicas in three regions. Every push takes one lock for the **whole repository** and holds it for three
+      network round trips of 60 ms each. 300 coding agents work in one monorepo, each on its **own branch**. Each agent pushes once
+      every 10 seconds.
+
+      How many times over its capacity is this repository? (1.0 means exactly full.)
+    calc: "(300/10) / (1/(3*0.06))"
+    answer: 5.4
+    unit: times capacity
+    within: 1.15
+    steps:
+      - "Demand: `300 / 10 = 30` pushes a second."
+      - "Lock time per push: `3 × 60 ms = 180 ms`."
+      - "Capacity: `1 / 0.18 = 5.6` pushes a second."
+      - "Load: `30 / 5.6 = 5.4` times what the lock allows."
+    why: "Faster disks do not help, because the time is spent on the network while the lock is held. With one lock for each *reference*, an agent's branch is busy for `0.18 / 10 = 1.8%` of the time. The agents never conflicted with each other. Only the lock did."
+  - id: monorepo-ci
+    type: choice
+    title: The build that spends its time cloning
+    level: 4
+    prompt: |
+      A 40 GB monorepo has eight years of history. A CI job for `services/pay` runs on a fresh machine. It must find the merge base
+      with `main`, list the files that the branch changed, and then run tests that read only `services/pay`. Some branches are two years
+      old. The full clone takes 25 minutes. Which checkout is both correct and fast?
+    options:
+      - { t: "`git clone --filter=blob:none --sparse`, then `git sparse-checkout set services/pay`", ok: true, why: "All commits and trees are there, so the merge base and the list of changed files are right. File contents are fetched only for the folder that is checked out." }
+      - { t: "`git clone --depth=1` of the branch, then fetch `main` with `--depth=1` as well", why: "Fast, but both histories are cut after one commit. Git cannot find a common ancestor, so the merge base step fails." }
+      - { t: "`git clone --depth=500`, which covers more than a week of commits on `main`", why: "It works in testing and fails for exactly the old branches in the question. A limit that depends on branch age is a hidden bug." }
+      - { t: "`git clone --filter=blob:none --single-branch -b <branch>`, then use sparse checkout for the folder", why: "Tempting, because it is even smaller. But `main` was never fetched, so there is nothing to compare the branch with until you fetch it too." }
+      - { t: "Full clone, then `git sparse-checkout set services/pay` to keep the working folder small", why: "Correct, but sparse checkout only limits what is written to disk. All 40 GB of objects have already been downloaded." }
+    why: "Know which axis each tool cuts. Depth cuts history, a filter cuts file contents, and sparse checkout cuts the working folder. This job needs all the history and very little content."

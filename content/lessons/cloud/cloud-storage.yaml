@@ -1,0 +1,288 @@
+id: cloud-storage
+track: cloud
+title: Object, block and file storage at scale
+minutes: 35
+hook: |
+  A medical imaging company keeps 900 million small image tiles in S3. Each is 40 KB. An engineer reads that the
+  Standard-IA class costs about half as much per GB, and runs a batch job that copies every tile into it.
+  The next bill has a one-time charge of $9,000. The monthly storage line did not halve. **It went up by 74 percent.**
+predict:
+  q: |
+    The price per GB fell from $0.023 to $0.0125. Nothing was added. How can the storage line go up?
+    Hint: the cheaper class has a minimum billable object size of 128 KB.
+  a: |
+    Every 40 KB tile is billed as 128 KB. Before: `900M × 40 KB = 36,000 GB`, so `36,000 × $0.023 = $828` a month.
+    After: `900M × 128 KB = 115,200 GB`, so `115,200 × $0.0125 = $1,440` a month. The $9,000 is 900 million write
+    requests at $0.01 per 1,000. On object storage, **object size and request count matter as much as total bytes**.
+layers:
+  child: |
+    Object storage is a coat check. You hand over a whole coat, get a ticket, and later get the whole coat back.
+    Block storage is your own drawer: you can move one sock. File storage is a shared cupboard that the whole family
+    opens at once, so people must agree on who is using what.
+  client: |
+    We keep files in three kinds of place. The cheapest holds any amount and very rarely loses anything, but you replace
+    a whole file rather than edit it. The fastest acts like a disk inside one server. The third is a shared
+    drive for many servers. Most savings come from putting each kind of data in the right one.
+  engineer: |
+    Object storage gives atomic whole-object replacement over HTTP, flat keys and regional durability through erasure
+    coding. Block storage gives low-latency random writes to one attached host, usually inside one zone. File storage gives
+    shared POSIX semantics and pays for it with a network round trip on metadata operations.
+diagram:
+  caption: Inside an object store, a PUT and what repairs it later
+  nodes:
+    - { id: client, label: Client, sub: PUT scan.dcm, x: 0, y: 1, kind: actor }
+    - { id: front, label: Front end, sub: auth and routing, x: 1, y: 1, kind: service }
+    - { id: index, label: Metadata index, sub: key to fragments, x: 2, y: 0, kind: store }
+    - { id: encode, label: Erasure coder, sub: data + parity, x: 2, y: 2, kind: compute }
+    - { id: za, label: Zone A disks, x: 4, y: 1, kind: store }
+    - { id: zb, label: Zone B disks, x: 4, y: 2, kind: store }
+    - { id: zc, label: Zone C disks, x: 4, y: 3, kind: store }
+    - { id: repair, label: Scrub and repair, sub: always running, x: 3, y: 4, kind: compute }
+  edges:
+    - { from: client, to: front, label: HTTPS }
+    - { from: front, to: encode, label: bytes }
+    - { from: front, to: index, label: commit key }
+    - { from: encode, to: za }
+    - { from: encode, to: zb, label: fragments }
+    - { from: encode, to: zc }
+    - { from: repair, to: zc, dashed: true }
+  steps:
+    - { focus: [client, front], say: "The client sends the whole object over HTTPS. There is no \"open, seek, write 4 KB\"." }
+    - { focus: [encode, za, zb, zc], say: "The bytes are cut into data fragments, parity fragments are added, and all are spread over disks in several zones." }
+    - { focus: [index, front], say: "Only when enough fragments are safe does the index point the key at them. That switch is why a reader sees the old object or the new one, never half." }
+    - { focus: [repair, zc], say: "Disks fail every day. A background process checks fragments and rebuilds lost ones. **Durability is a race between failure and repair.**" }
+sections:
+  - h: Three contracts, not three speeds
+    md: |
+      Choose by what the interface promises. Speed follows from that.
+
+      | | Object | Block | File |
+      |---|---|---|---|
+      | AWS | S3 | EBS | EFS, FSx |
+      | Google Cloud | Cloud Storage | Persistent Disk, Hyperdisk | Filestore |
+      | Azure | Blob Storage | Managed Disks | Azure Files, NetApp Files |
+      | Unit | whole object by key | numbered blocks | files and folders |
+      | Change 4 KB | rewrite the object | write one block | write in place |
+      | Readers and writers | any number, over HTTP | normally one server | many servers at once |
+      | Typical failure scope | region | zone | zone or region, by tier |
+
+      A database needs block storage because it updates small pages in place and must `fsync` a log in about a
+      millisecond. A data lake needs object storage because thousands of workers read files that never change.
+
+      A "folder" in object storage is only the text before a slash. Renaming one with a million objects means a million copies
+      and deletes, and readers can see it half done. Table formats such as Apache Iceberg avoid this by switching one pointer.
+      (Buckets with a real hierarchy exist too, for example Azure Data Lake Storage Gen2.)
+
+      The line is moving. In April 2026 AWS released **S3 Files**, which mounts a bucket over NFS through a layer built on EFS.
+      The trade-off did not vanish. It moved into that layer: you pay for it, and an NFS lock does not stop someone who writes
+      through the S3 API.
+  - h: What eleven nines does and does not promise
+    md: |
+      S3, Cloud Storage and Blob Storage (with zone redundancy or better) are designed for at least 99.999999999 percent
+      durability a year. AWS's own explanation: store 10 million objects and expect to lose one every 10,000 years.
+
+      They do it with **erasure coding**. Cut an object into `k` data fragments and add `m` parity fragments. Any `k` of the
+      `k + m` rebuild it. With 10 + 4 you survive four losses and store 1.4 times the data. Three full copies survive only two
+      losses and store 3 times. The price is repair: rebuilding one fragment means reading `k` others.
+
+      Now the part candidates miss:
+
+      - **Durability is not availability.** Your bytes can be safe and unreachable for four hours.
+      - **Durability is not backup.** A bug that deletes a key is executed very durably. Use versioning, and a retention lock
+        (S3 Object Lock, Bucket Lock, immutable blobs) that even an administrator cannot shorten.
+      - **Replication is not backup** either. It copies an overwrite faithfully.
+    reveal:
+      q: Two workers read `manifest.json` from S3, each add a line, and each write it back. S3 is strongly consistent. Is anything lost?
+      a: |
+        Yes, one of the two lines can vanish. Strong consistency means that a read sees the latest finished write. It does not
+        make *read, change, write* one step. Send `If-Match` with the ETag you read. The second writer gets
+        `412 Precondition Failed`, reads again and retries. Google Cloud Storage has generation preconditions and Azure
+        has ETags for the same purpose.
+  - h: Getting speed out of it
+    md: |
+      The first byte takes tens of milliseconds, so one connection is slow and a thousand are fast. **Parallelism is the design.**
+
+      - **Large objects:** upload in parts (multipart, block blobs, resumable uploads) and read byte ranges in parallel.
+      - **Request rate:** S3 supports at least 3,500 writes and, since late 2026, 11,000 reads a second *per partitioned prefix*.
+        Older articles say 5,500 reads. Partitions split as load grows, but gradually. A sudden burst on a new prefix gets
+        `503 Slow Down`, so ramp up, retry with backoff, or spread the start of the key.
+      - **Small files:** 500 million files of 100 KB are 500 million round trips. Pack them into shards of about 100 MB.
+      - **Uploads:** do not stream user files through your API. Give the browser a **presigned URL** (S3 and Google call it
+        that or a signed URL; Azure uses a SAS token) and let it talk to storage directly.
+  - h: The five lines on the storage bill
+    md: |
+      1. **Bytes stored**, including old versions and unfinished multipart uploads that no listing shows.
+      2. **Requests.** Writes cost roughly ten times as much as reads.
+      3. **Retrieval**, charged per GB in the colder classes.
+      4. **Minimums.** Colder classes bill short-lived objects for 30, 90 or 180 days, and some bill small objects as 128 KB.
+         Google's coldest class has a 365-day minimum.
+      5. **Leaving.** Data sent to the internet from US regions starts near $0.09 a GB on AWS.
+
+      Cold does not always mean slow. S3 Glacier Instant Retrieval and every Google class answer in milliseconds.
+      S3 Glacier Flexible Retrieval, Deep Archive and Azure's Archive tier are offline: standard rehydration on Azure can take up
+      to 15 hours. Ask **"who is waiting when this is read?"** before you pick a tier.
+real:
+  name: "The S3 outage of 28 February 2017"
+  md: |
+    An engineer debugging the S3 billing system in Northern Virginia ran a command to remove a few servers. One input was wrong,
+    and it removed many more. According to AWS's public summary, they supported two subsystems: the **index**, which knows where
+    every object is, and **placement**, which allocates storage for new ones. Both needed a full restart, which had not been done
+    in the larger regions for years. S3 in that region was impaired for about four hours. No object was reported lost. AWS could not even
+    update its own status dashboard at first, because the console depended on S3. The bytes were safe; the map to them was gone.
+numbers:
+  - { n: "11 nines", what: "yearly durability S3, Cloud Storage and Blob (zone redundant) are designed for" }
+  - { n: "3,500 / 11,000", what: "minimum writes and reads per second per partitioned prefix on S3 (AWS docs, December 2026)" }
+  - { n: "50 TB", what: "largest S3 object since December 2025, up from 5 TB" }
+  - { n: "128 KB", what: "minimum billed object size in S3 Standard-IA and Glacier Instant Retrieval" }
+  - { n: "(k + m) / k", what: storage overhead of an erasure code }
+say: |
+  "I choose by contract. If something updates small pieces in place and needs millisecond commits, such as a database, it goes on
+  block storage, and I remember that a volume usually lives in one zone. If many servers need shared file semantics, I use a
+  managed file system and accept slow metadata. Everything else goes to object storage, which replaces whole objects atomically
+  and scales with parallel requests. I would let browsers upload directly with presigned URLs, pack small files, and use
+  conditional writes when two writers can meet. Eleven nines protects against dead disks, not against our own delete, so I add
+  versioning and a retention lock. Before moving anything to a cold tier I check object size, read frequency and who is waiting."
+traps:
+  - "Quoting eleven nines as if it were uptime. It is about losing bytes. Availability targets are far lower, typically three to four nines."
+  - "Calling a cross-region replica a backup. It replicates the bad overwrite within minutes."
+  - "Moving small objects to a cold class without multiplying the minimum size and the per-request charge."
+  - "Proxying a 5 GB upload through your API servers, which ties up memory, connections and your deploy schedule."
+cards:
+  - { q: "Why can you not run PostgreSQL directly on plain object storage?", a: "It updates 8 KB pages in place and needs a fast `fsync` for its log. Object stores replace whole objects with tens of milliseconds of latency." }
+  - { q: "Storage overhead and loss tolerance of a 10 + 4 erasure code?", a: "1.4 times the data, and it survives any four lost fragments. Three copies cost 3 times and survive two." }
+  - { q: "What stops a lost update on a shared object?", a: "A conditional write: `If-Match` with the ETag you read. A mismatch returns 412 and you retry." }
+  - { q: "Why does S3 return 503 Slow Down below the documented rate?", a: "The rate is per partitioned prefix, and partitions split gradually. A sudden burst on one new prefix gets there first." }
+  - { q: "What protects data from a stolen administrator account?", a: "A retention lock in compliance mode on versioned objects. Versioning alone does not: an administrator can delete versions." }
+  - { q: "Name two storage costs that a normal object listing does not show.", a: "Old (noncurrent) versions and unfinished multipart uploads. Lifecycle rules can remove both." }
+links:
+  - { t: "Amazon S3 performance guidelines", u: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html" }
+  - { t: "S3 conditional writes", u: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html" }
+  - { t: "Summary of the S3 disruption, 28 February 2017", u: "https://aws.amazon.com/message/41926/" }
+games:
+  - id: pick-the-contract
+    type: sort
+    title: Object, block or file?
+    level: 4
+    prompt: "Put each workload on the storage type whose *contract* it needs. The team wants the least operational work."
+    buckets: [Object, Block, File]
+    items:
+      - { t: "The data directory of a self-managed PostgreSQL server", b: 1, why: "Small in-place writes and a fast fsync on one host." }
+      - { t: "4 PB of Parquet files read by hundreds of query workers", b: 0, why: "Files never change after writing, and reads are massively parallel." }
+      - { t: "An old CMS on eight web servers that all edit the same upload folder and use file locks", b: 2, why: "Shared, mutable files with locks are exactly the POSIX contract." }
+      - { t: "A SQLite database used by one process on one virtual machine, with 2,000 small commits a second", b: 1, why: "Commits need a fast fsync. SQLite on a network file system is slow, and its locking is a known source of corruption there." }
+      - { t: "Training checkpoints: each of 500 GPU servers writes its own 20 GB file every ten minutes and reads it back whole after a crash", b: 0, why: "It looks like shared files, but no file has two writers and none is edited. Whole-object writes in parallel fit well." }
+      - { t: "Home folders for 300 data scientists who open the same notebooks from different machines", b: 2, why: "Many machines need one directory tree with in-place edits." }
+      - { t: "Versioned model weights downloaded by each GPU server when it starts", b: 0, why: "Immutable, large and read in parallel ranges." }
+    why: "Ask two questions. Does anything change *inside* a file? Do many machines share it? No change means object. Change on one machine means block. Change across machines means file."
+  - id: prefix-math
+    type: estimate
+    title: Feed the training cluster
+    level: 4
+    prompt: |
+      A training job must read 500 million images, each its own S3 object, in one hour. S3 serves 11,000 GETs a second per
+      partitioned prefix. Assume perfect spreading and no retries. How many **partitioned prefixes** must already exist?
+    calc: "Math.ceil(500e6/3600/11000)"
+    answer: 13
+    unit: prefixes
+    within: 1.1
+    steps:
+      - "Request rate: `500,000,000 / 3,600 ≈ 138,900` GETs a second."
+      - "Divide by the limit: `138,900 / 11,000 ≈ 12.6`."
+      - "Round up to 13, and remember that a new prefix does not start already split."
+    why: "The better answer changes the question. Pack 1,000 images into each shard and you need 139 GETs a second, which one prefix handles easily. Packing also cuts the request charge by 1,000 times."
+  - id: lost-manifest-line
+    type: bug
+    title: The manifest that forgets
+    level: 5
+    lang: python
+    prompt: |
+      Forty workers register finished files in one manifest. About one entry in 200 disappears, with no errors in any log.
+      Which line must change?
+    code: |
+      def register(key, entry):
+          for attempt in range(8):
+              obj = s3.get_object(Bucket=BUCKET, Key=key)
+              etag = obj["ETag"]
+              manifest = json.loads(obj["Body"].read())
+              manifest["files"].append(entry)
+              body = json.dumps(manifest)
+              try:
+                  s3.put_object(Bucket=BUCKET, Key=key, Body=body)
+                  return
+              except ClientError as err:
+                  if err.response["Error"]["Code"] != "PreconditionFailed":
+                      raise
+                  time.sleep(random.uniform(0, 0.05 * 2 ** attempt))
+          raise RuntimeError("manifest is too contended")
+    bug: "            s3.put_object(Bucket=BUCKET, Key=key, Body=body)"
+    fix: |
+      Make the write conditional on the version that was read:
+      ```python
+      s3.put_object(Bucket=BUCKET, Key=key, Body=body, IfMatch=etag)
+      ```
+    why: |
+      The loop looks careful, but the condition is never sent, so the precondition can never fail. Workers A and B read the
+      same manifest. A writes, then B overwrites A's entry with a copy that never had it. Strong consistency does not help,
+      because both reads were correct when they happened. With forty busy writers, the next improvement is one small object
+      per entry and a separate compaction step.
+    hint: Follow the variable `etag`. Who uses it?
+  - id: direct-upload
+    type: order
+    title: A 5 GB upload that never touches your API servers
+    level: 4
+    prompt: "Put the steps of a safe browser-to-storage multipart upload in order."
+    items:
+      - "The browser asks your API to start an upload, and the API checks who the user is and their quota"
+      - "The API opens a multipart upload with the storage service and receives an upload id"
+      - "The API signs one short-lived URL per part, using that upload id"
+      - "The browser sends the parts in parallel and keeps the ETag returned for each one"
+      - "The API completes the upload, giving the storage service the list of part numbers and ETags"
+      - "Storage emits an object-created event, and a worker scans the file"
+      - "The worker marks the file as ready, and the app lets other users open it"
+    why: "Each step needs something the previous one produced: permission, upload id, URLs, ETags, the finished object, the scan result. Users who close the tab leave parts behind, so add a lifecycle rule that aborts incomplete uploads after a few days."
+  - id: erasure-walk
+    type: trace
+    title: Lose a zone, then a disk
+    level: 5
+    prompt: "Follow one object through a very bad day."
+    setup: |
+      A teaching model, not a real provider's layout. A 400 MB object is stored with a **4 + 2** erasure code: 4 data fragments
+      and 2 parity fragments. The six fragments are on six disks, **two in each of three zones** A, B and C.
+    steps:
+      - { q: "How many MB of disk does the object use in total?", a: ["600", "600 MB"], why: "Each fragment is `400 / 4 = 100` MB, and there are six. The overhead is 1.5 times." }
+      - { q: "Zone A goes dark. Can the object still be read?", a: ["yes"], options: ["yes", "no"], why: "Four fragments remain and any four are enough. A read may need to compute the missing data from parity." }
+      - { q: "Before any repair, one disk that holds a fragment in zone B also dies. Can the object be read now?", a: ["no"], options: ["yes", "no"], why: "Three fragments are left and the code needs four." }
+      - { q: "Zone A comes back with its disks intact. How many fragments are available?", a: ["5", "five"], why: "Two in A, one in B and two in C. The object is readable again: it was unavailable, not lost." }
+      - { q: "How many MB must be read from healthy disks to rebuild the fragment lost in zone B?", a: ["400", "400 MB"], why: "The rebuild needs any four fragments of 100 MB. With plain copies, replacing 100 MB would need 100 MB of reads. This is the hidden price of erasure coding." }
+    why: "Unavailable and lost are different states. Repair speed decides how often one turns into the other, and wide codes make repair more expensive. Real systems use wider layouts so that a zone loss still leaves a margin."
+  - id: hospital-archive
+    type: design
+    title: Two petabytes of hospital scans
+    level: 5
+    prompt: |
+      A hospital group stores 2 PB of scans for ten years. A scan is read often in its first month, then perhaps once a year,
+      with a doctor waiting. One study is about 800 slices of 500 KB. Choose the storage design.
+    budget: 10
+    unit: cost points
+    needs:
+      - A ten-year-old study starts to open within about a second
+      - Opening a study must not need 800 separate requests
+      - Survive the loss of a whole region
+      - A stolen administrator account cannot destroy the scans
+    parts:
+      - { id: instant, name: Object storage with an instant cold tier, cost: 3, note: "Millisecond first byte, a fee per GB read" }
+      - { id: archive, name: Offline archive tier, cost: 1, note: "Lowest price per GB, hours to restore" }
+      - { id: shared, name: Shared file system for everything, cost: 9, note: "Folders and locks, priced for active data" }
+      - { id: pack, name: Pack each study into one indexed object, cost: 2, note: "Slices are read by byte range" }
+      - { id: versions, name: Object versioning, cost: 1, note: "Overwrites and deletes keep the old version" }
+      - { id: lock, name: Retention lock in compliance mode, cost: 1, note: "Works on object versions, cannot be shortened" }
+      - { id: replica, name: Replica in a second region, cost: 3, note: "Asynchronous, stored in the same cold tier" }
+      - { id: zones, name: Extra copy in another zone, cost: 3, note: "Same region, separate bucket" }
+    checks:
+      - { label: Old studies open in about a second, any: [instant, shared], why: "An offline archive tier takes hours. A doctor is waiting, so price per GB is not the deciding fact." }
+      - { label: No 800-request storm, all: [pack], why: "Eight hundred requests per study cost time and money. One object with an index lets the viewer fetch the ranges it needs." }
+      - { label: Survives losing a region, all: [replica], why: "Another zone does not help when the region is gone, and regional object storage already spreads data over zones." }
+      - { label: Stolen admin cannot destroy data, all: [lock, versions], why: "Versioning keeps old copies, and the lock stops anyone purging them. Either one alone leaves a hole." }
+    model: [instant, pack, versions, lock, replica]
+    why: "The model spends all 10 points. The archive tier looks irresistible at 1 point, and it fails the only person who matters: the doctor. The extra zone copy pays for something that regional object storage already does."
+    hint: "Two parts are needed together to stop the stolen account."

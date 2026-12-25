@@ -1,0 +1,339 @@
+id: cdn-edge
+track: caching
+title: HTTP caching, CDNs and the edge
+minutes: 40
+hook: |
+  On Christmas Day 2015, people opened their Steam account page and saw **somebody else's** email address and purchase history. Nobody had broken in. The store was under attack, traffic was twenty times normal, and
+  a caching partner had put new rules in place to keep the site alive. One rule stored pages that were built for one person, and gave them to the next. The fastest page on the internet is a cached one. The most
+  dangerous page is also a cached one.
+predict:
+  q: |
+    A page is identical for everyone, except for "Hello, Mia" in the corner. The server marks it `Cache-Control: public, max-age=60`. Mia loads it. What does the next visitor from the same city see?
+  a: |
+    "Hello, Mia". A shared cache keys on the URL. It does not know that a cookie changed the page, because nobody told it. Either keep personal parts out of the shared page and load them separately,
+    or mark the response `private`.
+layers:
+  child: |
+    A library in your town keeps copies of popular books, so you do not need to travel to the capital. Each copy has a date on it: "after this day, ask the capital if there is a newer one".
+    Your private diary must never go on the library's shelf.
+  client: |
+    We keep copies of your pages in hundreds of cities, so customers get them from nearby, and your servers do less work. Each page carries instructions: who may keep a copy, and for how long. Anything
+    personal is marked so that it is never shared. We test that rule before every release.
+  engineer: |
+    HTTP caching is a contract in headers. Freshness lifetime decides reuse without contact, validators make revalidation cheap, and the cache key plus `Vary` decide which requests share a response. A CDN is a shared cache in many
+    locations, usually with an upper tier that protects the origin. Failures are of two kinds: serving stale data, and serving one user's data to another.
+diagram:
+  caption: Four places that may answer before your server does
+  nodes:
+    - { id: browser, label: Browser cache, sub: private, x: 0, y: 1, kind: actor }
+    - { id: pop1, label: Edge in Mumbai, sub: shared, x: 1, y: 0, kind: service }
+    - { id: pop2, label: Edge in Berlin, sub: shared, x: 1, y: 2, kind: service }
+    - { id: shield, label: Shield cache, sub: one upper tier, x: 2, y: 1, kind: service }
+    - { id: origin, label: Origin server, x: 3, y: 1, kind: compute }
+    - { id: db, label: Redis and database, x: 4, y: 1, kind: store }
+  edges:
+    - { from: browser, to: pop1 }
+    - { from: browser, to: pop2 }
+    - { from: pop1, to: shield, label: miss }
+    - { from: pop2, to: shield, label: miss }
+    - { from: shield, to: origin, label: one request }
+    - { from: origin, to: db }
+  steps:
+    - { focus: [browser], say: "The browser looks in its own cache. If the copy is **fresh**, no request leaves the device. You cannot delete this copy later." }
+    - { focus: [browser, pop1], say: "Otherwise it asks the nearest edge location. That cache is **shared**: whatever it stores, it may give to anyone with the same cache key." }
+    - { focus: [pop1, pop2, shield], say: "Each location has its own copy and its own misses. A **shield** collects them, so that hundreds of locations look like one client to your server." }
+    - { focus: [shield, origin], say: "A stale copy is not useless. The cache asks \"has it changed?\" with an ETag, and a `304` answer has no body." }
+    - { focus: [origin, db], say: "Only what is left reaches your code. The headers your code sends now control every layer before it." }
+sections:
+  - h: "Fresh, stale, and the cheap question"
+    md: |
+      A stored response is **fresh** while its age is below its lifetime. A cache may then answer without asking anyone. After that it is **stale**, and normally the cache must check with the origin first.
+
+      The check is cheap if the response had a **validator**. The cache sends `If-None-Match: "v42"` with the stored ETag. If nothing changed, the origin answers `304 Not Modified` without a body, and the lifetime starts again.
+
+      A `304` saves bytes, not the round trip. And if your server builds the whole page just to calculate the ETag, it saves no server work either. Use a version you already have, such as the row's `updated_at`.
+  - h: The words that do not mean what they say
+    md: |
+      | Directive | What it really means |
+      |---|---|
+      | `no-cache` | You **may store** it, but check with the origin before every reuse |
+      | `no-store` | Do not keep it at all |
+      | `private` | Only the user's own browser may store it, not a shared cache |
+      | `max-age=60` | Fresh for 60 seconds, in every cache |
+      | `s-maxage=600` | Lifetime for shared caches only. It replaces `max-age` there |
+      | `immutable` | Do not check it even on reload; for file names that contain a hash |
+      | `stale-while-revalidate=30` | For 30 more seconds, answer with the old copy and refresh in the background |
+      | `stale-if-error=86400` | If the origin fails, the old copy is acceptable for a day |
+
+      One combination surprises experts. In the HTTP caching standard, RFC 9111, `s-maxage` also carries the meaning of `proxy-revalidate`: a shared cache must *not* serve stale. So `s-maxage=60, stale-while-revalidate=30` contradicts itself. Some CDNs serve stale anyway.
+      Cloudflare's documentation says that it does **not**, and it advises `max-age` with a separate edge setting. Read your provider's page, and then test it.
+
+      If there is no `Cache-Control` at all, a cache may *guess* a lifetime from `Last-Modified`. So always send the header.
+  - h: "The cache key: who shares with whom"
+    md: |
+      The usual key is the method plus the full URL. **`Vary`** adds request headers to it: `Vary: Accept-Language` keeps one copy for each distinct value of that header.
+
+      There are two ways to get this wrong.
+
+      - **The key is too small.** The response depends on something outside the key: a cookie, a header, the country. Users then get each other's version. If an attacker controls that something, it is **cache poisoning**: they put a bad page in the cache for everybody.
+      - **The key is too large.** `Vary: User-Agent` makes thousands of copies of one page. Marketing parameters such as `utm_source` do the same. The hit rate collapses. Normalise first: map the header to a few values, and remove parameters that change nothing.
+
+      CDNs differ in how much of `Vary` they respect, so check yours.
+    reveal:
+      q: "Two users request the same URL with different `Authorization` headers. May a CDN share the response?"
+      a: |
+        By the standard, not by default. A shared cache must not reuse a response to a request with `Authorization`, unless the response allows it, for example with `public` or `s-maxage`. **Cookies have no such protection.** Most websites log in with cookies, and that is why leaks happen there.
+  - h: Freshness plans that work
+    md: |
+      1. **Files with a hash in the name:** `max-age=31536000, immutable`. A new version has a new name.
+      2. **HTML:** a short lifetime or `no-cache`. It points to the hashed files, so a stale page asks for old files. Keep the old files available after a release.
+      3. **Shared API data:** seconds of lifetime, plus stale-while-revalidate. Even **one second** turns 5,000 requests a second into about one for each location.
+      4. **Personal data:** `private, no-store`, on a path that the CDN never caches.
+
+      To remove something early, **purge** by URL or by tag. A purge does not reach browsers. If you sent `max-age=86400` with a mistake in it, some users will keep that mistake for a day. Keep browser lifetimes short, and let the edge, which you control, hold the long ones.
+  - h: Code at the edge
+    md: |
+      CDNs also run your code in their locations. It suits work that needs only the request and a little data: redirects, checking a signed token, choosing an A/B group, cleaning up the cache key.
+
+      It suits database work badly. If an edge function in Sydney makes four queries to a database in Virginia at about 200 ms each, it is slower than one request to a server beside the database. **Move code to the data unless the data can move to the edge.**
+
+      Remember also that a CDN is a shared dependency. In June 2021 one customer's valid configuration change triggered a hidden bug at Fastly, and 85 percent of its network returned errors. Decide in advance whether you can send traffic around your CDN, and whether your origin would survive that.
+real:
+  name: "Steam, Christmas Day 2015"
+  md: |
+    Valve explained it five days later. Early on 25 December the Steam store was hit by a denial-of-service attack, and store traffic rose to about 2,000 percent above the average during the sale. A web caching partner deployed caching rules to protect the servers and keep real users flowing. During a second wave, a further
+    configuration cached responses for **logged-in** users incorrectly. Some people saw the store in another language, and others saw another person's page. Valve said that about 34,000 users were affected, and that the pages did not contain full card numbers or passwords. They closed the store, deployed a new configuration, checked it, and purged the edge servers. The
+    team was reacting to an attack, under pressure, on a holiday. That is why the rule "never store a response to a logged-in user" must be in place, and tested, *before* the bad day.
+numbers:
+  - { n: "304", what: "saves the body, not the round trip" }
+  - { n: 1 second, what: "a lifetime that turns 5,000 requests/s into about 1 per edge location" }
+  - { n: 85%, what: "of Fastly's network returned errors on 8 June 2021" }
+  - { n: "34,000", what: "Steam users affected by the 2015 caching error, as reported by Valve" }
+say: |
+  "HTTP caching is a contract in the headers. I put four kinds of response in four groups. Files with a hash in the name are cached for a year. HTML gets a short lifetime, because it points to those files. Shared data gets a few seconds, with stale-while-revalidate so nobody waits. Personal data is private and
+  no-store. Then I look at the cache key, because the worst CDN failure is not old data. It is one user's page shown to another. Anything that changes the response must be in the key, or the response must not be shared. I add a shield tier so that a miss in every city does not become hundreds of requests to my origin. And I keep browser lifetimes short, because I can
+  purge the edge, but I cannot purge a phone."
+traps:
+  - "Saying `no-cache` means \"do not cache\". That is `no-store`."
+  - "Sending `Vary: User-Agent` or `Vary: Cookie` to be safe. It is correct, and the hit rate falls to almost nothing."
+  - "Giving HTML a long browser lifetime. You cannot take it back with a purge."
+  - "Moving an API to the edge while its database stays in one region."
+cards:
+  - { q: "no-cache or no-store?", a: "no-cache: store it, but check before each reuse. no-store: do not keep it." }
+  - { q: "What does s-maxage do that max-age does not?", a: "It sets the lifetime for shared caches only, and by RFC 9111 it also forbids them to serve stale." }
+  - { q: "What must be true for two users to share a cached response safely?", a: "Everything that changes the response is part of the cache key." }
+  - { q: "What does an origin shield change?", a: "Misses from all edge locations go through one cache, so the origin sees about one request per object and lifetime." }
+  - { q: "What is web cache deception?", a: "An attacker makes a victim open a private URL that looks like a static file, such as /account/x.css. The CDN stores it, and the attacker reads it." }
+  - { q: "Why does an ETag sometimes save nothing on the server?", a: "If you build the full response to compute the ETag, only the transfer is saved." }
+links:
+  - { t: "RFC 9111: HTTP Caching", u: "https://www.rfc-editor.org/rfc/rfc9111.html" }
+  - { t: "Valve: update on Christmas issues (2015)", u: "https://store.steampowered.com/news/19852" }
+  - { t: "Cloudflare: revalidation and stale content", u: "https://developers.cloudflare.com/cache/concepts/revalidation/" }
+games:
+  - id: header-matching
+    type: match
+    title: One header for each response
+    level: 4
+    prompt: "A shop uses a CDN that follows the standard. Match each response to the `Cache-Control` that fits it best."
+    pairs:
+      - { l: "`/assets/app.9f3c1e.js`, where the name changes with the content", r: "`public, max-age=31536000, immutable`" }
+      - { l: "`/account/invoices`, which must not stay on a shared computer's disk", r: "`private, no-store`" }
+      - { l: "A 4 MB price list. Every reuse must be checked, but unchanged copies should not be sent again", r: "`public, no-cache` with an ETag" }
+      - { l: "`/api/trending`: same for all, refreshed each minute, and no user should wait for the refresh", r: "`public, max-age=60, stale-while-revalidate=60`" }
+      - { l: "The home page: browsers must check every time, but the CDN, which you purge on each release, may keep it for an hour", r: "`public, max-age=0, s-maxage=3600`" }
+      - { l: "The user's own preferences JSON. Their browser may reuse it for 5 minutes, and the CDN may not store it", r: "`private, max-age=300`" }
+    decoys: ["`public, max-age=31536000`"]
+    why: "Two questions give the header: *who may store it* (`public`, `private`, `no-store`) and *how long before they must ask*. `no-cache` is the exact tool for \"store it, but always check\"."
+  - id: cache-decision
+    type: code
+    title: Write the cache's decision
+    level: 5
+    prompt: |
+      Implement `decide(cc, age, shared)`, which says what a cache does with a **stored** response. `cc` is the `Cache-Control` value in lower case, for example `"public, max-age=60"`. `age` is in seconds. `shared` is true for a CDN, false for a browser.
+
+      Apply these rules in order:
+
+      1. `no-store`, or `private` in a shared cache → `"never"` (it should not have been stored).
+      2. `no-cache` → `"revalidate"`.
+      3. The lifetime is `s-maxage` if the cache is shared and that directive is present; otherwise `max-age`; otherwise 0. If `age` is **less than** the lifetime → `"fresh"`.
+      4. Stale serving is forbidden by `must-revalidate`. In a shared cache, `proxy-revalidate` and `s-maxage` forbid it too.
+      5. If it is allowed, and `age` is less than lifetime + `stale-while-revalidate` → `"stale"`.
+      6. Otherwise → `"revalidate"`.
+    fn: decide
+    starter: |
+      function decide(cc, age, shared) {
+        return 'revalidate'
+      }
+    tests:
+      - { in: ["public, max-age=60", 59, true], out: fresh }
+      - { in: ["public, max-age=60", 60, true], out: revalidate }
+      - { in: ["max-age=60, stale-while-revalidate=30", 75, true], out: stale }
+      - { in: ["max-age=60, stale-while-revalidate=30", 90, false], out: revalidate }
+      - { in: ["max-age=5, s-maxage=600, stale-while-revalidate=30", 100, true], out: fresh }
+      - { in: ["max-age=5, s-maxage=600, stale-while-revalidate=30", 610, true], out: revalidate }
+      - { in: ["max-age=5, s-maxage=600, stale-while-revalidate=30", 20, false], out: stale }
+      - { in: ["private, max-age=300", 10, true], out: never }
+      - { in: ["private, max-age=300", 10, false], out: fresh }
+      - { in: ["no-cache, max-age=300", 10, false], out: revalidate }
+      - { in: ["max-age=60,proxy-revalidate,stale-while-revalidate=30", 70, false], out: stale }
+      - { in: ["max-age=60, must-revalidate, stale-while-revalidate=30", 70, false], out: revalidate }
+      - { in: ["public, s-maxage=0, max-age=100", 10, true], out: revalidate }
+      - { in: ["public", 0, false], out: revalidate }
+    solution: |
+      function decide(cc, age, shared) {
+        const d = {}
+        for (const part of cc.split(',')) {
+          const [name, value] = part.trim().split('=')
+          d[name] = value === undefined ? true : Number(value)
+        }
+        if (d['no-store'] || (d.private && shared)) return 'never'
+        if (d['no-cache']) return 'revalidate'
+        const forShared = shared && 's-maxage' in d
+        const lifetime = forShared ? d['s-maxage'] : d['max-age'] ?? 0
+        if (age < lifetime) return 'fresh'
+        const strict = d['must-revalidate'] || forShared || (shared && d['proxy-revalidate'])
+        if (!strict && age < lifetime + (d['stale-while-revalidate'] ?? 0)) return 'stale'
+        return 'revalidate'
+      }
+    python: |
+      def decide(cc, age, shared):
+          d = {}
+          for part in cc.split(","):
+              name, _, value = part.strip().partition("=")
+              d[name] = int(value) if value else True
+          if "no-store" in d or ("private" in d and shared):
+              return "never"
+          if "no-cache" in d:
+              return "revalidate"
+          for_shared = shared and "s-maxage" in d
+          lifetime = d["s-maxage"] if for_shared else d.get("max-age", 0)
+          if age < lifetime:
+              return "fresh"
+          strict = "must-revalidate" in d or for_shared or (shared and "proxy-revalidate" in d)
+          if not strict and age < lifetime + d.get("stale-while-revalidate", 0):
+              return "stale"
+          return "revalidate"
+    hints:
+      - "Parse into a map first: names with a value become numbers, and names alone become true."
+      - "`s-maxage=0` is present, and it is also falsy. Test for presence, not for truth."
+      - "Work out \"may I serve stale?\" as its own variable before you compare ages."
+    complexity: "O(L) for a header of length L"
+    say: "I separate three questions: may I keep it, is it fresh, and may I serve it stale. The detail people miss is that s-maxage replaces max-age in a shared cache and also forbids stale answers there. So s-maxage with stale-while-revalidate does nothing in a strict cache. Real CDNs differ on this, so I would check with a real request."
+    why: "The same header gives a different answer in a browser and in a CDN. When someone says \"the cache ignores my header\", first ask which cache."
+  - id: wrong-language
+    type: bug
+    title: The page that changes language
+    level: 4
+    lang: typescript
+    prompt: "After a CDN is added, some visitors in Berlin get the product page in French. It fixes itself after five minutes, then happens again. Product text is the same for everyone who uses the same language. Which line is wrong?"
+    code: |
+      const LANGS = ['en', 'de', 'fr']
+
+      app.get('/product/:id', async (req, res) => {
+        res.vary('Accept-Encoding')
+        const lang = req.acceptsLanguages(LANGS) || 'en'
+        const product = await loadProduct(req.params.id, lang)
+
+        if (!product) {
+          res.set('Cache-Control', 'public, max-age=10')
+          return res.status(404).send(renderMissing(lang))
+        }
+
+        res.set('Cache-Control', 'public, max-age=300')
+        res.set('Content-Language', lang)
+        res.send(renderProduct(product, lang))
+      })
+    bug: "  res.vary('Accept-Encoding')"
+    fix: |
+      Tell caches which request header changes the page. At the top of the handler, it covers the 404 page too:
+      ```typescript
+      res.vary('Accept-Language')
+      ```
+      (Compression middleware normally adds `Accept-Encoding`.) Better for the hit rate: put the language in the URL, such as `/de/product/42`. Browsers send hundreds of different `Accept-Language` values, and each one would get its own copy.
+    why: |
+      The response depends on `Accept-Language`, but `Vary` names a different header. The first visitor after each expiry decides the language for everyone at that location. `Content-Language` describes the response. It does not change the cache key.
+    hint: "List what the HTML depends on. Is each of those things in the URL or in Vary?"
+  - id: shield-math
+    type: estimate
+    title: What does a shield save?
+    level: 4
+    prompt: |
+      You have 20,000 popular objects, each with a 60-second lifetime. Your CDN has 300 locations, and every object is requested in every location all the time. Assume requests for the same object at the same location are combined.
+      You add one shield tier: all locations fetch through it, and it combines requests too. How many requests a second reach your origin **after** the change?
+    calc: "20000/60"
+    answer: 333
+    unit: requests/s
+    within: 1.2
+    steps:
+      - "Before: every location refreshes every object once a minute: `300 × 20,000 / 60 = 100,000` requests a second."
+      - "After: the origin sees only the shield's misses: `20,000 / 60 ≈ 333` requests a second."
+      - "The visitor traffic does not appear in either formula. Origin load is *objects × independent caches ÷ lifetime*."
+    why: "People expect a CDN to protect the origin by itself. More locations mean more independent caches, so more misses. The shield divides them by 300. The price is one more hop on a miss, and one tier you now depend on."
+    hint: "How many separate caches ask the origin after the change?"
+  - id: leaking-edge
+    type: sim
+    title: "Incident: \"I can see another person's address\""
+    level: 5
+    role: Engineer on call for a client's shop
+    prompt: "It is 14:02 on a sale day. Two customers post screenshots of someone else's account page. The origin already runs at 85 percent of its capacity."
+    meters:
+      - { id: leak, label: Exposure stopped, start: 10 }
+      - { id: site, label: Site availability, start: 85 }
+      - { id: trust, label: Client trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "At 13:40 a colleague added a CDN rule: \"cache everything for 5 minutes\", to protect the origin. What do you do first?"
+        choices:
+          - { t: "Add a rule that bypasses the cache for `/account` and `/checkout`, then purge the CDN", to: s2, fx: { leak: 55, site: -10, trust: 5 }, say: "In two minutes, the known personal paths are safe and the stored copies are gone. Other pages stay cached, so the origin survives." }
+          - { t: "Remove the new rule completely and purge everything", to: s1b, fx: { leak: 80, site: -45 }, say: "The leak stops. The origin gets all the traffic at once and starts to fail." }
+          - { t: "Purge the CDN, and leave the rule until you understand it", to: s1c, fx: { leak: -5, trust: -10 }, say: "The old pages are gone. The rule immediately stores new ones." }
+          - { t: "Ask the two customers for more details before you change anything", to: s1c, fx: { trust: -15 }, say: "Twelve minutes pass. There are nine screenshots now." }
+      s1b:
+        text: "No leak, but the shop answers with errors. The client's operations manager asks what is going on."
+        choices:
+          - { t: "Cache only paths that are the same for everyone, `/product` and `/assets`, and say what you are doing", to: s2, fx: { site: 35, trust: 5 }, say: "The origin recovers in three minutes. An outage was better than a leak, and now you have neither." }
+          - { t: "Put the old rule back to save the sale", to: fail, fx: { leak: -70, trust: -40 }, say: "The shop is fast again, and it is leaking again. This time you knew." }
+      s1c:
+        text: "New screenshots arrive. The rule is still active."
+        choices:
+          - { t: "Bypass the cache for personal paths, then purge", to: s2, fx: { leak: 55, trust: -5 }, say: "Rule first, purge second. In the other order, the cache fills with the same mistake." }
+          - { t: "Lower the lifetime from 5 minutes to 10 seconds", to: fail, fx: { trust: -35 }, say: "Ten seconds is long enough to show one person's address to the next visitor." }
+      s2:
+        text: "The known paths are safe. You wonder about the rest. The site's header shows the customer's name on **every** page."
+        choices:
+          - { t: "Test as two different users across all page types, and look for the first user's name in the second user's pages", to: s3, fx: { leak: 25, trust: 5 }, say: "Product pages leak a first name in the header. You turn on a setting that strips cookies before product pages are built, so the cached version has no name." }
+          - { t: "Call it finished. Addresses were on `/account`", to: s2b, fx: { trust: -10 }, say: "At 14:40 a customer writes: \"Why does your site call me Jonas?\"" }
+      s2b:
+        text: "Names still leak from product pages. It is less serious than addresses, and it is still personal data."
+        choices:
+          - { t: "Test every page type with two users, and fix product pages", to: s3, fx: { leak: 20 }, say: "Now you have evidence for each page type, not a guess." }
+          - { t: "Tell the client that first names are not personal data", to: fail, fx: { trust: -45 }, say: "Their lawyer disagrees, and she is right." }
+      s3:
+        text: "Contained at 14:25. The client asks: \"Who saw what?\" What do you give them?"
+        choices:
+          - { t: "The window, 13:40 to 14:25, the page types, and a list from CDN logs of personal pages that were served from cache. Say what you cannot know yet, and when you will", to: win, fx: { trust: 25 }, say: "Their privacy team can start its work. Notification deadlines count in hours, so facts with a time are what they need." }
+          - { t: "\"It was a CDN problem, and it is fixed.\"", to: partial, fx: { trust: -20 }, say: "It was a rule your team added. They find the change log the next morning." }
+      win: { text: "Stop the exposure without a second outage, prove it with two users, then give facts with times. Later: an automatic test that fails if a logged-in page ever comes from the cache.", end: win }
+      partial: { text: "The leak is closed, but the client cannot meet its legal duties with one sentence, and they no longer trust your summary.", end: partial }
+      fail: { text: "Personal data kept leaking, or you explained it away. A slow site costs a day. This costs the client.", end: fail }
+    why: "Rule first, then purge. Prefer an outage to a leak, but look for the choice that avoids both. The proof is a test with two users, not a lack of complaints."
+  - id: explain-leak-risk
+    type: explain
+    title: "\"Could this happen to our patients?\""
+    level: 4
+    audience: The privacy officer of a clinic group, who is not technical
+    seconds: 90
+    prompt: "You proposed a CDN for the clinic's website and patient portal. She read about the Steam incident and asks: \"Could one patient see another patient's page?\" Answer out loud."
+    rubric:
+      - Admits that it is a real risk of this technology, without a vague "it is safe"
+      - Explains a shared copy with one everyday comparison
+      - Says clearly what is never stored (the patient portal) and what is (public pages)
+      - Names a check that would catch a mistake, not only a rule
+      - Offers her something to verify or approve
+      - Stays under 90 seconds
+    model: |
+      "Yes, it can happen if it is set up badly, so let me show you how we prevent it. A CDN is like a leaflet stand in many cities. Public leaflets belong there: opening hours, directions, health advice. A patient's letter never does. The portal will have its own address, and that address is not connected to the
+      leaflet stand at all. So one wrong setting on the public site cannot expose a patient page. As a second protection, every portal page also carries the instruction 'do not keep a copy'. And before each release, an automatic test logs in as two invented patients and stops the release if either one sees anything that belongs to the
+      other. I would like you to approve the list of public pages, and I will send you the result of that test every month."
+    why: "She asked about risk, so \"no\" would lose her. Admit it, show separation, then show the check. Separate host names are stronger than a rule about paths, because a mistake in one cannot reach the other."

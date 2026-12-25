@@ -1,0 +1,305 @@
+id: db-wal-recovery
+track: databases
+title: Write-ahead logs, checkpoints and crash recovery
+minutes: 40
+hook: |
+  A customer pays, and the screen says "Payment received". Forty milliseconds later the power fails. The changed table page was only in
+  memory. It never reached the disk. When the server starts again, the payment is there. **The database did not save the page. It saved a promise
+  to redo the change, and it saved that promise first.**
+predict:
+  q: |
+    A transaction changes 30 rows on 30 different pages. To survive a crash, the database could force all 30 pages to disk before it answers, or force one
+    small log entry for each change, all in one file. Why is the second faster, even though the pages must still be written later?
+  a: |
+    The log is **one sequential append and one flush**, and many transactions can share that flush. The 30 pages are scattered, and each is a full 8 KB. Later, one page write can cover hundreds
+    of changes made to it since then. Most of the work is not removed. It is delayed, combined and taken off the customer's waiting time.
+layers:
+  child: |
+    Before you move the furniture, you write in a notebook: "chair goes to the kitchen". If the lights go out halfway, you read the notebook and finish the job.
+  client: |
+    Every change is written in a journal before we confirm it to your customer. If a server loses power, it reads the journal and rebuilds the exact state. The recovery
+    time depends on how much journal there is to replay, and we can tune that.
+  engineer: |
+    The write-ahead rule: a log record must be durable before the page it describes, and the commit record must be durable before the client hears "committed". A checkpoint limits how much log must be replayed. Recovery redoes
+    history and discards or undoes unfinished work.
+diagram:
+  caption: Commit path in front, page writes behind
+  nodes:
+    - { id: client, label: Client, x: 0, y: 1, kind: actor }
+    - { id: buf, label: Buffer pool, sub: changed pages in RAM, x: 1, y: 1, kind: compute }
+    - { id: walbuf, label: Log buffer, sub: in RAM, x: 1, y: 0, kind: compute }
+    - { id: wal, label: Log on disk, sub: "sequential, fsynced", x: 3, y: 0, kind: store }
+    - { id: ckpt, label: Checkpointer, x: 2, y: 2, kind: service }
+    - { id: data, label: Data files, sub: scattered pages, x: 3, y: 1, kind: store }
+    - { id: rec, label: Recovery, sub: after a crash, x: 4, y: 0, kind: compute }
+  edges:
+    - { from: client, to: buf, label: UPDATE }
+    - { from: buf, to: walbuf, label: log record }
+    - { from: walbuf, to: wal, label: fsync at commit }
+    - { from: buf, to: ckpt, dashed: true }
+    - { from: ckpt, to: data, label: write later }
+    - { from: wal, to: rec, label: replay }
+    - { from: rec, to: data, label: redo }
+  steps:
+    - { focus: [client, buf], say: "An update changes the page in memory only. That page is now **dirty**: newer than its copy on disk." }
+    - { focus: [buf, walbuf], say: "The change is also described in a log record. Every record has a position called the **LSN**, and the page remembers the LSN of its last change." }
+    - { focus: [walbuf, wal], say: "At commit, the log is flushed with `fsync` up to the commit record. Only then does the client hear \"committed\"." }
+    - { focus: [ckpt, data], say: "Later, a **checkpoint** writes all pages that were dirty when it began. Log older than its starting point is no longer needed for crash recovery." }
+    - { focus: [wal, rec, data], say: "After a crash, recovery starts from the last checkpoint and applies each log record that a page has not seen." }
+sections:
+  - h: Two rules carry the whole design
+    md: |
+      1. **Log before page.** A dirty page may reach the data file only after the log records that describe it are on disk.
+      2. **Log before answer.** The commit record must be on disk before the client is told "committed".
+
+      The first rule lets the database repair any page. The second makes the *D* in ACID, durability, true.
+
+      A flush to a good SSD can take from tens of microseconds to several milliseconds, depending on the drive and the cloud volume. If each commit flushed alone at 1 ms, you would
+      get 1,000 commits a second at most. **Group commit** lets one flush cover every transaction waiting at that moment, so throughput can grow with concurrency.
+  - h: What you give up with faster settings
+    md: |
+      | Setting | After a crash |
+      |---|---|
+      | Default: flush at commit | No acknowledged commit is lost |
+      | PostgreSQL `synchronous_commit = off` | The last fraction of a second of commits may be lost. The data stays **consistent** |
+      | PostgreSQL `fsync = off` | The database may be **corrupt**, not just behind |
+
+      The difference between the last two is a favourite interview question. The first setting delays the promise. The second lets the disk reorder log and pages, which breaks the first rule.
+      `synchronous_commit` can be set for one transaction, so analytics events and payments can live in one database with different promises.
+  - h: Checkpoints trade steady work for recovery time
+    md: |
+      Without checkpoints, recovery would replay the log from the beginning. A checkpoint records a point from which replay is enough. More frequent checkpoints mean shorter recovery
+      but more page writes.
+
+      There is a second cost. A database page is 8 KB, while disks usually promise to write only a smaller unit in one step. A crash can leave a **torn page**, half old and half new, and a small log
+      record cannot repair that. So PostgreSQL logs a **full image of a page** the first time it changes after each checkpoint. InnoDB instead writes pages twice, through its *doublewrite buffer*.
+
+      This explains a common graph: log volume jumps after every checkpoint, then falls. If checkpoints start because `max_wal_size` fills up, not by the timer, raise that limit.
+    reveal:
+      q: Recovery replays a record that says "add 10 to the balance". The page already contained that change. Why is the balance not wrong?
+      a: |
+        Each page stores the LSN of the last change applied to it. If the page's LSN is equal to or newer than the record's, recovery skips the record. That makes replay **idempotent**:
+        a crash *during* recovery is safe too.
+  - h: Redo, undo and the unfinished transaction
+    md: |
+      In the classic design, called **ARIES**, recovery has three passes. *Analysis* finds the dirty pages and the transactions that never committed. *Redo* repeats history, including changes by
+      transactions that did not commit. *Undo* then rolls those back.
+
+      PostgreSQL needs no undo pass. Old row versions are still in the table, and a transaction with no commit record is treated as aborted, so its versions are invisible. Vacuum
+      cleans them later. InnoDB keeps old versions in undo logs and rolls unfinished work back after it opens. That is why a huge interrupted `DELETE` can keep the server busy long after a restart.
+  - h: fsync is a promise that can break
+    md: |
+      The write goes from the database to the operating system's page cache, then to the drive. `fsync` asks for it to be truly stored. If `fsync` returns an error, the safe assumption is that the data
+      may be gone. On Linux the kernel may mark the failed pages as clean, so a **second `fsync` can succeed although nothing was written**.
+
+      Virtual machines, cloud volumes and cheap drives add more layers that can answer "stored" too early. So test it: write numbered records, cut the power, and check that every acknowledged number is there.
+  - h: What else the log gives you
+    md: |
+      The log also gives you more than crash recovery. Kept and copied elsewhere, it allows **point-in-time recovery**: restore a base backup, then replay to 14:02, just before the bad
+      `DELETE`. Sent to another server, it is replication.
+
+      Watch three things in production:
+
+      - **Archive failures.** The database keeps log files that it could not archive, until the disk is full. Many databases stop for this reason.
+      - **How checkpoints start.** Many "requested" checkpoints, compared with timed ones, mean that `max_wal_size` is too small for your write rate.
+      - **Real recovery time.** Restore a backup on a schedule and measure it. An estimate of the replay speed is not a recovery plan.
+real:
+  name: PostgreSQL and the fsync surprise of 2018
+  md: |
+    In 2018 PostgreSQL developer Craig Ringer reported data loss after a storage error. PostgreSQL had seen `fsync` fail during a checkpoint and tried again later. The retry returned success, because
+    Linux had already dropped the error and marked the pages as clean. The checkpoint "completed", and the log needed for repair could be removed. The project changed its behaviour in
+    November 2018 and applied it to all supported versions. Now a failed flush of data files stops the server on purpose, so that it restarts and replays from the log. The setting `data_sync_retry` is off by default.
+numbers:
+  - { n: 5 min / 1 GB, what: "PostgreSQL defaults: checkpoint_timeout and max_wal_size" }
+  - { n: 1 ms flush → 1000/s, what: maximum commits a second for one session that flushes each time }
+  - { n: 3 × wal_writer_delay, what: "longest loss window with synchronous_commit = off, about 600 ms by default" }
+  - { n: 8 KB / 16 KB, what: "PostgreSQL and InnoDB page sizes, larger than what many disks write in one step" }
+say: |
+  "A commit does not write the table. It writes a log record and flushes it, and only then do we answer the client. The changed pages stay in memory and go to disk later. A checkpoint
+  makes sure that all changes before some point are in the data files, so recovery starts there. After a crash, the database replays the log, and the LSN on each page tells it which
+  changes are already there, so replay can be repeated safely. Unfinished transactions are undone, or in PostgreSQL simply invisible. The tuning question is recovery time
+  against write cost, because PostgreSQL logs a full page image after each checkpoint. And if fsync fails, I do not retry it. I crash and recover from the log."
+traps:
+  - "Saying \"commit writes the data to the table on disk\". Commit makes the *log* durable."
+  - "Treating `synchronous_commit = off` and `fsync = off` as the same risk. One loses recent commits. The other can corrupt the database."
+  - "Making checkpoints very frequent to shorten recovery, and then being surprised by the extra log volume."
+  - "Calling a replica or a snapshot a complete backup plan without testing a restore."
+cards:
+  - { q: "What must be on disk before the client hears \"committed\"?", a: "The log, up to and including the commit record. Not the data pages." }
+  - { q: "Why can recovery replay a record twice without harm?", a: "Each page stores the LSN of its last change. Records that are not newer are skipped." }
+  - { q: "Why does log volume jump after a PostgreSQL checkpoint?", a: "The first change to each page after a checkpoint logs a full page image, to repair torn pages." }
+  - { q: "What is group commit?", a: "One flush makes many waiting transactions durable together." }
+  - { q: "Why does PostgreSQL need no undo pass?", a: "Uncommitted row versions stay in the table but are invisible, because no commit was recorded." }
+  - { q: "Why must you not simply retry a failed fsync?", a: "The kernel may have dropped the data and cleared the error, so the retry can falsely succeed." }
+links:
+  - { t: "PostgreSQL: Write-ahead logging", u: "https://www.postgresql.org/docs/current/wal-intro.html" }
+  - { t: "PostgreSQL wiki: Fsync errors", u: "https://wiki.postgresql.org/wiki/Fsync_Errors" }
+  - { t: "PostgreSQL: Asynchronous commit", u: "https://www.postgresql.org/docs/current/wal-async-commit.html" }
+games:
+  - id: aries-trace
+    type: trace
+    title: Recover this database by hand
+    level: 5
+    prompt: "The server lost power. Recover it with analysis, redo and undo."
+    setup: |
+      The log that reached the disk. Each update shows `item: before → after`.
+      ```
+      10  T1  P1  A: 5 → 6
+      20  T2  P2  B: 1 → 9
+      30  T1  COMMIT
+      40  CHECKPOINT  active: T2
+                      dirty: P1 since 10, P2 since 20
+      50  T3  P1  C: 0 → 7
+      60  T2  P3  D: 4 → 8
+      70  T3  COMMIT
+      80  T4  P3  E: 2 → 3
+      -- end of log
+      ```
+      Page LSNs found on disk: **P1 = 10, P2 = 20, P3 = 60**. This checkpoint did not write pages itself. It only listed the dirty ones, with the first change that might be missing from disk.
+    steps:
+      - { q: "Which transactions must be rolled back?", a: ["T2 and T4"], options: ["T2 only", "T4 only", "T2 and T4", "T3 and T4"], why: "Neither has a commit record in the log on disk. T4 may have been about to commit. Its client never got an answer." }
+      - { q: "From which LSN must redo start reading? (number)", a: ["10"], why: "The checkpoint says that P1 may miss changes since 10. The start is the oldest such LSN, not the checkpoint's own position at 40." }
+      - { q: "Which updates does redo really apply?", a: ["50 and 80"], options: ["50 and 80", "50, 60 and 80", "All of them", "50 only"], why: "P1 is at 10, so 50 is new. P2 is at 20, so nothing is needed. P3 is at 60, so only 80 is new. The page LSN decides." }
+      - { q: "80 belongs to T4, which will be rolled back. Why redo it?", a: ["To rebuild the exact state at the crash, so that undo is always the same"], options: ["To rebuild the exact state at the crash, so that undo is always the same", "Because T4 might still commit", "Because 80 is the end of the log", "It is an optimisation to save reads"], why: "This is called repeating history. Undo can then treat every page in the same way, whether or not it was flushed before the crash." }
+      - { q: "In which order does undo process the updates?", a: ["80, 60, 20"], options: ["80, 60, 20", "20, 60, 80", "60, 20, 80", "80, 20"], why: "Newest first, so that each step restores the value that was there just before it." }
+      - { q: "After recovery, what is the value of D? (number)", a: ["4"], why: "P3 with D = 8 had already reached the disk, although T2 never committed. Undo restores 4. Without the `before` value this would be impossible." }
+    why: "Uncommitted data on disk and committed data missing from disk are both normal. The log makes both repairable."
+  - id: replay-log
+    type: bug
+    title: The recovery that reads too far
+    level: 4
+    lang: python
+    prompt: "A small key-value store groups several commits into one `write` and one `fsync` of its log file. After some power failures, its state is one that never existed. Which line causes it?"
+    code: |
+      def replay(path, apply):
+          with open(path, "rb") as f:
+              while True:
+                  header = f.read(8)
+                  if len(header) < 8 or not any(header):
+                      return
+                  size, crc = struct.unpack("<II", header)
+                  body = f.read(size)
+                  if len(body) == size and zlib.crc32(body) != crc:
+                      continue
+                  if len(body) < size:
+                      return
+                  apply(json.loads(body))
+    bug: "                continue"
+    fix: |
+      Stop at the first invalid record, and cut the file there before new records are appended:
+      ```python
+      return
+      ```
+    why: |
+      A bad checksum marks the end of the valid log. Power failed before the flush finished, so the disk may have stored a later block but not this one. Skipping the record applies change 9 without change 8, and later changes may depend
+      on it. If the bad header also has a wrong `size`, the reader then interprets random bytes as records. A log is a *prefix*: everything up to the first fault, and nothing after it.
+    hint: "What does record 9 assume about record 8?"
+  - id: fsync-eio
+    type: choice
+    title: fsync returned an I/O error
+    level: 5
+    prompt: |
+      You write a storage engine on Linux with normal buffered files. During a checkpoint, `fsync` on a data file returns `EIO`. The log on another disk is healthy and still holds every change since the last completed checkpoint. What should the engine do?
+    options:
+      - { t: "Stop at once, do not complete the checkpoint, restart and replay the log", ok: true, why: "The state of those pages on disk is unknown. The log is the copy that you can trust, and replay writes the pages again." }
+      - { t: "Wait a second and call fsync again. If it succeeds, complete the checkpoint", why: "The kernel may have marked the failed pages as clean. The second call can succeed although nothing was written." }
+      - { t: "Read the pages back, and complete the checkpoint if they look right", why: "The read may come from the page cache in memory. It shows what you wrote, not what the disk holds." }
+      - { t: "Log a warning and go on, since the next checkpoint will write the pages", why: "The pages may no longer be dirty, so the next checkpoint skips them. The old log is then removed, and the change is lost." }
+      - { t: "Close and reopen the file, then call fsync on the new descriptor", why: "A new descriptor does not bring back the dropped data, and it may not report the earlier error." }
+    why: "Completing a checkpoint gives permission to throw away log. Never give it unless every page is known to be stored."
+  - id: checkpoint-volume
+    type: estimate
+    title: What do frequent checkpoints cost?
+    level: 4
+    prompt: |
+      A PostgreSQL server changes the same 200,000 hot pages again and again. All of them change at least once in every checkpoint interval. The first change of a page after a checkpoint logs a full
+      8 KB image. Images are not compressed.
+
+      You move from a checkpoint every **5 minutes** to one every **30 minutes**. How many GB of log **a day** do you save? Use 1 KB = 1,000 bytes and 1 GB = 10⁹ bytes.
+    calc: "(24*60/5 - 24*60/30) * 200000 * 8000 / 1e9"
+    answer: 384
+    unit: GB a day
+    within: 1.15
+    steps:
+      - "Images for each checkpoint: `200,000 × 8 KB = 1.6 GB`."
+      - "Checkpoints a day: `288` before and `48` after, so `240` fewer."
+      - "`240 × 1.6 GB = 384 GB` a day."
+    why: "Every replica and every archive also receives those 384 GB. The price is a longer replay after a crash, up to about 30 minutes of log instead of 5. Decide it from the recovery time that the business accepts."
+  - id: commit-order
+    type: order
+    title: From UPDATE to recycled log
+    level: 3
+    prompt: "One transaction runs on a quiet server with default durability. Nothing else forces the page to disk early. Put the events in order."
+    items:
+      - "The page is loaded into memory"
+      - "The page is changed in memory and its log record is placed in the log buffer"
+      - "The commit record is placed in the log buffer"
+      - "The log is flushed to disk up to the commit record"
+      - "The client is told that the commit succeeded"
+      - "The checkpointer writes the dirty page to the data file"
+      - "The data file is flushed with fsync"
+      - "The checkpoint is recorded as complete"
+      - "Old log files are recycled"
+    why: "Two places cause real data loss when they are swapped: answering the client before the log flush, and completing the checkpoint before the data file flush."
+  - id: recover-code
+    type: code
+    title: Write redo and undo
+    level: 5
+    prompt: |
+      Implement `recover(log, pages)`. Each key has its own page.
+
+      - `log` records in LSN order: `[lsn, tx, "set", key, before, after]` or `[lsn, tx, "commit"]`.
+      - `pages` is the state on disk: `{ key: { lsn, value } }`. A key may be missing, which means LSN 0 and value `null`.
+
+      Redo every `set` that its page has not seen. Then undo the transactions that did not commit, newest change first. No transaction changes a key while another unfinished transaction has changed it.
+      Return `{ key: value }` for all keys in `pages` or in the log.
+    fn: recover
+    starter: |
+      function recover(log, pages) {
+        // return { key: finalValue }
+        return {}
+      }
+    tests:
+      - { in: [[[1, "T1", "set", "a", 1, 2], [2, "T1", "commit"]], { a: { lsn: 0, value: 1 } }], out: { a: 2 } }
+      - { in: [[[1, "T1", "set", "a", 1, 2]], { a: { lsn: 1, value: 2 } }], out: { a: 1 } }
+      - { in: [[[1, "T1", "set", "a", 1, 2]], { a: { lsn: 0, value: 1 } }], out: { a: 1 } }
+      - { in: [[[1, "T1", "set", "a", 1, 2], [2, "T1", "commit"], [3, "T2", "set", "a", 2, 5], [4, "T2", "set", "a", 5, 9]], { a: { lsn: 3, value: 5 } }], out: { a: 2 } }
+      - { in: [[[1, "T1", "set", "n", null, 0], [2, "T1", "commit"]], {}], out: { n: 0 } }
+      - { in: [[], { a: { lsn: 7, value: "x" } }], out: { a: "x" } }
+      - { in: [[[10, "T1", "set", "a", 5, 6], [20, "T2", "set", "b", 1, 9], [30, "T1", "commit"], [50, "T3", "set", "c", 0, 7], [60, "T2", "set", "d", 4, 8], [70, "T3", "commit"], [80, "T4", "set", "e", 2, 3]], { a: { lsn: 10, value: 6 }, b: { lsn: 20, value: 9 }, c: { lsn: 0, value: 0 }, d: { lsn: 60, value: 8 }, e: { lsn: 0, value: 2 } }], out: { a: 6, b: 1, c: 7, d: 4, e: 2 } }
+      - { in: [[[5, "T1", "set", "a", 1, 2]], { a: { lsn: 0, value: 1 }, z: { lsn: 2, value: 3 } }], out: { a: 1, z: 3 } }
+      - { in: [[[90, "T8", "set", "a", 4, 5], [95, "T8", "commit"]], { a: { lsn: 200, value: 77 } }], out: { a: 77 } }
+    solution: |
+      function recover(log, pages) {
+        const state = {}
+        for (const k in pages) state[k] = { ...pages[k] }
+        const committed = new Set(log.filter(r => r[2] === 'commit').map(r => r[1]))
+        const sets = log.filter(r => r[2] === 'set')
+        for (const [lsn, , , key, , after] of sets) {
+          const page = (state[key] ??= { lsn: 0, value: null })
+          if (lsn > page.lsn) { page.value = after; page.lsn = lsn }
+        }
+        for (const [, tx, , key, before] of sets.reverse())
+          if (!committed.has(tx)) state[key].value = before
+        return Object.fromEntries(Object.entries(state).map(([k, p]) => [k, p.value]))
+      }
+    python: |
+      def recover(log, pages):
+          state = {k: dict(p) for k, p in pages.items()}
+          committed = {r[1] for r in log if r[2] == "commit"}
+          sets = [r for r in log if r[2] == "set"]
+          for lsn, _, _, key, _, after in sets:
+              page = state.setdefault(key, {"lsn": 0, "value": None})
+              if lsn > page["lsn"]:
+                  page["lsn"], page["value"] = lsn, after
+          for _, tx, _, key, before, _ in reversed(sets):
+              if tx not in committed:
+                  state[key]["value"] = before
+          return {k: p["value"] for k, p in state.items()}
+    hints:
+      - "First find which transactions have a commit record. All others are losers."
+      - "Redo everything in order, including the losers. Compare the record's LSN with the page's LSN first."
+      - "Undo in reverse order, so that two changes by one transaction end at the oldest `before` value."
+    complexity: "O(n) time for n log records, O(k) space for k keys"
+    say: "I make three passes. Analysis finds who committed. Redo repeats history, and it uses the page LSN to skip what is already on disk. Undo walks backwards and restores the old value for transactions without a commit. A real engine also logs its undo steps, so a crash during recovery does not start again from nothing."
+    why: "The last test has a page newer than the whole log. Without the LSN check, redo would move it back in time."

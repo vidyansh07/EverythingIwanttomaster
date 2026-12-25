@@ -1,0 +1,357 @@
+id: dsa-hashing-prefix
+track: dsa
+title: Hashing and prefix sums
+minutes: 40
+hook: |
+  A finance client has 200,000 ledger lines, positive and negative. An auditor asks: "How many consecutive stretches cancel out to
+  exactly zero? Someone may be hiding a reversal." Checking each stretch means 20 billion sums. A single pass with a running
+  total and a hash map answers it before the auditor finishes the sentence.
+predict:
+  q: |
+    You keep a running total as you walk down the ledger. The total is 1,840 after line 12, and it is 1,840 again after line 57.
+    What do you know about lines 13 to 57? And if the total had been 1,840 *three* times, how many zero-sum stretches would that give?
+  a: |
+    Lines 13 to 57 sum to zero, because they changed nothing. Three equal totals give three stretches: first to second, second to
+    third, and first to third. In general `c` equal totals give `c(c−1)/2` stretches.
+layers:
+  child: |
+    You write your height on the door frame each birthday. To know how much you grew between two birthdays, you do not add up each day.
+    You subtract two marks. If two marks are at the same place, you did not grow at all in between.
+  client: |
+    We keep running totals, so any date range is answered with one subtraction. We also keep an index of totals we have already
+    seen, so the system can spot a stretch that cancels out while it reads the file once.
+  engineer: |
+    Prefix sums turn a range property into a relation between two prefixes, `P[j] − P[i] = K`. Hashing turns the search for a
+    partner prefix into an expected O(1) lookup. Together they reduce "count ranges with property X" from O(n²) to O(n), when the
+    property can be written as equality of a key computed from each prefix.
+diagram:
+  caption: Each prefix asks the map one question, then joins it
+  nodes:
+    - { id: item, label: Next amount, x: 0, y: 1, kind: actor }
+    - { id: run, label: Running total P, x: 1, y: 1, kind: compute }
+    - { id: ask, label: Look up P − K, x: 2, y: 0, kind: service }
+    - { id: map, label: Map, sub: total to count, x: 3, y: 1, kind: store }
+    - { id: ans, label: Answer, x: 4, y: 0, kind: store }
+    - { id: put, label: Record P, x: 2, y: 2, kind: service }
+  edges:
+    - { from: item, to: run }
+    - { from: run, to: ask, label: "1" }
+    - { from: ask, to: map }
+    - { from: map, to: ans, label: add count }
+    - { from: run, to: put, label: "2" }
+    - { from: put, to: map, dashed: true }
+  steps:
+    - { focus: [map], say: "Before the first item, the map holds `{0: 1}`. That is the **empty prefix**." }
+    - { focus: [item, run], say: "Add the next amount to the running total P." }
+    - { focus: [run, ask, map, ans], say: "**First ask.** Every earlier total equal to `P − K` starts a stretch that ends here and sums to K." }
+    - { focus: [run, put, map], say: "**Then record** P. In the other order, a stretch of length zero would count itself when K = 0." }
+sections:
+  - h: The hash map is a memory of the past
+    md: |
+      Many quadratic loops have the form "for each item, search the earlier items for a partner". If the partner is one *exact*
+      value, a hash map replaces the search. The design question is always the same: **what is the key, and what do I store for it?**
+
+      | You need | Key | Value |
+      |---|---|---|
+      | Any one partner | the value | its index |
+      | The number of partners | the value | a count |
+      | The longest range | the prefix state | the **earliest** index |
+      | The shortest range | the prefix state | the **latest** index |
+      | Groups of equal things | a canonical form | the list of members |
+
+      Choosing the wrong value to store is the most common mistake here, and it often passes the sample test.
+  - h: Prefix sums and the empty prefix
+    md: |
+      Let `P[0] = 0` and `P[j]` be the sum of the first `j` items. Then items `i` to `j − 1` sum to `P[j] − P[i]`. The extra
+      zero at the front matters: without it, ranges that begin at the first item have no partner.
+
+      ```python
+      def count_sum_k(a, k):
+          seen, total, count = {0: 1}, 0, 0
+          for x in a:
+              total += x
+              count += seen.get(total - k, 0)      # ask first
+              seen[total] = seen.get(total, 0) + 1  # then record
+          return count
+      ```
+
+      This works with negative numbers, which is where a sliding window fails.
+    reveal:
+      q: "What breaks if you swap the last two lines of the loop, and which value of k reveals it?"
+      a: |
+        With `k = 0`, each prefix finds itself in the map and adds a zero-length range. Other values of `k` hide the mistake, because
+        `total − k` is never equal to `total`. So always test `k = 0`.
+  - h: The key can be any state that cancels
+    md: |
+      Subtraction is only the simplest case. Pick a state such that "same state at both ends" means "the range has the property".
+
+      - **Sum divisible by m**: the key is the total modulo m.
+      - **As many 0s as 1s**: score +1 and −1. The key is the score.
+      - **Every letter appears an even number of times**: the key is a 26-bit mask, flipped by XOR for each letter.
+      - **XOR of the range equals K**: the key is the running XOR, and the partner is `P ^ K`.
+
+      One language trap: for negative totals, `-7 % 5` is `3` in Python but `-2` in JavaScript, Java and C. Equal remainders then
+      get different keys. Use `((x % m) + m) % m`.
+  - h: Two dimensions and the reverse trick
+    md: |
+      For a grid, `S[r][c]` holds the sum of everything above and to the left. A rectangle needs four lookups:
+      `S[r2][c2] − S[r1][c2] − S[r2][c1] + S[r1][c1]`. The last term is added back because it was removed twice.
+
+      To *count* rectangles with sum K, fix a top row and a bottom row, squeeze the rows between them into one array of column sums, and run
+      the one-dimensional method on it. The cost is `rows² × cols`, so make the shorter side the rows.
+
+      A **difference array** is the reverse. To add `v` to a whole range `[l, r]`, write `+v` at `l` and `−v` at `r + 1`. After all the
+      updates, one prefix sum gives the final values. A million range updates cost a million times two writes, not a million loops.
+  - h: What O(1) really promises
+    md: |
+      Hash lookups are O(1) **on average, with a good hash and a bounded load factor**. Three limits are worth saying aloud:
+
+      1. **An attacker can choose keys.** In 2011, researchers showed that crafted form fields that all collide could tie up web servers for
+         minutes. Python and others now add a random seed to string hashes in each process. Python integers are not randomised.
+      2. **Growth causes a pause.** A resize moves every entry. The average stays O(1), but one insert is slow, which matters for tail latency.
+      3. **There is no sorted order.** For "next larger key" you need a sorted structure.
+
+      If keys are small integers, a plain array is faster than a map and has no bad case.
+real:
+  name: GTA Online's six-minute loading screen
+  md: |
+    In 2021 a developer known as t0st profiled why GTA Online took about six minutes to load on his PC. The game was parsing a 10 MB
+    JSON file with about 63,000 shop items. To avoid duplicates, it compared each new item with every item already stored in a plain
+    array: up to `(63,000² + 63,000) / 2`, or about 1.98 billion checks. Each item already had a hash, but the list was still scanned from
+    start to end. The parser also measured the length of the whole remaining string again for each value it read. He replaced the scan with a hash
+    map, cached the string length, and the load fell to about 1 minute 50 seconds. Rockstar later shipped an official fix.
+numbers:
+  - { n: "c(c−1)/2", what: ranges created by c equal prefix states }
+  - { n: "n²/2 ÷ 2^b", what: "expected colliding pairs for n items and a b-bit hash" }
+  - { n: "77,000", what: "items for a roughly 50% chance of one collision in a 32-bit hash" }
+say: |
+  "Values can be negative, so I would not use a window. I keep a running total. A stretch sums to K exactly when the total now
+  minus an earlier total is K. So at each step I ask a hash map how many earlier totals equal the current one minus K, add that count, and then
+  record the current total. I start the map with zero seen once, for stretches that begin at the first item. It is one pass, expected linear
+  time and linear memory. The cases I would test are K equal to zero, a stretch that starts at index zero, and all zeros."
+traps:
+  - "Forgetting the empty prefix, so ranges that start at index 0 are never counted."
+  - "Overwriting the first index when you want the longest range."
+  - "Taking a negative remainder in JavaScript and splitting one group into two."
+  - "Using an array or object as a `Map` key in JavaScript. It is compared by identity, not by content."
+cards:
+  - { q: "What does {0: 1} at the start of the map stand for?", a: "The empty prefix. It lets ranges that start at the first item be counted." }
+  - { q: "Longest range with a property: store the first or the last index of each state?", a: "The first. An earlier start gives a longer range." }
+  - { q: "Key for counting ranges whose sum is divisible by m?", a: "The running total modulo m, made non-negative." }
+  - { q: "How do you add v to a whole range in O(1)?", a: "Difference array: +v at l, −v at r + 1, then one prefix sum at the end." }
+  - { q: "Why look up before you record?", a: "Otherwise a prefix matches itself, which counts an empty range when K = 0." }
+  - { q: "Cost of counting submatrices with sum K?", a: "O(rows² × cols): fix two rows, then run the one-dimensional method over the columns." }
+  - { q: "Three weaknesses of hash maps?", a: "Crafted collisions, pauses when resizing, and no ordering." }
+links:
+  - { t: "How I cut GTA Online loading times by 70% (t0st)", u: "https://nee.lv/2021/02/28/How-I-cut-GTA-Online-loading-times-by-70/" }
+  - { t: "PEP 456: Secure and interchangeable hash algorithm", u: "https://peps.python.org/pep-0456/" }
+games:
+  - id: choose-the-key
+    type: match
+    title: Design the key and the value
+    level: 5
+    prompt: "Match each task to what the hash structure should hold. One item is the key, the other is what you store for it."
+    pairs:
+      - { l: "Group words that are anagrams of each other", r: "Letter-count tuple → list of members" }
+      - { l: "Count ranges whose sum is a multiple of 7", r: "Running total mod 7 → how many times seen" }
+      - { l: "Longest range with equal numbers of ups and downs", r: "Running score → earliest index" }
+      - { l: "Shortest non-empty range that sums to zero", r: "Running total → latest index" }
+      - { l: "Most points on one straight line through point A", r: "Slope as a reduced fraction → number of points" }
+      - { l: "Longest set of consecutive integers in an unsorted list", r: "A set of values, starting only where x − 1 is absent" }
+    decoys: ["Slope as a floating-point number → number of points", "Running score → latest index"]
+    why: "The key decides what counts as equal. The stored value depends on the goal: count, longest, shortest or members. Floating-point slopes can make equal slopes differ, or different slopes equal."
+  - id: balanced-run-bug
+    type: bug
+    title: The balanced run that comes out short
+    level: 4
+    lang: python
+    prompt: |
+      This should return the length of the longest run with as many `"up"` as `"down"` moves. For `up down up down` it returns 2, not 4.
+      Which line is wrong?
+    code: |
+      def longest_balanced(moves):
+          first = {0: -1}
+          score = best = 0
+          for i, move in enumerate(moves):
+              score += 1 if move == "up" else -1
+              if score in first:
+                  best = max(best, i - first[score])
+              first[score] = i
+          return best
+    bug: "        first[score] = i"
+    fix: |
+      ```python
+      first.setdefault(score, i)
+      ```
+      This records an index only the first time that a score appears.
+    why: |
+      At `i = 1` the score returns to 0, and the line replaces the index −1 with 1. At `i = 3` the run is then measured from 1 instead of from
+      the start. For the longest run you need the earliest index. With that line unchanged, the function measures only from one visit to a score to the next visit, and never across several.
+    hint: "What is `first[0]` after the second move?"
+  - id: js-key-traps
+    type: output
+    title: Three JavaScript key traps
+    level: 4
+    lang: javascript
+    prompt: "What does this print? Write the values separated by single spaces, exactly as `console.log` shows them."
+    code: |
+      const m = 5
+      const totals = [3, -2, 8]
+      const raw = new Set(totals.map(t => t % m))
+      const safe = new Set(totals.map(t => ((t % m) + m) % m))
+
+      const cells = new Map([[[1, 2], "seen"]])
+      const text = new Map([["1,2", "seen"]])
+      console.log(raw.size, safe.size, cells.has([1, 2]), text.has(String([1, 2])))
+    answer: 2 1 false true
+    why: "3, −2 and 8 all belong to the same remainder class modulo 5. JavaScript gives `-2 % 5` as `-2`, so the raw set splits it into two keys. Arrays are compared by identity as Map keys, so `[1, 2]` is a new object each time. Turn it into a string or a number first."
+    hint: "JavaScript's `%` keeps the sign of the left number."
+  - id: fingerprint-collisions
+    type: estimate
+    title: How many bits does a fingerprint need?
+    level: 5
+    prompt: |
+      You remove duplicates from 5 million documents by comparing only a hash of each one. A wrong match deletes a customer's document, so you want at most **0.01**
+      expected colliding pairs over the whole set. Assume a uniform hash and documents that are all really different.
+      What is the smallest number of bits that is enough?
+    calc: "Math.ceil(Math.log2(5e6*5e6/2/0.01))"
+    answer: 51
+    unit: bits
+    within: 1.05
+    steps:
+      - "Pairs: `n² / 2 = 1.25 × 10^13`."
+      - "Expected collisions with b bits: `1.25 × 10^13 / 2^b`. This must be at most 0.01."
+      - "So `2^b ≥ 1.25 × 10^15`."
+      - "`2^50 ≈ 1.13 × 10^15` is just too small, so you need 51 bits."
+    why: "A 32-bit hash looks safe, because 4.3 billion is far more than 5 million. But it gives about 2,900 expected false matches, since *pairs* collide, not documents. In practice take 64 bits or more, or compare the contents when hashes match."
+    hint: "Count pairs, not documents."
+  - id: settlement-batches
+    type: code
+    title: Batches that settle in whole lots
+    level: 4
+    prompt: |
+      `amounts` are signed trade quantities in time order. A **batch** is a consecutive run of at least `minLen` trades. A batch settles cleanly if its sum is
+      divisible by the lot size `m` (zero and negative multiples count). Return how many batches settle cleanly.
+      `amounts` may have 200,000 items, `m ≥ 1`, `minLen ≥ 1`.
+    fn: countDivisible
+    starter: |
+      // amounts: number[], m: number, minLen: number
+      function countDivisible(amounts, m, minLen) {
+        return 0
+      }
+    tests: 
+      - {"in": [[4, 5, 0, -2, -3, 1], 5, 1], "out": 7}
+      - {"in": [[4, 5, 0, -2, -3, 1], 5, 2], "out": 5}
+      - {"in": [[5], 5, 2], "out": 0}
+      - {"in": [[0, 0, 0], 7, 2], "out": 3}
+      - {"in": [[-1, 2, 9], 10, 1], "out": 1}
+      - {"in": [[-1, -2, -2], 5, 3], "out": 1}
+      - {"in": [[3, -3], 4, 1], "out": 1}
+      - {"in": [[], 3, 1], "out": 0}
+      - {"in": [[12, -16, -30, 1, 23, 7, -19, -14, -12, -30, -21, -4, 4, -7, 9, 6, -10, 30, -22, 14, 24, 2, 30, 9, 11, 13, 17, -27, -1, 27, 25, 19, 30, 25, 13, 21, 5, -5, -5, -5], 7, 5], "out": 92}
+    solution: |
+      function countDivisible(amounts, m, minLen) {
+        const mod = (x) => ((x % m) + m) % m
+        const prefix = [0]
+        for (const x of amounts) prefix.push(mod(prefix[prefix.length - 1] + x))
+        const seen = new Map()
+        let count = 0
+        for (let end = minLen; end < prefix.length; end++) {
+          const start = prefix[end - minLen]          // this start has just become far enough away
+          seen.set(start, (seen.get(start) ?? 0) + 1)
+          count += seen.get(prefix[end]) ?? 0
+        }
+        return count
+      }
+    python: |
+      from collections import defaultdict
+
+      def countDivisible(amounts, m, minLen):
+          prefix = [0]
+          for x in amounts:
+              prefix.append((prefix[-1] + x) % m)
+          seen = defaultdict(int)
+          count = 0
+          for end in range(minLen, len(prefix)):
+              seen[prefix[end - minLen]] += 1
+              count += seen[prefix[end]]
+          return count
+    hints:
+      - "When is `P[j] − P[i]` divisible by `m`? Compare the two remainders."
+      - "What is `-7 % 5` in JavaScript?"
+      - "For the length rule, delay the insertion: a prefix may enter the map only when it is at least `minLen` positions behind."
+    complexity: "O(n) time, O(min(n, m)) memory"
+    say: |
+      "A run is divisible by m when the prefixes at its two ends have the same remainder, so I count earlier equal remainders. The
+      minimum length adds one twist: I insert a prefix only when it is at least minLen behind the current end. So the map always holds
+      exactly the legal starts. I normalise remainders because JavaScript keeps the sign."
+    why: "Delaying the insertion is a general tool. The map should hold exactly the set of partners that are allowed right now, and nothing else."
+  - id: fraud-rectangles
+    type: code
+    title: Rectangles that sum to the target
+    level: 5
+    prompt: |
+      `grid[r][c]` is the net flow between branch `r` and hour `c`, and it may be negative. Return the number of non-empty rectangles (consecutive rows and
+      consecutive columns) whose values sum to exactly `target`. The grid has up to 100 × 100 cells.
+      Trying all rectangles means about 25 million of them. That is only possible if each sum is O(1), so aim for something faster.
+    fn: countBlocks
+    starter: |
+      // grid: number[][] (at least 1 x 1), target: number
+      function countBlocks(grid, target) {
+        return 0
+      }
+    tests: 
+      - {"in": [[[0, 1, 0], [1, 1, 1], [0, 1, 0]], 0], "out": 4}
+      - {"in": [[[1, -1], [-1, 1]], 0], "out": 5}
+      - {"in": [[[904]], 0], "out": 0}
+      - {"in": [[[3]], 3], "out": 1}
+      - {"in": [[[1, 2, 3]], 3], "out": 2}
+      - {"in": [[[1], [2], [3]], 3], "out": 2}
+      - {"in": [[[0, 0], [0, 0]], 0], "out": 9}
+      - {"in": [[[0, -3, 0, 2, 0, -3, -2, -3], [-2, 0, -2, -3, -1, 1, -3, -3], [-3, 1, -2, 1, -3, -1, 1, -3], [-3, 3, -2, 1, 0, -2, 2, -1], [-1, 1, -1, 0, -3, -3, 3, 0], [0, 0, 0, -1, -3, -2, -3, 2]], 2], "out": 20}
+    solution: |
+      function countBlocks(grid, target) {
+        const rows = grid.length, cols = grid[0].length
+        let count = 0
+        for (let top = 0; top < rows; top++) {
+          const column = new Array(cols).fill(0)       // sums of rows top..bottom
+          for (let bottom = top; bottom < rows; bottom++) {
+            const seen = new Map([[0, 1]])
+            let total = 0
+            for (let c = 0; c < cols; c++) {
+              column[c] += grid[bottom][c]
+              total += column[c]
+              count += seen.get(total - target) ?? 0
+              seen.set(total, (seen.get(total) ?? 0) + 1)
+            }
+          }
+        }
+        return count
+      }
+    python: |
+      from collections import defaultdict
+
+      def countBlocks(grid, target):
+          rows, cols = len(grid), len(grid[0])
+          count = 0
+          for top in range(rows):
+              column = [0] * cols
+              for bottom in range(top, rows):
+                  seen = defaultdict(int, {0: 1})
+                  total = 0
+                  for c in range(cols):
+                      column[c] += grid[bottom][c]
+                      total += column[c]
+                      count += seen[total - target]
+                      seen[total] += 1
+          return count
+    hints:
+      - "You can already count runs with sum K in one dimension. How can you turn a band of rows into one dimension?"
+      - "Fix the top row. As the bottom row moves down, keep one running sum for each column."
+      - "The map must start again for each pair of rows. Which entry does it begin with?"
+    complexity: "O(rows² · cols) time, O(cols) memory. Transpose first if there are more rows than columns."
+    say: |
+      "I reduce two dimensions to one. For each pair of top and bottom rows, I keep the sum of each column between them. A rectangle in
+      that band is now a consecutive run of column sums, so I count runs equal to the target with a prefix map. The band sums update as the
+      bottom row moves, so I never add a cell twice for the same top row. That is rows squared times columns, about half a million steps here."
+    why: "The pattern to remember is: fix enough boundaries that what remains is a problem you know. The same step solves the largest-sum rectangle, with Kadane's algorithm inside."

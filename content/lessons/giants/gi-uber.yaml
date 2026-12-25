@@ -1,0 +1,336 @@
+id: gi-uber
+track: giants
+title: "Uber: dispatch, maps and surge"
+minutes: 35
+hook: |
+  On New Year's Eve 2014 in New York, at 01:24, Uber's surge pricing broke. For 26 minutes, every ride had the normal price. Riders were delighted and pressed the button.
+  Fewer than 25 percent of them got a car. **The price was not only a way to earn money. It was part of the dispatch system**, and nobody had noticed until it stopped.
+predict:
+  q: |
+    A driver has just received a request. Three things must change together: the trip gets a driver, the driver becomes busy, and the offer closes. In 2014, Uber kept trips and drivers as separate records, and each was updated on its own. What can go wrong between two updates?
+  a: |
+    A crash or a lost message leaves half of the change. The trip has a driver, but the driver still looks free and gets a second trip. Or the driver is busy with a trip that does not know him, and he earns nothing until somebody repairs the record.
+    You can add repair jobs, or you can use a database that changes both rows in one transaction. Uber did the first for years, then moved to the second.
+layers:
+  child: |
+    A game master watches a city board with cars and people. He guesses how long each car needs, and he pairs them. If too many people wait in one corner, he offers more coins there, so that more cars come.
+  client: |
+    Three systems work together. One remembers who is driving whom, and it must never be wrong. One estimates travel time, and it must be fast and roughly right. One sets the price, and it keeps waiting times short when a whole street wants a car at once.
+  engineer: |
+    Trips and drivers are state machines in a transactional store. Travel time is a partitioned road-graph search corrected by a learned residual. Surge is a per-cell feedback controller on supply and demand. Each needs a different balance of consistency, latency and accuracy.
+diagram:
+  caption: Price first, then state, then matching
+  nodes:
+    - { id: rider, label: Rider app, x: 0, y: 1, kind: actor }
+    - { id: quote, label: Quote service, sub: price held for minutes, x: 1, y: 0, kind: service }
+    - { id: surge, label: Surge, sub: per map cell, x: 2, y: 0, kind: compute }
+    - { id: cells, label: Supply and demand, sub: counts by cell, x: 4, y: 0, kind: store }
+    - { id: fulfil, label: Fulfilment, sub: trip and driver states, x: 2, y: 1, kind: service }
+    - { id: driver, label: Driver app, x: 4, y: 1, kind: actor }
+    - { id: eta, label: Travel time, sub: graph + ML, x: 1, y: 2, kind: compute }
+    - { id: match, label: Matcher, x: 3, y: 2, kind: compute }
+    - { id: db, label: Transactional DB, x: 2, y: 3, kind: store }
+  edges:
+    - { from: rider, to: quote, label: open app }
+    - { from: surge, to: quote }
+    - { from: cells, to: surge }
+    - { from: driver, to: cells, label: position }
+    - { from: eta, to: quote, dashed: true }
+    - { from: rider, to: fulfil, label: request }
+    - { from: fulfil, to: match }
+    - { from: eta, to: match, label: minutes }
+    - { from: fulfil, to: driver, label: offer }
+    - { from: fulfil, to: db, label: transaction }
+  steps:
+    - { focus: [driver, cells, surge], say: "Driver positions and open apps are counted for each hexagon. Surge compares supply with demand." }
+    - { focus: [rider, quote, surge, eta], say: "The rider opens the app. The quote joins travel time, distance and surge into one price, and stores it." }
+    - { focus: [rider, fulfil, db], say: "The request carries the quote id. Fulfilment creates the trip in a transactional database." }
+    - { focus: [fulfil, match, eta], say: "The matcher asks for travel minutes for each possible pair, and picks good pairs for a whole batch." }
+    - { focus: [fulfil, driver, db], say: "The driver accepts. Trip, driver and offer change in **one** transaction." }
+sections:
+  - h: State first, and what 2014 taught Uber
+    md: |
+      Uber's first dispatch system chose **availability**. State lived in Cassandra and Redis. A library called **Ringpop** gave each trip or driver one owner process, chosen by consistent hashing, and the owner handled updates one after another.
+
+      It served Uber for years. In 2021, Uber's engineers described why they replaced it:
+
+      - During deploys or network trouble, two processes could both believe that they owned one driver. Then "one after another" was no longer true.
+      - Changes to several entities needed a **saga**, a series of steps with an undo for each. Many failures ended between the steps, and people had to repair data.
+      - The ring became slower as more nodes joined.
+
+      The new platform models each entity as a **state machine** with named transitions, and stores it in Google Cloud **Spanner**. One transaction can change a trip and its driver together, or nothing.
+
+      The cost is latency. Each read or write inside a transaction is a network call. So the application collects its writes and sends them **once, with the commit**. Uber calls this *transaction coalescing*.
+  - h: "Travel time: a graph plus an apology"
+    md: |
+      The matcher and the price both need minutes, not kilometres, for a huge number of pairs. Plain Dijkstra is much too slow. Engines precompute shortcuts, a method called *contraction hierarchies*. But the shortcuts contain the travel times. When traffic changes, they are wrong, and Uber found a rebuild too slow.
+
+      So Uber divided the map into many **small cells**. It prepares the paths that cross each cell. New traffic in one cell means new work for that cell only. This is how a precomputed index can follow live data.
+
+      The graph is still wrong in ways that a map cannot know: finding the door of an airport, or waiting for a gate. **DeepETA**, a model that Uber described in 2022, does not predict travel time from zero. It predicts the **residual**: actual time minus the graph's estimate.
+      That is a good pattern for AI engineers. Let the reliable engine do the main work, let the model correct it, and if the model fails, return the engine's answer.
+    reveal:
+      q: Why might you train the ETA model so that being late costs more than being early?
+      a: |
+        Because errors do not have equal costs. Four minutes later than promised makes a rider cancel or miss a train. Four minutes earlier is a small surprise. Uber's published model uses a loss function that allows this asymmetry. But if you exaggerate, all estimates look slow, and riders leave before they request.
+  - h: Where is the car, really?
+    md: |
+      GPS in a street with tall buildings can be 30 metres wrong. That is enough to put a car on the wrong side of a river road. **Map matching** finds the road that the car is on.
+
+      The nearest road for each point is a poor answer, because the car would jump between parallel streets. Instead, look at the whole series. Each point has a cost for being far from a road. Each move has a cost for being an unlikely drive. The cheapest **path** wins. This is a hidden Markov model, solved with the *Viterbi* algorithm.
+  - h: Surge is a feedback controller
+    md: |
+      For each hexagon of the city and each few minutes, compare open requests with free drivers. Too few drivers means a higher price. This does three things: some riders wait, some drivers come, and nearby drivers stay free for the people in a hurry.
+
+      Without it, the matcher falls into a trap that economists call the **wild goose chase**. All near drivers are busy, so each new trip gets a far driver. He spends 20 minutes driving empty. So even fewer drivers are free, and the next one is even farther away.
+
+      Like every controller, it can swing. If the price reacts too fast, drivers rush in, the price falls, and they leave again. So systems smooth over time, limit differences between neighbouring cells, and cap the maximum.
+
+      Two rules from practice:
+
+      - **Hold the quote.** The price that the rider accepted must stay the same, even if surge changes ten seconds later. Store it and pass its id.
+      - **Rider price and driver pay can differ.** Uber's researchers showed that a **multiplier** makes drivers wait for long trips. An **added amount** per trip makes short and long trips more equally attractive.
+real:
+  name: 26 minutes without surge
+  md: |
+    Uber published a case study in 2015, *The Effects of Uber's Surge Pricing*. It compares two crowds in New York. In March 2015, after a sold-out concert at Madison Square Garden, surge worked. Demand jumped, more drivers came, and nearly all requests were completed.
+    On New Year's Eve, a fault turned surge off from 01:24 to 01:50. Demand was high, prices were normal, and fewer than 25 percent of requests were completed. It is Uber's own study, of two nights only, so treat it as a good illustration and not as proof.
+numbers:
+  - { n: "< 25%", what: "requests completed while surge was broken on New Year's Eve 2014, in Uber's study" }
+  - { n: "0.74 km² / 5.2 km²", what: "average area of an H3 hexagon at resolution 8 and 7" }
+  - { n: "2014 → 2021", what: "life of Uber's first dispatch design before the Spanner rewrite was described" }
+  - { n: "one round trip", what: "what coalescing aims for: buffered writes sent together with the commit" }
+say: |
+  "I see three systems with different needs. State must be exact, so trips and drivers are state machines, and an accept changes both in one transaction. Uber learned this the hard way: its 2014 design used Cassandra and app-level ownership, and it moved to Spanner because half-finished changes
+  needed constant repair. Travel time must be fast and about right, so it is a road graph divided into cells for live traffic, with a model that predicts only the error. Pricing is a feedback controller for each hexagon. It keeps drivers near riders. I hold each quote, smooth
+  surge over time and space, and test changes by switching whole cities, because riders share the same drivers."
+traps:
+  - "Describing surge only as extra revenue. Explain what happens to pickup times and completed trips without it."
+  - "Saying that location pings need Spanner. Only trips, drivers' job state and offers need transactions."
+  - "Replacing the routing engine with a neural network. Uber's model corrects the engine, so the engine stays the base of every answer."
+  - "Splitting riders 50/50 to test a pricing change. Both groups compete for the same cars, so the groups affect each other."
+cards:
+  - { q: "Why did Uber leave Ringpop and Cassandra for dispatch state?", a: "Two owners could exist for one entity, and changes to several entities could stop halfway. Repairs were constant." }
+  - { q: "What is transaction coalescing?", a: "Collect writes in memory and send them with the commit, so a transaction needs fewer network calls." }
+  - { q: "Why do live traffic and contraction hierarchies conflict?", a: "The precomputed shortcuts contain travel times. New traffic makes them wrong, and a full rebuild is slow." }
+  - { q: "What does DeepETA predict?", a: "The residual: the difference between the real time and the routing engine's estimate." }
+  - { q: "What is a wild goose chase in dispatch?", a: "Few free drivers, so pickups are far, so drivers are busy longer, so even fewer are free." }
+  - { q: "Multiplied or added surge: which one makes drivers refuse short trips?", a: "Multiplied. A long trip keeps the high rate after the surge has ended." }
+  - { q: "Why use a switchback test for pricing?", a: "The whole city changes between versions by time slot, so the two versions do not share drivers." }
+links:
+  - { t: "Uber: Building Uber's fulfillment platform (2021)", u: "https://www.uber.com/en-US/blog/building-ubers-fulfillment-platform/" }
+  - { t: "DeeprETA: An ETA Post-processing System at Scale (2022)", u: "https://arxiv.org/abs/2206.02127" }
+  - { t: "Driver Surge Pricing (Garg and Nazerzadeh)", u: "https://arxiv.org/abs/1905.07544" }
+games:
+  - id: surge-for-drivers
+    type: trace
+    title: Why did the driver refuse the short trip?
+    level: 5
+    prompt: "Compare two ways to pay surge. Think like a driver who counts what he has after one hour."
+    setup: |
+      A driver is free in a surge area. Surge will be **over** in 15 minutes. Any later trip is normal, and normal work earns **$36 an hour**, without gaps.
+
+      | Trip offered now | Time | Normal pay |
+      |---|---|---|
+      | Short | 15 min | $10 |
+      | Long | 60 min | $36 |
+
+      **Plan M (multiplied):** surge pays 2 times the normal pay of the trip. **Plan A (added):** surge pays the normal pay plus $10. The rule is fixed when the trip starts.
+      Always count the driver's total after **60 minutes**.
+    steps:
+      - q: "Plan M. He takes the short trip, then works normally. Total in dollars?"
+        a: ["47", "$47"]
+        why: "`2 × 10 = 20`, then 45 normal minutes: `0.75 × 36 = 27`. Together 47."
+      - q: "Plan M. He takes the long trip. Total in dollars?"
+        a: ["72", "$72"]
+        why: "`2 × 36 = 72`. He is paid the surge rate for 45 minutes in which there is no surge."
+      - q: "Under plan M, he is offered the short trip, and long requests are common here. What does he do if he wants to earn more?"
+        a: ["Refuses it and waits for a long one"]
+        options: ["Accepts it, since double pay is good", "Refuses it and waits for a long one", "It makes no difference to him"]
+        why: "The gap is $25. Riders with short trips wait longest, exactly when cars are scarce."
+      - q: "Plan A. He takes the short trip, then works normally. Total?"
+        a: ["47", "$47"]
+        why: "`10 + 10 = 20`, then 27. The same as plan M for a short trip."
+      - q: "Plan A. He takes the long trip. Total?"
+        a: ["46", "$46"]
+        why: "`36 + 10 = 46`. The gap between the two trips is now one dollar, so refusing has no point."
+    why: "Surge is about **scarcity now**. A multiplier also pays for minutes after the scarcity has ended, so it rewards the wrong thing. This is the idea behind Uber's move to added surge for drivers, studied in *Driver Surge Pricing*."
+    hint: Which plan pays for minutes in which there is no surge?
+  - id: accept-race
+    type: bug
+    title: Two trips, one driver
+    level: 5
+    lang: python
+    prompt: |
+      The database has serializable transactions. Still, about once a day one driver ends up with two trips. It happens when two services accept different offers for him within a few milliseconds. Which line is responsible?
+    code: |
+      def accept(offer_id, driver_id):
+          driver = db.read("drivers", driver_id)
+
+          def work(txn):
+              offer = txn.read("offers", offer_id)
+              if offer.state != "open" or offer.driver_id != driver_id:
+                  raise Conflict("offer is closed")
+              if driver.state != "available":
+                  raise Conflict("driver is busy")
+              txn.update("offers", offer_id, state="accepted")
+              txn.update("drivers", driver_id, state="assigned", trip_id=offer.trip_id)
+              txn.update("trips", offer.trip_id, state="matched", driver_id=driver_id)
+
+          return db.run_in_transaction(work)
+    bug: "    driver = db.read(\"drivers\", driver_id)"
+    fix: |
+      Read the driver inside the transaction, through `txn`:
+      ```python
+      def work(txn):
+          driver = txn.read("drivers", driver_id)
+      ```
+    why: |
+      The transaction protects only what is read **through it**. Both services read "available" before they begin. The two transactions touch different offers and trips, and both simply overwrite the driver row. The database can run them one after the other, which is serializable, and each makes its decision from old data.
+      With `txn.read`, the second transaction sees "assigned", or is retried by the database and then sees it. A retry also runs `work` again, so everything that it depends on must be read inside.
+    hint: Serializable means "as if one after the other". Would this code be correct even then?
+  - id: snap-to-road
+    type: code
+    title: Which road was the car on?
+    level: 5
+    prompt: |
+      Write map matching. There are `T` GPS points and `R` roads.
+
+      - `emit[t][r]` is the cost of believing that point `t` is on road `r` (its distance from the road).
+      - `hop[a][b]` is the cost of moving from road `a` to road `b` between two points. It can differ from `hop[b][a]`.
+
+      Return one road index for each point, so that the **total** cost is as small as possible. The tests have exactly one best answer. For no points, return `[]`.
+    fn: snapToRoad
+    starter: |
+      function snapToRoad(emit, hop) {
+        // nearest road for each point: jumps between parallel streets
+        return emit.map(row => row.indexOf(Math.min(...row)))
+      }
+    tests:
+      - { in: [[[0, 5], [4, 3], [0, 5]], [[0, 9], [9, 0]]], out: [0, 0, 0] }
+      - { in: [[[3, 1, 2]], [[0, 1, 1], [1, 0, 1], [1, 1, 0]]], out: [1] }
+      - { in: [[[0, 8], [1, 6], [8, 0], [9, 0]], [[0, 2], [2, 0]]], out: [0, 0, 1, 1] }
+      - { in: [[[0, 2], [3, 0]], [[0, 50], [1, 0]]], out: [1, 1] }
+      - { in: [[], [[0]]], out: [] }
+      - { in: [[[0, 3, 9], [5, 1, 9], [9, 2, 0], [9, 9, 0]], [[0, 1, 20], [1, 0, 1], [20, 1, 0]]], out: [0, 1, 2, 2] }
+    solution: |
+      function snapToRoad(emit, hop) {
+        if (!emit.length) return []
+        const R = emit[0].length, back = []
+        let cost = [...emit[0]]
+        for (let t = 1; t < emit.length; t++) {
+          const next = [], from = []
+          for (let b = 0; b < R; b++) {
+            let best = Infinity, arg = 0
+            for (let a = 0; a < R; a++) {
+              const c = cost[a] + hop[a][b]
+              if (c < best) { best = c; arg = a }
+            }
+            next.push(best + emit[t][b])
+            from.push(arg)
+          }
+          cost = next
+          back.push(from)
+        }
+        let r = cost.indexOf(Math.min(...cost))
+        const path = [r]
+        for (let t = back.length - 1; t >= 0; t--) { r = back[t][r]; path.push(r) }
+        return path.reverse()
+      }
+    python: |
+      def snapToRoad(emit, hop):
+          if not emit:
+              return []
+          roads = range(len(emit[0]))
+          cost, back = list(emit[0]), []
+          for row in emit[1:]:
+              came = [min(roads, key=lambda a: cost[a] + hop[a][b]) for b in roads]
+              cost = [cost[came[b]] + hop[came[b]][b] + row[b] for b in roads]
+              back.append(came)
+          r = min(roads, key=lambda x: cost[x])
+          path = [r]
+          for came in reversed(back):
+              r = came[r]
+              path.append(r)
+          return path[::-1]
+    hints:
+      - "For each point and road, keep the cheapest cost of any path that ends there."
+      - "To end on road `b`, try every previous road `a`: `cost[a] + hop[a][b] + emit[t][b]`."
+      - "Store which `a` won. At the end, start from the cheapest road and walk back."
+    complexity: "O(T·R²) time and O(T·R) memory. In practice, R is only the few roads near each point."
+    say: |
+      "One GPS point cannot tell me the road, but a series can. I use dynamic programming: for each point and each candidate road, the cheapest path that ends there, with a pointer to the previous road. Then I walk back from the best end. This is Viterbi on a hidden Markov model. For live tracking
+      I would use a short window, because I cannot wait for the end of the trip."
+    why: "The first test shows it: the middle point is nearer to road 1, but switching there and back would cost 18. Later points correct earlier ones."
+  - id: eta-blame
+    type: sort
+    title: Who should fix this ETA?
+    level: 4
+    prompt: "Travel-time estimates are wrong. Send each case to the **one** part where the fix belongs."
+    buckets: [Road graph data, Live traffic, Learned correction, Map matching]
+    items:
+      - { t: "A bridge closed last month for two years. Routes still use it, day and night", b: 0, why: "The road does not exist any more for cars. That is a fact about the map." }
+      - { t: "A crash 5 minutes ago slowed one motorway section from 90 to 15 km/h", b: 1, why: "The route is possible but slow now. The weight of that section must change within minutes." }
+      - { t: "Pickups at one airport always take 6 minutes longer than the correct driving time", b: 2, why: "Drivers walk, park and wait. The roads and speeds are right, and the pattern is stable, so a model can learn it." }
+      - { t: "The car is on the lower road, but the system thinks it is on the flyover above, with no exit for 3 km", b: 3, why: "The route from the wrong starting road is long. The position was put on the wrong road." }
+      - { t: "A one-way street is stored with the wrong direction", b: 0, why: "A permanent error in the graph." }
+      - { t: "On rainy Friday evenings, estimates are 12 percent too short across the city, although the traffic data is fresh", b: 2, why: "A repeated pattern that depends on context. The residual model can use weather, hour and area." }
+      - { t: "Between tall buildings, the car's reported street changes every 4 seconds between two parallel streets, and so does its ETA", b: 3, why: "GPS noise is taken as movement. Matching the whole series of points stops the jumps." }
+    why: "Ask first: is the **starting point** right? Then: is the road there? Then: is its speed right now? What remains, and repeats, is work for the model. Teaching a model to hide a map error makes the error harder to find."
+  - id: test-the-price
+    type: choice
+    title: An experiment that lies
+    level: 5
+    prompt: |
+      The new surge algorithm was tested in one city. Half of the **riders** got it, half kept the old one, at the same time. The new group completed 9 percent more trips.
+      After launch to the whole city, completed trips did not change. Both groups were large and random. You may test in **this city only**, and you have six weeks. What is the best next experiment?
+    options:
+      - { t: "Switch the whole city between the algorithms in random time slots", ok: true, why: "All riders and drivers in a slot live under one algorithm, so the groups no longer take cars from each other. Skip the first minutes of each slot, when effects from the previous one remain." }
+      - { t: "Repeat the 50/50 rider split with many more riders and more weeks", why: "The sample was not too small. More data gives a more precise wrong number." }
+      - { t: "Split the drivers 50/50 instead of the riders", why: "The same problem from the other side. Both driver groups still serve the same riders." }
+      - { t: "Run the old algorithm for three weeks, then the new one for three", why: "Riders no longer compete across groups, which is good. But this gives only two samples. A holiday, a storm or a competitor's discount in one half looks like the effect of the algorithm. Many random slots average this out." }
+      - { t: "Give the new algorithm to the northern half of the city only", why: "Drivers cross the line to the side that pays better. The halves still share cars, mostly near the border, and the two areas were different before the test." }
+    why: "The new group won by taking cars from the old group. That is **interference**: one person's treatment changes another person's result. In marketplaces, randomise units that do not share supply, such as time slots or whole cities."
+    hint: Where did the 9 percent extra cars come from?
+  - id: storm-pricing
+    type: sim
+    title: The storm and the price
+    level: 5
+    role: Marketplace engineer at a ride company
+    prompt: "16:40. A severe storm closed the metro in a city of three million. Your company also has a public promise: no rider pays more than 1.5 times the normal price in a declared emergency."
+    meters:
+      - { id: rides, label: Completed requests, start: 60 }
+      - { id: trust, label: Public trust, start: 65 }
+    start: s1
+    nodes:
+      s1:
+        text: "Requests are 5 times normal. Surge has reached 4.2 times. The mayor declares an emergency on television. The CEO calls: \"Get the price down.\" What do you do?"
+        choices:
+          - { t: "Limit the rider price to 1.5, and separately add a fixed company-paid bonus per trip for drivers", to: s2, fx: { trust: 15, rides: 0 }, say: "The promise is kept, and drivers still have a reason to go out in the storm." }
+          - { t: "Turn surge off completely for everybody", to: off, fx: { trust: 10, rides: -30 }, say: "The headlines are kind for ten minutes. Then 3 of 4 requests find no car." }
+          - { t: "Leave surge running, because it does what it should", to: angry, fx: { trust: -40 }, say: "A screenshot of a $140 ride from the hospital has two million views." }
+      off:
+        text: "Drivers are going home, and those who stay accept trips from 20 minutes away. Pickup times grow every minute."
+        choices:
+          - { t: "Bring back driver pay as a fixed bonus per trip, and stop offering pickups that are very far", to: s2, fx: { rides: 20 }, say: "Drivers stop crossing the city empty. Completed trips rise again." }
+          - { t: "Search a larger area, so that each rider gets some driver", to: chase, fx: { rides: -25 }, say: "Now drivers are empty for 25 minutes per trip. Fewer are free than before." }
+      angry:
+        text: "The city threatens your licence. You have broken a public promise."
+        choices:
+          - { t: "Limit the price to 1.5 now, refund the difference since the declaration, and fund a driver bonus", to: s2, fx: { trust: 25 }, say: "It costs money and stops the bleeding." }
+          - { t: "Explain the economics of surge in a press statement", to: lost, fx: { trust: -25 }, say: "You are right in theory. Nobody reads past the first line." }
+      s2:
+        text: "The bonus works, but with a rider price of 1.5, demand is still 3 times supply. The price can no longer decide who gets a car. What decides?"
+        choices:
+          - { t: "Show honest waiting times, limit pickup distance, and give priority to hospital trips with a published rule", to: s3, fx: { rides: 15, trust: 10 }, say: "Some riders see \"no cars, try in 20 minutes\". They are unhappy, but they are not standing in the rain." }
+          - { t: "Accept every request and let riders wait in the app", to: chase, fx: { rides: -20, trust: -15 }, say: "60,000 people watch a spinner. They cancel after drivers have already driven 15 minutes." }
+      s3:
+        text: "19:30. The metro opens again. Demand falls quickly. The bonus and the limits are still active in all cells."
+        choices:
+          - { t: "Remove the bonus in small steps for each area, and hold the prices already quoted", to: win, fx: { rides: 10, trust: 5 }, say: "Drivers move to the areas that still wait. No rider sees a price change after the request." }
+          - { t: "Switch everything back to normal at 20:00 sharp", to: partial, fx: { rides: -15 }, say: "At 20:01, half of the drivers log off at once. The outer districts wait another hour." }
+      win: { text: "You separated what riders pay from what drivers earn, and found a fair way to share too few cars. That is the design lesson: a price limit does not remove scarcity, so something else must handle it.", end: win }
+      partial: { text: "Good crisis, rough landing. Controllers need a smooth exit as much as a quick start.", end: partial }
+      chase: { text: "Wild goose chase. Long empty drives use up the last free drivers, and the network gets worse with each trip it accepts.", end: fail }
+      lost: { text: "A system that is right on paper and has lost its public permission is off the road.", end: fail }
+    why: "A price does two jobs: it attracts supply and it rations demand. If you cap it, you need another tool for each job."

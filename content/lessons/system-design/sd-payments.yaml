@@ -1,0 +1,398 @@
+id: sd-payments
+track: system-design
+title: Design a payment system that never charges twice
+minutes: 45
+hook: |
+  A customer taps **Pay $240**. Your server calls the card provider and waits. After 30 seconds the call times out.
+  Did the money move? You do not know, and neither does your code. If you retry, you may charge her twice. If you show
+  "payment failed", she may pay again herself. **The hardest state in a payment system is not "failed". It is "unknown".**
+predict:
+  q: |
+    Your code opens a database transaction, calls the provider, saves the result, then commits. The process is killed
+    after the provider charged the card but before the commit. What does your database say afterwards, and what will a
+    retry do?
+  a: |
+    The transaction rolls back, so the database has **no trace** that a call was ever made. A retry looks like a brand new
+    payment. Unless it carries the same idempotency key as the lost attempt, the customer is charged twice. The intention to
+    charge must be committed *before* the call leaves the building.
+layers:
+  child: |
+    You post a letter asking the bank to pay for a toy. No answer comes. If you send a second letter, the bank might pay
+    twice. So you write the same number on both letters. The bank sees the number and says "I have already done that one".
+  client: |
+    Networks sometimes lose the reply, even when the payment worked. We give each purchase one permanent reference, so asking
+    twice can never charge twice. When we are unsure, we say "we are confirming your payment" and check with the bank. Every
+    day we also compare our books with theirs, line by line.
+  engineer: |
+    Commit a payment row and a stable provider idempotency key before the call. Hold no transaction open during the call.
+    Treat timeouts and 5xx as an explicit unknown state, resolved by a same-key retry, a status lookup or a webhook.
+    Post results to an append-only double-entry ledger under a unique constraint, and reconcile against settlement files.
+diagram:
+  caption: The intention is saved before the call, and three paths can settle the result
+  nodes:
+    - { id: client, label: Checkout, sub: one key per purchase, x: 0, y: 1, kind: actor }
+    - { id: api, label: Payment API, x: 1, y: 1, kind: service }
+    - { id: db, label: PostgreSQL, sub: payments + ledger, x: 2, y: 0, kind: store }
+    - { id: worker, label: Charge worker, x: 2, y: 2, kind: compute }
+    - { id: hook, label: Webhook handler, x: 3, y: 1, kind: service }
+    - { id: psp, label: Card provider, x: 4, y: 2, kind: external }
+    - { id: recon, label: Reconciliation, sub: daily settlement file, x: 4, y: 0, kind: compute }
+  edges:
+    - { from: client, to: api, label: POST + key }
+    - { from: api, to: db, label: save intention }
+    - { from: api, to: worker, label: start }
+    - { from: worker, to: psp, label: charge + same key }
+    - { from: worker, to: db, label: record result }
+    - { from: psp, to: hook, label: signed event }
+    - { from: hook, to: db }
+    - { from: psp, to: recon, label: settlement, dashed: true }
+    - { from: recon, to: db, label: compare, dashed: true }
+  steps:
+    - { focus: [client, api], say: "The checkout creates one key when the customer presses Pay. Every retry of this purchase sends the **same** key." }
+    - { focus: [api, db], say: "The API commits a payment row first. A unique constraint on the key means a double click finds the existing row." }
+    - { focus: [worker, psp], say: "The worker calls the provider with a key stored on that row. No database transaction is open while it waits." }
+    - { focus: [worker, db], say: "A clear answer is saved together with its ledger entries, in one transaction. A timeout is saved as **unknown**." }
+    - { focus: [psp, hook, db], say: "Often the provider's webhook settles an unknown payment. It may arrive before the worker's own answer, so both paths use the same guarded update." }
+    - { focus: [recon, psp, db], say: "Once a day, reconciliation compares every settled charge with the ledger. This catches what the other two paths missed." }
+sections:
+  - h: Say the guarantee precisely
+    md: |
+      An interviewer will push on the word "never". You cannot make a network call happen exactly once. You can make its
+      **effect** happen once, if both sides agree on a name for the operation.
+
+      Set the scope in two minutes:
+
+      - **Functional:** charge, refund, pay out to sellers, show an accurate balance.
+      - **Correctness first:** a slow payment is annoying. A double payment is a complaint, a refund and lost trust.
+      - **Load is modest:** 10 million payments a day is about 116 a second on average. The difficulty here is correctness
+        under failure, not throughput. Do not start with sharding.
+      - **Card data:** use the provider's hosted fields, so raw card numbers never touch your servers. That removes most of
+        your PCI DSS audit scope.
+  - h: One purchase, two keys, one row
+    md: |
+      There are two hops, and each needs its own protection.
+
+      | Hop | What can repeat | Protection |
+      |---|---|---|
+      | Browser to you | Double click, app retry | Unique `(merchant_id, client_key)`, plus a hash of the request |
+      | You to provider | Worker retry, crash, redeploy | A provider key **stored on the payment row** |
+
+      ```sql
+      CREATE TABLE payments (
+        id           uuid PRIMARY KEY,
+        merchant_id  bigint NOT NULL,
+        client_key   text   NOT NULL,
+        request_hash bytea  NOT NULL,   -- same key with a different amount is an error
+        provider_key uuid   NOT NULL,   -- created once, reused by every retry
+        amount_minor bigint NOT NULL,   -- integer cents, never a float
+        currency     char(3) NOT NULL,
+        state        text   NOT NULL,   -- created, sending, unknown, succeeded, failed
+        UNIQUE (merchant_id, client_key)
+      );
+      ```
+
+      A new key means "a new purchase". So a genuine second attempt with another card is a new attempt with a new provider key,
+      but **only after the first attempt is known to have failed**.
+    reveal:
+      q: Provider keys expire. Stripe's v1 API may remove a key once it is at least 24 hours old. Which bug does that create?
+      a: |
+        A job that retries a two-day-old unknown payment with the "same" key may create a second, real charge, because the
+        provider has forgotten the first. After the key window closes, stop retrying. Look the payment up by your own reference
+        in the provider's metadata, or wait for the settlement file.
+  - h: Unknown is a real state
+    md: |
+      Write it into the state machine: `created → sending → succeeded | failed | unknown`, and `unknown → succeeded | failed`.
+
+      - A **decline** is a clear answer. Move to `failed`.
+      - A **timeout, a reset connection or a 5xx** is not an answer. Move to `unknown`.
+      - A worker that finds a row stuck in `sending` after a crash must also treat it as `unknown`.
+
+      A resolver then retries with the same key, or asks for the status, with growing delays. The customer sees "We are confirming
+      your payment", and the order is held, not cancelled. Switching to a **second provider** while the first is unknown is
+      the classic mistake. The second provider has never heard of the first one's key, so both can succeed.
+
+      Make each change a guarded update: `UPDATE ... SET state='succeeded' WHERE id=$1 AND state IN ('sending','unknown')`.
+      Whoever arrives second changes zero rows, and posts nothing.
+  - h: The ledger is the truth
+    md: |
+      A `balance` column tells you what you have, not why. Use **double-entry**: each money movement is one transaction with
+      two or more entries that sum to zero. A $100 sale with a 15 percent commission becomes:
+
+      | Account | Debit | Credit |
+      |---|---|---|
+      | provider_receivable | 100.00 | |
+      | seller_payable | | 85.00 |
+      | commission_revenue | | 15.00 |
+
+      Entries are never edited. A refund is a new, opposite transaction. Put a unique constraint on
+      `(payment_id, movement_type, movement_id)`, so that a replayed event cannot post twice. Update the payment state, the
+      ledger and the outbox row for "order paid" in **one** local transaction.
+  - h: Prove it every day
+    md: |
+      Reconciliation joins your ledger with the provider's settlement file and sorts the differences:
+
+      1. **They have it, we do not.** We charged someone and lost the answer. Fulfil or refund today.
+      2. **We have it, they do not.** We shipped goods without being paid.
+      3. **Amounts differ.** Usually a currency, rounding or partial capture problem.
+      4. **They have it twice.** Refund one, then find the retry path that caused it.
+
+      Track the count and the value of unmatched items as a service metric. It is the only number that proves the claim
+      "we never charge twice", because it does not depend on your own code being right.
+real:
+  name: Airbnb's Orpheus library
+  md: |
+    Airbnb described its idempotency library, Orpheus, in the 2019 post *Avoiding Double Payments in a Distributed Payments
+    System*. Each request is split into three phases. **Pre-RPC** writes the intention to the database. **RPC** makes the
+    network call and touches no database. **Post-RPC** records the result. Errors must be classed as retryable or not,
+    because retrying the wrong class can cause a double payment. Idempotency data is read from the master database, because
+    a lagging replica could say "never seen it" and let a duplicate through.
+numbers:
+  - { n: "~116/s", what: "average rate of 10 million payments a day; plan for a peak several times higher" }
+  - { n: "24 hours", what: "minimum age before Stripe's v1 API may remove an idempotency key" }
+  - { n: "409", what: "a common HTTP status when the same key is already being processed" }
+  - { n: "0", what: "what the entries of every ledger transaction must sum to" }
+say: |
+  "I cannot send a request exactly once over a network, so I make the effect happen once. The checkout creates one key per
+  purchase, and a unique constraint turns double clicks into the same row. I commit that row, with a stored provider key,
+  before I call the provider, and I hold no transaction during the call. A decline is final, but a timeout is 'unknown',
+  not 'failed'. I resolve it with the same key, a status lookup or the webhook, and I never fail over to a second provider
+  while it is unknown. Results go into an append-only double-entry ledger in the same transaction as the state change.
+  Then daily reconciliation against the settlement file proves that it works."
+traps:
+  - "Treating a timeout as a failure. The customer pays again, and both charges are real."
+  - "Failing over to a second provider while the first result is unknown. Idempotency keys do not cross providers."
+  - "Creating the idempotency key inside the retry loop, which gives every retry a new identity."
+  - "Holding a database transaction open during the provider call. A slow provider then uses up your connection pool."
+  - "Spending the interview on sharding. At 116 payments a second, correctness is the question."
+cards:
+  - { q: "The provider call times out. Which state do you write, and why?", a: "Unknown. The charge may have succeeded, so it is neither failed nor safe to repeat under a new key." }
+  - { q: "Why commit the payment row before calling the provider?", a: "After a crash there must be a record that a call may have been made, with the key needed to repeat it safely." }
+  - { q: "When may you try a second payment provider?", a: "Only when the first attempt is known to have failed. Keys mean nothing to another provider." }
+  - { q: "What stops a replayed webhook from posting to the ledger twice?", a: "A guarded state change and a unique constraint on the movement, in the same transaction as the ledger entries." }
+  - { q: "Why keep a hash of the request beside the client key?", a: "To reject reuse of one key with a different amount, instead of silently returning the wrong result." }
+  - { q: "What does reconciliation catch that idempotency cannot?", a: "Lost answers, bugs in your own code and amount differences. It compares against the provider's independent record." }
+links:
+  - { t: "Stripe API: idempotent requests", u: "https://docs.stripe.com/api/idempotent_requests" }
+  - { t: "Airbnb: Avoiding Double Payments in a Distributed Payments System", u: "https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb" }
+games:
+  - id: which-state
+    type: sort
+    title: What are you allowed to believe?
+    level: 4
+    prompt: "This is the only information you have about one card charge. What may you write in the database **now**?"
+    buckets: ["Charged", "Not charged", "Unknown"]
+    items:
+      - { t: "The provider returned 402 with code `card_declined`", b: 1, why: "A decline is a clear, final answer for this attempt." }
+      - { t: "The read timed out 30 seconds after the full request was sent", b: 2, why: "The reply was lost or late. The charge itself may be complete." }
+      - { t: "On the first and only attempt, the DNS lookup failed, so no connection was opened", b: 1, why: "Nothing was ever sent, so no charge can exist." }
+      - { t: "The provider returned a 500", b: 2, why: "The provider may have failed after moving the money. A 5xx says nothing about the effect." }
+      - { t: "A webhook with a valid signature says this payment succeeded for the right amount, but your own call has not returned", b: 0, why: "The webhook can win the race. It is just as authoritative as the reply." }
+      - { t: "After a restart, a worker finds the row in `sending`, with no log of a reply", b: 2, why: "The crash may have happened before the call, during it or after it." }
+      - { t: "Two seconds after a timeout, a status lookup returns 404", b: 2, why: "The original request may still be in flight. A 404 this early is not proof." }
+      - { t: "A status lookup for your reference returns `declined`", b: 1, why: "The provider has finished and gives a definite result." }
+    why: "Only a definite statement from the provider, or proof that nothing was sent, ends the uncertainty. Everything else is unknown."
+    hint: "For each line, ask: is there any possible story in which the money moved?"
+  - id: refund-race
+    type: choice
+    title: Refunded more than was paid
+    level: 5
+    prompt: |
+      A customer paid **$100**. Two support agents each click "Refund $60" within the same 50 ms. The requests have **different** idempotency keys, because they are
+      different actions. Each server runs the code below, and $120 is refunded. The database uses READ COMMITTED. Which change is correct, and still allows
+      two valid refunds of $30?
+    lang: python
+    code: |
+      with db.transaction() as tx:
+          paid = tx.one("SELECT amount_minor FROM payments WHERE id = %s", [pid])
+          done = tx.one("SELECT COALESCE(SUM(amount_minor), 0) FROM refunds "
+                        "WHERE payment_id = %s AND state = 'succeeded'", [pid])
+          if done + amount > paid:
+              raise RefundTooLarge()
+          refund = tx.insert("refunds", payment_id=pid, amount_minor=amount, state="created")
+      call_provider(refund)
+    options:
+      - { t: "Lock the payment row with `FOR UPDATE`, and count every refund that has not failed", ok: true, why: "The lock makes the second check wait for the first commit. Counting `created` and `unknown` refunds matters too, because the first one has not succeeded yet when the second check runs." }
+      - { t: "Lock the payment row with `FOR UPDATE`, and keep the rest of the code", why: "The second request now waits, and then still sees a sum of 0. The first refund is only `created`, and the query counts only `succeeded`." }
+      - { t: "Use the payment id as the idempotency key for refunds", why: "It stops this case, and also every second partial refund. Two valid refunds of $30 would become one." }
+      - { t: "Move the provider call inside the transaction, so that the state is final at commit", why: "Without a lock, both transactions still read a sum of 0. You also hold a connection open during a slow external call." }
+      - { t: "Add a unique constraint on `(payment_id, amount_minor)` in the refunds table", why: "It blocks two equal refunds that are both valid, and allows $60 followed by $59." }
+    why: "Idempotency protects against *one* action that runs twice. Two different actions that share one limit need **serialisation** on a common row, and money that is in progress must count as spent."
+    hint: "After the first transaction commits, which state does its refund have?"
+  - id: lost-webhook
+    type: bug
+    title: The payment that stayed unknown forever
+    level: 5
+    lang: python
+    prompt: |
+      During a deploy, some pods were killed while handling webhooks. The provider redelivered each event and got a 200, yet
+      those payments never left `unknown`. Which line causes it?
+    code: |
+      def handle_webhook(req):
+          event = verify_signature(req.body, req.headers)
+          first_time = db.autocommit_insert_ignore("webhook_events", event.id)
+          if not first_time:
+              return 200
+          with db.transaction() as tx:
+              moved = tx.execute(
+                  "UPDATE payments SET state = 'succeeded' "
+                  "WHERE id = %s AND state IN ('sending', 'unknown')",
+                  [event.payment_id])
+              if moved == 1:
+                  post_ledger_entries(tx, event)
+          return 200
+    bug: '    first_time = db.autocommit_insert_ignore("webhook_events", event.id)'
+    fix: |
+      Record the event inside the same transaction as its effect:
+      ```python
+      with db.transaction() as tx:
+          if not tx.insert_ignore("webhook_events", event.id):
+              return 200
+          moved = tx.execute(...)
+          if moved == 1:
+              post_ledger_entries(tx, event)
+      ```
+    why: |
+      The event is marked as seen, and committed, before any work is done. If the pod dies in the gap, the redelivery is
+      treated as a duplicate and dropped. The "seen" record and the effect must commit together. If you deduplicate too early,
+      an at-least-once system becomes at-most-once.
+    hint: Imagine the process dies between two lines. Which pair of lines makes the redelivery useless?
+  - id: ledger-walk
+    type: trace
+    title: Follow the money through the ledger
+    level: 4
+    prompt: "Work in whole cents. Track the balances after each movement."
+    setup: |
+      A marketplace takes a **15 percent** commission. A customer buys an item for **$100.00**, which is 10,000 cents.
+      Refunds return the commission in the same proportion. All accounts start at 0. Every transaction must balance.
+      The accounts are `provider_receivable`, `bank`, `provider_fees`, `seller_payable` and `commission_revenue`.
+    steps:
+      - { q: "The card is charged. `provider_receivable` is debited 10,000. How much is credited to `seller_payable`?", a: ["8500", "8,500"], why: "The seller is owed 85 percent. The other 1,500 is credited to `commission_revenue`, so debits equal credits." }
+      - { q: "The provider pays 9,700 into your bank and keeps 300 as its fee. What is the balance of `provider_receivable` now?", a: ["0"], why: "Debit `bank` 9,700, debit `provider_fees` 300 and credit `provider_receivable` 10,000. The provider owes you nothing more." }
+      - { q: "The customer is refunded $40.00. How much `commission_revenue` is left?", a: ["900"], why: "15 percent of 4,000 is 600. `1,500 − 600 = 900`." }
+      - { q: "How much is owed to the seller now?", a: ["5100", "5,100"], why: "The refund takes 3,400 from the seller's share. `8,500 − 3,400 = 5,100`." }
+      - { q: "The refund credited `provider_receivable` by 4,000. What does its balance mean?", a: ["You owe the provider 4,000"], options: ["You owe the provider 4,000", "The provider owes you 4,000", "The ledger is broken", "The customer still owes 4,000"], why: "A receivable with a credit balance is a debt in the other direction. The provider will take 4,000 from your next payout." }
+      - { q: "The original charge event is delivered again. A unique constraint covers `(payment_id, movement_type, movement_id)`. How many ledger entries are added?", a: ["0"], why: "The insert conflicts, so the whole posting is rejected." }
+    why: "Each step balances by itself. That is why a ledger can explain a wrong number, and a single balance column cannot."
+  - id: reconcile
+    type: code
+    title: Write the reconciliation job
+    level: 4
+    fn: reconcile
+    prompt: |
+      `ours` is a list of `[id, amount, state]`, with unique ids. `theirs` is the provider's file, a list of `[id, amount]`. An id appears
+      more than once in `theirs` if the customer was charged more than once.
+
+      Return the problems as `[id, problem]`, sorted by id. Report **at most one** problem for each id, using the first rule that matches:
+
+      1. `"duplicate"`: the id appears more than once in `theirs`.
+      2. `"unrecorded"`: it is in `theirs`, but missing from `ours` or not in the state `"succeeded"`.
+      3. `"amount"`: both sides have it, and the amounts differ.
+      4. `"unpaid"`: it is `"succeeded"` in `ours` but missing from `theirs`.
+    starter: |
+      function reconcile(ours, theirs) {
+        return []
+      }
+    tests:
+      - { in: [[["a", 100, "succeeded"]], [["a", 100]]], out: [] }
+      - { in: [[["a", 100, "unknown"]], [["a", 100]]], out: [["a", "unrecorded"]] }
+      - { in: [[["a", 100, "succeeded"]], [["a", 100], ["a", 100]]], out: [["a", "duplicate"]] }
+      - { in: [[["a", 100, "succeeded"], ["b", 50, "failed"]], []], out: [["a", "unpaid"]] }
+      - { in: [[["p1", 5000, "succeeded"], ["p2", 700, "succeeded"], ["p3", 900, "failed"], ["p5", 100, "succeeded"]], [["p5", 101], ["p4", 250], ["p3", 900], ["p1", 5000]]], out: [["p2", "unpaid"], ["p3", "unrecorded"], ["p4", "unrecorded"], ["p5", "amount"]] }
+      - { in: [[["x", 10, "failed"]], [["x", 10], ["x", 12]]], out: [["x", "duplicate"]] }
+      - { in: [[], []], out: [] }
+      - { in: [[["a", 1, "created"], ["b", 2, "unknown"]], []], out: [] }
+    solution: |
+      function reconcile(ours, theirs) {
+        const mine = new Map(ours.map(([id, amount, state]) => [id, { amount, state }]))
+        const seen = new Map()
+        for (const [id, amount] of theirs) {
+          const s = seen.get(id) || { amount, count: 0 }
+          s.count++
+          seen.set(id, s)
+        }
+        const out = []
+        for (const id of [...new Set([...mine.keys(), ...seen.keys()])].sort()) {
+          const m = mine.get(id), t = seen.get(id)
+          if (t && t.count > 1) out.push([id, 'duplicate'])
+          else if (t && (!m || m.state !== 'succeeded')) out.push([id, 'unrecorded'])
+          else if (t && t.amount !== m.amount) out.push([id, 'amount'])
+          else if (!t && m.state === 'succeeded') out.push([id, 'unpaid'])
+        }
+        return out
+      }
+    python: |
+      def reconcile(ours, theirs):
+          mine = {i: (amount, state) for i, amount, state in ours}
+          seen = {}
+          for i, amount in theirs:
+              first, count = seen.get(i, (amount, 0))
+              seen[i] = (first, count + 1)
+          out = []
+          for i in sorted(mine.keys() | seen.keys()):
+              m, t = mine.get(i), seen.get(i)
+              if t and t[1] > 1:
+                  out.append([i, "duplicate"])
+              elif t and (not m or m[1] != "succeeded"):
+                  out.append([i, "unrecorded"])
+              elif t and t[0] != m[0]:
+                  out.append([i, "amount"])
+              elif not t and m[1] == "succeeded":
+                  out.append([i, "unpaid"])
+          return out
+    hints:
+      - "Build one map for each side. Count how often each id occurs in `theirs`."
+      - "Loop over the union of the ids. Looping over only one side misses half of the problems."
+      - "Check the rules in the given order with `else if`, and push only once for each id."
+    complexity: "O(n log n) time because of the sort, O(n) space"
+    say: "I index both sides by id and walk the union, because either side can be missing a record. The rules run in order of harm to the customer, so a double charge is reported first. In production I would stream both files in id order and merge them, so that memory stays constant."
+    why: "This is a full outer join with a priority of rules. The 'unrecorded' case is the lost reply that this lesson is about."
+  - id: provider-slow
+    type: sim
+    title: "Incident: the provider is timing out"
+    level: 5
+    role: Payments engineer on call
+    prompt: "It is 20:00 on a big sale day. You must protect customers from double charges, and still sell."
+    meters:
+      - { id: safe, label: Money correctness, start: 80 }
+      - { id: sales, label: Sales flowing, start: 50 }
+    start: s1
+    nodes:
+      s1:
+        text: "18 percent of calls to provider A time out after 10 seconds. The checkout shows those customers \"Payment failed, please try again\". A second provider, B, is integrated. What is your first move?"
+        choices:
+          - { t: "Change the message to \"We are confirming your payment\", and mark those payments unknown", to: s2, fx: { safe: 10, sales: -5 }, say: "The flag goes live in a minute. Customers stop paying again by hand, which was the fastest source of duplicates." }
+          - { t: "Send every timed-out payment to provider B straight away", to: dup, fx: { safe: -50, sales: 20 }, say: "Conversion jumps. Then A's webhooks arrive: most of the timed-out charges had succeeded." }
+          - { t: "Lower the timeout to 2 seconds, so that customers wait less", to: s1b, fx: { safe: -20 }, say: "Now healthy calls that take 3 seconds are also abandoned. The share of unclear payments doubles." }
+      s1b:
+        text: "36 percent of payments now have no clear result, and customers still see \"Payment failed\". Support has the first double-charge complaint."
+        choices:
+          - { t: "Restore the timeout, and show unclear payments as \"confirming\"", to: s2, fx: { safe: 15, sales: -5 }, say: "Complaints slow down at once. You now have a list of unknown payments to resolve." }
+          - { t: "Mark all unclear payments as failed, to clean up the dashboard", to: dup, fx: { safe: -50 }, say: "The dashboard looks clean. The customers' bank statements do not." }
+      dup:
+        text: "2,100 customers have been charged by both providers. The phones are ringing. What now?"
+        choices:
+          - { t: "Stop the failover for unknown payments, match both providers' records by order, and refund the duplicates tonight", to: partial, fx: { safe: 35 }, say: "You contact customers before most of them notice. It costs fees and an apology." }
+          - { t: "Wait for customers to complain, and refund case by case", to: fail, fx: { safe: -30 }, say: "Many go to their bank instead. Each dispute costs more than the refund." }
+      s2:
+        text: "Customers see the honest message. There are 3,400 unknown payments with A. New customers keep arriving, and A is still slow. How do you route **new** purchases?"
+        choices:
+          - { t: "Open the circuit to A for new purchases and send them to B. Leave the unknown ones with A", to: s3, fx: { sales: 35 }, say: "Correct split. A purchase that A has never seen is safe to send to B." }
+          - { t: "Move everything to B, including the 3,400 unknown payments", to: dup, fx: { safe: -50, sales: 20 }, say: "For the new purchases this is fine. For the 3,400, B creates a second charge." }
+          - { t: "Turn off checkout until A recovers", to: s2b, fx: { sales: -45 }, say: "Money is safe, but B was healthy all along. The commercial director asks why the shop is closed." }
+      s2b:
+        text: "Checkout has been closed for 12 minutes. B is healthy. No purchase made after this moment has ever been sent to A."
+        choices:
+          - { t: "Reopen, with new purchases going to B", to: s3, fx: { sales: 40 }, say: "Sales return within a minute." }
+          - { t: "Stay closed until A is fully healthy", to: slow, fx: { sales: -30 }, say: "A recovers at 21:40. The best hour of the year is gone." }
+      s3:
+        text: "New sales are flowing through B. How do you settle the 3,400 unknown payments with A?"
+        choices:
+          - { t: "Retry with the stored keys, slowly and with jitter, and accept webhooks as they come", to: win, fx: { safe: 15, sales: 5 }, say: "A returns the original result for each key that it had already processed. Most were charged. None is charged twice." }
+          - { t: "Retry all 3,400 now with fresh keys", to: dup, fx: { safe: -50 }, say: "Fresh keys mean fresh charges." }
+          - { t: "Cancel the orders, and let the customers buy again", to: orphan, fx: { safe: -35, sales: -10 }, say: "Most of those cards had already been charged by A." }
+      win: { text: "You separated **new** purchases, which can go anywhere, from **unknown** ones, which must stay with the provider that may have charged them. Tomorrow's reconciliation shows zero duplicates.", end: win }
+      partial: { text: "You contained it, but customers paid for the lesson: never fail over while the result is unknown.", end: partial }
+      slow: { text: "No one was charged twice, but a healthy provider sat unused. Safety and sales were both possible.", end: partial }
+      orphan: { text: "Reconciliation finds thousands of charges without an order. Customers paid and received nothing.", end: fail }
+      fail: { text: "Disputes arrive for weeks, and the provider puts your account under review.", end: fail }
+    why: "The key split is new against unknown. Failover is safe for the first group and dangerous for the second."

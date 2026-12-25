@@ -1,0 +1,296 @@
+id: ml-foundations
+track: machine-learning
+title: Loss, gradients and generalisation
+minutes: 40
+hook: |
+  A food delivery company retrains its arrival-time model. The team swaps squared error for absolute error, and the average miss falls by 8 percent.
+  They ship it. Within a week, complaints about late food climb sharply, because about **half of all orders now arrive after the promised time**.
+  The model has no bug. It learned exactly what the loss asked for, and nobody had asked for the right thing.
+predict:
+  q: |
+    Five past deliveries on one route took 20, 22, 24, 26 and 58 minutes. You must give one number for the next order.
+    Which number minimises the average **squared** error? Which one minimises the average **absolute** error? Which would you promise a customer?
+  a: |
+    Squared error gives the **mean, 30**. The one bad trip pulls it up. Absolute error gives the **median, 24**, which ignores how bad the bad trip was.
+    With 24, about half of customers wait longer than promised. A promise needs a high **quantile**: a time that is met in, say, 90 percent of cases.
+layers:
+  child: |
+    You throw balls at a target with your eyes closed, and a friend says "too far left" each time. You move a little and throw again. The friend's rule
+    decides what you learn. If the friend only cares about left and right, you will never learn to throw high enough.
+  client: |
+    The model improves by reducing a score that we choose. If being late costs you more than being early, the score has to say so. We then judge the model on
+    cases that it has never seen, because doing well on old cases only proves a good memory.
+  engineer: |
+    Training minimises an average loss with stochastic gradient descent. The loss fixes which statistic you estimate: mean, median, quantile or probability.
+    The learning rate is limited by the steepest curvature. Generalisation is measured, not assumed, on data that influenced no decision.
+diagram:
+  caption: The training loop, and the two data sets that keep it honest
+  nodes:
+    - { id: train, label: Training data, sub: changes the weights, x: 0, y: 1, kind: store }
+    - { id: model, label: Model, sub: weights w, x: 1, y: 1, kind: compute }
+    - { id: loss, label: Loss, sub: one number, x: 2, y: 1, kind: service }
+    - { id: grad, label: Gradient, sub: slope per weight, x: 2, y: 2, kind: compute }
+    - { id: step, label: Update, sub: w minus lr times slope, x: 1, y: 2, kind: compute }
+    - { id: val, label: Validation data, sub: changes your choices, x: 1, y: 0, kind: store }
+    - { id: pick, label: Chosen model, x: 3, y: 0, kind: service }
+    - { id: test, label: Test data, sub: changes nothing, x: 4, y: 0, kind: store }
+  edges:
+    - { from: train, to: model, label: batch }
+    - { from: model, to: loss, label: prediction }
+    - { from: loss, to: grad }
+    - { from: grad, to: step }
+    - { from: step, to: model, label: new weights }
+    - { from: val, to: pick, label: compare versions }
+    - { from: test, to: pick, label: score once, dashed: true }
+  steps:
+    - { focus: [train, model, loss], say: "A small batch goes through the model. The **loss** turns all its mistakes into one number." }
+    - { focus: [loss, grad], say: "The **gradient** says, for each weight, how the loss would change if that weight grew a little." }
+    - { focus: [grad, step, model], say: "Each weight moves a small step against its slope. This repeats for thousands of batches." }
+    - { focus: [val, pick], say: "Validation data never moves a weight. It moves **you**: which settings, which features, when to stop." }
+    - { focus: [test, pick], say: "Because validation data shaped your choices, its score is a little flattering. The test set gives one honest number at the end." }
+sections:
+  - h: A loss is a decision about mistakes
+    md: |
+      A **loss** turns a prediction and the truth into a cost. Pick it by asking which number you want back.
+
+      | Loss | The best constant answer | Use it when |
+      |---|---|---|
+      | Squared error | The mean | Large misses are much worse, or totals must add up |
+      | Absolute error | The median | Some records are wild or wrong |
+      | Pinball loss at `q` | The `q` quantile | Too high and too low have different costs |
+      | Log loss | The true probability | You need a probability, not only a yes or no |
+
+      The mean falls out of the algebra. The slope of `Σ(y − p)²` with respect to `p` is `−2Σ(y − p)`. It is zero when `p` is the average.
+
+      For the delivery promise, suppose one minute late costs 4 times as much as one minute early. The best promise is the `4 / (4 + 1) = 0.8` quantile. That is
+      the pinball loss: it charges `q` for each unit too low, and `1 − q` for each unit too high.
+
+      **Log loss** is `−ln(probability given to what really happened)`. At 0.5 it costs 0.69. At 0.01 it costs 4.6. One confident mistake can outweigh dozens of
+      careful answers. Log loss and squared error also have a common root: both are the *negative log likelihood* of a noise model, coin flips for one and bell-shaped noise of
+      fixed width for the other.
+  - h: Gradients, and why the learning rate has a limit
+    md: |
+      The update is one line: `w = w − lr × gradient`. The size of `lr`, the **learning rate**, is the setting that matters most.
+
+      Take a simple bowl, `loss = (a/2) × w²`. Its slope is `a × w`, so each step multiplies `w` by `(1 − lr × a)`.
+
+      - `lr × a = 0.1`: the error shrinks by 10 percent a step. Slow and safe.
+      - `lr × a = 1.5`: the factor is −0.5. It jumps across the valley but still settles.
+      - `lr × a > 2`: the factor is beyond −1. Every step makes it worse, until you see `NaN`.
+
+      Real losses curve differently in each direction. The **steepest** direction limits the learning rate, and the **flattest** one decides how long you wait. That is why
+      unscaled features hurt: income in dollars next to age in years makes a long, narrow valley. Scale the inputs. Momentum averages past slopes to cross the valley less.
+      Adam gives each weight its own step size.
+
+      We use small batches because an estimate from 32 rows is cheap. Its noise falls only with the square root of the batch size: four times the work for half the noise.
+    reveal:
+      q: "You multiply the loss by 10 and keep everything else the same. What happens with plain gradient descent? With Adam?"
+      a: |
+        With plain gradient descent, every gradient is 10 times larger, so it is the same as a 10 times larger learning rate. It may diverge. Adam divides by a running
+        size of the gradient, so the factor almost cancels and training looks nearly the same.
+  - h: Reading the two curves
+    md: |
+      **Generalisation** is doing well on new cases from the same source. Compare training error, validation error and the error you need.
+
+      | What you see | Name | What helps |
+      |---|---|---|
+      | Both high and close | Underfitting, high bias | Better features, bigger model, train longer |
+      | Training low, validation high | Overfitting, high variance | More data, regularisation, smaller model |
+      | Both low, production bad | The data is different | Fix the validation set before the model |
+
+      More data does not cure underfitting. Test cheaply: train on 25, 50 and 100 percent of the rows. If validation error still falls at 100 percent, collect more. If the curve
+      is flat and touches the training curve, save your money.
+
+      Validation loss *below* training loss is not always a mistake. Dropout is on during training and off in validation. Also, training loss is often averaged over
+      the epoch, while the model was still getting better.
+  - h: Regularisation, and what tuning costs you
+    md: |
+      **Regularisation** is anything that makes memorising harder.
+
+      - **L2** adds `λ × Σw²`. Its slope pulls each weight toward zero in proportion to its size.
+      - **Early stopping** keeps the weights from the best validation point.
+      - **Augmentation** adds changed copies that keep the label. Often it is worth more than any penalty.
+
+      One detail is a favourite in interviews. With plain gradient descent, L2 and *weight decay* (shrink each weight a bit per step) are the same thing. With Adam they are not, because Adam rescales
+      the penalty's slope too. **AdamW** applies the shrink separately, so the decay means what you typed.
+
+      Tuning also overfits. Suppose 200 configurations are truly equal, at 80 percent accuracy, and you score each on 1,000 rows. The luckiest one looks about 3 points better. That
+      gain will not exist in production. This is why the test set is used once.
+real:
+  name: The networks that memorised random labels
+  md: |
+    In *Understanding deep learning requires rethinking generalization* (ICLR 2017), Chiyuan Zhang and colleagues took 50,000 CIFAR-10 training images and **replaced the labels with random
+    ones**. A small Inception network with about 1.6 million weights still reached 100 percent training accuracy. On test images it was at chance level, about 10 percent.
+
+    The same architecture generalises well with the true labels, even with the usual regularisers switched off. So "the model is too small to memorise" cannot explain why it works.
+    Later work described **double descent**: as a model grows, test error can fall, rise near the point where it just fits the training data, and then fall again. The classic U-shaped curve is a useful
+    guide for small models, not a law. What survives is the habit: measure on unseen data.
+numbers:
+  - { n: "lr < 2 / curvature", what: "limit for a stable step on a simple bowl" }
+  - { n: "0.69", what: "log loss of answering 50 percent on a yes or no question, which is ln 2" }
+  - { n: "4×", what: "batch size needed to halve the gradient noise" }
+  - { n: "0 vs 90%", what: "training and test error of a network fitted to random CIFAR-10 labels" }
+say: |
+  "I start with the loss, because it decides what the model estimates. Squared error gives a mean, absolute error a median, pinball loss a quantile, log loss a probability. If late costs four
+  times more than early, I want the 80th percentile, not the average. Then gradient descent moves the weights against the slope. The steepest direction limits the learning rate, so I scale inputs.
+  To judge the result I compare training and validation error. Both high means underfitting, and more data will not help. A large gap means overfitting, so I add data or regularise. I tune on validation
+  and touch the test set once, because the best of many attempts always looks better than it is."
+traps:
+  - "Asking for more data when training error is already too high. The model cannot fit what it has."
+  - "Choosing squared error by habit, then promising the average as if it were a safe upper limit."
+  - "Quoting the best validation score from a large search as the expected production score."
+  - "Saying that big models overfit because they have more weights than rows. Modern networks often do, and still generalise."
+cards:
+  - { q: "What do squared, absolute and pinball loss estimate?", a: "The mean, the median and a chosen quantile." }
+  - { q: "A minute late costs 9 times a minute early. Which quantile do you predict?", a: "`9 / (9 + 1)`, the 90th percentile." }
+  - { q: "Why does an unscaled feature slow down gradient descent?", a: "It creates one very steep direction. That limits the learning rate for all the flat ones." }
+  - { q: "Both errors are high and close. Does more data help?", a: "Very little. This is underfitting: improve features, capacity or training." }
+  - { q: "Why does AdamW exist?", a: "Adam rescales the L2 penalty's gradient. AdamW applies weight decay separately from that scaling." }
+  - { q: "What did the random-label experiment show?", a: "Networks that generalise well also have enough capacity to memorise pure noise, so capacity alone does not explain generalisation." }
+links:
+  - { t: "Zhang et al.: Understanding deep learning requires rethinking generalization", u: "https://arxiv.org/abs/1611.03530" }
+  - { t: "Loshchilov and Hutter: Decoupled weight decay (AdamW)", u: "https://arxiv.org/abs/1711.05101" }
+games:
+  - id: descent-by-hand
+    type: trace
+    title: Two steps down, then one step too far
+    level: 4
+    prompt: "Do gradient descent with a pencil. Then find the learning rate at which it stops working."
+    setup: |
+      Model: `prediction = w × x`, with no bias. Data: `(x=1, y=2)` and `(x=2, y=6)`.
+      Loss: the **mean** of `(w×x − y)²` over the two points. Start at `w = 0`, with learning rate `0.1`.
+    steps:
+      - { q: "What is the gradient of the loss at `w = 0`?", a: ["-14", "−14"], why: "The slope per point is `2x(wx − y)`: `2×1×(−2) = −4` and `2×2×(−6) = −24`. The mean is −14." }
+      - { q: "What is `w` after the first step?", a: ["1.4"], why: "`0 − 0.1 × (−14) = 1.4`. A negative slope means that `w` should grow." }
+      - { q: "Which `w` minimises this loss exactly?", a: ["2.8", "14/5"], why: "Set the slope to zero: `w = Σxy / Σx² = (2 + 12) / (1 + 4) = 2.8`. The first step covered exactly half the distance." }
+      - { q: "What is `w` after the second step?", a: ["2.1"], why: "The slope at 1.4 is −7, so `w = 1.4 + 0.7 = 2.1`. The error went 2.8, 1.4, 0.7: it halves each time, because `1 − 0.1 × 5 = 0.5`." }
+      - { q: "The slope changes by 5 for each unit of `w`. Above which learning rate does this diverge?", a: ["0.4", "2/5", ".4"], why: "Each step multiplies the error by `1 − 5 × lr`. That is worse than −1 when `lr > 2/5`." }
+      - { q: "You run it with `lr = 0.5` from `w = 0`. What do you see?", a: ["It jumps across the minimum, further away each time"], options: ["It jumps across the minimum, further away each time", "It moves away in one direction only", "It bounces between two values forever", "It reaches the minimum in fewer steps"], why: "The factor is `1 − 2.5 = −1.5`. The sign flips and the error grows by half each step. Bouncing forever would need exactly 0.4." }
+    why: "On a bowl, everything follows from one factor, `1 − lr × curvature`. Real training diverges for the same reason, in whichever direction is steepest."
+    hint: "The derivative of `(wx − y)²` with respect to `w` is `2x(wx − y)`."
+  - id: best-promise
+    type: code
+    title: The promise that costs least
+    level: 4
+    prompt: |
+      You must give one promised time for a route. Each minute **late** (real time above the promise) costs `late`. Each minute **early** costs `early`.
+      Given past `times`, return the smallest promise that minimises the total cost over the history. Costs are positive integers.
+
+      `bestPromise([20,22,24,26,58], 4, 1)` is `26`. Aim for `O(n log n)`.
+    fn: bestPromise
+    starter: |
+      function bestPromise(times, late, early) {
+        // which statistic does an unequal cost ask for?
+        return 0
+      }
+    tests:
+      - { in: [[20, 22, 24, 26, 58], 4, 1], out: 26 }
+      - { in: [[20, 22, 24, 26, 58], 1, 1], out: 24 }
+      - { in: [[20, 22, 24, 26, 58], 9, 1], out: 58 }
+      - { in: [[20, 10], 1, 1], out: 10 }
+      - { in: [[7], 1, 50], out: 7 }
+      - { in: [[30, 90, 30, 30], 3, 1], out: 30 }
+      - { in: [[100, 9, 25, 3, 40, 12, 77, 8, 60, 31], 7, 3], out: 40 }
+    solution: |
+      function bestPromise(times, late, early) {
+        const s = [...times].sort((a, b) => a - b)
+        const k = Math.ceil(s.length * late / (late + early))
+        return s[k - 1]
+      }
+    python: |
+      def bestPromise(times, late, early):
+          s = sorted(times)
+          total = late + early
+          k = (len(s) * late + total - 1) // total   # ceiling, in integers
+          return s[k - 1]
+    hints:
+      - "Raise the promise by one minute. Deliveries at or below it cost `early` more. Those above it cost `late` less. When do the two balance?"
+      - "Stop at the first time where `count(at or below) × early ≥ count(above) × late`."
+      - "That is the value at position `ceil(n × late / (late + early))` in sorted order. In JavaScript, sort with a number comparison."
+    complexity: "O(n log n) for the sort. Quickselect makes it O(n) on average."
+    say: |
+      "The total cost is a sum of V shapes with unequal arms, so it is convex and its slope only changes at data points. The slope turns from negative to non-negative when the share of
+      deliveries at or below the promise reaches late over late plus early. So the answer is a quantile. That is what pinball loss makes a model learn for each input."
+    why: "The business costs choose the statistic. Equal costs give the median. This problem is also known as the newsvendor problem in stock planning."
+  - id: read-the-curves
+    type: sort
+    title: What is really wrong with this training run?
+    level: 4
+    prompt: "Sort each observation by its cause. The error that the product needs is about 5 percent."
+    buckets: [Underfitting, Overfitting, Optimisation or code fault, Validation data differs]
+    items:
+      - { t: "Training error 22%, validation 23%. Twice the data changes nothing, but a larger model reaches 9% on both", b: 0, why: "The curves touch, and capacity moved them. The first model could not express the pattern." }
+      - { t: "Training error 1%, validation 14%. Twice the data brings validation to 10%", b: 1, why: "A large gap that closes with data is high variance." }
+      - { t: "The loss falls smoothly, then becomes NaN at step 340. With a 10 times smaller learning rate it does not", b: 2, why: "The step was too large for the curvature it met." }
+      - { t: "Training error 4%. A random 10% kept back from the same hospital: 5%. Validation set from another hospital: 19%", b: 3, why: "It generalises within its source. The gap is between the sources." }
+      - { t: "The network cannot reach a low loss even on 10 training rows, although it has 2 million weights", b: 2, why: "Capacity is not the limit for 10 rows. Look for frozen weights, wrong labels or a broken loss." }
+      - { t: "A tree without a depth limit: 0% training, 18% validation. With depth 6: 6% and 11%", b: 1, why: "Limiting capacity made training worse and validation better." }
+      - { t: "A straight-line classifier on two spiral-shaped classes: 41% training, 42% validation", b: 0, why: "No straight line separates spirals, whatever the data size." }
+      - { t: "Validation images now come from a new phone camera and error doubled. Fresh images from the old camera score as before", b: 3, why: "The model did not change. The inputs did." }
+    why: "Three comparisons do the work: training against target (bias), same-source holdout against training (variance), validation against same-source holdout (a data difference)."
+  - id: lucky-winner
+    type: estimate
+    title: How many rows make the winner believable?
+    level: 5
+    prompt: |
+      Your team compares 200 configurations, and picks the best one. Assume the worst case: all are equally good, at 80 percent accuracy, and each score has independent sampling noise.
+      The largest of 200 independent normal draws sits on average about 2.75 standard deviations above the mean.
+      How many validation rows do you need, so that luck adds only **1 percentage point** to the winner's score on average?
+    calc: "0.8*0.2*Math.pow(2.75/0.01, 2)"
+    answer: 12100
+    unit: rows
+    within: 1.25
+    steps:
+      - "Standard deviation of one score on `n` rows: `sqrt(0.8 × 0.2 / n) = 0.4 / sqrt(n)`."
+      - "The winner's luck is `2.75 × 0.4 / sqrt(n) = 1.1 / sqrt(n)`."
+      - "Set it to 0.01: `sqrt(n) = 110`, so `n = 12,100`."
+    why: |
+      With 1,000 rows the luck is about 3.5 points, so a "3 point gain" from this search is worth nothing. Error falls with the square root, so each halving costs four times the rows.
+      In practice configurations share one validation set and make similar mistakes, so the effect is smaller, but never zero. It is often cheaper to confirm the winner on a separate test set.
+    hint: "Write the winner's luck as a function of `n` first, then solve for `n`."
+  - id: vanishing-best
+    type: bug
+    title: Early stopping that saves nothing
+    level: 5
+    lang: python
+    prompt: |
+      Validation loss was best at epoch 12 (0.31) and training stopped at epoch 22. The returned weights score 0.48 on the same validation data, the same as epoch 22. Which line is at fault?
+    code: |
+      def train(w, train_data, val_data, lr=0.01, patience=10):
+          best_loss, best_w, waited = float("inf"), w.copy(), 0
+          while waited < patience:
+              for X, y in batches(train_data):
+                  grad = 2 * X.T @ (X @ w - y) / len(y)
+                  w -= lr * grad
+              loss = mse(val_data, w)
+              if loss < best_loss:
+                  best_loss, best_w, waited = loss, w, 0
+              else:
+                  waited += 1
+          return best_w
+    bug: "            best_loss, best_w, waited = loss, w, 0"
+    fix: |
+      Store a copy of the array:
+      ```python
+      best_loss, best_w, waited = loss, w.copy(), 0
+      ```
+    why: |
+      For a NumPy array, `w -= ...` changes the array **in place**. `best_w = w` stores a second name for the same array, so the "saved" weights keep training.
+      PyTorch has the same trap: `best = model.state_dict()` holds references to the live tensors. Use `copy.deepcopy` or write a checkpoint to disk.
+    hint: "Which object does `best_w` point to at epoch 13?"
+  - id: loss-up-accuracy-up
+    type: choice
+    title: Loss gets worse while accuracy gets better
+    level: 5
+    prompt: |
+      A classifier trains for 30 epochs. Between epochs 10 and 30, validation accuracy rises from 91 to 92 percent. In the same period, validation **log loss** also rises, from 0.24 to 0.39.
+      The evaluation code is correct. What is the best explanation?
+    options:
+      - { t: "It became more confident everywhere, so the mistakes that remain cost much more", ok: true, why: "Accuracy checks only which side of the threshold you are on. Log loss charges `−ln(p)`: a mistake at 0.9 confidence costs 2.3, and at 0.999 it costs 6.9. A few of those outweigh one more point of accuracy." }
+      - { t: "The learning rate is too high, so the weights are now diverging from the minimum", why: "Divergence would damage accuracy too, and training loss would rise. Here decisions still improve." }
+      - { t: "The model underfits, and it needs more capacity before the loss can come down", why: "An underfitting model does not go from a good validation loss to a worse one while training continues. This is a form of overfitting." }
+      - { t: "The validation set is too small, so the two metrics move independently by chance", why: "A small set adds noise, but both metrics use the same rows. A steady rise of 60 percent in loss over 20 epochs is a pattern with a known cause." }
+    why: |
+      This is overfitting in the *probabilities* while the *decisions* still improve. Which epoch to keep depends on the use. If you only take the top class, epoch 30 may be better. If anyone uses the
+      probability, for a price or a review queue, take epoch 10, or keep epoch 30 and recalibrate it.
+    hint: "What does each metric do with an example that is wrong at 99.9 percent confidence?"

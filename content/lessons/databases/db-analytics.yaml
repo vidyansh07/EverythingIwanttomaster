@@ -1,0 +1,294 @@
+id: db-analytics
+track: databases
+title: Columnar storage, warehouses and lakehouses
+minutes: 35
+hook: |
+  The finance director opens "revenue by region, last quarter". PostgreSQL reads 900 GB of order rows to add up **one** column, pushes the checkout's data out of memory, and takes 14 minutes. The same question on the same rows, stored by column,
+  reads about 3 GB and takes seconds. The data did not change. **Its order on disk did.**
+predict:
+  q: |
+    An order row has 60 columns. The report needs three: date, region and amount. If a file kept all dates together, then all regions, then all amounts, you could skip 57 columns. Name a second reason why this file would be smaller and faster.
+  a: |
+    **Similar values sit next to each other, so they compress very well.** A million regions with eight different values shrink to almost nothing, while a row that mixes a name, a date and a price does not compress much. Less data then moves from disk, through memory, to the CPU. The price
+    is paid by "show me order 42": it must collect 60 pieces from 60 places.
+layers:
+  child: |
+    A teacher has 1,000 test papers, and each has a name, a class and a mark. To find the average mark she must pick up all the papers. If she had once written every mark in one long list, she would only read the list. But to see everything about Tom, one paper is easier.
+  client: |
+    The system that takes orders is built to handle one order quickly. The system that answers business questions is built to read millions of orders at once. When you use one for both, each slows the other. We copy orders across every few minutes, so your reports are quick and your checkout is never affected.
+  engineer: |
+    Analytical scans read few columns of many rows. Columnar layout reads only those columns, encodes them tightly, and skips blocks using min/max statistics. Warehouses separate storage from compute. A lakehouse puts open columnar files in object storage under a table format, whose atomic metadata swap provides
+    snapshots, schema changes and concurrent writers.
+diagram:
+  caption: How a lakehouse table finds its files
+  nodes:
+    - { id: pg, label: Order database, x: 0, y: 0, kind: store }
+    - { id: ingest, label: Change stream loader, x: 0, y: 2, kind: compute }
+    - { id: cat, label: Catalog, sub: current metadata pointer, x: 2, y: 0, kind: service }
+    - { id: engine, label: Query engine, x: 4, y: 0, kind: compute }
+    - { id: snap, label: Snapshot, sub: list of manifests, x: 2, y: 1, kind: store }
+    - { id: man, label: Manifests, sub: files + min/max values, x: 3, y: 2, kind: store }
+    - { id: files, label: Parquet files, sub: object storage, x: 2, y: 3, kind: store }
+  edges:
+    - { from: pg, to: ingest, label: changes }
+    - { from: ingest, to: files, label: 1 write files }
+    - { from: ingest, to: cat, label: 2 swap pointer }
+    - { from: engine, to: cat, label: "which version?" }
+    - { from: cat, to: snap }
+    - { from: snap, to: man }
+    - { from: man, to: files, label: only what is needed }
+  steps:
+    - { focus: [pg, ingest], say: "Order changes stream out of the operational database. No report ever runs there." }
+    - { focus: [ingest, files], say: "The loader writes new, immutable Parquet files. No reader can see them yet, since no table version lists them." }
+    - { focus: [ingest, cat], say: "Then it asks the catalog to swap one pointer, from the old metadata file to the new one. **That swap is the commit.**" }
+    - { focus: [engine, cat, snap], say: "A query asks the catalog for the current version and keeps it until the end. Later commits do not disturb it." }
+    - { focus: [man], say: "Manifests list each file with its partition and min/max values, so files that cannot match are dropped without opening them." }
+    - { focus: [engine, files], say: "The engine reads only the needed columns from the few files that remain." }
+sections:
+  - h: Two workloads that pull in opposite directions
+    md: |
+      | | Operational (OLTP) | Analytical (OLAP) |
+      |---|---|---|
+      | Typical question | Show or change order 42 | Revenue by region for a quarter |
+      | Rows touched | 1 to 100 | Millions to billions |
+      | Columns touched | Nearly all | 3 to 10 |
+      | Writes | Many small ones | Large batches |
+      | Layout that fits | Rows together, B-tree index | Columns together, statistics |
+
+      An index does not rescue the report. If it needs 30 percent of all rows, jumping to each through an index is slower than reading everything. The answer is to read **less per row**.
+  - h: Three savings that multiply
+    md: |
+      A Parquet file is cut into **row groups**, often about 128 MB each. In a row group, each column is stored on its own, with its minimum and maximum.
+
+      1. **Read fewer columns.** Three of 60.
+      2. **Compress.** *Dictionary encoding* stores `Germany` once and then small numbers. *Run-length encoding* turns 40,000 equal values in a row into one pair: value and count. Engines can even add up runs without unpacking them.
+      3. **Skip blocks.** If a row group's dates run from 1 to 4 March and you ask for June, it is never read.
+
+      The third depends on **sort order**. Min and max help only if similar values are stored close together. If the data is in random order, each block contains nearly every region, so every min/max range covers your value and nothing is skipped. Sort, or cluster, by the columns you filter on most.
+    reveal:
+      q: "A table is partitioned by day and sorted by customer_id within each day. Which queries skip well: one customer's whole history, or one day's total?"
+      a: |
+        One day's total reads one partition: excellent. One customer's history must open files of **every** day, but skips most of each file, because the customer's rows lie close together. It touches many files and reads little from each. If this were the main question, partitioning by month would suit it better.
+  - h: "Warehouse, lake, lakehouse"
+    md: |
+      A **warehouse** (Snowflake, BigQuery, Redshift) keeps data in managed columnar storage and rents compute separately. Two teams can use separate compute on one copy, so a heavy job by one does not slow the other. You pay for what you scan or how long you compute, so a careless `SELECT *` has a price.
+
+      A **data lake** is simply files in object storage. It is cheap and any tool can read it. But a folder of files is not a table: a reader can see half of a job's output, two writers can overwrite each other, and nobody knows which files are current.
+
+      A **lakehouse** adds a **table format** over the files: Apache Iceberg, Delta Lake or Apache Hudi. In Iceberg, all states of the table are immutable files, and a commit is one atomic pointer swap in a catalog. That gives snapshots, time travel, safe schema changes, and several engines on one copy.
+
+      Writers are optimistic. Each prepares its files and then tries to swap the pointer. If another commit came first, it checks whether the two conflict. Two appends do not, so it only rebuilds its metadata and tries again.
+  - h: Changing data in files that never change
+    md: |
+      To update one row in an immutable file you have two choices.
+
+      - **Copy-on-write:** rewrite the entire file without the old row. Reads stay fast, writes are heavy.
+      - **Merge-on-read:** write a small note that says "row 812 in this file is deleted". Writes are cheap, and every reader must apply the notes. Iceberg version 3 stores them as *deletion vectors*, small bitmaps, one per data file.
+
+      Merge-on-read needs **compaction**, which rewrites files and removes the notes. So does streaming: a loader that commits each minute creates thousands of tiny files, and soon planning and opening them takes longer than reading them.
+
+      Remember also what "deleted" means here. Old snapshots still point to the old files. For a privacy request, the person is gone only after the affected files are rewritten **and** the old snapshots have expired.
+  - h: Shape the tables for questions
+    md: |
+      The usual shape is a **star**. A large *fact* table holds events, such as one row per order line. Small *dimension* tables describe them: product, shop, date. First state the **grain**: what does one row mean? Most wrong totals come from joining two facts with different grains, which repeats rows before the sum.
+
+      Finally, know when you do not need this. If all the data is 50 GB, a read replica, or DuckDB on one machine, gives answers in seconds. And if thousands of *customers* load dashboards that must be fresh to the second, look at a real-time columnar store such as ClickHouse or Apache Pinot, since warehouses are built for fewer, heavier queries.
+real:
+  name: Netflix and the ten-minute plan
+  md: |
+    Iceberg began at Netflix. Its Hive tables were defined by **folders**: to know what a table contained, an engine listed directories in object storage. In a 2018 talk, Ryan Blue of Netflix showed a month of monitoring data: 2.7 million files in 2,688 partitions. With Hive, only *planning* the query took **9.6 minutes**, before any data was read. Iceberg lists each file with
+    its min and max values in metadata. After sorting on the useful columns, planning took about **25 seconds**, and the whole query finished in 42. The files were the same kind of Parquet files. What changed is how the engine learned which ones to open. As of December 2026, version 3 of the format is in use, and version 4 is still being developed.
+numbers:
+  - { n: 9.6 min → 25 s, what: "planning one query at Netflix, Hive compared with Iceberg (2018 talk)" }
+  - { n: 3 of 60 columns, what: "read about 5% of the bytes, before compression and skipping" }
+  - { n: ~128 MB, what: a common size for a Parquet row group }
+say: |
+  "Operational databases store rows together, because one request needs one entire row. Analytics needs a few columns of many rows, so I store by column. That saves three times: I read only the needed columns, similar values compress well, and min/max statistics let me skip blocks, as long as the data is sorted on what people filter by.
+  I stream changes out of the operational database, so reports never touch checkout. If several engines must share the data, I use Parquet files with a table format such as Iceberg, where a commit is one atomic pointer swap, so readers always see a complete snapshot. The running cost is maintenance: compaction for small files and expiry for old snapshots. For small data, I would start with a replica."
+traps:
+  - "\"Columnar is faster.\" For what? Fetching or updating one entire row is slower."
+  - "Forgetting sort order. Min/max statistics on randomly ordered data skip nothing."
+  - "Partitioning by a column with millions of values. You get millions of tiny files."
+  - "Streaming into a lakehouse with no plan for compaction."
+  - "Saying a deleted customer is gone, while old snapshots still hold the rows."
+cards:
+  - { q: "Which three savings does columnar storage combine?", a: "Fewer columns read, better compression, and skipping blocks by min/max." }
+  - { q: "Why does sort order matter for min/max skipping?", a: "In random order, each block's range covers almost every value, so none can be skipped." }
+  - { q: "What is a commit in Iceberg?", a: "One atomic swap of the catalog's pointer from the old table metadata to the new." }
+  - { q: "Copy-on-write or merge-on-read: who pays?", a: "Copy-on-write: the writer, who rewrites files. Merge-on-read: every reader, until compaction." }
+  - { q: "What does a table format add to a folder of Parquet files?", a: "Atomic commits, snapshots, safe schema changes, and file statistics for planning." }
+  - { q: "What is the grain of a fact table?", a: "What exactly one row means, for example one order line. State it before you join or sum." }
+  - { q: "When is deleted data physically gone from a lakehouse?", a: "After the files are rewritten and the old snapshots that point to them have expired." }
+links:
+  - { t: "Apache Iceberg table specification", u: "https://iceberg.apache.org/spec/" }
+  - { t: "Apache Parquet file format", u: "https://parquet.apache.org/docs/file-format/" }
+games:
+  - id: bytes-from-disk
+    type: estimate
+    title: How little can the query read?
+    level: 4
+    prompt: |
+      An events table holds **90 days** and **2 billion rows** in total, spread evenly. A row has 120 columns. A query for **one day** uses **4 columns** of **8 bytes** each. The columnar files are partitioned by day and compress **4 to 1**.
+
+      How many **megabytes** (1 MB = 1,000,000 bytes) does the query read?
+    calc: "2e9 / 90 * 4 * 8 / 4 / 1e6"
+    answer: 178
+    unit: MB
+    within: 1.2
+    steps:
+      - "Rows for one day: `2,000,000,000 ÷ 90 ≈ 22.2 million`."
+      - "Four columns: `22.2 million × 32 bytes ≈ 711 MB`."
+      - "After 4 to 1 compression: about `178 MB`."
+      - "Compare: a row store with 1,200-byte rows, also partitioned by day, reads `22.2 million × 1,200 ≈ 26.7 GB`. That is 150 times more."
+    why: "The savings **multiply**: 90 from the partition, then about 37 from the columns, then 4 from compression. In an interview, show the factors one at a time. Then the interviewer can see which one disappears if the query has no date filter."
+  - id: mechanism-effect
+    type: match
+    title: Which mechanism explains it?
+    level: 4
+    prompt: "Match each observation with the cause that explains it best."
+    pairs:
+      - { l: "A country column with 2 billion rows takes only a few megabytes in a table sorted by country", r: Run-length encoding }
+      - { l: "A query for June never opens the files written in March, though the table has no index", r: Min/max statistics per file }
+      - { l: "A query for one shop opens every file, although each file stores the lowest and highest shop id", r: Rows stored in random order }
+      - { l: "A two-hour report returns consistent totals, while new data is loaded every minute", r: Snapshot reads }
+      - { l: "The data science team's heavy job does not slow the finance dashboard, although both read one table", r: Separate compute over shared storage }
+      - { l: "Deleting 50 rows from a 500 MB file takes a second, but later reads of that file are a little slower", r: Merge-on-read }
+      - { l: "Revenue is too high after joining order lines with shipments, but only for orders sent in several parcels", r: Two fact tables with different grain }
+    decoys: [Copy-on-write, Write-ahead logging]
+    why: "Interviewers often describe an effect and wait for the mechanism. Practise this direction: symptom first, name second. The third and the second line have the same statistics. Only the order of the rows decides if they help."
+  - id: sum-over-runs
+    type: code
+    title: Add up a column without unpacking it
+    level: 4
+    prompt: |
+      Two columns of the same table are run-length encoded as lists of `[value, count]`. Both describe the same rows in the same order, but their runs do **not** line up.
+
+      `sumWhere(region, qty, wanted)` returns the sum of `qty` over the rows whose region equals `wanted`. Runs can be a billion rows long, so you must not expand them.
+
+      Example: region `[["DE",3],["FR",2]]` and qty `[[5,2],[7,3]]` describe the rows DE 5, DE 5, DE 7, FR 7, FR 7. For `"DE"` the answer is `17`.
+    fn: sumWhere
+    starter: |
+      function sumWhere(region, qty, wanted) {
+        // region and qty: arrays of [value, count], covering the same rows
+        return 0;
+      }
+    tests:
+      - { in: [[["DE", 3], ["FR", 2]], [[5, 2], [7, 3]], DE], out: 17 }
+      - { in: [[["DE", 3], ["FR", 2]], [[5, 2], [7, 3]], FR], out: 14 }
+      - { in: [[["DE", 3], ["FR", 2]], [[5, 5]], IT], out: 0 }
+      - { in: [[], [], DE], out: 0 }
+      - { in: [[["DE", 1], ["FR", 1], ["DE", 1]], [[10, 3]], DE], out: 20 }
+      - { in: [[["DE", 4]], [[1, 1], [2, 1], [-3, 1], [4, 1]], DE], out: 4 }
+      - { in: [[["DE", 2000000000], ["FR", 1000000000]], [[1, 1500000000], [3, 1500000000]], DE], out: 3000000000 }
+    solution: |
+      function sumWhere(region, qty, wanted) {
+        let i = 0, j = 0, sum = 0;
+        let leftR = region.length ? region[0][1] : 0;
+        let leftQ = qty.length ? qty[0][1] : 0;
+        while (i < region.length && j < qty.length) {
+          const step = Math.min(leftR, leftQ);
+          if (region[i][0] === wanted) sum += qty[j][0] * step;
+          leftR -= step;
+          leftQ -= step;
+          if (leftR === 0) { i++; if (i < region.length) leftR = region[i][1]; }
+          if (leftQ === 0) { j++; if (j < qty.length) leftQ = qty[j][1]; }
+        }
+        return sum;
+      }
+    python: |
+      def sumWhere(region, qty, wanted):
+          i = j = total = 0
+          left_r = region[0][1] if region else 0
+          left_q = qty[0][1] if qty else 0
+          while i < len(region) and j < len(qty):
+              step = min(left_r, left_q)
+              if region[i][0] == wanted:
+                  total += qty[j][0] * step
+              left_r -= step
+              left_q -= step
+              if left_r == 0:
+                  i += 1
+                  if i < len(region):
+                      left_r = region[i][1]
+              if left_q == 0:
+                  j += 1
+                  if j < len(qty):
+                      left_q = qty[j][1]
+          return total
+    hints:
+      - "Walk both lists at once, with one pointer in each, and remember how many rows are left in each current run."
+      - "The next `min(leftR, leftQ)` rows all have the same region and the same quantity."
+      - "Both runs can end at the same row. Then both pointers must move."
+    complexity: "O(r + q) time for r and q runs, O(1) extra space, independent of the number of rows"
+    say: |
+      "I merge the two run lists like two sorted lists. At each step I take the shorter remaining run. In that stretch, both columns are constant, so I can multiply instead of adding row by row. The work depends on the number of runs and not on the number of rows, which is
+      why engines like to work on encoded data, and why sorting a table makes it faster as well as smaller."
+    why: "Three billion rows are answered in three steps. This is what \"operating on compressed data\" means in a columnar engine."
+  - id: four-writers
+    type: trace
+    title: Four writers and one pointer
+    level: 5
+    prompt: "An Iceberg table has several writers at the same time. Follow the catalog pointer and decide what each writer must do."
+    setup: |
+      The catalog points to version **12**, which lists the data files `A`, `B`, `C`. All of these start from version 12:
+
+      - `K`, a compaction job, reads A, B and C and writes one new file `D` to replace them. It takes 20 minutes.
+      - `W1` and `W2`, two loaders. They only append the files `E` and `F`.
+      - `R`, a report, starts reading now and runs for 10 minutes.
+
+      `W1` commits first. Its swap 12 → 13 succeeds.
+    steps:
+      - { q: "Does report `R` see the rows in file `E`?", a: ["No, it stays on version 12"], options: ["Yes, as soon as E exists", "No, it stays on version 12", "Only if it is restarted by W1", "Yes, from version 13 onward"], why: "R chose its snapshot when it began. Data files never change, so version 12 stays complete and readable." }
+      - { q: "`W2` tries to swap 12 → 13 and fails, because the pointer is already at 13. What must it do?", a: ["Rebuild its metadata on version 13 and retry"], options: ["Rebuild its metadata on version 13 and retry", "Write file F again", "Wait for a lock on the table", "Overwrite version 13 with its own"], why: "Two appends cannot conflict. File F is still valid, so only the small metadata is written again. Then the swap 13 → 14 succeeds." }
+      - { q: "A privacy job `P` now marks one customer's rows in file `B` as deleted, with a deletion vector. Which version does it create?", a: ["15", "v15", "version 15"], why: "It starts from 14, and its swap 14 → 15 succeeds. File B still exists, with a note beside it." }
+      - { q: "`K` is ready to replace A, B and C with D. It read them at version 12. What must happen?", a: ["Reject the commit, because B has new deletes"], options: ["Commit, since D holds the same rows", "Reject the commit, because B has new deletes", "Commit, since compaction never conflicts", "Delete files E and F first"], why: "D was built from B **before** the delete. Committing it would bring the deleted customer back. K must rebuild its work from the current version." }
+      - { q: "K runs again and commits version 16, without the customer's rows. Can anyone still read them?", a: ["Yes, through versions 12 to 15"], options: ["No, compaction removed them", "Yes, through versions 12 to 15", "Only through file D", "No, the deletion vector hides them everywhere"], why: "Versions 12 to 14 show the rows directly. Version 15 hides them, but still needs file B, which holds the bytes. Expire those snapshots and remove file B to finish the privacy request." }
+    why: |
+      Optimistic commits are cheap when writers only append, and they need a real **conflict check** when one writer replaces files that another has changed. The compaction case is the one that candidates miss.
+  - id: slow-after-streaming
+    type: choice
+    title: It was fast when it loaded once a night
+    level: 4
+    prompt: |
+      A client moved from a nightly load to a streaming loader. It commits **every 30 seconds** to a lakehouse table partitioned by `(day, shop)`, with 200 shops all active around the clock. The daily volume is unchanged: 40 GB. A month later, a report on last week is ten times slower, and most of the time passes before any
+      data is read. Finance says that data may be **10 minutes** old. What do you do?
+    options:
+      - { t: "Commit every 5 minutes, partition by day only, sort by shop, and compact finished days on a schedule", ok: true, why: "Now it is 2,880 commits × 200 shops = 576,000 files a day, about 70 KB each. Fewer partitions and commits remove most new files, and compaction repairs the old ones. Sorting by shop keeps skipping possible." }
+      - { t: "Double the size of the query cluster, because the workload changed from batch to streaming", why: "The time goes into planning and opening millions of tiny files. More workers wait for the same metadata, at twice the cost." }
+      - { t: "Add the hour to the partition columns, so that each query can skip more files when it filters by time", why: "This multiplies the partitions by 24. A weekly report skips nothing more, and compaction can only merge files within one partition, so the files stay smaller." }
+      - { t: "Go back to one load each night, since table formats are not designed for streaming writes", why: "It would be fast again, but the data could be 24 hours old, and the limit is 10 minutes. Streaming works with fewer commits and compaction." }
+    why: |
+      Do the division: 40 GB ÷ 576,000 files is about 70 KB per file, thousands of times smaller than a healthy file. "Slow before any data is read" points to planning, not scanning. Then use the freshness that the business *needs*, not the freshest that the tool can do.
+    hint: "How many files does one day create, and how big is each?"
+  - id: grocery-analytics
+    type: design
+    title: Reports for 300 grocery shops
+    level: 5
+    prompt: |
+      A grocery chain runs checkout on a 2 TB PostgreSQL database. Reports run there too, and checkout slows down each Monday morning. Finance uses a warehouse engine that can read Iceberg tables. The data science team uses Spark. Build the analytics platform.
+    budget: 8
+    unit: complexity points
+    needs:
+      - Reports over three years of order lines, with no effect on checkout
+      - Data at most 10 minutes old
+      - Finance and data science read the **same single copy** with their own engines
+      - A customer who asks to be erased is fully gone within 30 days, old versions included
+    parts:
+      - { id: cdc, name: Change stream from PostgreSQL, cost: 3, note: "Reads the log, commits every 5 minutes" }
+      - { id: dump, name: Nightly export, cost: 1, note: "Full copy at 02:00" }
+      - { id: iceberg, name: Iceberg tables on object storage, cost: 2, note: "Parquet plus snapshots and a catalog" }
+      - { id: native, name: Warehouse's own storage format, cost: 2, note: "Fast, readable through the warehouse" }
+      - { id: maint, name: Compaction and snapshot expiry, cost: 1, note: "Scheduled, keeps 7 days of versions" }
+      - { id: byday, name: Partition by day, cost: 1, note: "About 1,100 partitions" }
+      - { id: bycust, name: Partition by customer, cost: 1, note: "6 million partitions" }
+      - { id: replica, name: PostgreSQL read replica, cost: 2, note: "For reports, same row layout" }
+      - { id: realtime, name: Real-time columnar store, cost: 4, note: "Fresh to the second, thousands of users" }
+    checks:
+      - { label: Fresh within 10 minutes, all: [cdc], why: "A nightly export can be 24 hours old. A change stream reads the log and is never far behind." }
+      - { label: One copy for two engines, all: [iceberg], none: [native], why: "A private format would force Spark to go through the warehouse or to keep a second copy." }
+      - { label: Reports read only the days they need, all: [byday], none: [bycust], why: "Reports filter by date. Six million customer partitions would mean tiny files and very slow planning." }
+      - { label: Erased customers are really gone, all: [maint], why: "Deleting marks rows. Compaction rewrites the files, and expiry removes the snapshots that still point to the old ones." }
+    model: [cdc, iceberg, maint, byday]
+    why: |
+      This costs 7. The tempting replica protects checkout, but still reads rows, so three years of order lines stay slow, and it leaves no budget for the rest. The real-time store solves a need that nobody has: ten minutes is fine. The cheap part that people forget is maintenance, and without it the privacy promise is false.
+    hint: "Which needs are about freshness, which about sharing, and which about old versions?"

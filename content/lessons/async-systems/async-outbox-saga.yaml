@@ -1,0 +1,349 @@
+id: async-outbox-saga
+track: async-systems
+title: Outbox, CDC and sagas
+minutes: 40
+hook: |
+  A shop saves an order in PostgreSQL, then sends `OrderPlaced` to Kafka. One night a deploy kills 30 servers in the
+  few milliseconds between those two lines. Eleven customers have paid, and the warehouse has never heard of them.
+  There is no error in any log, because no line of code failed. **Two systems were asked to agree, and nothing made them.**
+predict:
+  q: |
+    A teammate offers a fix: "Send the event first, and save the order after." Another says: "Send it inside the
+    database transaction, just before COMMIT." Does either one work?
+  a: |
+    Neither does. If the event goes first and the save fails, the warehouse ships an order that does not exist.
+    Sending inside the transaction has the same hole: the send cannot be taken back if COMMIT fails. A fast consumer can
+    also read the event before the commit and find no order. Reordering two writes only changes *which* failure you get.
+layers:
+  child: |
+    You promise Mum you will feed the cat and tell Dad you did it. If you get distracted in between, Dad does not know.
+    So you write "tell Dad" on the same note where you tick "fed the cat". Whoever finds the note can finish the job.
+  client: |
+    When a customer buys, several systems must hear about it: stock, billing, shipping. We record the sale and the list of
+    systems to notify in one step, so neither can exist without the other. If a later step is refused, such as the hotel
+    being full, the system cancels the earlier steps in a planned order. You do not get half-finished bookings.
+  engineer: |
+    You cannot atomically write to a database and a broker without a shared transaction protocol. Write the event to an
+    outbox table in the same local transaction, and let a relay or change data capture publish it at least once. Across
+    services, a saga replaces one transaction with local transactions plus compensations. You keep atomic outcomes in
+    the end, but you lose isolation, and you must design for that.
+diagram:
+  caption: One local transaction, then at-least-once delivery
+  nodes:
+    - { id: app, label: Order service, x: 0, y: 1, kind: service }
+    - { id: orders, label: orders table, x: 1, y: 0, kind: store }
+    - { id: outbox, label: outbox table, x: 1, y: 2, kind: store }
+    - { id: wal, label: Write-ahead log, sub: commit order, x: 2, y: 1, kind: store }
+    - { id: relay, label: CDC connector, sub: saves its position, x: 3, y: 1, kind: compute }
+    - { id: kafka, label: Kafka topic, sub: key = order id, x: 4, y: 1, kind: queue }
+    - { id: ship, label: Shipping service, x: 4, y: 2, kind: service }
+    - { id: inbox, label: Processed event ids, x: 4, y: 3, kind: store }
+  edges:
+    - { from: app, to: orders, label: same transaction }
+    - { from: app, to: outbox, label: same transaction }
+    - { from: orders, to: wal }
+    - { from: outbox, to: wal }
+    - { from: wal, to: relay, label: reads }
+    - { from: relay, to: kafka, label: at least once }
+    - { from: kafka, to: ship }
+    - { from: ship, to: inbox, label: seen before? }
+  steps:
+    - { focus: [app, orders, outbox], say: "The service writes the order **and** the event row in one local transaction. Both exist, or neither does." }
+    - { focus: [orders, outbox, wal], say: "PostgreSQL puts both changes in its write-ahead log. Only committed work comes out, in commit order." }
+    - { focus: [wal, relay], say: "Change data capture (CDC) reads that log. It never queries the table, so it adds little load." }
+    - { focus: [relay, kafka], say: "The connector publishes, then saves its position. A crash between the two means it publishes again. That is a **duplicate**, not a loss." }
+    - { focus: [kafka, ship, inbox], say: "The consumer stores the event id in the same transaction as its own work. A repeated id is skipped." }
+sections:
+  - h: The dual write, and the row that fixes it
+    md: |
+      A **dual write** is one action that changes two systems with no shared transaction. A crash, timeout or refused
+      connection between the writes leaves them different, and nothing notices.
+
+      The **transactional outbox** turns two writes into one:
+
+      ```sql
+      BEGIN;
+      INSERT INTO orders (id, status) VALUES ('o-17', 'PLACED');
+      INSERT INTO outbox (id, aggregate_id, type, payload)
+        VALUES (gen_random_uuid(), 'o-17', 'OrderPlaced', '{"total": 90}');
+      COMMIT;
+      ```
+
+      A separate process, the **relay**, moves rows from the outbox to the broker. The relay also does two things, publish
+      and remember, so it has its own crash window. The difference is that this window is safe. It publishes twice at
+      worst, and a consumer that remembers event ids can ignore the copy.
+
+      The outbox does not give you exactly-once delivery. It turns *maybe lost* into *maybe repeated*.
+  - h: Polling or reading the log
+    md: |
+      | | Polling relay | Log-based CDC (for example Debezium) |
+      |---|---|---|
+      | How | `SELECT` unpublished rows every second | Read the write-ahead log or binlog |
+      | Order | You must design it | Commit order, from the log |
+      | Cost | Index, updates and vacuum work | A connector to run and watch |
+      | Main danger | Skipped or reordered rows | A stopped reader makes the log grow |
+
+      **The polling trap.** Sequence numbers are handed out when a row is inserted, not when it commits. Transaction A
+      takes id 90 and is slow. Transaction B takes id 91 and commits. A relay that remembers "I am at 91" will
+      never see 90. Track what is *unpublished*, not the highest id.
+
+      **The CDC trap.** A PostgreSQL replication slot keeps the log until the reader confirms it. By default
+      `max_slot_wal_keep_size` is -1, which means no limit. If the connector dies on Friday, the log can fill the
+      primary's disk by Saturday. Alert on slot lag, and set a limit you have chosen on purpose. Past that limit the slot
+      becomes invalid and you need a new snapshot, but the shop stays open.
+
+      Should you skip the outbox and capture the `orders` table itself? It works for analytics copies. For other
+      services it is risky, because your private column names become a public contract, and one business event spread over four
+      tables arrives as four unrelated row changes.
+    reveal:
+      q: With log-based CDC you can insert the outbox row and delete it in the same transaction. Why is the event not lost?
+      a: |
+        The log records the insert and the delete, both committed. The connector reads the insert from the log and
+        ignores the delete. The table stays empty, so there is nothing to clean up. A polling relay would see nothing at all.
+  - h: "Sagas: undo is a new action"
+    md: |
+      A booking touches flights, hotels and payments, each with its own database. A **saga** runs one local transaction in
+      each. If a step is refused, it runs a **compensation** for every finished step, in reverse order.
+
+      Sort the steps into three kinds before you write code:
+
+      1. **Compensatable**: can be undone, such as holding a seat.
+      2. **Pivot**: the point of no return, such as buying a non-refundable ticket.
+      3. **Retryable**: comes after the pivot and must be able to succeed in the end, such as sending the receipt.
+
+      Put steps that can be refused *before* the pivot. After it, the only direction is forward.
+
+      A compensation is not a rollback. The world has already seen the first action. A refund appears on a bank statement
+      next to the charge, and an email cannot be unsent. Compensations must be idempotent, and they must be retried until they
+      work. A compensation that fails for good goes to a person, with a queue and an owner.
+
+      **Orchestration** means one service stores the saga's state and tells others what to do. **Choreography** means each
+      service reacts to events from the others. With two or three steps, choreography is light. With six, nobody can answer
+      "where is order 17 stuck?", so I choose orchestration.
+  - h: The letter you lose is I
+    md: |
+      ACID's *I* is isolation: others do not see half-done work. A saga has none. Between step 1 and step 4, any other
+      request can read the pending order, change it, or start a second saga on it.
+
+      Three practical defences:
+
+      - **Semantic lock**: store `status = APPROVAL_PENDING`, and make other actions refuse or wait while it is set.
+      - **Commutative updates**: write `balance = balance - 30`, not `balance = 70`, so that order does not matter.
+      - **Re-read before acting**: check the version again at the pivot, and stop if it has changed.
+
+      One more trap: a *cancel* can arrive before the action it cancels, because the first message was delayed. Record the
+      cancel, and refuse the action when it finally turns up. Otherwise you hold a room that nobody will ever release.
+real:
+  name: Shopify's change capture from 100+ MySQL shards
+  md: |
+    Shopify's core ran on more than 100 MySQL shards. An older tool copied data out with batch queries. In a
+    2021 engineering post, the team describes moving to log-based CDC, with one Debezium connector for each shard writing to
+    Kafka. They report a p99 delay under 10 seconds from the MySQL insert to the record being available in Kafka.
+
+    Why does reading the log matter? A periodic query sees only the latest state. If a row changes three times between two
+    queries, two changes vanish, and a deleted row simply stops appearing. The log contains every change.
+numbers:
+  - { n: "100+", what: "MySQL shards, one Debezium connector each, in Shopify's 2021 post" }
+  - { n: "< 10 s", what: "p99 from MySQL insert to Kafka, in the same post" }
+  - { n: "-1", what: "PostgreSQL's default for max_slot_wal_keep_size: a dead slot may keep the log without limit" }
+say: |
+  "Saving to the database and publishing to Kafka is a dual write, so a crash between them loses the event. I write the
+  event to an outbox table in the same transaction, and use Debezium to publish it from the write-ahead log. That gives me
+  at-least-once delivery in commit order, so I key the topic by order id, and consumers store the event ids they have
+  handled. I watch the replication slot, because a stopped connector can fill the primary's disk.
+  For work across services I use a saga with an orchestrator. I put steps that can be refused first, then the one that cannot
+  be undone, then steps I can retry until they succeed. Sagas have no isolation, so I mark the order as pending, and other
+  actions must respect that. If a compensation fails for good, it goes to a person with a clear owner."
+traps:
+  - "Calling the outbox \"exactly once\". The relay can publish and then crash, so consumers still need deduplication."
+  - "Using `WHERE id > last_seen` in the relay. A slow transaction commits a lower id later, and that event is lost in silence."
+  - "Running several relays with `SKIP LOCKED` and assuming that events for one order stay in order."
+  - "Describing a compensation as a rollback. Other people have already seen, and maybe used, the first result."
+  - "Treating a timeout as a refusal. The payment may have succeeded, so ask again with the same key before you compensate."
+cards:
+  - { q: "What does the outbox guarantee, exactly?", a: "If the business change commits, its event is published at least once. If it rolls back, no event is published." }
+  - { q: "Why does an auto-increment cursor lose outbox rows?", a: "Ids are assigned at insert time, but rows become visible at commit time. A lower id can appear after the cursor has passed it." }
+  - { q: "What happens to PostgreSQL when a CDC connector stops?", a: "Its replication slot keeps the write-ahead log. With no limit set, the primary's disk can fill." }
+  - { q: "Which saga steps go before the pivot, and which after?", a: "Before: steps that can be refused and undone. After: steps that can be retried until they succeed." }
+  - { q: "What is a semantic lock?", a: "A status such as APPROVAL_PENDING, set by the saga, that tells other actions to refuse or wait." }
+  - { q: "When would you pick orchestration over choreography?", a: "When there are more than a few steps, or when you must be able to ask where one case is stuck." }
+links:
+  - { t: "Shopify: Capturing Every Change From Shopify's Sharded Monolith", u: "https://shopify.engineering/capturing-every-change-shopify-sharded-monolith" }
+  - { t: "Debezium: Outbox Event Router", u: "https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html" }
+  - { t: "PostgreSQL: replication settings", u: "https://www.postgresql.org/docs/current/runtime-config-replication.html" }
+games:
+  - id: which-wrong
+    type: sort
+    title: Lost, ghost, twice or shuffled?
+    level: 4
+    prompt: "Each line describes how a team publishes events and what then happened. What does the consumer experience?"
+    buckets: [Event lost, "Event with no data behind it", Duplicate event, Events out of order]
+    items:
+      - { t: "The order commits. The pod is killed before `producer.send()` runs", b: 0, why: "This is the classic dual write. Nothing remembers that a send was owed." }
+      - { t: "`producer.send()` succeeds inside the transaction. Then COMMIT fails on a deferred foreign key check", b: 1, why: "The send cannot be rolled back, so the event describes an order that never existed." }
+      - { t: "The relay publishes outbox row 512, then crashes before marking it as published", b: 2, why: "On restart it sees row 512 as unpublished. This is the safe failure." }
+      - { t: "Two relays use `FOR UPDATE SKIP LOCKED`. One takes OrderPlaced, the other takes OrderCancelled for the same order and finishes first", b: 3, why: "SKIP LOCKED spreads rows over workers without caring which order they belong to." }
+      - { t: "After commit, the send is wrapped in try/except that logs a warning. The broker is down for four minutes", b: 0, why: "A log line is not a retry. Every event from those minutes is gone." }
+      - { t: "The event is sent first. The database fails over, and the insert is rolled back", b: 1, why: "Sending first only swaps a lost event for a ghost event." }
+      - { t: "Debezium restarts from a saved position that is 40 events older than the last event it sent", b: 2, why: "It replays 40 events. Position is saved after publishing, so replays are normal." }
+      - { t: "The Kafka message key is the random event id, and the topic has 24 partitions", b: 3, why: "Events for one order land on different partitions, and Kafka orders only within a partition." }
+    why: "Ask two questions. Can the event exist without the data, or the data without the event? Then: does anything keep the events of one order on one path?"
+  - id: silent-skip
+    type: bug
+    title: The relay that loses one event a week
+    level: 5
+    lang: python
+    prompt: |
+      One relay process runs this in a loop. `id` is a `BIGSERIAL` column. `flush()` raises an error if any message was not accepted.
+      About once a week, an event is never published. Its row is in the outbox, and no error was logged. Which line loses it?
+    code: |
+      def relay_once(db, producer):
+          cursor = load_cursor(db)
+          rows = db.query("SELECT id, order_id, payload FROM outbox WHERE id > %s ORDER BY id LIMIT 500", cursor)
+          if not rows:
+              return 0
+          for row in rows:
+              producer.send("orders", key=row.order_id, value=row.payload)
+          producer.flush()
+          save_cursor(db, rows[-1].id)
+          return len(rows)
+    bug: '    rows = db.query("SELECT id, order_id, payload FROM outbox WHERE id > %s ORDER BY id LIMIT 500", cursor)'
+    fix: |
+      Select what is unpublished instead of what is above a number:
+      ```sql
+      SELECT id, order_id, payload FROM outbox
+      WHERE published_at IS NULL ORDER BY id LIMIT 500;
+      ```
+      After `flush()`, set `published_at` for exactly those ids. A partial index on `published_at IS NULL` keeps it fast.
+      Log-based CDC avoids the problem, because the log is in commit order.
+    why: |
+      The sequence gives out ids at insert time. A transaction takes id 90 and then waits on a lock. Another takes 91 and
+      commits. The relay reads 91 and saves cursor 91. When 90 commits, `id > 91` never matches it.
+      The other suspicious place, a crash between `flush()` and `save_cursor`, only causes duplicates.
+    hint: Is a row with a smaller id always visible before a row with a larger id?
+  - id: saga-recovery
+    type: code
+    title: Resume a saga after a crash
+    level: 5
+    prompt: |
+      The orchestrator died. A new one reads the saga's log and must decide the **single next action**.
+
+      `steps` is a list of `[name, kind]` in order. `kind` is `"comp"` (can be undone), `"pivot"` or `"retry"` (after the pivot).
+      `log` is a list of `[name, event]`, oldest first. Events are `start`, `ok`, `fail` (a definite refusal, no effect),
+      `timeout` (the result is unknown), `undo-start` and `undone`. Every action is idempotent.
+
+      Return `"do:<name>"`, `"undo:<name>"`, `"done"` or `"aborted"`.
+
+      - A `fail` on a `comp` or `pivot` step means: undo every earlier step, last one first, then `"aborted"`.
+      - A `fail` on a `retry` step means: do it again.
+      - If the result is unknown, repeat the same action.
+    fn: nextAction
+    starter: |
+      // steps: [name, kind][], log: [name, event][]
+      function nextAction(steps, log) {
+        return 'done'
+      }
+    tests:
+      - { in: [[[hold, comp], [ticket, pivot], [receipt, retry]], []], out: "do:hold" }
+      - { in: [[[hold, comp], [ticket, pivot], [receipt, retry]], [[hold, start], [hold, ok], [ticket, start]]], out: "do:ticket" }
+      - { in: [[[hold, comp], [ticket, pivot], [receipt, retry]], [[hold, start], [hold, ok], [ticket, start], [ticket, timeout]]], out: "do:ticket" }
+      - { in: [[[hold, comp], [ticket, pivot], [receipt, retry]], [[hold, start], [hold, ok], [ticket, start], [ticket, timeout], [ticket, start], [ticket, fail]]], out: "undo:hold" }
+      - { in: [[[hold, comp], [ticket, pivot], [receipt, retry]], [[hold, ok], [ticket, ok], [receipt, start], [receipt, fail]]], out: "do:receipt" }
+      - { in: [[[hold, comp], [ticket, pivot], [receipt, retry]], [[hold, ok], [ticket, ok], [receipt, fail], [receipt, ok]]], out: "done" }
+      - { in: [[[seat, comp], [room, comp], [car, comp], [ticket, pivot]], [[seat, ok], [room, ok], [car, fail], [room, undo-start]]], out: "undo:room" }
+      - { in: [[[seat, comp], [room, comp], [car, comp], [ticket, pivot]], [[seat, ok], [room, ok], [car, fail], [room, undo-start], [room, undone]]], out: "undo:seat" }
+      - { in: [[[seat, comp], [room, comp], [car, comp], [ticket, pivot]], [[seat, ok], [room, ok], [car, fail], [room, undone], [seat, undone]]], out: aborted }
+      - { in: [[[seat, comp], [room, comp]], [[seat, start], [seat, fail]]], out: aborted }
+    solution: |
+      function nextAction(steps, log) {
+        const last = new Map()
+        for (const [name, event] of log) last.set(name, event)
+        const failed = steps.findIndex(([name, kind]) => kind !== 'retry' && last.get(name) === 'fail')
+        if (failed >= 0) {
+          for (let i = failed - 1; i >= 0; i--) {
+            if (last.get(steps[i][0]) !== 'undone') return 'undo:' + steps[i][0]
+          }
+          return 'aborted'
+        }
+        for (const [name] of steps) if (last.get(name) !== 'ok') return 'do:' + name
+        return 'done'
+      }
+    python: |
+      def nextAction(steps, log):
+          last = {name: event for name, event in log}
+          failed = next((i for i, (name, kind) in enumerate(steps)
+                         if kind != "retry" and last.get(name) == "fail"), None)
+          if failed is not None:
+              for name, _ in reversed(steps[:failed]):
+                  if last.get(name) != "undone":
+                      return "undo:" + name
+              return "aborted"
+          for name, _ in steps:
+              if last.get(name) != "ok":
+                  return "do:" + name
+          return "done"
+    hints:
+      - Only the latest event of each step matters. Build a map from step to its last event.
+      - Look for a failed comp or pivot step first. Its presence decides the direction, back or forward.
+      - Going forward, the next action is the first step whose last event is not `ok`. That covers never started, started, timed out and failed retry steps.
+    complexity: "O(s + n) time for s steps and n log entries, O(s) space"
+    say: |
+      "The log is the source of truth, so recovery is a pure function of it. A definite failure before or at the pivot sends
+      me backwards. Everything else sends me forward, including a timeout, because a timeout is not a refusal. It is safe to
+      repeat the unknown step because each action carries an idempotency key."
+    why: "The common mistake is to treat `timeout` as `fail` and undo the hold. If the ticket was in fact bought, the customer now has a non-refundable ticket and a cancelled trip."
+  - id: order-the-saga
+    type: order
+    title: Arrange the holiday booking
+    level: 4
+    prompt: |
+      Put the steps in the order that keeps the cost of a failure lowest. Facts:
+
+      - Every step needs the booking id. The card is authorised for the price that the seat hold returns.
+      - The seat hold and the card authorisation are free to undo. Cancelling the hotel costs 10 euros.
+      - The airline may refuse to sell the ticket. Once sold, it cannot be refunded.
+      - Capturing a valid authorisation can be retried until it works, but refunding a captured payment costs 3 percent.
+      - The email contains the capture receipt.
+    items:
+      - "Create the booking with status PENDING"
+      - "Hold the seat for 15 minutes"
+      - "Authorise the card for the quoted price"
+      - "Reserve the hotel room"
+      - "Buy the non-refundable ticket"
+      - "Capture the authorised payment"
+      - "Email the itinerary and receipt"
+    why: "Free-to-undo steps come first, then the 10 euro one, then the pivot. After the ticket is bought, only steps that can be retried until they succeed remain. The tempting mistake is to capture before buying the ticket, \"to be sure of the money\". The authorisation already gives you that, and a refused ticket would then cost a refund fee."
+  - id: cancel-in-the-middle
+    type: choice
+    title: The cancelled order that keeps the credit
+    level: 5
+    prompt: |
+      A create-order saga sets the order to PENDING, reserves customer credit in another service, then approves the order.
+      A customer presses **Cancel** while the saga is between the first two steps. Cancelling releases credit (there is none yet)
+      and marks the order CANCELLED. Then the reserve step runs. The customer now has a cancelled order that still holds credit.
+
+      Which change removes this race?
+    options:
+      - { t: "Treat PENDING as a lock: cancel waits, or is refused, until the create saga has ended", ok: true, why: "This is a semantic lock. The saga lacks isolation, so the application must say that this order is busy." }
+      - { t: "Run both order-service transactions at SERIALIZABLE isolation in its database", why: "Each local transaction is already correct alone. The race is between steps that live in different services, which one database cannot see." }
+      - { t: "Key all Kafka messages by order id, so that events for one order stay in order", why: "Order is preserved, and the race still happens. The cancel really did come between two steps of the saga." }
+      - { t: "Make the release-credit action idempotent, so that repeating it is harmless", why: "That is good practice, but releasing nothing twice is still nothing. The reservation arrives afterwards." }
+    why: "Sagas give atomic outcomes without isolation. When two sagas can touch one entity, a state on that entity must decide who goes first."
+  - id: friday-connector
+    type: estimate
+    title: The connector that died on Friday
+    level: 4
+    prompt: |
+      A Debezium connector stops at 18:00 on Friday. The PostgreSQL primary writes 15 MB of write-ahead log a second in total.
+      Outbox rows are only 1 percent of that. The disk has 600 GB free and `max_slot_wal_keep_size` is at its default.
+      How many hours until the disk is full? Use 1 GB = 1,000 MB.
+    calc: "600*1000/15/3600"
+    answer: 11.1
+    unit: hours
+    within: 1.15
+    steps:
+      - "The slot keeps the **whole** log, not only the outbox changes. The 1 percent is a distraction."
+      - "`600,000 MB ÷ 15 MB/s = 40,000 s`."
+      - "`40,000 ÷ 3,600 ≈ 11.1 hours`, so about 05:00 on Saturday."
+    why: "A broken side pipeline can stop the main database. Alert on slot lag in bytes, and set a limit. Losing the slot costs a re-snapshot. A full disk costs the shop."
+    hint: Does the slot know which tables the connector cares about?

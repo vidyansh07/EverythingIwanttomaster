@@ -1,0 +1,191 @@
+id: ai-eval-program
+title: Build an eval program four weeks before launch
+round: ai
+level: 4
+minutes: 55
+brief: |
+  A health insurer (made up for this round) built an assistant that drafts decision letters. A claims handler decides, and the assistant writes the letter: what was approved or refused, which policy rule applies, how much is paid, and
+  how to appeal and until when. The draft goes to the handler, who can edit it and then sends it.
+
+  The team tested it by "trying it a lot". Launch is in four weeks, for 6,000 letters a day. You are brought in to answer one question: **is it good enough, and how will we keep knowing?** There are no labelled examples.
+  There are two years of old letters, and three senior handlers can give you a few hours each week.
+interviewer: "Staff engineer who runs evaluation for an AI product team, with a background in statistics. Gives you numbers and waits to see whether you notice what is wrong with them."
+stages:
+  - minutes: 10
+    ask: "It is Monday, your first day. The team shows you a dashboard plan with helpfulness, coherence and faithfulness, each from 1 to 5, scored by a model. What do you do with your first week?"
+    nudges:
+      - "Why not start with their dashboard? It would be ready tomorrow."
+      - "Who should read the letters, and how many?"
+      - "What would be on your desk by Friday?"
+    listen:
+      - Reads real outputs first, about 100 varied ones, before choosing any metric
+      - Chooses cases on purpose, with refusals, partial payments, rare policies and other languages
+      - Writes down the first error in each letter, then groups and counts the errors
+      - Uses the domain experts for judgement, and has at least two people label the same letters
+      - Ranks failures by harm as well as by frequency
+      - Delivers something concrete by Friday, such as a ranked list of failures with examples
+    strong: |
+      "I would put the dashboard aside. A 3.8 for coherence tells nobody what to fix, and I doubt that coherence is how these letters fail.
+
+      First I need drafts. I take about 100 old claims and generate the letters. I do not draw them purely at random, because then 80 would be simple approvals. I want refusals, partial payments, rare policies, several languages, and some with missing data. I keep a separate random sample for an honest overall rate later.
+
+      On Tuesday and Wednesday, I read them with one senior handler. For each letter, we write one sentence about the **first** thing that is wrong. No categories yet. The handler sees what I cannot, for example that this policy has a different appeal period. Then a second handler labels 30 of the same letters, without seeing our notes. Where they disagree, our rule is unclear,
+      and no model can learn an unclear rule.
+
+      On Thursday, we group and count. I expect groups such as wrong amount, wrong rule quoted, missing or wrong appeal date, cold tone. Then I rank them by frequency **and** harm. An appeal date that is wrong in one letter of fifty beats a clumsy sentence in every third, because a person can lose a legal right.
+
+      On Friday, the team gets one page: the failure types with counts, two examples of each, and which can be fixed today. Some will be simple bugs in the template. Those need a fix, not an eval."
+    redflags:
+      - Accepts the 1 to 5 scores as a start
+      - Lets a model do the first reading of the errors
+      - Plans four weeks of labelling before any result
+  - minutes: 10
+    ask: "Your list says: wrong amount 4 percent, wrong or missing appeal deadline 3 percent, wrong policy rule quoted 7 percent, and an unkind tone in refusals 15 percent. For each one, how will you test it automatically?"
+    nudges:
+      - "Which of these need a model as a judge at all?"
+      - "Could you make some of these errors impossible, so that you do not have to measure them?"
+      - "Where do the test cases come from, and how many of each?"
+    listen:
+      - Checks amounts and deadlines with code against the claim record
+      - Suggests that code should fill in amounts and dates, so the model cannot write them freely
+      - Splits the policy rule error into a rule that does not exist, does not apply, or does not support the reason
+      - Uses a model judge only for meaning and tone, with one yes-or-no question for each judge
+      - Includes opposite cases, such as a correct refusal that must stay firm
+      - Keeps a held-out part, split by claim or policy so that near copies are not on both sides
+    strong: |
+      "The cheapest grader that can see the error wins.
+
+      **Amount and deadline**: no model needed. The claim system knows the amount. The deadline is a rule: decision date plus the period for this policy. Code reads both from the letter and compares. But I would go further. Why does the model write them at all? It should write a placeholder, and code fills it in. Then the check remains as a safety net, and I expect zero.
+
+      **Policy rule** is really three questions. Does the quoted rule exist in this customer's policy version? Code can check that. Does it apply to this treatment, and does it support the reason in the letter? That needs reading, so a model judge gets the rule, the claim and the letter, and answers one question with pass or fail and a reason.
+
+      **Tone**: also a judge, but not 'is it kind, 1 to 5'. With the handlers, I would write four yes-or-no checks: states the decision in the first two sentences, does not blame the customer, says what they can do next, uses no unexplained legal term.
+
+      For the data, I want perhaps 50 cases for each type, from real claims, plus a random slice of 300. I add opposite cases. If I test only for kindness, we will get letters so soft that people do not understand that they were refused. That is worse.
+
+      Letters from one policy family look alike, so I split by family. Half is for development, and the other half we look at only before a release."
+    redflags:
+      - Uses a model judge to check a date or an amount
+      - Asks one judge for one overall quality score
+      - Has no case where the current behaviour is already right
+  - minutes: 10
+    ask: |
+      "You built the judge for policy rules. To check it, the handlers labelled 200 letters: 180 good and 20 bad. The judge passes 178 of the good ones. It also passes 16 of the 20 bad ones. A colleague writes in the report: 'The judge agrees with experts 91 percent of the time.' Comment."
+    nudges:
+      - "Is 91 correct? Is it good?"
+      - "What would a judge score if it always said pass?"
+      - "How do you make it better without fooling yourself?"
+    listen:
+      - Confirms the arithmetic, 182 of 200, and says that a judge that always passes would get 90
+      - Reports that the judge finds only 4 of 20 bad letters, so 20 percent
+      - Says that only 20 bad examples give a very rough estimate, and asks for more bad ones
+      - Reads the 16 missed letters and looks for causes, such as missing policy text in the judge's input
+      - Tunes on one labelled part and reports on another
+      - Fixes the judge's model version, and checks it again after changes
+    strong: |
+      "The arithmetic is right: 178 plus 4 is 182 of 200, so 91. But a judge that says 'pass' to everything gets 180 of 200, which is 90. So this judge is one point better than a rubber stamp.
+
+      The two numbers that I want are separate. Of the good letters, it passes 178 of 180, about 99 percent. Of the bad letters, it catches 4 of 20. That is 20 percent. The second number protects the customers, and it is terrible. With this judge, our dashboard would be green while four of five bad letters go through.
+
+      Then I read the 16 that it missed. My first suspect is the input. If the judge does not get the text of the policy version, it cannot know that the rule is wrong, and it rewards fluent writing. My second is the question. 'Is the rule correct?' is vague. 'Does the quoted text contain the reason for refusal that is given in the letter?' is a question that one can answer.
+      I would also give it a few borderline examples with the handler's reason.
+
+      To avoid fooling myself, I split the labels. I tune on one part and report on the other. And 20 bad examples are too few: 4 of 20 could easily be 6 percent or 44. I would collect at least 60 more bad ones, from our error analysis and from mistakes that handlers write on purpose, reported separately.
+
+      Then I pin the version of the judge model. Until it catches most of the bad letters, people check this failure type, and I say that in the report."
+    redflags:
+      - Accepts 91 percent as good
+      - Calculates the numbers but does not say what they mean for customers
+      - Tunes the judge prompt on all 200 letters and then reports on the same 200
+  - minutes: 10
+    ask: |
+      "Two weeks later. Version B has a new prompt. On your 400 test cases, version A passes 344 and version B passes 352. In detail, 28 cases got better and 20 got worse. Of those 20, three now have a wrong appeal deadline. The product manager wants to ship B today. 'It is better, 88 against 86.' Your call."
+    nudges:
+      - "Could the 2 points be luck?"
+      - "Would you ship it if the three deadline cases were tone cases?"
+      - "How do you say no without being the person who always says no?"
+    listen:
+      - Says do not ship, and names the deadline cases as the reason that is enough alone
+      - Compares in pairs, 28 better against 20 worse, and says that this difference can easily be chance
+      - Knows that no significant difference is not proof of equality
+      - Asks how a deadline can be wrong if code fills it in, so looks for the cause in the pipeline
+      - Offers a quick way forward, such as a fix, a rerun and a small release with limits
+      - Repeats unstable cases, because outputs vary from run to run
+    strong: |
+      "Not today, and the average is not the reason. Three letters now give a wrong appeal deadline, and they were right before. We agreed that this is a hard block. If a customer misses an appeal because of us, eight better letters do not balance it. I would say no even if B had 95 percent.
+
+      It also surprises me. Code fills in the deadline. So how can a prompt change break it? My guess is that the new prompt makes the model write a date in the text, next to the placeholder. That is a hole in our pipeline, so it is good that we found it. The fix is small: reject any letter with a date that did not come from code.
+
+      Now the average. 86 to 88 sounds like progress. But both versions saw the same cases, so only the 48 that changed tell us something: 28 better, 20 worse. If I throw a fair coin 48 times, a split at least this uneven happens about 30 percent of the time. So I cannot say that B is better. I also cannot say that they are equal. The test is simply too small for a difference of
+      2 points.
+
+      So I would tell the product manager: 'Give me until tomorrow. I fix the date, run the changed cases five times each, and we read the other 17 that got worse. If the deadlines are clean and there is no pattern in the 17, B goes to 5 percent of the letters on Thursday.' That is a date, not a refusal. And the three cases stay in the blocking set forever."
+    redflags:
+      - Ships because the average rose
+      - Says "not significant, so it is the same"
+      - Blocks the release without saying what would unblock it
+  - minutes: 10
+    ask: |
+      "You launched. 6,000 letters go out each day. You have two reviewers, who can check 40 letters each. Assume that 1 percent of the letters have a serious error, that your judge now catches 80 percent of those, and that it wrongly flags 5 percent of the good ones. Plan their day."
+    nudges:
+      - "How many flags will the judge raise? How many of them are real?"
+      - "If reviewers look only at flagged letters, what will you never learn?"
+      - "The handler already checks each draft. Is that not enough?"
+    listen:
+      - Calculates about 48 true flags and about 297 false ones, so about 345 a day
+      - Says that only about 14 percent of flags are real, and that 80 reviews cannot cover them
+      - Raises precision or ranks flags by harm, with code checks first, rather than asking for ten more reviewers
+      - Keeps a part of the capacity for a random sample, to estimate the true rate and what the judge misses
+      - Does not trust the handler's check blindly, and measures edits and planted errors
+      - Feeds confirmed errors back into the test set
+    strong: |
+      "First the arithmetic. One percent of 6,000 is 60 bad letters. The judge catches 80 percent, so 48. It also flags 5 percent of the 5,940 good ones, about 297. So 345 flags a day for 80 reviews, and only 14 percent of the flags are real. If I send that queue to the reviewers, they find nothing in six of seven letters and stop looking carefully by Wednesday.
+
+      So I do three things. Everything that code can check, code checks for all 6,000: amounts, dates, rule numbers. A failure stops the letter before it is sent. That needs no reviewer. For the rest, I rank the flags by harm. A refusal for expensive treatment comes before a tone problem in an approval. I give 60 reviews to the top of that list. And I work on the 5 percent: at 1 percent
+      false flags, the same judge would raise about 107 a day, not 345.
+
+      The other 20 reviews go to letters at **random**, without showing the judge's verdict. This is the only honest number that I have. In a month of 20 working days, that is 400 letters. If the true rate is 1 percent, the margin is about 1 point. That is rough, but it would show a jump to 4 percent. It also shows what the judge misses.
+
+      The handler's check helps, but people approve fluent text. So I measure it: how often do they edit, and how fast do they click? With their manager's agreement, I would plant a few known errors in a training queue, and see how many are caught.
+
+      Every confirmed error becomes a test case that week."
+    redflags:
+      - Sends all flags to the reviewers without counting them
+      - Reviews only flagged letters
+      - Relies on the human in the loop as the full answer
+  - minutes: 5
+    ask: "The chief risk officer has two minutes before a board meeting. She asks: 'Is it safe?' Speak to her."
+    nudges:
+      - "The board will ask for one number. Which one?"
+      - "What is still not covered?"
+    listen:
+      - Gives a direct answer first, with its limits
+      - Uses one or two numbers with their uncertainty, in plain words
+      - Says what stops a bad letter today, and what could still get through
+      - Names who can stop the system, and how fast
+      - Asks for one thing or states the next checkpoint
+    strong: |
+      "It is safe enough to continue at today's size, and I would not yet extend it to hospital claims. Let me give you the reasons.
+
+      Amounts and appeal deadlines are not written by the AI. They come from your claims system, and a letter that does not match is stopped. Since launch, that has stopped 31 letters.
+
+      What can still go wrong is the explanation. Each day, your reviewers read 20 letters chosen by chance. In the last month, that was 400 letters, and 3 had a serious error in the reasoning. So our best estimate is a little under 1 percent, and it could be as high as about 2. For comparison, we asked them to read 400 older letters written by people, and there it was 7. I would
+      not claim that the assistant is better, because the numbers are small. I can say that we see no sign that it is worse.
+
+      If the board wants one number, use this: 3 serious errors in 400 letters checked at random.
+
+      Your head of claims can switch it off in a minute, and handlers go back to the old templates. We tested that in November.
+
+      I need one thing. Before we add hospital claims, I want two more weeks and one senior handler for a day each week, because our tests do not cover those policies well yet."
+    redflags:
+      - "Says yes without a number, or gives a score that she cannot interpret"
+      - Hides what is not covered
+      - Claims to be better than people from a tiny sample
+debrief: |
+  The interviewer gave you three numbers that look good and are not: **91 percent agreement, 88 against 86, and an 80 percent catch rate**. Each needs the same reflex. Ask what a stupid system would score, how many cases really changed, and how many bad cases exist at all.
+
+  Do the arithmetic aloud. `178 + 4 = 182`. `28 against 20`. `48 + 297 = 345`. A candidate who calculates in front of the interviewer is trusted more than one who names five frameworks.
+
+  The figures in the last answer (31, 3 of 400, 7 of 400) are invented for the exercise. In a real interview, use your own or say "suppose". The shape is what matters: answer, number, gap, off switch, request.
+
+  Next practice: explain stage 3 to someone who has never heard of true positives. If they can tell you why 91 is bad, you can pass this round.

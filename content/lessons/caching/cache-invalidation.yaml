@@ -1,0 +1,307 @@
+id: cache-invalidation
+track: caching
+title: Invalidation, TTLs and stale reads
+minutes: 40
+hook: |
+  A retailer corrects a price at 09:00. The database is right within milliseconds. The admin screen is right. At 09:20 support
+  gets a call: "It says 100 on my phone. I refresh, it says 90. I refresh again, it says 100."
+  Nothing is broken in any single part. The price lives in **four places**, and only two of them were told.
+predict:
+  q: |
+    The code commits the new price and then deletes the Redis key, in the right order, with no errors.
+    Cache misses are filled from a read replica. How can the old price still end up in Redis?
+  a: |
+    The replica is slightly behind. A reader misses right after the delete, reads the **old** price from the lagging replica, and
+    stores it with a fresh expiry. The delete worked. The refill undid it.
+layers:
+  child: |
+    You tell your friends that the party moved to Saturday. One friend was away and still says Friday to everyone who asks.
+    You must reach every friend who repeats the news. Or you agree that nobody trusts news older than one day.
+  client: |
+    To be fast, we keep copies of your prices in several places. When a price changes, each copy must be replaced. We send a message
+    to replace them at once, and each copy also has a time limit in case a message is lost. For each kind of data we
+    agree with you on the longest time an old value may be seen.
+  engineer: |
+    A TTL bounds staleness without knowing about writes. Explicit invalidation makes it short in the normal case, but messages can be lost,
+    can arrive late, and can race with a refill. So combine them: delete after commit, reject refills older than the last
+    known version, and keep a TTL as the backstop. Then measure the inconsistency you still have.
+diagram:
+  caption: Two ways to tell the cache, and one race that beats both
+  nodes:
+    - { id: writer, label: Writer, x: 0, y: 1, kind: service }
+    - { id: primary, label: Primary DB, x: 1, y: 2, kind: store }
+    - { id: cdc, label: Change log reader, sub: tails the commit log, x: 2, y: 1, kind: compute }
+    - { id: cache, label: Redis, sub: value + version, x: 2, y: 0, kind: store }
+    - { id: replica, label: Read replica, sub: slightly behind, x: 3, y: 2, kind: store }
+    - { id: reader, label: Reader, x: 4, y: 1, kind: service }
+  edges:
+    - { from: writer, to: primary, label: 1 commit }
+    - { from: writer, to: cache, label: 2 delete }
+    - { from: primary, to: cdc, label: log }
+    - { from: cdc, to: cache, label: delete again }
+    - { from: primary, to: replica, label: lag, dashed: true }
+    - { from: reader, to: replica, label: miss }
+    - { from: reader, to: cache, label: refill, dashed: true }
+  steps:
+    - { focus: [writer, primary, cache], say: "The writer commits, then deletes the key. If it crashes between the two, the cache is never told." }
+    - { focus: [primary, cdc, cache], say: "A process that reads the database's commit log sends the delete too. It cannot miss a commit, whichever program wrote it." }
+    - { focus: [reader, replica], say: "A reader misses. It reads the replica, which has not applied the commit yet, and gets the **old** value." }
+    - { focus: [reader, cache], say: "It refills the cache with that old value. Both deletes have already happened, so nothing will correct it." }
+    - { focus: [cache], say: "The defence is a **version** next to the value. Redis refuses a refill that is older than the last version it was told about. The TTL is the last safety net." }
+sections:
+  - h: Start with a staleness budget
+    md: |
+      "Cache invalidation is hard" is not an answer. A number is. For each kind of data, ask the business: *how long may somebody see the
+      old value, and what does it cost?*
+
+      | Data | Old value costs | Budget | Method |
+      |---|---|---|---|
+      | Like count | Nothing | Minutes | TTL only |
+      | Product text | A little confusion | 1-5 minutes | TTL + delete on write |
+      | Price on a page | A complaint | Seconds | Delete + version + short TTL |
+      | Price at payment | Money, perhaps a legal problem | Zero | Read the database |
+      | Revoked access | A security incident | About a second | Very short TTL, or no cache |
+
+      The fourth row is the one interviewers wait for. The same field can have two budgets. **The cached value is for display; the decision
+      uses the source of truth.**
+  - h: "Who sends the delete?"
+    md: |
+      **The application**, after commit. Easy and fast. It misses writes made by other programs, by hand-run SQL, and by a process that
+      dies between commit and delete.
+
+      **The database's own log.** Change data capture (CDC) reads the log that the database already writes for recovery. Every
+      committed change appears there, in order, whichever program made it. It adds a component, and some delay.
+
+      **Nobody.** The TTL ends it.
+
+      Good systems use all three: the app for speed, the log for completeness, the TTL for everything you did not think of. Never delete
+      *inside* the transaction. Another reader can refill the old value before your commit is visible, and if the transaction rolls back you deleted for nothing.
+  - h: The refill race, and how to win it
+    md: |
+      The dangerous actor is not the writer. It is the **reader holding an old value**. Three defences, weakest first:
+
+      1. **Delete again after a delay** longer than the usual replica lag ("delayed double delete"). It is cheap, and it is a guess about time.
+      2. **Leases.** On a miss, the cache gives the reader a token. A delete cancels all tokens for that key, and a refill
+         with a cancelled token is refused. The cache-stampede lesson shows this in Facebook's memcache.
+      3. **Versions.** Store the row's version with the value, and accept only newer versions. A delete must then leave a **tombstone**:
+         a small marker that says "version 42 exists, no value here". A plain `DEL` forgets the version, and the next
+         late refill gets in.
+    reveal:
+      q: "Would refilling from the primary instead of a replica remove the race?"
+      a: |
+        It removes the replica-lag version, which is the common one. The other version remains: a reader reads the old value
+        *before* the commit, pauses, and stores it *after* the delete. It is far rarer, and a version check stops both.
+  - h: "When one change touches thousands of keys"
+    md: |
+      A category is renamed, and 40,000 cached pages show the name. Finding them with `KEYS` or `SCAN` is slow and racy. Plan for it when you design the keys:
+
+      - **Version in the key.** Keep `cat:7:v` as a counter and build keys such as `page:cat7:v12:...`. Increase the counter and all old
+        keys are unreachable at once. They leave memory through expiry. The price is one more read per request, and a burst of misses.
+      - **Tags.** Store which keys depend on which entity, then delete by tag. Content delivery networks call this surrogate keys or cache tags.
+      - **Content hash in the name.** `app.9f3c.js` never changes, so it never needs invalidating. The best invalidation is none.
+  - h: Copies you forgot
+    md: |
+      List every layer: browser, content delivery network, in-process cache on each server, Redis, database replica. Deleting the Redis key fixes one of them.
+
+      In-process caches are the usual cause of "it changes when I refresh", because each server has its own copy. You can broadcast deletes with Redis
+      Pub/Sub, but Pub/Sub is at most once: a server that is reconnecting **misses the message for ever**. So keep the local TTL at a few seconds, and treat the
+      broadcast as an improvement. Redis client-side caching (`CLIENT TRACKING`) has the same rule: if the
+      invalidation connection drops, flush the local cache.
+real:
+  name: Meta measures its cache consistency from outside
+  md: |
+    In June 2022 Meta's engineers published *Cache made consistent*. They built a service called **Polaris** that knows almost nothing
+    about the cache's internals. It receives the same invalidation events as a cache server, then acts as a client and asks every cache replica
+    whether it still shows something older. It reports violations over windows such as one, five and ten minutes, so short delays are not confused with real bugs.
+    The post says TAO's consistency improved from 99.9999 percent to 99.99999999 percent by this kind of measure. The
+    lesson is not the number of nines. **You cannot fix stale entries that you do not measure.**
+numbers:
+  - { n: "4", what: "places a value often lives outside the database: browser, CDN, process, Redis" }
+  - { n: TTL ÷ 2, what: "average time a missed delete stays visible, if entry ages are spread evenly" }
+  - { n: "99.9999 → 99.99999999%", what: "TAO cache consistency, as reported by Meta in 2022" }
+say: |
+  "First I ask how old each value may be, because a like count and a price at payment have different answers. For display data I delete the key after
+  the commit and keep a TTL as a backstop. The hard case is a reader that took the old value before the delete and stores it afterwards, often because it read a lagging replica.
+  I close that with a version on each entry, so the cache refuses older refills. If several programs write the table, I send deletes from the database log instead of trusting each
+  application. For decisions such as charging a card, I read the source of truth. And I sample cached entries against the database, so we
+  know our real stale rate."
+traps:
+  - "Deleting the key inside the database transaction, before the commit is visible."
+  - "Relying on Pub/Sub alone to clear in-process caches. It does not retry, and a disconnected server never hears it."
+  - "Making the TTL very short to feel safe. You have moved the problem to the database's load."
+  - "Forgetting that the browser and the CDN are caches, and that you cannot delete from a customer's browser."
+cards:
+  - { q: "What does a TTL guarantee that explicit deletes do not?", a: "An upper limit on staleness, even when an invalidation is lost." }
+  - { q: "What is the refill race?", a: "A reader fetches the old value, the writer commits and deletes, and then the reader stores the old value." }
+  - { q: "Why must a versioned cache store a tombstone instead of deleting?", a: "A delete also forgets the latest version, so a late old refill would be accepted." }
+  - { q: "Why invalidate from the database log?", a: "Every commit appears there, whichever program wrote it, even if the application died after commit." }
+  - { q: "How do you invalidate 40,000 keys at once?", a: "Put a version number in the key and increase it. The old keys become unreachable and expire." }
+  - { q: "Price flips between old and new on refresh. Where do you look first?", a: "At per-server copies: in-process caches behind the load balancer." }
+links:
+  - { t: "Cache made consistent (Meta Engineering, 2022)", u: "https://engineering.fb.com/2022/06/08/core-infra/cache-made-consistent/" }
+  - { t: "Redis client-side caching reference", u: "https://redis.io/docs/latest/develop/reference/client-side-caching/" }
+games:
+  - id: lagging-refill
+    type: order
+    title: Rebuild the race that hides after a correct delete
+    level: 4
+    prompt: "The code is right: commit, then delete. The price goes from 100 to 90, and the cache still ends up with 100. Put the events in order."
+    items:
+      - "The writer commits price 90 on the primary"
+      - "The writer deletes the cache key"
+      - "Reader A asks the cache and misses"
+      - "Reader A asks a replica that has not applied the commit, and gets 100"
+      - "Reader A stores 100 in the cache, while the replica is still behind"
+      - "The replica catches up, so every database copy now says 90"
+      - "Reader B hits the cache and sees 100"
+    why: "The delete was not lost. It was **undone** by a refill with old data. After the replica catches up, the only wrong copy is the cache, so nothing in the database looks suspicious."
+    hint: "A reader can only miss if something removed the key first."
+  - id: versioned-set
+    type: fill
+    title: Refuse the late refill
+    level: 5
+    lang: lua
+    prompt: |
+      Each entry is a hash with `version` and `value`. A reader calls this script to store what it loaded. A writer that commits version 42 stores a marker
+      with **version 42 and no value**, and the next reader must be able to replace it with the real version 42. Complete the script and the rule.
+    text: |
+      -- KEYS[1] entry   ARGV[1] version   ARGV[2] value   ARGV[3] ttl in seconds
+      local current = redis.call('HGET', KEYS[1], '___1___')
+      if current and tonumber(current) ___2___ tonumber(ARGV[1]) then
+        return 0
+      end
+      redis.call('HSET', KEYS[1], 'version', ARGV[1], 'value', ARGV[2])
+      redis.call('___3___', KEYS[1], ARGV[3])
+      return 1
+
+      -- On a write, never call DEL. Store a ___4___ with the new version.
+    blanks: [[version], [">"], [EXPIRE, expire], [tombstone]]
+    bank: [">=", "<", "<=", value, PERSIST, lease]
+    why: |
+      With `>=`, the reader that loads version 42 is refused because the marker already says 42, and the key can never be filled again. With `>`, only
+      *older* versions are refused. `DEL` would erase the marker, and version 41 could return.
+    hint: "Test your comparison with a marker at version 42 and a reader that also has version 42."
+  - id: new-label-old-page
+    type: bug
+    title: Old content with a new label
+    level: 5
+    lang: python
+    prompt: |
+      This code invalidates a whole category at once by raising a version number in the key. All reads use the primary database. Still, a few times a week, a category page shows the old name
+      for an hour after a rename. Which line allows it?
+    code: |
+      def page_key(cat_id):
+          version = redis.get(f"cat:{cat_id}:version") or "0"
+          return f"page:{cat_id}:v{version}"
+
+      def category_page(cat_id):
+          cached = redis.get(page_key(cat_id))
+          if cached:
+              return cached
+          html = render(db.load_category(cat_id))
+          redis.set(page_key(cat_id), html, ex=3600)
+          return html
+
+      def rename_category(cat_id, name):
+          db.rename_category(cat_id, name)
+          redis.incr(f"cat:{cat_id}:version")
+    bug: "    redis.set(page_key(cat_id), html, ex=3600)"
+    fix: |
+      Build the key **once, before** you read the database, and store under that key:
+      ```python
+      key = page_key(cat_id)
+      cached = redis.get(key)
+      if cached:
+          return cached
+      html = render(db.load_category(cat_id))
+      redis.set(key, html, ex=3600)
+      return html
+      ```
+    why: |
+      `page_key` reads the version again when it stores. If the rename happens while the page is rendering, the old page is saved under the **new** version, and everyone reads it for an hour. With the key taken first, the worst case is
+      the reverse: a page stored under the old version, which nobody will read again. Always take the version before the data, so that a mistake is wasted and not served.
+    hint: "How many times does one cache miss read the version? What can happen between those reads?"
+  - id: stale-population
+    type: estimate
+    title: How many prices are wrong right now?
+    level: 5
+    prompt: |
+      A service writes 2,000 rows a second, and every row is cached. One cache delete in 10,000 fails without an alert. The TTL is one hour.
+      When a write happens, the cached entry's age is equally likely to be anything from 0 to 60 minutes. Nobody rewrites the same row soon after.
+      In a steady state, about how many cached entries are wrong at any moment?
+    calc: "2000 * (1/10000) * 3600 / 2"
+    answer: 360
+    unit: entries
+    within: 1.4
+    steps:
+      - "Failed deletes: `2,000 / 10,000 = 0.2` a second."
+      - "Each wrong entry survives for the *rest* of its TTL. With evenly spread ages, that is 30 minutes on average: `1,800` seconds."
+      - "Entries wrong at once = arrival rate × average time in the system: `0.2 × 1,800 = 360`."
+      - "Using the full hour gives 720. That is the worst case for age, not the average."
+    why: "This is Little's law used on bugs. A 99.99 percent success rate still leaves hundreds of wrong prices, all day. Halving the TTL halves them; retrying failed deletes removes almost all."
+  - id: revoke-access
+    type: choice
+    title: The access that must disappear
+    level: 5
+    prompt: |
+      A client's security team requires this: when an administrator removes a user's access, all 40 servers refuse that user **within 2 seconds, also when messages are lost**.
+      If a cache cannot be checked, denying the request is acceptable. Permission checks run 50,000 times a second. Which design meets the rule?
+    options:
+      - { t: "In-process cache with a 5-minute TTL. On a change, publish a delete to all servers with Redis Pub/Sub", why: "Pub/Sub is at most once. A server that reconnects at the wrong moment keeps granting access for up to 5 minutes." }
+      - { t: "In-process cache with a 1-second TTL over Redis. The removal is reported as done only after Redis confirms the change, and is retried until it does", ok: true, why: "The bound comes from the clock, not from a message. After Redis is updated, every local copy is gone within a second." }
+      - { t: "Redis entries with a 1-hour TTL, deleted by a reader of the database log that is usually 200 ms behind", why: "\"Usually\" is not a bound. When the log reader stops or falls behind, access stays for up to an hour." }
+      - { t: "Put the permissions in a signed token that lasts 15 minutes, so that no lookup is needed", why: "This is fast because nobody checks. A removed user keeps a valid token for up to 15 minutes, unless you add a lookup." }
+    why: "When a rule says *within N seconds, also when messages are lost*, only a time limit can guarantee it. Messages make the normal case faster. Clocks give the guarantee."
+  - id: flipping-price
+    type: sim
+    title: "Client call: \"your site shows two prices\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A retail client calls at 09:20. A price was corrected at 09:00, and some shoppers still see the old one. Find the layer, contain it, and keep the client's confidence."
+    meters:
+      - { id: trust, label: Client trust, start: 60 }
+      - { id: exposure, label: Wrong prices in view, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "Dana, head of e-commerce: \"It says 100, I refresh, it says 90, I refresh, it says 100 again. Are we selling at the wrong price?\""
+        choices:
+          - { t: "\"Let me check one thing first: which price does checkout charge?\" Then test an order", to: s2, fx: { trust: 15 }, say: "Checkout reads the database and charges 90. No customer is being overcharged. Dana relaxes a little: the damage is confusion, not money." }
+          - { t: "\"It's a cache. It will fix itself soon.\"", to: s1b, fx: { trust: -25 }, say: "Dana: \"How soon? And what are we charging people?\" You do not know either answer yet." }
+          - { t: "Clear all of Redis at once, then answer her", to: s1b, fx: { trust: -10, exposure: 5 }, say: "The database load triples for four minutes and pages slow down. The price still flips." }
+      s1b:
+        text: "The price still flips, and Dana wants to know what shoppers are being charged."
+        choices:
+          - { t: "Place a test order to see the charged price, and tell her the result", to: s2, fx: { trust: 10 }, say: "Checkout charges 90. You now know the real impact." }
+          - { t: "Offer to take the shop offline until you understand it", to: closed, fx: { trust: -40, exposure: -70 }, say: "The shop closes for 50 minutes over a display problem." }
+      s2:
+        text: "Redis holds 90. The CDN does not cache this page. The value alternates between refreshes on **one** phone. What does that tell you?"
+        choices:
+          - { t: "Call each application server directly and compare the prices", to: s3, fx: { trust: 5 }, say: "Three of twelve servers answer 100. Each server has its own in-process cache, and those three missed the delete message during a network interruption at 09:00." }
+          - { t: "Ask shoppers to clear their browser cache", to: s2b, fx: { trust: -15 }, say: "A browser copy would show the *same* old value each time. This one alternates, so different servers are answering." }
+      s2b:
+        text: "Clearing the browser changed nothing. Dana is watching the clock."
+        choices:
+          - { t: "Compare the servers one by one", to: s3, fx: { trust: 5 }, say: "Three of twelve answer 100 from their in-process cache." }
+          - { t: "Wait. The local TTL must end at some point", to: slow, fx: { trust: -25 }, say: "The local TTL is 24 hours. Somebody set it before launch and forgot it." }
+      s3:
+        text: "You found it: three servers, a local TTL of 24 hours, and one lost message. Shoppers still see it. What now?"
+        choices:
+          - { t: "Restart those three servers one at a time, then check all twelve", to: s4, fx: { exposure: -70, trust: 10 }, say: "Their local caches start empty and fill from Redis. All twelve now answer 90." }
+          - { t: "Publish the delete message again and tell Dana it is fixed", to: s3b, fx: { trust: -5, exposure: -40 }, say: "Two servers hear it. The third never subscribed again after the interruption." }
+      s3b:
+        text: "Dana: \"I just saw 100 again.\""
+        choices:
+          - { t: "Say you spoke too early, restart the server that is left, and check all twelve", to: s4, fx: { exposure: -30, trust: 5 }, say: "This time you verified before you said it." }
+          - { t: "Say it must be her browser", to: lost, fx: { trust: -45 }, say: "She sends a screenshot from another phone. It is server nine." }
+      s4:
+        text: "All prices are right. Dana asks: \"How do I know this will not happen on Black Friday?\""
+        choices:
+          - { t: "\"The local copy will last 5 seconds instead of a day, so a lost message costs 5 seconds. We will also compare cached prices with the database every minute, and alert.\"", to: win, fx: { trust: 20 }, say: "She repeats it to her director in one sentence. That is how you know it was clear." }
+          - { t: "\"We will make sure the messages are always delivered.\"", to: partial, fx: { trust: -10 }, say: "You promised something Pub/Sub does not do. The next network interruption will prove it." }
+      win: { text: "Impact first, then evidence, then containment, then a **time limit** that does not depend on a message arriving.", end: win }
+      partial: { text: "Today is fixed. The design still depends on a message that can be lost.", end: partial }
+      slow: { text: "Shoppers saw two prices until somebody restarted the servers the next morning.", end: fail }
+      closed: { text: "The cure cost more than the problem. Checkout had been right all along.", end: fail }
+      lost: { text: "Blaming the client for a server problem ended the conversation, and her team opened a review of your contract.", end: fail }
+    why: "A value that *alternates* means several copies behind a load balancer. A value that is *steadily* old points to one shared copy or a browser. Ask about the money before you look for the cause."

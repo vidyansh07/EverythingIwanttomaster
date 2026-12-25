@@ -1,0 +1,286 @@
+id: sp-orbits
+track: space
+title: Orbits, coverage and latency
+minutes: 30
+hook: |
+  A mine in the desert runs its support calls over a satellite link. Everyone talks over everyone else, because each
+  reply takes more than half a second to arrive. The provider offers to sell them ten times the bandwidth.
+  The mine pays, and the calls are exactly as bad as before. **Nobody asked how high the satellite was.**
+predict:
+  q: |
+    A satellite at 550 km moves at 7.6 km/s. A dish can use it only when it is at least 25 degrees above the horizon.
+    Roughly how long can one dish use one satellite, and what does that mean for the number of satellites you need?
+  a: |
+    About **4.5 minutes** at best, for a pass directly overhead. At any moment one satellite serves a circle of roughly 940 km
+    radius. Covering the whole Earth with such circles needs at least 184 of them even with perfect packing. Real circles
+    overlap and one satellite in view is not enough capacity, so real systems use many more.
+layers:
+  child: |
+    Think of a lamp above a field. Hold it low and it is bright and near, but it lights a small circle, so you need many lamps.
+    Hold it very high and one lamp lights almost half the field, but it is far away. Low lamps also have to keep running
+    around the Earth, or they fall down.
+  client: |
+    High satellites cover a third of the planet each and stay still in the sky, but every reply takes about half a second.
+    Low satellites answer about as fast as a home broadband line, but they race past, so you need hundreds or thousands and
+    a system that hands you from one to the next. If your work is conversation, buy low. If it is broadcast, high is cheaper.
+  engineer: |
+    Altitude fixes orbital speed, period, footprint and the floor on propagation delay. Low orbit trades delay for
+    satellite count, handovers and drag. Inclination sets which latitudes are served. Capacity and latency are separate axes:
+    more bandwidth cannot lower a delay that comes from distance.
+diagram:
+  caption: Same request, two altitudes. The distance is the delay.
+  nodes:
+    - { id: leo, label: LEO satellite, sub: 550 km, x: 1, y: 2, kind: service }
+    - { id: geo, label: GEO satellite, sub: 35786 km, x: 2, y: 0, kind: service }
+    - { id: dish, label: Your dish, x: 0, y: 3, kind: actor }
+    - { id: gw, label: Ground station, x: 3, y: 3, kind: compute }
+    - { id: web, label: Internet, x: 4, y: 3, kind: external }
+  edges:
+    - { from: dish, to: geo, label: about 119 ms up }
+    - { from: geo, to: gw, label: about 119 ms down }
+    - { from: dish, to: leo, label: about 2 ms up }
+    - { from: leo, to: gw, label: about 2 ms down }
+    - { from: gw, to: web }
+  steps:
+    - { focus: [dish, geo], say: "The request climbs 35,786 km at the speed of light. That alone takes about 119 ms." }
+    - { focus: [geo, gw, web], say: "It comes down again: another 119 ms. The request has now crossed the distance twice." }
+    - { focus: [web, gw, geo, dish], say: "The reply makes the same trip. Four crossings give **477 ms** before any server or queue adds time." }
+    - { focus: [dish, leo, gw], say: "At 550 km the same four crossings take **7 ms** with the satellite overhead. Now queues and ground fibre dominate." }
+sections:
+  - h: One number decides almost everything
+    md: |
+      A satellite is falling around the Earth. Lower means stronger gravity, so it must move faster. Once you pick the
+      altitude, physics gives you the rest:
+
+      | Orbit | Altitude | One lap | Round trip, satellite overhead | Radius served above 25° |
+      |---|---|---|---|---|
+      | **LEO** (low) | 550 km | 95 min | 7 ms | 940 km |
+      | **LEO**, higher | 1,200 km | 109 min | 16 ms | 1,700 km |
+      | **MEO** (medium), GPS | 20,180 km | about 12 h | 269 ms | 5,800 km |
+      | **GEO** (geostationary) | 35,786 km | 24 h (one sidereal day) | 477 ms | 6,350 km |
+
+      The round trip counts **four** crossings: up and down for the request, up and down for the reply. Candidates often
+      count two and halve the answer. At GEO above the equator, one lap takes as long as one turn of the Earth, so the
+      satellite appears to hang still and a cheap fixed dish works.
+  - h: Latency is more than height
+    md: |
+      The table is a floor, not a prediction. Real latency adds:
+
+      - **Slant range.** Satellites are rarely overhead. At 25° elevation, a 550 km satellite is 1,123 km away: twice as far.
+      - **Ground path.** From the ground station to the server and back. Often larger than the space part.
+      - **Scheduling and queues.** Users share the radio channel in time slots, and buffers fill at busy hours.
+
+      High latency also hurts throughput. TCP can have only one window of unacknowledged data in flight, so
+      `throughput ≤ window / round trip`. A 64 KB window over a 600 ms path gives under 1 Mbit/s, whatever you pay for.
+      GEO operators placed proxies that acknowledge early on the user's behalf. Encrypted transports such as QUIC hide
+      their acknowledgements, so those proxies cannot help them. Window size and congestion control have to be right end to end.
+
+      Light in glass moves at about two thirds of its speed in vacuum. So over long distances, a low satellite path with
+      **laser links** between satellites can beat a fibre cable, even after climbing to orbit and back.
+    reveal:
+      q: Why does a trader care about lasers in LEO but not in GEO?
+      a: |
+        In LEO the climb costs about 1,100 km in total, which vacuum speed wins back after roughly 2,700 km of travel. In GEO the
+        climb costs about 72,000 km, nearly twice the distance around the Earth. Vacuum speed never wins that back.
+  - h: Coverage is geometry plus rotation
+    md: |
+      **Inclination** is the tilt of the orbit against the equator. It is also the highest latitude the satellite passes over. A 53°
+      orbit never flies over northern Norway. It does spend extra time near 53° north and south, where the track turns
+      around, which suits Europe and the northern United States. Polar orbits see every latitude, but crowd over the poles, where few people live.
+
+      The Earth turns under the orbit. In one 95-minute lap it turns about 24°, so the next pass crosses the equator 24° further
+      west. That is how one satellite can eventually see the whole planet, and why it cannot watch one city all day.
+
+      A **shell** is a set of satellites at one altitude and inclination, spread over many planes. Designers choose the
+      number of planes and satellites per plane so that the circles overlap at the worst latitude, not the average one.
+  - h: Orbits chosen for a reason
+    md: |
+      - **Sun-synchronous orbit (SSO).** Near-polar, about 97° to 99° at 500 to 800 km. The bulge of the Earth twists the orbital
+        plane by about 1° a day, matching the Earth's movement around the Sun. The satellite crosses each place at the same
+        local solar time, so shadows match between images. Used for Earth observation.
+      - **GEO.** Television, weather pictures of a whole hemisphere, and links where half a second is acceptable.
+      - **MEO.** Navigation. A few dozen satellites keep at least four in view almost everywhere.
+      - **LEO, inclined.** Interactive internet for the latitudes where most customers live.
+  - h: What low orbit costs you
+    md: |
+      Thin air still drags at 500 km, so satellites need propulsion and are replaced every few years. For about 35 of every 95 minutes
+      they can be in the Earth's shadow, so batteries cycle some 15 times a day. Handovers never stop.
+
+      Drag also has a benefit: dead satellites fall out. In January 2026 SpaceX said it would lower about 4,400 Starlinks
+      from about 550 km to about 480 km during the year. The company said this cuts the time a dead satellite needs to fall during
+      solar minimum from over four years to a few months. The price is more propellant and a smaller footprint per satellite.
+real:
+  name: Starlink's move from 550 km to 480 km
+  md: |
+    SpaceX announced on 1 January 2026 that every Starlink near 550 km would move to about 480 km. Its reason was safety: fewer
+    pieces of debris and fewer planned constellations below 500 km. By March 2026, trade press counted 652 satellites that had
+    finished the move and 972 still descending. Look at it as an engineer. Above 25° elevation the footprint radius falls from
+    about 940 to 840 km, which is about 20 percent less area. A move like that is only cheap when you already have far more satellites
+    than coverage alone requires.
+numbers:
+  - { n: 477 ms, what: "minimum GEO round trip through one satellite: four crossings of 35,786 km" }
+  - { n: 7 ms, what: "the same floor at 550 km, with the satellite overhead" }
+  - { n: 7.6 km/s, what: orbital speed at 550 km }
+  - { n: 95 min, what: "one lap at 550 km, or about 15 laps a day" }
+  - { n: "24°", what: how far west the next LEO pass crosses the equator }
+say: |
+  "I start with altitude, because it fixes the latency floor and the satellite count. A request and its reply cross the
+  distance to the satellite four times. At geostationary height that is about 480 milliseconds of pure physics. At 550 kilometres it is about 7,
+  so ground routing and queues matter more. The price of going low is that each satellite serves a small circle and is gone in a few
+  minutes, so you need hundreds for coverage, constant handovers, and replacements because of drag. Then I pick inclination from
+  where the customers are. And I keep bandwidth and latency apart: more bandwidth never fixes a delay that comes from distance."
+traps:
+  - "Counting two crossings instead of four for a round trip. The reply also goes up and down."
+  - "Saying that GEO is simply worse. For broadcast, three satellites and fixed dishes beat thousands of moving ones."
+  - "Quoting the physics floor as the latency a user will see. Queues, slant range and the ground path come on top."
+  - "Thinking a 53° shell covers the whole Earth. It barely serves high latitudes."
+cards:
+  - { q: "Why is the GEO latency floor about 477 ms and not 239 ms?", a: "The request goes up and down, and so does the reply: four crossings of 35,786 km." }
+  - { q: "What does orbital inclination limit?", a: "The highest latitude the satellite passes over." }
+  - { q: "Why do Earth observation satellites like sun-synchronous orbits?", a: "They pass each place at the same local solar time, so lighting is comparable between images." }
+  - { q: "Why can a LEO laser path beat a fibre cable?", a: "Light in vacuum is about 1.5 times faster than in glass. Over a long route that repays the climb." }
+  - { q: "Why does buying more bandwidth not speed up a small-window TCP transfer over GEO?", a: "Throughput is at most window divided by round-trip time. The window is the limit, not the link." }
+  - { q: "Name two costs and one benefit of drag in LEO.", a: "It costs propellant and shortens life. It also removes dead satellites and debris." }
+links:
+  - { t: "SpaceX lowering Starlink orbits (The Register, January 2026)", u: "https://www.theregister.com/2026/01/02/starlink_lower_orbits/" }
+  - { t: "RFC 3135: performance enhancing proxies for degraded links", u: "https://www.rfc-editor.org/rfc/rfc3135" }
+games:
+  - id: pick-the-orbit
+    type: sort
+    title: Which orbit does the job need?
+    level: 4
+    prompt: "Pick the orbit that fits each requirement best. Read for the deciding constraint, not the industry."
+    buckets: [Inclined LEO shell, Sun-synchronous LEO, MEO, GEO]
+    items:
+      - { t: "Remote control of cranes at 45° latitude, with a round trip under 80 ms", b: 0, why: "MEO and GEO break the latency limit on physics alone. The latitude suits an inclined shell." }
+      - { t: "Compare the shadows of one oil tank between images taken months apart", b: 1, why: "Shadows are comparable only when each image is taken at the same local solar time." }
+      - { t: "Send one identical TV signal to 40 million fixed rooftop dishes on one continent", b: 3, why: "Broadcast does not care about delay, and a satellite that stays still needs no tracking dish." }
+      - { t: "Keep at least four satellites in view of every phone with a fleet of about 30", b: 2, why: "In LEO that would take far more satellites. GEO satellites sit in one ring over the equator, which gives poor geometry and no polar cover." }
+      - { t: "Film the growth of one storm every 10 minutes, all day, with a single satellite", b: 3, why: "Only a satellite that turns with the Earth can stare at one place." }
+      - { t: "Map crops everywhere on land with one camera, always at about 10:30 local time", b: 1, why: "Near-polar with a fixed local time: that is the definition of sun-synchronous." }
+      - { t: "Multiplayer gaming for villages at 50° latitude, where many satellites are affordable", b: 0, why: "Interactive use needs low delay. Satellites at 53° spend extra time near 50°." }
+    why: "Look for the hard constraint: a delay limit forces LEO, a constant view forces GEO, equal lighting forces SSO, and wide cover with few satellites points to MEO."
+  - id: space-beats-fibre
+    type: estimate
+    title: When does space beat the cable?
+    level: 5
+    prompt: |
+      Compare a **perfectly straight** fibre with a chain of laser-linked satellites at 550 km. Light in fibre moves at 200 km/ms, in vacuum at
+      300 km/ms. The space path climbs 550 km, follows the arc of the orbit, and drops 550 km. The orbit's arc is longer than the ground arc by
+      `(6371 + 550) / 6371 = 1.086`. Ignore processing time. Beyond what ground distance does space win?
+    calc: "(1100/300) / (1/200 - 1.0863/300)"
+    answer: 2662
+    unit: km
+    within: 1.25
+    hint: "Write both one-way times as a function of the ground distance D, then set them equal."
+    steps:
+      - "Fibre, one way: `D / 200` ms."
+      - "Space, one way: `(1100 + 1.086 × D) / 300` ms."
+      - "Equal when `D × (0.005 − 0.00362) = 3.67`."
+      - "`D = 3.67 / 0.00138 ≈ 2,660 km`."
+    why: |
+      London to New York is about 5,570 km, well past the break-even point, so physics favours space there. Real cables are longer than the
+      straight line, which moves the point closer. Real satellite hops zigzag and add processing, which moves it further away. Say both.
+  - id: paid-for-bandwidth
+    type: choice
+    title: The upgrade that changed nothing
+    level: 4
+    prompt: |
+      A ship uses a GEO link with a 620 ms round trip. A nightly 8 GB database copy runs over one TCP connection at about 6.8 Mbit/s.
+      The link is upgraded from 20 to 100 Mbit/s. The copy still runs at 6.8 Mbit/s, with no packet loss. The sender's window is fixed at 512 KB.
+      What is the right fix?
+    options:
+      - { t: "Allow a window of at least 7.75 MB on both ends, or run many parallel connections", ok: true, why: "`100 Mbit/s × 0.62 s = 62 Mbit = 7.75 MB` must be in flight to fill the link. 512 KB per 620 ms gives exactly the 6.8 Mbit/s they see." }
+      - { t: "Upgrade the link again, to 200 Mbit/s, because the provider is clearly throttling", why: "512 KB every 0.62 s is 6.8 Mbit/s. The number matches the window limit perfectly, so there is no sign of throttling." }
+      - { t: "Compress the acknowledgements so that the return channel is less congested", why: "There is no loss and no sign of a full return path. The sender is idle, waiting for its window to reopen." }
+      - { t: "Reduce the TCP segment size, so that each packet spends less time on the link", why: "Smaller segments add header overhead. The amount in flight is still capped at 512 KB." }
+    why: "When throughput equals window divided by round trip, the window is the limit. Work out the bandwidth-delay product before buying anything."
+  - id: ground-track
+    type: output
+    title: When does it come back?
+    level: 4
+    lang: python
+    prompt: |
+      A satellite takes 95 minutes per lap. The Earth turns 360° in 1,440 minutes (rounded). The first loop finds when a pass comes back **near** its first track, within 4° of longitude. The second finds when it repeats the track **exactly**. What is printed?
+    code: |
+      LAP, DAY = 95, 1440
+
+      lap = 1
+      while True:
+          shift = lap * LAP * 360 / DAY % 360
+          gap = min(shift, 360 - shift)
+          if gap <= 4:
+              break
+          lap += 1
+      print(lap, gap)
+
+      lap = 1
+      while lap * LAP % DAY != 0:
+          lap += 1
+      print(lap, lap * LAP // DAY)
+    answer: |-
+      15 3.75
+      288 19
+    hint: "One lap shifts the track by 23.75°. How many laps come closest to 360°? For the exact repeat, look for common factors of 95 and 1,440."
+    why: "15 laps shift the track by 356.25°, which is 3.75° short of a full turn. So one day later the satellite returns *near* the same place, but not over it. An exact repeat needs a whole number of laps in a whole number of days: 288 laps in 19 days. Mission designers choose the altitude to set this repeat cycle, because it fixes how often a narrow camera can see the same field."
+  - id: orbit-client
+    type: sim
+    title: "Client call: \"We want the fastest satellites\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A water utility runs 900 remote tanks and one control room. The operations director has a budget for satellite links and one quote on the desk. Find out what they need before you recommend."
+    meters:
+      - { id: fit, label: Fit to the need, start: 30 }
+      - { id: trust, label: Client trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"We have a quote for a LEO broadband terminal at all 900 tanks. Low latency is the future. Can you just confirm that it is the right choice?\""
+        choices:
+          - { t: "Ask what each tank sends, how often, and what happens if a message is late", to: s2, fx: { fit: 25, trust: 10 }, say: "\"Level and pump state, 200 bytes every 15 minutes. If it is ten minutes late, nothing. But the pumps can be stopped from here.\"" }
+          - { t: "Confirm it: LEO has the lowest latency, so it is safe for any use", to: s1b, fx: { fit: -10, trust: -5 }, say: "The director is pleased. The site manager asks how a tank with a small solar panel will power a broadband dish." }
+          - { t: "Recommend GEO instead, because the tanks never move", to: s1b, fx: { fit: -5, trust: -10 }, say: "\"You have not asked what we do yet.\" The site manager adds that many sites have only a small solar panel." }
+      s1b:
+        text: "The site manager says that 780 of the tanks run from a 20 W solar panel. A broadband terminal draws far more than that, day and night."
+        choices:
+          - { t: "Say you answered too early, and ask what the tanks send and what is urgent", to: s2, fx: { fit: 25, trust: 10 }, say: "\"Thank you. 200 bytes every 15 minutes. And a stop command that we really care about.\"" }
+          - { t: "Propose larger solar panels and batteries at every site", to: over, fx: { fit: -20, trust: -15 }, say: "The cost of civil works at 780 sites is now higher than the cost of the links." }
+      s2:
+        text: "So there are two jobs: small readings that can wait, and a pump-stop command that matters. The director asks: \"How fast must the stop command be?\""
+        choices:
+          - { t: "Ask how long an overflow takes to become dangerous, then size the link from that", to: s3, fx: { fit: 20, trust: 10 }, say: "\"The tank has about 40 minutes of space above the alarm level.\" So one minute is fine. Half a second against twenty milliseconds does not matter." }
+          - { t: "Say that safety commands always need the lowest latency on the market", to: s3b, fx: { fit: -10, trust: -5 }, say: "The engineer points out that the valve itself takes 90 seconds to close." }
+      s3b:
+        text: "The valve needs 90 seconds and the tank has 40 minutes of space. What do you do with your latency claim?"
+        choices:
+          - { t: "Withdraw it, and base the target on the 40 minutes", to: s3, fx: { fit: 20, trust: 10 }, say: "\"Good. I prefer that to a slogan.\"" }
+          - { t: "Keep it as a safety margin", to: over, fx: { fit: -10, trust: -15 }, say: "You sold milliseconds to a valve that needs a minute and a half." }
+      s3:
+        text: "You propose low-power satellite messaging for the 780 solar sites and broadband at the 120 powered sites with cameras. The director asks: \"What happens when a link is down?\""
+        choices:
+          - { t: "Put the overflow stop in the local controller, and use the satellite only to report and override", to: win, fx: { fit: 20, trust: 15 }, say: "\"So the tank is safe even with no sky at all.\" That is the design." }
+          - { t: "Promise 99.9 percent availability from the provider's service agreement", to: partial, fx: { fit: -5, trust: -10 }, say: "\"And in the other 0.1 percent the tank overflows?\"" }
+      win: { text: "You matched each job to a link, sized latency from the physical process, and kept safety on the ground. The quote falls by more than half.", end: win }
+      partial: { text: "The links fit, but safety now depends on radio. An availability figure is not a fail-safe.", end: partial }
+      over: { text: "The project is over budget for speed that nobody can use. The utility puts it on hold.", end: fail }
+    why: "Ask what is sent, how late it may be and what happens without it. The physical process sets the latency target, not the brochure."
+  - id: explain-geo-delay
+    type: explain
+    title: Explain why more bandwidth did not help
+    level: 4
+    audience: The mine manager who paid for a ten times faster link and still has bad calls
+    seconds: 75
+    prompt: "\"I bought ten times the speed. Why do we still talk over each other?\" Answer out loud."
+    rubric:
+      - Separates how much can be sent from how long it takes to arrive
+      - Gives the distance or the half-second as the cause, without blaming the provider
+      - Uses one everyday comparison
+      - Offers a real option and states its trade-off
+      - Admits that the upgrade could not have fixed this problem
+    model: |
+      "You bought a wider road, but the trip is just as long. Your satellite hangs about 36,000 kilometres up. Your voice goes up and down,
+      then the answer goes up and down. That is about half a second, even at the speed of light, so people think nobody heard
+      them and speak again. The upgrade helps with large files. It could never help with calls. For calls you need satellites that fly
+      about 65 times lower, where the trip takes a few thousandths of a second. They move, so you need a different dish and a clear view of the
+      sky. I suggest we test one at the main office for two weeks and keep the current link as a backup."
+    why: "Volume and delay are different things. A manager remembers the road and the trip."

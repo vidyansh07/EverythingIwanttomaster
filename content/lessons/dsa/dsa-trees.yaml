@@ -1,0 +1,416 @@
+id: dsa-trees
+track: dsa
+title: "Trees: recursion, traversal and tree DP"
+minutes: 45
+hook: |
+  A client keeps its permissions in a tree of folders. A function that computes the size of each folder works in every test. In production it crashes with a recursion error,
+  because one automated job had created 40,000 folders **inside each other**. The logic was right. The engineer had never asked how deep the tree
+  could be, only how many nodes it had.
+predict:
+  q: |
+    You want the longest path between any two nodes of a binary tree, where the path may bend at one node. At each node you know the heights of the left and right
+    subtrees. Why is it wrong for the function to *return* `left + right + 1` to its parent? What should it return instead?
+  a: |
+    A path that bends at this node uses both children, so it cannot continue up to the parent. The parent needs the longest path that goes **straight down**:
+    `1 + max(left, right)`. The bent path is only *recorded* as a possible answer. What you return and what you record are different things.
+layers:
+  child: |
+    To count the people in a big family, you do not run around. You ask each of your children, "How many are in your part?" They ask their children the same thing.
+    Everybody adds up the answers, adds one for themselves, and tells their parent.
+  client: |
+    Your organisation chart, your folders and your product categories are all trees. We answer questions such as "what is the total cost under this
+    manager?" by letting each level summarise the level below it. The whole company is read once, and not once for each manager.
+  engineer: |
+    A tree problem is a contract: what does a call on a subtree return, so that the parent can answer in O(1) for each child? If one value is not enough, return several,
+    one for each state. That is tree DP. When the answer also depends on what lies above the node, add a second pass from the root down.
+diagram:
+  caption: Two passes answer a question for every node
+  nodes:
+    - { id: root, label: Root, x: 2, y: 0, kind: service }
+    - { id: a, label: Node A, x: 1, y: 2, kind: compute }
+    - { id: b, label: Node B, x: 3, y: 2, kind: compute }
+    - { id: a1, label: Leaf A1, x: 0, y: 4, kind: store }
+    - { id: a2, label: Leaf A2, x: 2, y: 4, kind: store }
+    - { id: b1, label: Leaf B1, x: 4, y: 4, kind: store }
+  edges:
+    - { from: a1, to: a, label: size 1 }
+    - { from: a2, to: a, label: size 1 }
+    - { from: b1, to: b, label: size 1 }
+    - { from: a, to: root, label: size 3 }
+    - { from: b, to: root, label: size 2 }
+  steps:
+    - { focus: [a1, a2, b1], say: "Leaves answer first. That is **post-order**: children before their parent." }
+    - { focus: [a1, a2, a], say: "A combines what its children returned: `1 + 1 + 1 = 3` nodes. It never looks deeper." }
+    - { focus: [a, b, root], say: "The root has the full answer: 6 nodes. One pass up is enough for questions about **subtrees**." }
+    - { focus: [root, a], say: "Now suppose each node needs its distance to all others. Moving from the root to A brings 3 nodes one step closer and takes the other 3 one step further away." }
+    - { focus: [root, a, b, a1, a2, b1], say: "So a second pass, **from parent to child**, turns the root's answer into all the answers. This is called rerooting." }
+sections:
+  - h: The contract of a call
+    md: |
+      Do not start by following the recursion in your head. Write one sentence instead: *"`f(node)` returns ___ for the subtree under node."* Then trust it for the children and write
+      only the step that combines them.
+
+      ```python
+      def diameter(root):
+          best = 0
+          def height(node):                 # returns the nodes on the longest way down
+              nonlocal best
+              if node is None:
+                  return 0
+              left, right = height(node.left), height(node.right)
+              best = max(best, left + right)     # record: a path that bends here, in edges
+              return 1 + max(left, right)        # return: a path the parent can extend
+          height(root)
+          return best
+      ```
+
+      If the parent needs more facts, return more. To find the largest valid search tree inside a binary tree, each call returns four things: is it valid, its smallest value, its largest value, and its
+      size. Calling a separate `is_valid` at each node would repeat work and can cost `O(n²)`.
+  - h: Which way does the information flow?
+    md: |
+      | Direction | Example | How |
+      |---|---|---|
+      | Up, from children | size, height, sum | return value |
+      | Down, from ancestors | allowed range in a search tree, depth, path sum so far | parameter |
+      | Across a level | right side view, level averages | BFS with a queue |
+      | From everywhere | sum of distances to all nodes | up pass, then down pass |
+
+      Validating a search tree shows the difference. Comparing each node only with its children is not enough, because a node deep on the left must still be smaller than the *root*. The
+      limits must travel **down**: `check(node, low, high)`.
+    reveal:
+      q: "An in-order walk of a valid binary search tree gives sorted values. How does that give a second way to validate one, and when is it nicer?"
+      a: |
+        Walk in order and check that each value is larger than the one before. You keep one previous value instead of two limits. It is also easy to write with an explicit
+        stack, and to stop early. The same walk finds the k-th smallest value or repairs two swapped nodes.
+  - h: State on the current path
+    md: |
+      Some questions are about the path from the root to here: "How many downward paths sum to K?" This is the prefix-sum idea on a tree. Keep a map of the prefix sums on
+      the **current path**. Add your prefix before you visit the children, and **remove it when you return**.
+
+      If you forget the undo step, a node in the left subtree sees prefixes from a finished branch, and you count paths that do not exist. The rule is general: any state shared between
+      calls must be restored on the way out.
+  - h: "Tree DP: one answer for each state"
+    md: |
+      Choose nodes with the largest total weight, but never a node together with its parent. For each node, return two numbers:
+
+      - `take = weight + sum(skip of each child)`
+      - `skip = sum(max(take, skip) of each child)`
+
+      The second line is where people slip. If you skip a node, its children are *allowed* to be taken, not forced. Choosing the better of the odd and the even levels is therefore wrong.
+
+      More rules need more states, not a new idea. For "each node must have a guard on itself, its parent or a child", three states are enough: has a guard, is covered, and still needs cover from its parent.
+  - h: Depth is a separate risk
+    md: |
+      Recursion uses stack space in proportion to the **depth**, not the number of nodes. A balanced tree of a million nodes has a depth of about 20. A chain of 40,000 nodes has a depth of 40,000.
+
+      CPython stops at a recursion limit of 1,000 by default. JavaScript engines typically fail somewhere around ten thousand simple frames, and the number varies. For input you do not control, use an
+      explicit stack:
+
+      ```python
+      order, parent = [root], {root: None}
+      for node in order:                    # the list grows as we read it
+          for child in children[node]:
+              parent[child] = node
+              order.append(child)
+      for node in reversed(order):          # children always come before their parent
+          ...                               # combine upwards here
+      ```
+
+      Reversing a parent-first order gives a child-first order. This replaces most post-order recursion, with no tricks.
+  - h: When it is not a tree
+    md: |
+      Ask whether nodes can be shared, or whether links can form a loop. Package dependencies are a **graph without cycles**: a shared package is reached through many parents. A plain tree walk
+      then visits it again for each path, which can be exponential, and adds its size more than once. You then need a visited set or stored results.
+real:
+  name: React rewrote its recursion
+  md: |
+    Before version 16, React walked the component tree with ordinary recursion. Once an update began, the call stack held the position in the tree, so React could not pause to let the browser handle a key press.
+    React 16, released in 2017, replaced this with **Fiber**. Each component has an object with pointers to its first child, its next sibling and its parent (called `return`). The design notes call a fiber a
+    "virtual stack frame". The walk is now a loop over these pointers, so React can stop after any node and continue later. It is the same change as recursion to explicit stack, made for control and not
+    only for depth.
+numbers:
+  - { n: "1,000", what: CPython's default recursion limit }
+  - { n: "20 levels", what: "depth of a balanced binary tree with a million nodes" }
+  - { n: "O(height)", what: "extra memory of a depth-first walk; breadth-first uses the width of a level" }
+say: |
+  "For each node I need the total distance to all others. Starting a search from each node is quadratic. First I root the tree anywhere and compute subtree sizes and the root's
+  total in one pass from the leaves up. Then I move down. When I step from a parent to a child, the nodes in the child's subtree get one step closer and all the others get one step further away. So the child's total is
+  the parent's, minus the size, plus n minus the size. That is two linear passes. I would write it with an explicit order and not recursion, because a chain-shaped tree
+  would overflow the stack."
+traps:
+  - "Returning the bent path to the parent, instead of recording it and returning the straight one."
+  - "Validating a search tree by comparing each node only with its two children."
+  - "Sharing a list or a map between branches and forgetting to undo the change."
+  - "Saying that recursion uses O(log n) memory without saying \"if the tree is balanced\"."
+cards:
+  - { q: "What sentence should you write before any tree recursion?", a: "\"f(node) returns ___ for the subtree under node.\"" }
+  - { q: "Longest path in a tree: what do you return, and what do you record?", a: "Return the longest straight way down. Record left + right at the bend." }
+  - { q: "Why does a search tree check need limits from above?", a: "A node must respect all its ancestors, not only its parent." }
+  - { q: "Rerooting formula for the sum of distances?", a: "child = parent − size(child) + (n − size(child))." }
+  - { q: "Maximum weight with no parent and child together: what are the two states?", a: "take = weight + sum of children's skip; skip = sum of max(take, skip) of the children." }
+  - { q: "How do you get a child-first order without recursion?", a: "Build a parent-first order with a list or stack, then read it in reverse." }
+  - { q: "DFS or BFS on a very wide, shallow tree: which needs less memory?", a: "DFS. It needs the height, while BFS needs the widest level." }
+links:
+  - { t: "React Fiber architecture notes (Andrew Clark)", u: "https://github.com/acdlite/react-fiber-architecture" }
+  - { t: "Python docs: sys.setrecursionlimit", u: "https://docs.python.org/3/library/sys.html#sys.setrecursionlimit" }
+games:
+  - id: what-must-it-return
+    type: match
+    title: What must each call return?
+    level: 4
+    prompt: "Match each goal to the smallest result that lets a parent do its work in O(1) for each child. One pass only."
+    pairs:
+      - { l: "Is the tree height-balanced at every node?", r: "The height, or −1 if something below is already broken" }
+      - { l: "Largest path sum, where the path may bend once", r: "The best straight sum going down from this node, never below 0" }
+      - { l: "Size of the largest valid search tree inside a binary tree", r: "Valid or not, smallest value, largest value, and size" }
+      - { l: "Largest total weight with no parent and child both chosen", r: "Two totals: with this node, and without it" }
+      - { l: "Lowest common ancestor of two nodes that both exist", r: "One of the two targets, their meeting point, or nothing" }
+      - { l: "Fewest guards so that each node has one on itself, its parent or a child", r: "A state: has a guard, is covered, or needs cover" }
+    decoys: ["A list of all the values in the subtree"]
+    why: "Ask what the parent must know. Returning a full list of values can answer everything, but copying lists upwards costs O(n²) on a chain."
+  - id: bst-bounds-bug
+    type: bug
+    title: The search tree that fools its validator
+    level: 4
+    lang: python
+    prompt: |
+      This should say whether a binary tree is a valid search tree with no duplicates. It accepts the tree with root 10, left child 5, and 12 as the **right child of 5**.
+      Which line is wrong?
+    code: |
+      def is_search_tree(node, low=-math.inf, high=math.inf):
+          if node is None:
+              return True
+          if not low < node.val < high:
+              return False
+          left_ok = is_search_tree(node.left, low, node.val)
+          right_ok = is_search_tree(node.right, node.val, math.inf)
+          return left_ok and right_ok
+    bug: "    right_ok = is_search_tree(node.right, node.val, math.inf)"
+    fix: |
+      ```python
+      right_ok = is_search_tree(node.right, node.val, high)
+      ```
+      Going right raises the lower limit and must keep the upper one.
+    why: |
+      The 12 is larger than its parent 5, but it lies in the left subtree of 10, so it must be below 10. The call on the right child replaced the inherited limit of 10 with infinity. Each step
+      down may tighten **one** limit and must pass the other on unchanged. Trees with only two levels never show this error.
+    hint: "Write the `low` and `high` that reach each node, starting at the root."
+  - id: sizes-in-wrong-order
+    type: bug
+    title: Folder counts that are right for small trees
+    level: 5
+    lang: python
+    prompt: |
+      This replaces a recursive function after a crash on a deep tree. It returns the number of folders in each subtree, counting the folder itself. All the tests with a root and its
+      direct children pass. In production the top folders report counts that are far too small. Which line is wrong?
+    code: |
+      def subtree_sizes(children, root):
+          order, stack = [], [root]
+          while stack:
+              node = stack.pop()
+              order.append(node)
+              stack.extend(children[node])
+          size = {node: 1 for node in order}
+          for node in order:
+              size[node] += sum(size[child] for child in children[node])
+          return size
+    bug: "    for node in order:"
+    fix: |
+      ```python
+      for node in reversed(order):
+      ```
+      Every child comes after its parent in `order`, so reading it backwards finishes the children first.
+    why: |
+      For the chain R, A, B, the root is handled first and adds `size[A]`, which is still 1. So R reports 2 and not 3. With only two levels, every child is a leaf whose size really is 1, and the mistake does not show.
+      The recursive version got the right order from the call stack. When you remove the recursion, you must supply that order yourself.
+    hint: "Run it on a chain of three folders. What is `size[A]` when the root reads it?"
+  - id: take-or-skip-trace
+    type: trace
+    title: Take it or skip it
+    level: 4
+    prompt: "Choose nodes with the largest total weight. A node and its parent may not both be chosen. Work from the leaves up."
+    setup: |
+      ```text
+      R=10
+      ├── A=1
+      │   └── B=2
+      │       └── C=20
+      └── D=4
+          ├── E=3
+          └── F=3
+      ```
+      For each node: `take = weight + sum(children's skip)` and `skip = sum(max(take, skip) of each child)`. A leaf has `skip = 0`.
+    steps:
+      - { q: "What is `take,skip` for B?", a: ["2,20", "2, 20"], why: "C is a leaf with (20, 0). Taking B forbids C: `2 + 0`. Skipping B allows C: 20." }
+      - { q: "What is `take,skip` for A?", a: ["21,20", "21, 20"], why: "Take A: `1 + skip(B) = 21`. Skip A: `max(2, 20) = 20`." }
+      - { q: "What is `take,skip` for D?", a: ["4,6", "4, 6"], why: "Take D: `4 + 0 + 0`. Skip D: both leaves, `3 + 3`." }
+      - { q: "What is `take` for the root?", a: ["36"], why: "`10 + skip(A) + skip(D) = 10 + 20 + 6`." }
+      - { q: "What is `skip` for the root?", a: ["27"], why: "`max(21, 20) + max(4, 6) = 21 + 6`." }
+      - { q: "How much worse is the shortcut \"take the better of the odd and the even levels\"?", a: ["11"], why: "Levels R, B, E, F give 18. Levels A, D, C give 25. The best is 36, with R, C, E and F." }
+    why: "The best choice skips **two** nodes in a row, A and B. That is legal, and any shortcut that alternates levels misses it. The `max` in the skip formula is what allows it."
+  - id: flow-paths
+    type: code
+    title: Downward paths with a target sum
+    level: 4
+    prompt: |
+      A tree is `null` or `[value, left, right]`. Count the paths that go **down** from any node to any node below it (a single node counts) and whose values sum to `target`.
+      Values may be negative or zero. Trying every start is `O(n × height)`. Aim for O(n) expected time.
+    fn: countPaths
+    starter: |
+      // tree: null | [number, tree, tree], target: number
+      function countPaths(tree, target) {
+        return 0
+      }
+    tests: 
+      - {"in": [null, 0], "out": 0}
+      - {"in": [[10, [5, [3, [3, null, null], [-2, null, null]], [2, null, [1, null, null]]], [-3, null, [11, null, null]]], 8], "out": 3}
+      - {"in": [[1, null, null], 0], "out": 0}
+      - {"in": [[0, [0, null, null], [0, null, null]], 0], "out": 5}
+      - {"in": [[1, [-1, [1, [-1, null, null], null], null], null], 0], "out": 4}
+      - {"in": [[1, [2, null, null], [2, null, null]], 3], "out": 2}
+      - {"in": [[5, [4, [11, [7, null, null], [2, null, null]], null], [8, [13, null, null], [4, [5, null, null], [1, null, null]]]], 22], "out": 3}
+      - {"in": [[2, [-2, [2, null, null], null], [0, [-2, null, null], [0, null, null]]], 0], "out": 6}
+    solution: |
+      function countPaths(tree, target) {
+        const onPath = new Map([[0, 1]])          // prefix sums on the current root-to-node path
+        const visit = (node, sum) => {
+          if (node === null) return 0
+          const [value, left, right] = node
+          sum += value
+          let count = onPath.get(sum - target) ?? 0
+          onPath.set(sum, (onPath.get(sum) ?? 0) + 1)
+          count += visit(left, sum) + visit(right, sum)
+          onPath.set(sum, onPath.get(sum) - 1)    // leaving this node
+          return count
+        }
+        return visit(tree, 0)
+      }
+    python: |
+      from collections import defaultdict
+
+      def countPaths(tree, target):
+          on_path = defaultdict(int, {0: 1})
+
+          def visit(node, total):
+              if node is None:
+                  return 0
+              value, left, right = node
+              total += value
+              count = on_path[total - target]
+              on_path[total] += 1
+              count += visit(left, total) + visit(right, total)
+              on_path[total] -= 1
+              return count
+
+          return visit(tree, 0)
+    hints:
+      - "How would you count runs with sum K in an array that may contain negatives?"
+      - "The path from the root to the current node *is* an array. Keep a map of its prefix sums."
+      - "What must happen to the map before you move from the left subtree to the right one?"
+      - "With `target = 0`, look in the map before you add your own prefix."
+    complexity: "O(n) expected time, O(height) memory"
+    say: |
+      "Each path from the root is an array, so I count target sums with prefix sums. The map holds only the prefixes on the current path. At each node I look up the current sum minus the target, add my own prefix, visit
+      the children, and then remove my prefix. Without that last step, the right subtree would see prefixes from the left one. It takes one visit per node. The stack is as deep as the tree, so for a very deep tree I would use an
+      explicit stack with enter and leave events."
+    why: "Two known ideas together: prefix sums with a map, and undo on the way out. Interviewers often ask what happens if you remove the undo line. Be ready with an example."
+  - id: best-site
+    type: code
+    title: Total distance from every site
+    level: 5
+    prompt: |
+      A network of `n` sites (numbered 0 to n − 1) is a tree, given as `n − 1` two-way links `[a, b]`. For **every** site, return the sum of its distances, in links, to all the other
+      sites. `n` may be 100,000, and the tree may be one long chain, so avoid deep recursion.
+    fn: totalDistances
+    starter: |
+      // n: number, links: [number, number][]
+      function totalDistances(n, links) {
+        return []
+      }
+    tests: 
+      - {"in": [1, []], "out": [0]}
+      - {"in": [2, [[0, 1]]], "out": [1, 1]}
+      - {"in": [6, [[0, 1], [0, 2], [2, 3], [2, 4], [2, 5]]], "out": [8, 12, 6, 10, 10, 10]}
+      - {"in": [4, [[3, 2], [2, 1], [1, 0]]], "out": [6, 4, 4, 6]}
+      - {"in": [5, [[4, 0], [4, 1], [4, 2], [4, 3]]], "out": [7, 7, 7, 7, 4]}
+      - {"in": [16, [[1, 0], [2, 0], [3, 1], [4, 1], [5, 1], [6, 0], [7, 2], [8, 3], [9, 4], [10, 8], [11, 3], [12, 9], [13, 5], [14, 4], [15, 8]]], "out": [38, 30, 50, 36, 38, 42, 52, 64, 46, 50, 60, 50, 64, 56, 52, 60]}
+    solution: |
+      function totalDistances(n, links) {
+        const next = Array.from({ length: n }, () => [])
+        for (const [a, b] of links) { next[a].push(b); next[b].push(a) }
+
+        const parent = new Array(n).fill(-1), depth = new Array(n).fill(0)
+        const order = [0]                          // parents come before children
+        for (let i = 0; i < order.length; i++) {
+          const node = order[i]
+          for (const child of next[node]) {
+            if (child === parent[node]) continue
+            parent[child] = node
+            depth[child] = depth[node] + 1
+            order.push(child)
+          }
+        }
+        const size = new Array(n).fill(1)
+        for (let i = n - 1; i > 0; i--) size[parent[order[i]]] += size[order[i]]
+
+        const total = new Array(n).fill(0)
+        total[0] = depth.reduce((a, b) => a + b, 0)
+        for (let i = 1; i < n; i++) {
+          const node = order[i]
+          total[node] = total[parent[node]] - size[node] + (n - size[node])
+        }
+        return total
+      }
+    python: |
+      def totalDistances(n, links):
+          near = [[] for _ in range(n)]
+          for a, b in links:
+              near[a].append(b)
+              near[b].append(a)
+
+          parent, depth, order = [-1] * n, [0] * n, [0]
+          for node in order:
+              for child in near[node]:
+                  if child != parent[node]:
+                      parent[child] = node
+                      depth[child] = depth[node] + 1
+                      order.append(child)
+
+          size = [1] * n
+          for node in reversed(order[1:]):
+              size[parent[node]] += size[node]
+
+          total = [0] * n
+          total[0] = sum(depth)
+          for node in order[1:]:
+              total[node] = total[parent[node]] + n - 2 * size[node]
+          return total
+    hints:
+      - "Solve it for site 0 only. What is the sum of all the depths?"
+      - "Move from a site to its neighbour. Which sites get closer, which get further away, and by how much?"
+      - "You need the number of sites in each subtree. Which order of visits gives you that without recursion?"
+    complexity: "O(n) time, O(n) memory"
+    say: |
+      "One search from each site is quadratic. I root the tree at 0 and list the nodes with parents first. Reading that list backwards gives subtree sizes. The root's total is the sum of the depths. Then I read the list
+      forwards. Moving from a parent to its child brings size-of-child nodes one step closer and pushes n minus that size one step away. So each answer comes from the parent's in constant time. There is no recursion, so a long chain is safe."
+    why: "Rerooting works whenever moving the root across one edge changes the answer in a way you can compute in O(1). The best site for a hub is the index with the smallest total."
+  - id: explain-deep-tree
+    type: explain
+    title: The follow-up about depth
+    level: 4
+    audience: A senior engineer who has just read your recursive folder-size function
+    seconds: 90
+    prompt: "They say: \"This works on my laptop. A customer's tree has only 40,000 folders and it crashes. Why, and what would you change?\" Answer out loud."
+    rubric:
+      - Says that the depth of the tree matters here, not the number of nodes
+      - Contrasts a balanced tree with a chain, using approximate numbers
+      - Explains that each open call keeps a frame on the call stack
+      - Gives an iterative version in words, with a parent-first list read backwards or an explicit stack
+      - Says why raising the recursion limit is a weak fix
+      - Mentions a test with a long chain, or a check for loops or shared nodes
+    model: |
+      "The number of folders is not the problem. The depth is. Each folder that is still open keeps one call on the stack. If the tree were balanced, 40,000 folders would be about 16 levels deep. But if a job
+      nested them one inside another, that is 40,000 open calls, and Python stops at 1,000 by default. I could raise the limit, but that only moves the crash, and in some versions it can take down the whole
+      process. I would list the folders with parents first, using a simple loop, and then go through the list backwards. Children then come before their parents, so I can add each size to its parent. It is
+      still linear, and the memory is now an ordinary list. I would add a test with a chain of 100,000 folders. I would also ask whether shortcuts can point back up, because then it is not a tree and I need a visited set."
+    why: "The interviewer is testing whether you separate size from shape. Naming the depth first, and then replacing the call stack with your own list, answers both parts."

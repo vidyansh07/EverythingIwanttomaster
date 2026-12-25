@@ -1,0 +1,406 @@
+id: cmp-llvm-wasm
+track: compilers
+title: LLVM, WebAssembly and running anywhere
+minutes: 35
+hook: |
+  Your client sells a data platform. Their biggest customer wants to upload **its own code** and run it inside the platform,
+  on every row, in the same machine as everybody else's data. The customer writes Rust. The next customer writes Go. A container per
+  call is too slow, and running strangers' code in your process is out of the question. The answer is a small binary format that was first made for browsers.
+predict:
+  q: |
+    You have 10 programming languages and 6 kinds of chip. If every language team writes its own code generator for every
+    chip, how many do you need? What is the smallest change that makes the number fall to about 16?
+  a: |
+    You need `10 × 6 = 60`. If everyone agrees on **one common form in the middle**, you need 10 translators into it and 6 out of it: `16`.
+    That is the main idea of LLVM. WebAssembly uses it again, one step later, with a common form that is safe to *ship*.
+layers:
+  child: |
+    Ten people speak ten languages, and six shops each speak another one. Instead of sixty dictionaries, everyone learns one
+    simple shared language. Now you can also write one note and use it in any shop. And the shop lets you use only the things it
+    puts on the counter.
+  client: |
+    Your customers can write extensions in the language they like. We turn each one into a small, standard file that runs
+    in a locked room inside your product. It cannot see files, the network or other customers' data unless you hand
+    it that access. It starts fast enough to run for each request.
+  engineer: |
+    LLVM is a set of compiler libraries around a typed SSA IR, so front ends and back ends can evolve separately. WebAssembly is a
+    portable, validated bytecode for a stack machine with structured control flow, bounds-checked linear memory and explicit imports. LLVM IR is for
+    building. Wasm is for distribution and isolation.
+diagram:
+  caption: Many languages, one middle, many places to run
+  nodes:
+    - { id: c, label: C and C++, sub: Clang, x: 0, y: 0, kind: actor }
+    - { id: rust, label: Rust, sub: rustc, x: 0, y: 2, kind: actor }
+    - { id: ir, label: LLVM IR, sub: optimise once, x: 1, y: 1, kind: store }
+    - { id: native, label: x86 and Arm, sub: machine code, x: 2, y: 0, kind: compute }
+    - { id: wasm, label: Wasm module, sub: portable and validated, x: 2, y: 2, kind: store }
+    - { id: engine, label: Wasm engine, sub: checks then compiles, x: 3, y: 2, kind: service }
+    - { id: host, label: Host functions, sub: the only way out, x: 4, y: 2, kind: external }
+    - { id: mem, label: Linear memory, sub: one array of bytes, x: 3, y: 4, kind: store }
+  edges:
+    - { from: c, to: ir }
+    - { from: rust, to: ir }
+    - { from: ir, to: native, label: back end }
+    - { from: ir, to: wasm, label: another back end }
+    - { from: wasm, to: engine, label: load }
+    - { from: engine, to: host, label: imports }
+    - { from: engine, to: mem, label: bounds checked }
+  steps:
+    - { focus: [c, rust, ir], say: "Each front end knows only its own language and produces LLVM IR. The optimiser is written once, for all of them." }
+    - { focus: [ir, native], say: "Each back end knows only its own chip. A new chip needs one back end, and then every language runs on it." }
+    - { focus: [ir, wasm], say: "To LLVM, WebAssembly is one more target. The result is not tied to a real chip." }
+    - { focus: [wasm, engine], say: "The engine **validates** the module in one pass before running it, and then compiles it to local machine code." }
+    - { focus: [engine, mem], say: "The module sees one block of bytes, starting at 0. Every access is checked against its end." }
+    - { focus: [engine, host], say: "It has no system calls. It can call only the functions that the host gave it." }
+sections:
+  - h: What LLVM really is
+    md: |
+      LLVM is not a compiler that you run. It is a set of **libraries** that share one IR. Clang (C and C++), Rust, Swift and Julia are front
+      ends that use it. Go is the well-known exception: its team wrote their own back end, partly to keep compile times
+      short.
+
+      This is what LLVM IR looks like, for `if (x < 0) return 0; return x;`:
+
+      ```text
+      define i32 @clamp(i32 %x) {
+        %neg = icmp slt i32 %x, 0
+        %r = select i1 %neg, i32 0, i32 %x
+        ret i32 %r
+      }
+      ```
+
+      The price of sharing is weight. LLVM's optimisation is thorough and slow, so languages often add a quicker path
+      for debug builds. This is also why a big Rust release build takes minutes.
+    reveal:
+      q: LLVM IR is portable-looking text. Why not send *that* to customers and compile it on their machine?
+      a: |
+        Three reasons. Its format changes between LLVM versions. It already contains facts about the target, such as pointer size and
+        struct layout. And it is not safe: IR can contain undefined behaviour and touch any address, and nothing checks it before it runs.
+  - h: What WebAssembly adds
+    md: |
+      Wasm was designed for code that arrives from a stranger.
+
+      | Design choice | What it gives you |
+      |---|---|
+      | Typed stack machine | Types are checked in **one linear pass** before running |
+      | Structured control flow (`block`, `loop`, `if`) | No jumps into the middle of something |
+      | Linear memory with bounds checks | A bad pointer cannot leave the sandbox |
+      | Calls only through imports and typed tables | No hidden access to the system |
+      | Compact binary | Quick to download, and it can be compiled while it downloads |
+
+      In the original design, memory is addressed with 32 bits, in 64 KiB pages, so at most 4 GiB. Version 3.0 of the standard, completed in September 2025, added 64-bit memory, garbage-collected
+      types and exception handling. This helps languages such as Kotlin and Dart, which no longer need to ship their
+      own collector.
+  - h: What the sandbox does not promise
+    md: |
+      The sandbox protects the **host from the module**. It does not protect the module from itself. A C program with a buffer overflow still has it when
+      compiled to Wasm. The overflow can corrupt the module's own data, but it cannot reach the host's memory.
+
+      It also does not limit time. An endless loop is a valid program. The host must add a limit: *fuel* that counts instructions, or a deadline that
+      interrupts. And every host function you expose is attack surface. If you export "run this SQL", the sandbox is only as safe as that
+      function.
+  - h: Crossing the border is the expensive part
+    md: |
+      Core Wasm functions exchange simple values, almost always numbers. To pass a string, you copy its bytes into linear memory and pass a pointer and a length. So a chatty
+      interface, with thousands of small calls, can lose everything that the fast code gained. Pass big blocks and compute a lot per
+      call.
+
+      The **component model** makes this practical. An interface file describes strings, records and lists, and tools generate the copying code. **WASI**
+      defines standard interfaces for files, clocks and sockets, each handed over explicitly. WASI 0.3, released in June 2026, added
+      async functions and streams to it.
+  - h: When to choose it, and when not to
+    md: |
+      **Good fit:** customers' plugins, reusing a C++ or Rust library in the browser, small functions at the edge, isolating a risky library.
+      Firefox does the last one: with a technique called RLBox it compiles some third-party C libraries through Wasm, so that a bug in them stays inside.
+
+      **Poor fit:** replacing JavaScript that mostly updates the page, a normal backend that you wrote yourself, or heavy GPU work. A container already runs the second
+      and gives you more tools.
+
+      Do not promise native speed. A 2019 study by Jangda and co-authors ran the SPEC CPU programs and found Wasm on average 45 percent slower than native in Firefox and
+      55 percent slower in Chrome. Engines have improved since, and the rule is still to measure your own workload.
+real:
+  name: Figma loads three times faster
+  md: |
+    Figma's editor is written in C++ and runs in a browser. At first it was compiled to asm.js, a subset of JavaScript that engines can
+    optimise. The browser still had to download and **parse** a very large text file. In 2017 Figma switched the same C++ code to WebAssembly and reported
+    that load time fell by more than three times, whatever the size of the document. Their post says Wasm parses about 20 times faster than
+    asm.js. The large gain was in **starting**, not in peak speed, which asm.js already handled well.
+numbers:
+  - { n: M × N → M + N, what: "code generators needed, without and with a shared IR" }
+  - { n: 64 KiB, what: size of one Wasm memory page }
+  - { n: 4 GiB, what: most memory that a 32-bit Wasm module can address }
+  - { n: 3×, what: "faster load at Figma after moving from asm.js to Wasm (2017)" }
+say: |
+  "LLVM solves an M times N problem: many languages, many chips, one shared intermediate form, so you write M front ends and N back ends. WebAssembly
+  uses the same idea for shipping code. It is a small typed bytecode that an engine can validate in one pass and then compile, with its own memory and no access
+  to the system except through functions the host provides. I would choose it to run customers' plugins in our process, or to bring a C++ library
+  into the browser. I would add a time limit and a memory limit myself, because the sandbox gives neither by default, and I would keep the
+  interface coarse, because crossing it means copying."
+traps:
+  - "Saying \"Wasm makes web apps faster\" in general. It helps heavy computing and start-up of large native code. It does not speed up page updates."
+  - "Calling Wasm memory-safe for C code. The host is safe. The module can still corrupt its own memory."
+  - "Forgetting that an endless loop is a valid module. Without fuel or a deadline, one plugin stops a worker."
+  - "Treating LLVM IR as a portable format to ship. It is neither stable, nor target-neutral, nor safe."
+cards:
+  - { q: "What problem does a shared IR solve?", a: "It turns M × N code generators into M front ends plus N back ends." }
+  - { q: "Why is LLVM IR not a good shipping format?", a: "It changes between versions, contains target facts, and has no safety check." }
+  - { q: "How does Wasm code reach the outside world?", a: "Only through functions that the host passes in as imports." }
+  - { q: "Which two limits must the host add around a Wasm plugin?", a: "Time (fuel or a deadline) and memory (a maximum size)." }
+  - { q: "How do you pass a string to a core Wasm function?", a: "Copy its bytes into linear memory, then pass a pointer and a length." }
+  - { q: "What happens to JavaScript views when Wasm memory grows?", a: "The old ArrayBuffer is detached. Create a new view from `memory.buffer`." }
+  - { q: "What does WASI provide?", a: "Standard interfaces for files, clocks, sockets and similar, each granted explicitly by the host." }
+links:
+  - { t: "WebAssembly 3.0 announcement (September 2025)", u: "https://webassembly.org/news/2025-09-17-wasm-3.0/" }
+  - { t: "Figma: WebAssembly cut Figma's load time by 3x", u: "https://www.figma.com/blog/webassembly-cut-figmas-load-time-by-3x/" }
+  - { t: "Not So Fast: WebAssembly vs. native code (USENIX ATC 2019)", u: "https://www.usenix.org/conference/atc19/presentation/jangda" }
+  - { t: "Bytecode Alliance: WASI 0.3", u: "https://bytecodealliance.org/articles/WASI-0.3" }
+games:
+  - id: plugin-platform
+    type: design
+    title: Run customers' code inside your platform
+    level: 5
+    prompt: |
+      A Python data service must run small functions written by customers, in Rust, Go or C, on each request. The customers do not trust each other, and you trust none of them.
+      Build the sandbox.
+    budget: 10
+    unit: complexity points
+    needs:
+      - A call starts in under 5 ms, also on the first request
+      - A plugin cannot read files, secrets or the network unless you allow it
+      - An endless loop cannot hold a worker
+      - One plugin cannot use up the machine's memory
+      - Customers may use several languages
+    parts:
+      - { id: wasm, name: Wasm engine in the worker, cost: 3, note: Runs a validated module in the process }
+      - { id: microvm, name: A new micro-VM for each call, cost: 5, note: Own kernel; boots in 100 ms or more }
+      - { id: container, name: A new container for each call, cost: 4, note: Starts in hundreds of ms }
+      - { id: dlopen, name: Load native .so files, cost: 1, note: Full native speed in your process }
+      - { id: fuel, name: Fuel or deadline per call, cost: 2, note: Interrupts code that runs too long }
+      - { id: memcap, name: Memory limit per instance, cost: 1, note: Growing beyond it fails }
+      - { id: caps, name: Host functions granted by name, cost: 2, note: Default is no access }
+      - { id: fullfs, name: WASI with the worker's folder, cost: 1, note: Makes porting old code easy }
+      - { id: aot, name: Compile at upload and cache, cost: 2, note: Calls load ready machine code }
+      - { id: threads, name: Shared-memory threads, cost: 3, note: Parallel work inside one plugin }
+    checks:
+      - { label: Hostile code cannot touch your process, any: [wasm, microvm, container], none: [dlopen], why: "A native library shares your address space. One bad pointer reads every customer's data." }
+      - { label: Starts in under 5 ms every time, all: [wasm, aot], none: [microvm, container], why: "A new VM or container per call is too slow. Compiling a module on the first request can also take far longer than 5 ms, so compile it at upload." }
+      - { label: Endless loops are stopped, all: [fuel], why: "The sandbox isolates memory, not time. `loop` without an exit is valid code." }
+      - { label: Memory is limited, all: [memcap], why: "A 32-bit module may otherwise grow to 4 GiB." }
+      - { label: No access by default, all: [caps], none: [fullfs], why: "Mounting the worker's folder gives away its config and its secrets, and this undoes the sandbox." }
+    model: [wasm, aot, fuel, memcap, caps]
+    why: "The engine alone costs 3 points and is the part everyone names. The other 7 points are what makes it safe in production: time, memory, access and start-up."
+    hint: "Go through the needs one at a time. Which of them does the Wasm standard *not* cover by itself?"
+  - id: bytes-that-run
+    type: output
+    title: 41 bytes that run anywhere
+    level: 4
+    prompt: |
+      This is a complete WebAssembly module, written by hand. It exports `add`, which takes two `i32` values, runs `local.get 0`, `local.get 1`, `i32.add`, and returns an `i32`.
+      What does the program print? Think about what happens to the arguments **at the border**.
+    lang: javascript
+    code: |
+      const bytes = new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0,             // magic number and version
+        1, 7, 1, 96, 2, 127, 127, 1, 127,        // type: (i32, i32) -> i32
+        3, 2, 1, 0,                              // one function of that type
+        7, 7, 1, 3, 97, 100, 100, 0, 0,          // export it as "add"
+        10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11])  // the code
+      const { add } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
+      console.log(add(2147483647, 1))
+      console.log(add(2.9, '3'))
+      console.log(add(5))
+    answer: |
+      -2147483648
+      5
+      5
+    hint: "Each argument is converted to a 32-bit integer in the way that `x | 0` does it. What does `undefined | 0` give?"
+    why: |
+      `i32.add` wraps at 32 bits. This is **defined** in Wasm, unlike signed overflow in C. At the border, JavaScript converts each argument to an `i32`: `2.9` becomes 2, `'3'` becomes 3, and the
+      missing argument becomes 0. No error is raised. A wrong type at the border gives a wrong answer without a warning, which is why real projects use generated bindings.
+  - id: detached-view
+    type: bug
+    title: It works until the document is large
+    level: 5
+    lang: javascript
+    prompt: |
+      This glue code passes text to a Wasm renderer. Small documents work. After a large one, every call fails with
+      `TypeError: Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer`. Which line is at fault?
+    code: |
+      const { memory, alloc, free, render } = instance.exports
+      const encoder = new TextEncoder()
+      let view
+
+      function bytesOf(memory) {
+        view ??= new Uint8Array(memory.buffer)
+        return view
+      }
+
+      function draw(text) {
+        const data = encoder.encode(text)
+        const ptr = alloc(data.length)
+        bytesOf(memory).set(data, ptr)
+        const ok = render(ptr, data.length)
+        free(ptr, data.length)
+        return ok
+      }
+    bug: "  view ??= new Uint8Array(memory.buffer)"
+    fix: |
+      Create a new view when the buffer has changed:
+      ```js
+      if (view?.buffer !== memory.buffer) view = new Uint8Array(memory.buffer)
+      ```
+      Generated bindings contain a check like this one.
+    why: |
+      A large `alloc` makes the module grow its memory. Growing **detaches** the old `ArrayBuffer`, and `memory.buffer` returns a new one. The cached view still
+      points at the old buffer, whose length is now 0. `draw` is written correctly: it asks for the view after `alloc`. But the cache returns the old one.
+    hint: "What could `alloc` do to the memory when there is not enough of it?"
+  - id: name-that-format
+    type: match
+    title: Six formats between source and silicon
+    level: 4
+    prompt: "All six are \"code that is not source\". Match each one with the property that decides where you can use it."
+    pairs:
+      - { l: LLVM IR, r: "SSA form for optimising. Not stable between versions, and not checked for safety" }
+      - { l: WebAssembly, r: "Validated in one pass, and starts with no access to its host" }
+      - { l: JVM bytecode, r: "Portable and verified, but needs a class library and a managed heap" }
+      - { l: "CPython .pyc file", r: "A parsing cache, tied to one minor version of its interpreter" }
+      - { l: "ELF object file (.o)", r: "Machine code with unresolved addresses that a linker must fill in" }
+      - { l: NVIDIA PTX, r: "Virtual GPU instructions that a driver compiles for the actual card" }
+    decoys: ["Stable text that any LLVM version can load, and safe to run unchecked", "Machine code that runs on any CPU without translation"]
+    why: "Ask two questions about any format: who may produce it (do I trust them?), and for how long must it stay valid? Only a format that is stable **and** checked can be accepted from strangers."
+  - id: validate-stack
+    type: code
+    title: Write Wasm's one-pass validator
+    level: 5
+    prompt: |
+      Write `validate(locals, results, code)`. It returns `true` only if this straight-line function is well typed. It never runs the code: it tracks the **types** on the stack.
+
+      `locals` is the list of local types, `results` the list of result types (bottom of the stack first). Types are `"i32"` and `"f64"`. Instructions:
+
+      - `["i32.const", n]`, `["f64.const", n]`: push that type
+      - `["local.get", k]`: push the type of local `k`. `["local.set", k]`: pop exactly that type. An unknown `k` is invalid
+      - `["i32.add"]`: two `i32` to one `i32`. `["f64.mul"]`: two `f64` to one `f64`
+      - `["f64.lt"]`: two `f64` to one `i32`. `["f64.convert_i32_s"]`: `i32` to `f64`
+      - `["drop"]`: pop one value of any type
+      - `["select"]`: pop an `i32`, then two values of the **same** type, and push that type
+
+      Any other instruction is invalid. At the end the stack must match `results` exactly.
+    fn: validate
+    starter: |
+      function validate(locals, results, code) {
+        return true
+      }
+    tests:
+      - { in: [[i32, i32], [i32], [["local.get", 0], ["local.get", 1], ["i32.add"]]], out: true }
+      - { in: [[i32, f64], [i32], [["local.get", 0], ["local.get", 1], ["i32.add"]]], out: false }
+      - { in: [[], [i32], [["i32.const", 1], ["i32.add"]]], out: false }
+      - { in: [[], [i32], [["i32.const", 1], ["i32.const", 2]]], out: false }
+      - { in: [[], [], []], out: true }
+      - { in: [[f64], [], [["i32.const", 3], ["local.set", 0]]], out: false }
+      - { in: [[i32], [], [["i32.const", 3], ["local.set", 1]]], out: false }
+      - { in: [[f64, f64], [f64], [["local.get", 0], ["local.get", 1], ["local.get", 0], ["local.get", 1], ["f64.lt"], ["select"]]], out: true }
+      - { in: [[], [i32], [["i32.const", 1], ["f64.const", 2], ["i32.const", 0], ["select"]]], out: false }
+      - { in: [[], [], [["drop"]]], out: false }
+      - { in: [[i32], [i32, f64], [["local.get", 0], ["local.get", 0], ["f64.convert_i32_s"], ["f64.const", 2], ["f64.mul"]]], out: true }
+      - { in: [[], [i32], [["i32.const", 1], ["i32.sqrt"]]], out: false }
+    solution: |
+      function validate(locals, results, code) {
+        const stack = []
+        const pop = want => { const t = stack.pop(); return t !== undefined && (want === undefined || t === want) ? t : null }
+        const sig = {
+          'i32.const': [[], 'i32'], 'f64.const': [[], 'f64'],
+          'i32.add': [['i32', 'i32'], 'i32'], 'f64.mul': [['f64', 'f64'], 'f64'],
+          'f64.lt': [['f64', 'f64'], 'i32'], 'f64.convert_i32_s': [['i32'], 'f64'],
+        }
+        for (const [op, k] of code) {
+          if (sig[op]) {
+            const [args, result] = sig[op]
+            for (const t of args) if (!pop(t)) return false
+            stack.push(result)
+          } else if (op === 'local.get') {
+            if (locals[k] === undefined) return false
+            stack.push(locals[k])
+          } else if (op === 'local.set') {
+            if (locals[k] === undefined || !pop(locals[k])) return false
+          } else if (op === 'drop') {
+            if (!pop()) return false
+          } else if (op === 'select') {
+            const t = pop('i32') && pop()
+            if (!t || !pop(t)) return false
+            stack.push(t)
+          } else return false
+        }
+        return stack.length === results.length && stack.every((t, i) => t === results[i])
+      }
+    python: |
+      SIG = {
+          "i32.const": ([], "i32"), "f64.const": ([], "f64"),
+          "i32.add": (["i32", "i32"], "i32"), "f64.mul": (["f64", "f64"], "f64"),
+          "f64.lt": (["f64", "f64"], "i32"), "f64.convert_i32_s": (["i32"], "f64"),
+      }
+
+      def validate(locals, results, code):
+          stack = []
+
+          def pop(want=None):
+              if not stack:
+                  return None
+              t = stack.pop()
+              return t if want in (None, t) else None
+
+          for op, *rest in code:
+              if op in SIG:
+                  args, result = SIG[op]
+                  if not all(pop(t) for t in args):
+                      return False
+                  stack.append(result)
+              elif op in ("local.get", "local.set"):
+                  if not 0 <= rest[0] < len(locals):
+                      return False
+                  if op == "local.get":
+                      stack.append(locals[rest[0]])
+                  elif not pop(locals[rest[0]]):
+                      return False
+              elif op == "drop":
+                  if not pop():
+                      return False
+              elif op == "select":
+                  t = pop("i32") and pop()
+                  if not t or not pop(t):
+                      return False
+                  stack.append(t)
+              else:
+                  return False
+          return stack == results
+    hints:
+      - "Keep a stack of type names and ignore the values."
+      - "Put the simple instructions in a table: which types they pop, and which one they push. Only four instructions need special code."
+      - "An empty stack at a pop is an error, and so is anything left over at the end."
+    complexity: "O(n) time for n instructions, O(d) space for the deepest stack"
+    say: |
+      "I run the program on types and not on values. Each instruction has a signature, so I pop what it needs, compare, and push what it produces. One pass is enough, because Wasm's control flow is
+      structured: where branches join, the declared block type says what the stack must be, so no repeated analysis is needed. This is why an engine can check a module while it downloads, and why it needs no
+      type checks at run time."
+    why: "This is the core of the real algorithm in the Wasm specification, without blocks. After it succeeds, the compiler can map stack slots to registers without fear, because every slot has a known type."
+  - id: wasm-or-not
+    type: explain
+    title: Talk a client out of the wrong rewrite
+    level: 4
+    audience: A head of engineering who wants to "move the web app to WebAssembly"
+    seconds: 90
+    prompt: |
+      Their app is a React dashboard. It feels slow. A profile shows most of the time in network requests and in re-rendering large tables. One screen also runs a
+      heavy simulation in JavaScript for four seconds. He asks: "How soon can we move the front end to Wasm?" Answer aloud.
+    rubric:
+      - Starts from what users feel or from the profile, not from the technology
+      - Says that Wasm does not make network requests or page updates faster
+      - Names the simulation as the one place where it may help, and gives a reason
+      - Proposes a small, timed experiment with a number to beat
+      - Leaves him with a plan and not only with a no
+    model: |
+      "Your users feel two different kinds of slow, so I would treat them separately. Most screens wait for the network and then redraw very large tables. WebAssembly
+      computes faster, but it does not make a server reply sooner, and it still has to go through JavaScript to change the page. There, fewer requests and drawing only the visible rows will do more, and we can ship that this
+      sprint. The simulation screen is different. It is four seconds of pure calculation, and that is what Wasm is good at. I suggest that we take that one function,
+      compile it, and test it with your real data for three days. If it is not at least twice as fast, we stop and move it to a background worker, so that the page
+      stays responsive. That way we use Wasm where it earns its place."
+    why: "You agreed with the goal, used the profile to divide the problem, and gave him a small version of his idea with a test that can fail."

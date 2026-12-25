@@ -1,0 +1,329 @@
+id: db-storage-engines
+track: databases
+title: B-trees against LSM trees
+minutes: 40
+hook: |
+  A fleet company stores 20,000 small updates a second, about 4 MB of real data. Its SSDs report 640 MB written every second,
+  and the vendor says they will wear out in months. Nobody added a feature. The table simply grew larger than memory,
+  and its keys are random. **The database is rewriting whole pages to change a few bytes.**
+predict:
+  q: |
+    A B-tree stores rows in 16 KB pages. The table is far larger than RAM and the keys are random. You update one
+    200-byte row. Before any log or safety copy, about how many bytes must reach the disk for that update?
+  a: |
+    About **16 KB**, one whole page, which is 80 times the row. Random keys mean the next update almost certainly lands
+    on a different page, so the cost is not shared. Sequential keys would let many updates share one page write.
+layers:
+  child: |
+    One librarian keeps every book in its exact place, so each new book means a walk to the right shelf. Another drops
+    new books in a box, and sorts full boxes into the shelves at night. The first finds books fast. The second accepts books fast.
+  client: |
+    Databases either file each change in its final place at once, or collect changes and file them in batches. The first
+    gives steady, quick lookups. The second handles very heavy incoming data on cheaper disks, but needs background
+    tidying time. We pick by looking at whether you mostly read or mostly write.
+  engineer: |
+    A B-tree updates pages in place, so a point read costs one root-to-leaf path but random writes dirty a page each. A
+    log-structured merge tree buffers writes in memory, flushes immutable sorted files and merges them later. It turns random
+    writes into sequential ones, and pays with compaction, extra read work and temporary space.
+diagram:
+  caption: An LSM tree. Writes go down in batches, reads search from newest to oldest
+  nodes:
+    - { id: client, label: Client, x: 0, y: 1, kind: actor }
+    - { id: wal, label: Write-ahead log, sub: append only, x: 1, y: 0, kind: store }
+    - { id: mem, label: Memtable, sub: "sorted, in RAM", x: 1, y: 1, kind: compute }
+    - { id: l0, label: Level 0 files, sub: ranges may overlap, x: 2, y: 1, kind: store }
+    - { id: comp, label: Compaction, sub: merge sorted files, x: 3, y: 1, kind: compute }
+    - { id: l1, label: Level 1, sub: no overlap, x: 3, y: 2, kind: store }
+    - { id: l2, label: Level 2, sub: about 10 times larger, x: 3, y: 3, kind: store }
+    - { id: bloom, label: Bloom filters, sub: one per file, x: 1, y: 2, kind: compute }
+  edges:
+    - { from: client, to: wal, label: "1. append" }
+    - { from: client, to: mem, label: "2. insert" }
+    - { from: mem, to: l0, label: flush }
+    - { from: l0, to: comp }
+    - { from: comp, to: l1, label: rewrite }
+    - { from: l1, to: l2, label: compact }
+    - { from: mem, to: bloom, label: read miss, dashed: true }
+    - { from: bloom, to: l1, label: "maybe here", dashed: true }
+  steps:
+    - { focus: [client, wal], say: "A write is first appended to the log. That append is what survives a crash." }
+    - { focus: [mem], say: "It then goes into the **memtable**, a sorted structure in memory. The write can now be acknowledged. No data page was read or rewritten." }
+    - { focus: [mem, l0], say: "A full memtable is written out as one immutable sorted file, called an **SSTable**. Files in level 0 can cover the same keys." }
+    - { focus: [l0, comp, l1], say: "**Compaction** merges overlapping files, keeps the newest version of each key and writes new files. The same row may be rewritten many times on its way down." }
+    - { focus: [bloom, l1], say: "A read checks memory, then files from newest to oldest. A Bloom filter says \"definitely not here\" or \"maybe\", so most files are skipped." }
+sections:
+  - h: What a B-tree really does on a write
+    md: |
+      A **B-tree** is a wide, shallow tree of fixed-size pages: 8 KB in PostgreSQL, 16 KB by default in InnoDB. Inner
+      pages hold keys and pointers. In a B+ tree, the variant that databases use, all entries sit in the leaves.
+
+      With a fan-out of 300 (300 children per page), three levels reach 27 million entries and four levels reach
+      8.1 billion. The top levels stay in memory, so a point read usually costs zero or one disk read.
+
+      A write finds the leaf, changes it in memory, and logs the change. The dirty page is written to disk later. If
+      100 changes hit the same page first, they share that write. If keys are random and the table is larger than RAM,
+      almost nothing is shared.
+
+      A full leaf **splits** into two. Inserts in increasing order only split the right edge, and engines leave those pages nearly
+      full. Random inserts split everywhere, which leaves pages partly empty and makes the index larger.
+  - h: What an LSM tree does instead
+    md: |
+      An LSM tree never edits a file. It appends to a log, updates the memtable, and later flushes a sorted file. An
+      update is a newer version of the key. A delete is a marker called a **tombstone**, because the old value still
+      exists in an older file.
+
+      Old versions disappear only in compaction. There are two main styles:
+
+      | | Leveled | Size-tiered |
+      |---|---|---|
+      | Rule | Each level holds one sorted run, about 10 times larger than the one above | Merge several files of similar size into one |
+      | Rewrites | More | Fewer |
+      | Files a read may touch | Fewer | More |
+      | Spare disk | Small | Up to a full second copy during a big merge |
+    reveal:
+      q: Compaction finds a tombstone for key 42. Why can it not always throw the tombstone away?
+      a: |
+        An older file outside this compaction may still hold a live value for key 42. Dropping the marker would bring the
+        deleted value back. It is safe only when no older data for that key can exist below. With replicas, every replica
+        must also have learned about the delete first.
+  - h: The three amplifications
+    md: |
+      Compare engines with three ratios, not with "reads fast, writes fast":
+
+      - **Write amplification**: bytes written to disk ÷ bytes the application wrote. It wears SSDs and uses bandwidth.
+      - **Read amplification**: pages or files examined per lookup.
+      - **Space amplification**: bytes on disk ÷ live bytes.
+
+      Improving one or two usually worsens the third. This is the heart of the *RUM conjecture* (read, update, memory).
+
+      An LSM is not free of write amplification. Leveled compaction often writes each byte more than 10 times. It wins
+      because a B-tree with small random writes may write 80 bytes or more for each byte changed. **If rows are
+      large, or keys arrive in order, that advantage can vanish.**
+  - h: The failure that surprises teams
+    md: |
+      In an LSM, ingest is fast *now* and the merge bill arrives *later*. When writes outrun compaction, level 0 files
+      pile up, every read checks more files, and the engine finally slows or stops writes on purpose. RocksDB calls this
+      a **write stall**. A load test of ten minutes will not show it.
+
+      Two more traps follow from the design. A queue table that deletes from its head forces scans to walk over thousands
+      of tombstones. And ordinary Bloom filters answer "is this exact key here?", so they do not help a general range scan.
+
+      B-trees have their own late bills: page splits, bloat, and bursts of dirty-page writes at checkpoints.
+  - h: Choosing in an interview
+    md: |
+      Ask four questions: What is the ratio of writes to reads? Are keys random or increasing? Point reads or ranges? Does the
+      working set fit in memory? Then choose:
+
+      - **B-tree** (PostgreSQL, InnoDB, SQLite): mixed transactional work, predictable reads, many range scans.
+      - **LSM** (RocksDB, Cassandra, ScyllaDB): sustained small writes, data much larger than memory, compression matters.
+
+      If the B-tree hurts because of random UUID keys, changing to time-ordered keys (UUIDv7) may remove the problem without
+      changing database. Say that before proposing a migration.
+real:
+  name: Facebook moves its social graph to MyRocks
+  md: |
+    Facebook kept its social graph in MySQL with InnoDB, a B-tree engine. Space, not CPU, limited how many databases fit on each server.
+    It built MyRocks, which puts the RocksDB LSM engine under MySQL. Facebook's engineering blog reported in 2016 that, in
+    its LinkBench test, MyRocks used half the space of *compressed* InnoDB. The migration finished in August 2017, and the 2020 VLDB
+    paper says it cut the number of servers for this database to less than half. The SQL layer stayed. Only the engine changed.
+numbers:
+  - { n: 8 KB / 16 KB, what: default page size in PostgreSQL and in InnoDB }
+  - { n: 300⁴ ≈ 8.1 billion, what: entries reachable in four levels with a fan-out of 300 }
+  - { n: 10 bits → about 1%, what: Bloom filter bits per key and the false positive rate they give }
+  - { n: 4 / 20 / 36, what: "RocksDB default level 0 file counts: start compaction, slow writes, stop writes" }
+say: |
+  "A B-tree edits pages in place. Reads are predictable, one path from root to leaf, but a small random write can cost a
+  whole page. An LSM tree logs the write, buffers it in memory, and flushes immutable sorted files that compaction merges
+  later. That turns random writes into sequential ones, but you pay in compaction bandwidth, tombstones and more files to
+  check on reads, which Bloom filters soften for point lookups. I compare them by write, read and space amplification.
+  For normal transactional work I start with a B-tree. For sustained small writes on data much larger than memory I choose an
+  LSM, and I load test for hours, because compaction debt appears late. If random UUIDs are the real cause, I fix the keys first."
+traps:
+  - "Saying \"LSM has no write amplification\". Leveled compaction often rewrites each byte more than ten times."
+  - "Benchmarking an LSM for ten minutes on an empty database. Compaction has not caught up with you yet."
+  - "Forgetting that a delete in an LSM *adds* data until compaction reaches the bottom level."
+  - "Claiming Bloom filters make all reads fast. They answer exact-key questions, not general range scans."
+cards:
+  - { q: "Why do random keys hurt a B-tree that is larger than memory?", a: "Each small write dirties a different page, so a full page is read and written for a few bytes." }
+  - { q: "Where does an LSM write go before it is acknowledged?", a: "To the write-ahead log and the memtable. Sorted files are written later." }
+  - { q: "When may compaction drop a tombstone?", a: "When no older data for that key can exist outside the merge, and all replicas have seen the delete." }
+  - { q: "Leveled or size-tiered: which writes less, and what does it cost?", a: "Size-tiered writes less. It costs more files per read and much more temporary space." }
+  - { q: "What is a write stall?", a: "The LSM engine slows or stops writes because flushes or compaction cannot keep up." }
+  - { q: "Name the three amplifications.", a: "Write, read and space. Improving some usually worsens another." }
+links:
+  - { t: "MyRocks: LSM-Tree Storage Engine Serving Facebook's Social Graph (VLDB 2020)", u: "https://www.vldb.org/pvldb/vol13/p3217-matsunobu.pdf" }
+  - { t: "RocksDB wiki: Leveled compaction", u: "https://github.com/facebook/rocksdb/wiki/Leveled-Compaction" }
+games:
+  - id: lsm-read-trace
+    type: trace
+    title: Find the key, count the reads
+    level: 4
+    prompt: "Walk reads and one compaction through this small LSM tree. DEL is a tombstone."
+    setup: |
+      ```
+      memtable            b=DEL  f=9
+      L0 newer  S9 [a-f]  a=4    f=7
+      L0 older  S8 [c-e]  c=DEL  e=2
+      L1        S3 [a-d]  a=1    b=3  c=5  d=8
+      L1        S4 [e-k]  e=1    g=6  k=2
+      ```
+      Level 1 is the bottom. Key ranges are in memory and are checked first. Every file has a Bloom filter. All filters are
+      right, except that **S8's filter wrongly says "maybe" for `d`**. Reading a data block of a file counts as one read.
+    steps:
+      - { q: "`get(b)`: what comes back, and after how many file reads?", a: ["Not found, 0 reads"], options: ["Not found, 0 reads", "3, 1 read", "Not found, 1 read", "3, 2 reads"], why: "The newest version is a tombstone in memory. That is a final answer. The search must stop there." }
+      - { q: "`get(d)`: how many file reads? (number)", a: ["2"], why: "S9 covers `d` by range but its filter says no. S8's false positive costs one wasted read. S3 has the value." }
+      - { q: "`get(k)`: how many file reads? (number)", a: ["1"], why: "`k` is outside S9 and S8. Only S4 covers it. In level 1 at most one file can cover a key." }
+      - { q: "Compaction now moves S8 into level 1. Which level 1 files must be rewritten?", a: ["S3 and S4"], options: ["S3 only", "S4 only", "S3 and S4", "None, S8 is just moved"], why: "S8's range `c-e` overlaps both. This is write amplification: 2 entries cause 7 old entries to be read and merged." }
+      - { q: "How many entries do the new level 1 files hold in total? (number)", a: ["6"], why: "a=1, b=3, d=8, e=2, g=6, k=2. The tombstone and the old `c` both go, because this is the bottom level. The old `e=1` is replaced." }
+      - { q: "Why is `b=3` still on disk although `b` was deleted?", a: ["The tombstone is still in the memtable"], options: ["The tombstone is still in the memtable", "S3 was not part of the merge", "Compaction never removes values", "S8's filter was wrong"], why: "The merge saw only files. The space comes back after the tombstone is flushed and itself reaches level 1." }
+    why: "Newest wins, a tombstone is an answer, and space returns only when the tombstone meets the old value at the bottom."
+  - id: resurrected-key
+    type: bug
+    title: The deleted customer who came back
+    level: 5
+    lang: python
+    prompt: "A customer record was deleted, yet some reads still return it. After a full compaction the problem disappears. Which line is wrong?"
+    code: |
+      TOMBSTONE = object()
+
+      def get(key, memtable, files_newest_first):
+          if key in memtable:
+              v = memtable[key]
+              return None if v is TOMBSTONE else v
+          for f in files_newest_first:
+              if not f.min_key <= key <= f.max_key:
+                  continue
+              if not f.bloom.might_contain(key):
+                  continue
+              found, v = f.search(key)
+              if not found or v is TOMBSTONE:
+                  continue
+              return v
+          return None
+    bug: "        if not found or v is TOMBSTONE:"
+    fix: |
+      Treat "no entry" and "deleted" differently:
+      ```python
+      if not found:
+          continue
+      return None if v is TOMBSTONE else v
+      ```
+    why: |
+      `not found` means "ask an older file". A tombstone means "stop, it is deleted". The faulty line walks past the tombstone and finds
+      the old value below. The memtable branch is right, so a fresh delete looks fine, and the fault appears only after a flush.
+      Full compaction hides it, because the old value is then gone.
+    hint: "What are the two different reasons why this file gives you no value?"
+  - id: compact-runs
+    type: code
+    title: Write the compaction merge
+    level: 4
+    prompt: |
+      Implement `compact(runs, isBottom)`. `runs` is ordered **newest first**. Each run is a list of `[key, value]` pairs sorted
+      by key, with unique keys. A `null` value is a tombstone. Return one sorted run holding the newest version of each key.
+      Drop tombstones only when `isBottom` is true.
+    fn: compact
+    starter: |
+      function compact(runs, isBottom) {
+        // merge the sorted runs; runs[0] is the newest
+        return []
+      }
+    tests:
+      - { in: [[[["a", 1], ["c", 3]], [["b", 2]]], false], out: [["a", 1], ["b", 2], ["c", 3]] }
+      - { in: [[[["a", 9]], [["a", 1], ["b", 2]]], false], out: [["a", 9], ["b", 2]] }
+      - { in: [[[["a", null]], [["a", 1], ["b", 2]]], false], out: [["a", null], ["b", 2]] }
+      - { in: [[[["a", null]], [["a", 1], ["b", 2]]], true], out: [["b", 2]] }
+      - { in: [[[["a", 5]], [["a", null]], [["a", 1]]], true], out: [["a", 5]] }
+      - { in: [[], true], out: [] }
+      - { in: [[[], [["k", 0], ["z", ""]]], true], out: [["k", 0], ["z", ""]] }
+      - { in: [[[["d", 4], ["f", null], ["h", 8]], [["a", 1], ["d", null], ["f", 6]], [["b", null], ["d", 2], ["h", 1], ["m", 7]]], true], out: [["a", 1], ["d", 4], ["h", 8], ["m", 7]] }
+    solution: |
+      function compact(runs, isBottom) {
+        const at = runs.map(() => 0), out = []
+        while (true) {
+          let best = -1
+          for (let r = 0; r < runs.length; r++) {
+            if (at[r] >= runs[r].length) continue
+            if (best < 0 || runs[r][at[r]][0] < runs[best][at[best]][0]) best = r
+          }
+          if (best < 0) return out
+          const [key, value] = runs[best][at[best]]
+          for (let r = 0; r < runs.length; r++)
+            if (at[r] < runs[r].length && runs[r][at[r]][0] === key) at[r]++
+          if (value !== null || !isBottom) out.push([key, value])
+        }
+      }
+    python: |
+      import heapq
+
+      def compact(runs, isBottom):
+          heap = [(run[0][0], r, 0) for r, run in enumerate(runs) if run]
+          heapq.heapify(heap)
+          out, last = [], None
+          while heap:
+              key, r, i = heapq.heappop(heap)      # same key: the newest run comes first
+              if i + 1 < len(runs[r]):
+                  heapq.heappush(heap, (runs[r][i + 1][0], r, i + 1))
+              if key == last:
+                  continue                         # an older version
+              last = key
+              value = runs[r][i][1]
+              if value is not None or not isBottom:
+                  out.append([key, value])
+          return out
+    hints:
+      - "Keep one position per run. Each step takes the smallest key among the current heads."
+      - "On a tie, the run with the lowest index is newest. Every run holding that key must move forward."
+      - "Compare with null exactly. `0` and an empty string are real values."
+    complexity: "O(N·k) time with a scan of k heads, or O(N log k) with a heap. O(k) working memory besides the output"
+    say: "I merge from the heads of k sorted runs, so memory stays small even when files are huge. Ties go to the newest run and the older versions are skipped. I drop a tombstone only at the bottom, because otherwise an older value below could return."
+    why: "This is the core of every LSM engine. The interview points are streaming, newest wins, and the bottom-level rule."
+  - id: ssd-wear
+    type: estimate
+    title: When does the LSM stop winning?
+    level: 5
+    prompt: |
+      A colleague wants an LSM engine because "it writes less". Updates are 200 bytes each.
+
+      - **B-tree engine**: each 16 KB page is written twice, once to a protective doublewrite buffer. Ignore its log.
+      - **LSM engine**: total write amplification of 25, log included.
+
+      On average, how many updates must hit the same B-tree page between two writes of that page for both engines to write **the same number of bytes**?
+      Use 1 KB = 1,000 bytes.
+    calc: "(16000*2)/(200*25)"
+    answer: 6.4
+    unit: updates per page write
+    within: 1.15
+    steps:
+      - "LSM: `200 × 25 = 5,000` bytes to disk for each update."
+      - "B-tree: `16 KB × 2 = 32,000` bytes for each page write, shared by *n* updates."
+      - "Equal when `32,000 ÷ n = 5,000`."
+      - "`n = 32,000 ÷ 5,000 = 6.4`."
+    why: "With random keys and a table much larger than RAM, n is close to 1 and the B-tree writes about 6 times more. With increasing keys, or a hot set that fits in memory, n can be 80 or more and the B-tree wins easily. So ask about key order and memory before you change engines."
+  - id: compaction-debt
+    type: choice
+    title: Write latency explodes at peak
+    level: 5
+    prompt: |
+      A RocksDB service ingests 60 MB/s for a three-hour daily peak. Forty minutes in, p99 write latency rises from 2 ms to 900 ms.
+      Level 0 grew from 4 files to over 20, and pending compaction bytes keep growing. The 2 configured compaction threads are always
+      busy. The machine has 32 cores at 15% CPU, and the disk is at 40% of its bandwidth. What do you change first?
+    options:
+      - { t: "Allow more parallel compaction jobs, then check that debt stops growing at peak", ok: true, why: "The limit is two threads, with spare CPU and disk beside them. Compaction must outrun ingest during the peak." }
+      - { t: "Raise the level 0 slowdown and stop limits so that writes are not delayed", why: "It removes the brake, not the debt. Reads then check more files, and the stall comes back later and worse." }
+      - { t: "Turn off the write-ahead log so that each write does less disk work", why: "The log is not the limit here, since the disk has room. You would lose acknowledged writes in a crash." }
+      - { t: "Make the memtable four times larger so that it absorbs the burst", why: "A larger buffer delays the problem by minutes. The peak lasts three hours, and the same data still needs merging." }
+      - { t: "Add larger Bloom filters so that reads stop competing with compaction", why: "Filters help point reads skip files. The evidence points to idle disk and saturated compaction threads, not to reads." }
+    why: "Find the scarce resource first. Debt grows, CPU and disk are idle, and the thread count is the cap. If the disk had been full, you would cut write amplification or ingest instead."
+  - id: engine-symptoms
+    type: match
+    title: Match the symptom to its cause
+    level: 4
+    prompt: "Each symptom is from a storage engine under stress. Which mechanism explains it?"
+    pairs:
+      - { l: "Disk writes are 60 times the ingested bytes. Keys are UUIDv4 and the table is 8 times RAM", r: "Each small insert dirties a different leaf page" }
+      - { l: "Fetching the oldest 5 jobs from a queue table takes 3 seconds, although only 5 rows remain", r: "The scan steps over many delete markers" }
+      - { l: "Disk use nearly doubles for an hour during maintenance, then returns to normal", r: "A size-tiered merge keeps its inputs until the output is complete" }
+      - { l: "An index is twice the size of a rebuilt copy, and the row count never fell", r: "Random page splits left leaves partly empty" }
+      - { l: "Lookups of missing keys are quick, but scans of small empty ranges read a block from every run", r: "Filters test exact keys and cannot rule out a range" }
+    decoys: ["The write-ahead log was not flushed before the acknowledgement"]
+    why: "Two are B-tree costs and three are LSM costs. Naming the engine first narrows the cause quickly."

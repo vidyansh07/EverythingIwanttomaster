@@ -1,0 +1,303 @@
+id: hft-knight-capital
+track: trading
+title: "Knight Capital: 45 minutes that ended a firm"
+minutes: 35
+hook: |
+  1 August 2012, 09:30 in New York. The market opens, and Knight Capital, one of the largest traders of US stocks, starts to
+  buy and sell tens of thousands of times a minute, in 154 stocks. Nobody at Knight has asked for this. The engineers can see that
+  something is wrong, but not what. They try a fix. **The fix makes it worse.** After 45 minutes Knight has lost more than $460
+  million, and its independence.
+predict:
+  q: |
+    New code was deployed to eight servers. On one of them the copy failed, and nobody noticed. The seven good servers worked
+    perfectly. What must be true about the **old** code on the eighth server for this to become a disaster, and not a small bug?
+  a: |
+    The new release must send something that the old code understands **differently**. Knight reused an old flag. On seven servers it meant
+    "use the new retail program". On the eighth it still meant "run Power Peg", a function not used since 2003. The same bit had two
+    meanings in one fleet.
+layers:
+  child: |
+    Eight helpers have a rule book. A new book says "green card means bring one apple". One helper still has the old book, where green
+    card means "keep bringing apples until I say stop". And the part about saying stop was torn out years ago.
+  client: |
+    A software update reached seven of eight machines. The eighth still had an old program that everyone had forgotten, and the
+    update switched it on by accident. It bought and sold without limit. There was no automatic brake, and nobody had
+    practised what to do.
+  engineer: |
+    A partial deployment met a reused flag and dead code. A 2005 refactor had moved the fill counter out of Power Peg's path, so its loop
+    had no end. There was no fleet version check, no pre-trade limit tied to total exposure and no kill procedure. The
+    rollback removed the good code and left the flag on, which spread the fault to all eight servers.
+diagram:
+  caption: One flag, two meanings, and no brake
+  nodes:
+    - { id: retail, label: Retail orders, sub: flag set on each, x: 0, y: 1, kind: actor }
+    - { id: good, label: Seven servers, sub: new RLP code, x: 1, y: 0, kind: compute }
+    - { id: bad, label: Eighth server, sub: old Power Peg code, x: 1, y: 2, kind: compute }
+    - { id: exch, label: Exchanges, sub: 4 million executions, x: 3, y: 1, kind: external }
+    - { id: acct, label: Error account, sub: position grows, x: 4, y: 1, kind: store }
+    - { id: count, label: Fill counter, sub: moved away in 2005, x: 1, y: 4, kind: store }
+    - { id: people, label: Operations staff, sub: 97 emails before open, x: 4, y: 3, kind: actor }
+  edges:
+    - { from: retail, to: good }
+    - { from: retail, to: bad, label: same flag }
+    - { from: good, to: exch, label: correct orders }
+    - { from: bad, to: exch, label: endless orders }
+    - { from: exch, to: acct, label: fills }
+    - { from: count, to: bad, label: never says stop, dashed: true }
+    - { from: acct, to: people, label: no automatic stop, dashed: true }
+  steps:
+    - { focus: [retail, good], say: "Knight's router splits each customer order, the **parent**, into smaller **child** orders. Seven servers read the flag as the new retail program and work correctly." }
+    - { focus: [retail, bad], say: "The eighth never got the new code. It reads the same flag as an order to start **Power Peg**." }
+    - { focus: [bad, count], say: "Power Peg should stop when enough shares are filled. A change in 2005 moved that count to another part of the program. So it never learns that it is finished." }
+    - { focus: [bad, exch], say: "It sends child orders at full speed. 212 parent orders become over 4 million executions." }
+    - { focus: [exch, acct], say: "The unwanted shares collect in an account. No hard limit is connected to it." }
+    - { focus: [acct, people], say: "People must notice and understand. Emails that mentioned an error had been arriving since before the open, but they were not designed as alerts." }
+sections:
+  - h: Nine years in the making
+    md: |
+      The facts come from the SEC's order of October 2013.
+
+      | When | What happened | Why it seemed fine |
+      |---|---|---|
+      | 2003 | Knight stops using Power Peg but leaves the code in its router, SMARS | It is not called, so it is harmless |
+      | 2005 | The function that counts filled shares moves to an earlier point in the code. Power Peg is not tested again | Nobody uses it |
+      | July 2012 | Code for the NYSE's new retail program (RLP) replaces Power Peg **and reuses its flag** | The old meaning is being deleted |
+      | From 27 July 2012 | The release goes to eight servers in stages. One does not get it. Nobody does a second check | No written procedure asks for one |
+      | 1 August 2012 | The program goes live at 09:30 | Seven of eight servers are right |
+
+      No single step looks reckless. That is the point to make in an interview. **Each step removed one safety that the next step
+      silently relied on.**
+  - h: How the loop ran away
+    md: |
+      The router's job was to turn one parent order into child orders until the parent was filled:
+
+      ```python
+      while parent.filled < parent.qty:      # old Power Peg logic, simplified
+          send_child(parent)
+      ```
+
+      After the 2005 change, fills were counted elsewhere, and this code no longer saw them. For this loop `filled` stayed at zero. It sent
+      children at machine speed, for ever.
+
+      Two properties made it so costly. Each child order was **small and valid**, so nothing about a single order looked wrong. And
+      its own pressure **moved prices against Knight**. Buying pushes a price up and selling pushes it down, so Knight paid more for
+      each share the longer it went on. Then it had to undo the position in the same markets.
+    reveal:
+      q: Would a unit test on the new RLP code have caught this?
+      a: |
+        No. The new code was correct. The fault was in a combination that no test described: old binary, new message. You need a check
+        on the **fleet** ("which version does each host run?") and a test of mixed versions.
+  - h: The fix that made it worse
+    md: |
+      The team saw bad orders just after a release, so they did what most of us would do: they **removed the new code** from the seven
+      servers where it was working. The incoming orders still carried the flag. Now all eight servers ran Power Peg.
+
+      A rollback is a deployment. It is safe only if the old version can handle **today's inputs and state**. Ask before you press
+      it: *what has changed besides the binary?* Flags, message formats, database schemas and data written since the release do not
+      roll back with it.
+
+      The safer first move was to **stop the flow**: switch off the router or the flag, then diagnose. If you cannot explain a
+      system that is spending money, stop it first.
+  - h: Why nobody pressed stop
+    md: |
+      Forty-five minutes is long. Three gaps explain it. The account that collected the unwanted shares had a limit on paper, but **no automatic link**
+      from that limit to the router. The position screen depended on a person to watch it and to understand it. And there was no written
+      procedure for a serious technology incident, so skilled people had to find the fault on the live system while it traded.
+
+      Notice the direction of the default. The system kept trading unless somebody proved that it should stop. For a system that can
+      spend the firm's whole capital, turn it around: it stops unless it can prove that it is healthy.
+  - h: What a modern team would have in place
+    md: |
+      In order of value, not of difficulty:
+
+      1. **A hard exposure limit in the order path.** It needs no diagnosis. It works against bugs you have not thought of.
+      2. **A rehearsed kill switch**, with a named person who may use it alone.
+      3. **Proof of deployment.** Compare a hash from every running process with the release. If one differs, do not enable the flag.
+      4. **Separate deploy from release.** Ship the code dark, then turn on a *new* flag for one server and one stock.
+      5. **Never reuse** a flag, an enum value or a message field. Delete dead code, in its own change.
+      6. **Alerts with an owner and an action.** 97 emails to a group is a log file, not an alert.
+
+      The first two limit the damage. The others make it less likely. Interviewers like to hear you separate the two.
+real:
+  name: What happened to Knight afterwards
+  md: |
+    By the time it stopped, Knight had traded **397 million shares**. It held about **$3.5 billion** of 80 stocks that it had not wanted to buy, and was
+    short about **$3.15 billion** in 74 others. Within days, investors led by Jefferies put in $400 million and took most of the company. In October
+    2013 Knight paid a **$12 million** penalty in the SEC's first case under the market access rule. It had already merged with GETCO in July 2013 to form KCG. Virtu
+    bought KCG in 2017.
+numbers:
+  - { n: 212 → 4M, what: parent orders in and executions out }
+  - { n: 45 min, what: "from the open to the stop, at a cost of more than $460 million" }
+  - { n: "97", what: "automatic emails that mentioned the error before the market opened" }
+  - { n: 1 of 8, what: servers that missed the release }
+say: |
+  "Knight deployed new code to eight order routers, and one was missed. The release reused an old flag, and on the eighth server that flag still
+  started a function that had been retired since 2003. Its stop condition had been broken by a change in 2005, so 212 orders became
+  four million executions in 45 minutes. Then the team rolled back the seven good servers with the flag still on, which spread the fault. My first
+  lesson is not 'deploy more carefully'. It is that nothing in the order path limited total exposure. So I would build a hard limit
+  and a kill switch first, then fleet version checks, and never reuse a flag."
+traps:
+  - "Blaming one technician. The process had no second check, no fleet check and no limit. Say what the system allowed."
+  - "Saying \"they should have rolled back\". They did, and it made things worse."
+  - "Saying \"better testing\" without naming the test. The new code was correct. The mixed fleet was not tested."
+  - "Forgetting the brake. Prevention will fail one day, and the hard limit decides what that day costs."
+cards:
+  - { q: "What two things did the reused flag mean?", a: "On updated servers, the new retail program. On the old one, start Power Peg." }
+  - { q: "Why did Power Peg never stop?", a: "In 2005 the count of filled shares was moved to another place in the code, so its loop never saw the order as filled." }
+  - { q: "Why did the rollback make it worse?", a: "It put the old code back on seven more servers while orders still carried the flag." }
+  - { q: "What must you ask before a rollback?", a: "What changed besides the binary: flags, message formats, schemas and data written since the release." }
+  - { q: "Which control limits the damage without a diagnosis?", a: "A hard limit on total exposure in the order path, with an automatic stop." }
+  - { q: "Why did 97 emails not help?", a: "They were not built as alerts. They had no severity, no owner and no action." }
+links:
+  - { t: "SEC press release: Knight Capital charged (October 2013)", u: "https://www.sec.gov/news/press-release/2013-222" }
+  - { t: "SEC order, Release No. 34-70694", u: "https://www.sec.gov/files/litigation/admin/2013/34-70694.pdf" }
+games:
+  - id: chain-of-causes
+    type: order
+    title: Rebuild the chain
+    level: 3
+    prompt: "Put the events in the order in which they happened."
+    items:
+      - Power Peg is retired, but its code stays in the router
+      - The fill counter is moved, and Power Peg is not tested again
+      - New retail code is written that reuses the Power Peg flag
+      - The release reaches seven of the eight servers
+      - Automatic emails mention a router error before the market opens
+      - Flagged orders arrive, and one server sends child orders without end
+      - The new code is removed from the seven correct servers
+      - All eight servers now send unwanted orders
+    why: "The first two happened years earlier, in 2003 and 2005. Dead code is not neutral: the software around it changes, and nobody checks whether it still works."
+  - id: moved-counter
+    type: bug
+    title: A small version of the loop
+    level: 4
+    lang: python
+    prompt: "This made-up router is meant to stop when a parent order is filled. In production it never stops, although fills arrive on another thread and a unit test of `on_fill` passes. Which line keeps the loop alive?"
+    code: |
+      class Router:
+          def __init__(self, gateway):
+              self.gateway = gateway
+              self.filled = defaultdict(int)
+
+          def on_fill(self, fill):
+              self.filled[fill.parent_id] += fill.qty
+
+          def work(self, parent):
+              done = self.filled[parent.id]
+              while done < parent.qty:
+                  child = min(100, parent.qty - done)
+                  self.gateway.send(parent.id, parent.side, child)
+                  self.gateway.wait_for_fills(timeout_ms=5)
+              return self.filled[parent.id]
+    bug: "        done = self.filled[parent.id]"
+    fix: |
+      Read the count again on every pass, and add a limit that does not depend on it:
+      ```python
+      sent = 0
+      while (done := self.filled[parent.id]) < parent.qty:
+          child = min(100, parent.qty - done)
+          sent += child
+          if sent > 2 * parent.qty:
+              raise RunawayOrder(parent.id)
+          ...
+      ```
+    why: |
+      `done` is copied once, before the loop, and never changes. The counter itself is correct, which is why a test of `on_fill` passes. In
+      Knight's code the count also existed, in a place that the loop did not see. The second limit matters as much as the fix: it stops the loop
+      even when the counter is wrong.
+    hint: "Which variable decides when to stop, and who changes it?"
+  - id: nine-thirty-four
+    type: sim
+    title: "Incident: 09:34 at a firm like Knight"
+    level: 5
+    role: Senior engineer on the trading floor
+    prompt: "A made-up firm, the same kind of fault. New code went live at the open. Your order volume is 30 times normal and the position is growing by over $100 million a minute. You do not know the cause."
+    meters:
+      - { id: capital, label: Firm capital, start: 85 }
+      - { id: clarity, label: Understanding, start: 15 }
+    start: s1
+    nodes:
+      s1:
+        text: "Eight servers send orders. Seven were updated yesterday. The eighth has not been checked. A trader shouts that these are not our trades. What is your first move?"
+        choices:
+          - { t: "Stop all outgoing orders at the gateway now, including the good ones", to: stopped, fx: { capital: -5 }, say: "Customers will complain. But the loss stops growing before you have understood anything." }
+          - { t: "Roll back yesterday's release on the updated servers", to: rollback, fx: { capital: -30 }, say: "It is the standard playbook. Two minutes later the order volume is eight times higher." }
+          - { t: "Compare the logs of all eight servers to find the cause first", to: logs, fx: { capital: -25, clarity: 30 }, say: "Four minutes later you know that the bad orders come from server 8. The knowledge cost $400 million of new positions." }
+      rollback:
+        text: "All eight servers now send unwanted orders. What did you miss, and what now?"
+        choices:
+          - { t: "The inputs did not roll back. Stop the flow at the gateway, then think", to: stopped, fx: { capital: -10, clarity: 20 }, say: "The orders still carry the new flag. The old code on eight servers reads it in the old way." }
+          - { t: "The rollback was incomplete. Run it again and restart the servers", to: ruin, fx: { capital: -45 }, say: "The rollback was complete. That is the problem. The servers come back and read the same flag." }
+      logs:
+        text: "Server 8 sends all the bad orders. The other seven look right. Do you act on that?"
+        choices:
+          - { t: "Block all outgoing orders at the gateway, then look at server 8 closely", to: stopped, fx: { capital: -5, clarity: 10 }, say: "You stop everything because you have one explanation, not a proven one." }
+          - { t: "Copy the new code to server 8 and restart it while the others run", to: patched, fx: { capital: -20, clarity: 10 }, say: "It takes nine minutes under pressure. It works, and you were lucky that the theory was right." }
+      stopped:
+        text: "Nothing leaves. But 1,900 orders are still resting at the exchanges, and you hold billions in unwanted stock. The desk wants to restart the seven good servers."
+        choices:
+          - { t: "Cancel all resting orders, confirm the position with the exchanges' records, and stay down", to: hold, fx: { clarity: 25 }, say: "The exchanges' records differ from your own by 60 million shares. You are glad that you asked." }
+          - { t: "Restart the seven good servers, because customers are waiting", to: early, fx: { capital: -15 }, say: "The resting orders keep filling, and nobody can tell old trades from new ones." }
+      hold:
+        text: "The position is confirmed: $5 billion that nobody wants. Someone suggests a script that sells everything within ten minutes."
+        choices:
+          - { t: "Tell the CEO and the regulator, and let traders reduce it step by step or sell it as a block", to: win, fx: { capital: -5 }, say: "A bank buys the block at a discount. The price is known, and the firm survives the day." }
+          - { t: "Run the script, because every minute carries risk", to: early, fx: { capital: -35 }, say: "The selling moves 100 stocks against you. A second program, written in ten minutes, has made the first one's loss worse." }
+      win: { text: "Orders stopped in the first minutes, the position is known, and the loss is large but limited. The review starts with the question: why was a person needed to stop it?", end: win }
+      patched: { text: "The bad orders end after 17 minutes. The loss is very large, and there is no answer when the board asks what you would have done if the theory had been wrong.", end: partial }
+      early: { text: "The firm survives with new owners. The report says that you acted twice before you knew your own position.", end: partial }
+      ruin: { text: "Forty minutes in, someone pulls the network cables. The loss is larger than the firm's capital.", end: fail }
+    why: "Stop, count, then fix. Stopping needs no diagnosis. A rollback does, because it assumes that only the binary has changed."
+  - id: limit-seconds
+    type: estimate
+    title: When would a limit have stopped it?
+    level: 4
+    prompt: |
+      Knight ended with about **$3.5 billion** long and **$3.15 billion** short after **45 minutes**. Assume that the gross position (long plus short) grew at a
+      constant rate from zero. How many **seconds** after the open would a hard limit of **$50 million** gross have stopped the router?
+    calc: "50/((3500+3150)/(45*60))"
+    answer: 20.3
+    unit: seconds
+    within: 1.2
+    steps:
+      - "Gross position: `3,500 + 3,150 = $6,650 million`. A net figure of $350 million would hide most of it."
+      - "Rate: `6,650 ÷ 2,700 s = $2.46 million a second`."
+      - "Time to the limit: `50 ÷ 2.46 = 20.3 s`."
+      - "If the loss grew in proportion to the position, it would have been about `460 × 50 ÷ 6,650 = $3.5 million`, not $460 million."
+    why: "The limit knows nothing about flags, dead code or deployments. It turns the end of a firm into a bad morning. Note also why gross matters: longs and shorts in different stocks do not cancel each other's risk."
+  - id: verify-fleet
+    type: fill
+    title: Do not enable until every host agrees
+    level: 4
+    lang: bash
+    prompt: "Complete the release gate. It must check what is **running**, it must fail if a host cannot be reached, and it must use a flag that has never had another meaning."
+    text: |
+      set -___1___ pipefail     # stop on errors, unset names and broken pipes
+      want=$(sha256sum build/router | cut -d' ' -f1)
+      hosts=$(cat hosts.txt)                 # 8 lines, one per router
+
+      for h in $hosts; do
+        # hash of the program in memory, not of the file that was copied
+        got=$(ssh "$h" 'sha256sum /proc/$(pidof router)/___2___' | cut -d' ' -f1)
+        if [ "$got" ___3___ "$want" ]; then
+          echo "$h runs $got, expected $want"; exit ___4___
+        fi
+      done
+      ./flagctl enable ___5___ --hosts=router-1 --symbols=TEST
+    blanks: [[euo], [exe], ["!="], ["1"], [rlp_retail_2012_07]]
+    bank: [xv, cwd, "=", "0", power_peg, cmdline, status]
+    why: "A copied file proves nothing if the old process was never restarted, so hash `/proc/<pid>/exe`. With `-e` and `-o pipefail`, an unreachable host stops the script. The last line enables a **new** flag on one server and a test symbol first. A gate that checks seven hosts and prints a warning for the eighth would repeat the original mistake."
+  - id: one-control
+    type: choice
+    title: You may fund one control this quarter
+    level: 5
+    prompt: |
+      You advise a trading firm whose systems look like Knight's in 2012. There is money for **one** project before the next big release. The
+      board's question: "Which one most reduces the chance that **a fault we have not imagined** ruins us?"
+    options:
+      - { t: "An automatic stop in the order path when total exposure or order count passes a fixed limit", ok: true, why: "It acts on the result, not on the cause. It would work for this fault, for a bad price file and for a bug that nobody has written yet." }
+      - { t: "A deployment pipeline that refuses to finish until every server reports the same version", why: "It would have prevented this very accident, so it is tempting. A correct deployment of a wrong program passes it without a sound." }
+      - { t: "A project to delete all dead code and forbid the reuse of flags", why: "It is good hygiene and removes one link of this chain. The next chain will have other links." }
+      - { t: "An on-call team with better dashboards and alerts that page a person", why: "It shortens detection, but people need minutes. At Knight's $2.5 million a second, minutes are the problem." }
+      - { t: "One-click rollback for every service, tested each week", why: "Useful in general. In this case the rollback spread the fault to seven more servers." }
+    why: "The words \"a fault we have not imagined\" decide it. Controls on causes stop faults that you can name. Controls on outcomes stop the rest. If the question had been how to prevent a repeat of this release error, the version check would win."

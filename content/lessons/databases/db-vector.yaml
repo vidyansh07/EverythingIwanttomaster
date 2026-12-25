@@ -1,0 +1,367 @@
+id: db-vector
+track: databases
+title: "Vector indexes: HNSW, IVF and filtering"
+minutes: 40
+hook: |
+  A law firm asks its search tool for "termination clauses" in one matter. The tool returns nothing. A trainee opens the folder and finds eleven. The embeddings are good, the index is healthy, and the query took 8 milliseconds. **The index looked at the 40 nearest passages in the entire firm, and
+  not one of them belonged to that matter.** Only then was the filter applied, to an empty hand.
+predict:
+  q: |
+    An index finds the 40 passages nearest to a question, and then the database keeps only those that pass a filter. The filter matches 1 percent of all passages, spread evenly. How many results do you expect, if you asked for 10?
+  a: |
+    About **0.4**: `40 × 1%`. Often you get none, although thousands of passages match. Nothing fails and no error is raised. The number of candidates, multiplied by the share that passes, must be well above the number of results that you need.
+layers:
+  child: |
+    You are looking for the house most like yours in a huge town. You could visit every house, or ask in each street: "who near you is more like mine?" and follow the answers. That is quick. But if you only accept houses with a red door, your path may end before you ever meet one.
+  client: |
+    The search reads by meaning, and to be quick it looks at a small, well chosen part of your documents. So it can miss something. We measure how often, against a slow and complete search, and we show you that number. Where a miss is not acceptable, we use the complete search.
+  engineer: |
+    Approximate nearest neighbour search trades recall for latency. HNSW walks a layered proximity graph, and `ef_search` sets the width of its beam. IVF scans the few clusters nearest to the query, set by `probes`. Filters break both if applied after the walk, so choose by selectivity: exact scan, partition, or filtering during traversal.
+diagram:
+  caption: Choose the path by how many rows pass the filter
+  nodes:
+    - { id: q, label: Query vector + filter, x: 0, y: 2, kind: actor }
+    - { id: plan, label: Planner, sub: "how many rows match?", x: 1, y: 2, kind: service }
+    - { id: exact, label: Exact scan, sub: compare all matching rows, x: 2, y: 0, kind: compute }
+    - { id: part, label: Partition index, sub: one small graph, x: 2, y: 2, kind: store }
+    - { id: hnsw, label: HNSW, sub: filter during the walk, x: 2, y: 4, kind: store }
+    - { id: rank, label: Re-rank, sub: full-precision distance, x: 3, y: 2, kind: compute }
+    - { id: top, label: Top 10, x: 4, y: 2, kind: external }
+  edges:
+    - { from: q, to: plan }
+    - { from: plan, to: exact, label: a few thousand }
+    - { from: plan, to: part, label: one big group }
+    - { from: plan, to: hnsw, label: most rows }
+    - { from: exact, to: top }
+    - { from: part, to: rank }
+    - { from: hnsw, to: rank }
+    - { from: rank, to: top }
+  steps:
+    - { focus: [q, plan], say: "First question: how many rows pass the filter? This number decides everything else." }
+    - { focus: [plan, exact, top], say: "A few thousand rows: fetch them through a normal index and compare **all** of them. It takes milliseconds, and recall is 100 percent." }
+    - { focus: [plan, part], say: "One of a few large groups, such as a region: give each group its own index, so the filter has already happened." }
+    - { focus: [plan, hnsw], say: "Most rows pass: walk the big graph, skip those that fail, and **continue** until enough have passed." }
+    - { focus: [part, hnsw, rank], say: "If the index stores compressed vectors, fetch more candidates than you need and sort them by the exact distance." }
+    - { focus: [top], say: "The hard middle is a filter that passes about 1 percent of a huge table: too many for an exact scan, too few for the graph. Test that case yourself." }
+sections:
+  - h: Start with the slow answer
+    md: |
+      The exact method compares the query with every vector. It has no recall problem and no index to maintain. For 100,000 vectors of 1,536 dimensions it reads about 600 MB, which takes tens of milliseconds on a modern core if the data is in memory. Many products never need more.
+
+      It is also the **reference** for everything else. An index is judged by **recall@k**: of the true top k, what share did the index return? Without exact results, you cannot know it. Speed without recall is a meaningless number, since an index that returns random rows is very fast.
+  - h: "HNSW: a road map with motorways"
+    md: |
+      HNSW is a graph. Each vector is a node, linked to near neighbours. A few nodes also appear on higher layers, which have longer links. With the usual setting `m = 16`, about one node in 16 reaches the next layer up.
+
+      A search starts at the top, moves to whichever neighbour is closer to the query, and drops one layer when it cannot improve. On the bottom layer it keeps a list of the best `ef_search` nodes found so far, and explores from them. It stops when the nearest unexplored node is farther away than the worst one in a full list.
+
+      | Knob | When | Raising it |
+      |---|---|---|
+      | `m` | build | More links: better recall, more memory |
+      | `ef_construction` | build | Better links: slower build and inserts |
+      | `ef_search` | query | Wider search: better recall, more latency |
+
+      Why keep a list, and not just the best node? With only one, the walk stops at the first **local minimum**: a node whose neighbours are all worse, though a better one lies two steps away. The list allows a step back before the step forward.
+
+      The costs: the graph wants to live in memory, since each hop is a random read. Builds are slow. Deleted nodes stay as stepping stones until vacuum repairs the links around them.
+    reveal:
+      q: "`ef_search` is 40 and the query says LIMIT 100. What goes wrong?"
+      a: |
+        A single pass holds only 40 candidates, so it cannot return 100. In pgvector you got 40 rows with no warning, unless iterative scans were on. Keep `ef_search` at or above the number of rows you want, and higher still if you filter or re-rank.
+  - h: "IVF: visit the nearest lists"
+    md: |
+      IVF first runs k-means to find centroids, and puts every vector into the list of its nearest centroid. A query compares itself with the centroids and scans only the closest `probes` lists.
+
+      It builds quickly and needs little extra memory. Its weak point is the **border**: a near neighbour just across the line sits in a list that you did not open. More probes fix that, for more work.
+
+      Its second weak point is time. Centroids are computed once. If new data covers new topics, all of it lands in a few badly fitting lists, which grow large and slow. So build IVF *after* loading data, and rebuild when the data changes. HNSW has no such training step and copes better with constant inserts.
+  - h: Make vectors smaller before you buy memory
+    md: |
+      A vector of 1,536 numbers at 4 bytes each takes 6 KB. Your choices:
+
+      - **Half precision** (2 bytes a number) halves it, usually with very little loss.
+      - **Product quantisation** replaces pieces of the vector by the number of the nearest entry in a small codebook. It is common with IVF.
+      - **Binary quantisation** keeps one bit a number: 192 bytes, 32 times less.
+
+      The graph's links do not shrink. For 20 million vectors with 32 links of 4 bytes each, the index falls from about 125 GB to 6.4 GB with binary quantisation. That is 20 times less, not 32.
+
+      The strong compressions are too rough for the final order. So use them only to *find* candidates: take 200 by the small version, fetch their full vectors, and sort those by true distance. This is **re-ranking by exact distance**. Do not confuse it with a reranker *model*, which reads the text.
+  - h: Filters are where demos break
+    md: |
+      1. **Post-filter:** search, then drop the rows that fail. It breaks when few rows pass.
+      2. **Pre-filter with exact scan:** find the matching rows by a normal index and compare all of them. It is perfect for small groups.
+      3. **Separate indexes:** one partition for each region or product line. It suits a few large groups, and not 50,000 customers.
+      4. **Filter during the walk:** keep walking until enough rows pass. pgvector calls this an *iterative scan*. Some engines go further: Qdrant adds links between points that share a filter value, and the ACORN paper (2024) builds a denser graph, so that the matching nodes stay connected.
+
+      Even the fourth has limits. pgvector stops after about 20,000 visited rows by default. If one row in 20,000 matches, that yields one result.
+
+      Also think about correlation. If the matching rows are close to the query, filtering works better than the percentage suggests. If they are far away, it works much worse.
+real:
+  name: pgvector 1.0 changes its default
+  md: |
+    For years, a common complaint about pgvector was "my query returns fewer rows after I added an HNSW index". The index gave about 40 candidates, the `WHERE` clause removed most of them, and the query returned the rest. Version 0.8.0, in late 2024, added iterative scans, which continue until enough rows pass, but they were **off** by default. Version **1.0.0, released on 8 December 2026, turned them on**
+    for HNSW, and changed the default number of IVFFlat probes from 1 to the square root of the number of lists. The notes also warn that queries which filter on the *distance* itself can become slower after the upgrade, and show how to rewrite them. A default that silently lost results took two years to change. Read upgrade notes as closely as you read the documentation.
+numbers:
+  - { n: "40", what: "pgvector's default ef_search: the width of one pass" }
+  - { n: "20,000", what: "rows that an iterative scan visits by default before it gives up" }
+  - { n: 6 KB → 192 bytes, what: "a 1,536-dimension vector as 4-byte floats, and as bits" }
+  - { n: candidates × pass rate, what: results you can expect after a post-filter }
+say: |
+  "I start with an exact scan, because it gives perfect recall and is quick enough for small sets, and I need it as the reference anyway. When it is too slow, my default is HNSW: a layered graph, where ef_search trades latency for recall. IVF is a good choice if memory or build time is tight and the data does not drift.
+  The real difficulty is filtering. If I filter after the search, a rare filter gives empty results without an error. So I look at how many rows pass. A few thousand: I use a normal index and compare them all. A few large groups: one partition each. Most rows: the graph, continuing until enough pass. And I measure recall against the exact result for each group size, not only as an average, because the average hides the small customers."
+traps:
+  - "Reporting latency without recall. Fast and wrong is easy."
+  - "Testing filters on the largest customer only. The small ones get the empty results."
+  - "Trusting a higher `ef_search` to fix a rare filter. Multiply it out first."
+  - "Building an IVF index on an empty table. The centroids mean nothing."
+  - "Indexing for one distance and querying with another. The index is silently not used."
+  - "Mixing vectors from two embedding models in one index. Their distances cannot be compared."
+cards:
+  - { q: "What is recall@k?", a: "The share of the true top k, from an exact search, that the index returned." }
+  - { q: "Why does HNSW keep a list of ef candidates, not only the best?", a: "To escape local minima: it can explore a slightly worse node that leads to a better one." }
+  - { q: "What is the border problem in IVF?", a: "A near neighbour just across a cluster border is in a list that was not probed. More probes reduce it." }
+  - { q: "Why does IVF get worse as data changes?", a: "The centroids are fixed when it is built. New topics fall into a few badly fitting, overfull lists." }
+  - { q: "A filter passes 1,500 rows of 20 million. Best plan?", a: "Fetch them with a normal index and compare all of them exactly: milliseconds, and 100% recall." }
+  - { q: "Why re-rank after binary quantisation?", a: "Bits are good enough to find candidates but too rough to order them. Sort the candidates by full-precision distance." }
+  - { q: "How many results survive a post-filter?", a: "About candidates × pass rate, if matches are spread evenly." }
+links:
+  - { t: "HNSW paper (Malkov and Yashunin)", u: "https://arxiv.org/abs/1603.09320" }
+  - { t: "pgvector documentation", u: "https://github.com/pgvector/pgvector" }
+  - { t: "ACORN: filtered search over vectors", u: "https://arxiv.org/abs/2403.04871" }
+games:
+  - id: filter-plan
+    type: sort
+    title: Pick the plan for each filter
+    level: 5
+    prompt: |
+      One table holds **20 million** passages with embeddings. Comparing a few thousand vectors takes milliseconds. For each filter, which plan gives good recall at low latency?
+    buckets: [Exact scan of matching rows, A separate index per group, Walk the big graph until enough pass]
+    items:
+      - { t: "published = true, which holds for 97% of the rows", b: 2, why: "Almost every candidate passes. A separate index would nearly duplicate the big one." }
+      - { t: "customer_id = ?, with 30,000 customers of about 670 passages each", b: 0, why: "670 comparisons are nothing. 30,000 separate graphs would be a burden with no benefit." }
+      - { t: "country = ?, always exactly one of 10 countries with about 2 million passages each", b: 1, why: "Too many for an exact scan. One graph per country has no filter left to apply, and there are only ten to maintain." }
+      - { t: "Passages that this employee may read: a list of 1,500 ids from the permission service", b: 0, why: "Compare exactly those 1,500. The list differs for each person, so no index can be prepared for it." }
+      - { t: "language IN ('en', 'de'), which holds for 70% of the rows, and the languages asked for vary by user", b: 2, why: "Seven of ten candidates pass, so the walk ends early. The combinations change, so there is no fixed group to index." }
+      - { t: "contract_number = ?, which gives about 12 passages", b: 0, why: "Twelve rows. The graph would visit thousands of nodes and probably miss them." }
+      - { t: "product_line = ?, one of 6, about 3 million each. By law, two of them must be deletable as a whole", b: 1, why: "Few large groups, always asked for one at a time. Partitions also make the deletion a single quick step." }
+    why: "Count the rows that pass. Thousands: compare them all. A few large, fixed groups: one index each. Most of the table: walk and skip."
+    hint: "For each line, multiply first: how many rows pass?"
+  - id: search-layer
+    type: code
+    title: Write the search that HNSW runs on its bottom layer
+    level: 5
+    prompt: |
+      Implement `searchLayer(points, links, entry, query, ef)`. `points[i]` is a vector, `links[i]` lists the neighbours of node `i`. Use **squared** Euclidean distance.
+
+      1. Start with `entry` as visited, as a candidate, and as the only result.
+      2. Take the candidate **closest** to the query. If the results are full (`ef` of them) and this candidate is farther than the worst result, stop.
+      3. Visit each neighbour that was not visited yet. If the results are not full, or it is strictly closer than the worst result, add it to the candidates and to the results. If there are now more than `ef` results, drop the worst.
+
+      Return the ids of the results, closest first. Break ties by the smaller id.
+
+      With `ef = 1`, this is a greedy walk that can get stuck. One test shows it: the same graph gives a wrong answer with `ef = 1` and the right one with `ef = 2`.
+    fn: searchLayer
+    starter: |
+      function searchLayer(points, links, entry, query, ef) {
+        // Return up to ef node ids, closest to query first.
+        return [entry];
+      }
+    tests:
+      - { in: [[[0, 0], [5, 0], [4, 5], [8, 6], [10, 0]], [[1, 2], [0], [0, 3], [2, 4], [3]], 0, [9, 0], 1], out: [1] }
+      - { in: [[[0, 0], [5, 0], [4, 5], [8, 6], [10, 0]], [[1, 2], [0], [0, 3], [2, 4], [3]], 0, [9, 0], 2], out: [4, 1] }
+      - { in: [[[0, 0], [5, 0], [4, 5], [8, 6], [10, 0]], [[1, 2], [0], [0, 3], [2, 4], [3]], 0, [9, 0], 5], out: [4, 1, 3, 2, 0] }
+      - { in: [[[1, 1]], [[]], 0, [0, 0], 3], out: [0] }
+      - { in: [[[1], [2], [50]], [[1], [0], []], 0, [50], 3], out: [1, 0] }
+      - { in: [[[0], [2], [4]], [[1], [0, 2], [1]], 0, [3], 2], out: [1, 2] }
+      - { in: [[[0], [1], [2], [3], [4], [5], [6], [7], [8], [9], [10], [11]], [[1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 7], [6, 8], [7, 9], [8, 10], [9, 11], [10]], 0, [8.2], 4], out: [8, 9, 7, 10] }
+    solution: |
+      function searchLayer(points, links, entry, query, ef) {
+        const dist = i => points[i].reduce((s, x, k) => s + (x - query[k]) ** 2, 0);
+        const closer = (a, b) => a.d - b.d || a.id - b.id;
+        const first = { id: entry, d: dist(entry) };
+        const seen = new Set([entry]);
+        const todo = [first];                 // a min-heap in real code
+        const best = [first];                 // a max-heap in real code
+        while (todo.length) {
+          todo.sort(closer);
+          const now = todo.shift();
+          if (best.length === ef && now.d > best[best.length - 1].d) break;
+          for (const id of links[now.id]) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const next = { id, d: dist(id) };
+            if (best.length < ef || next.d < best[best.length - 1].d) {
+              todo.push(next);
+              best.push(next);
+              best.sort(closer);
+              if (best.length > ef) best.pop();
+            }
+          }
+        }
+        return best.map(x => x.id);
+      }
+    python: |
+      import heapq
+
+      def searchLayer(points, links, entry, query, ef):
+          def dist(i):
+              return sum((x - y) ** 2 for x, y in zip(points[i], query))
+
+          d = dist(entry)
+          seen = {entry}
+          todo = [(d, entry)]          # closest first
+          best = [(-d, -entry)]        # worst first
+          while todo:
+              d, node = heapq.heappop(todo)
+              if len(best) == ef and d > -best[0][0]:
+                  break
+              for nb in links[node]:
+                  if nb in seen:
+                      continue
+                  seen.add(nb)
+                  nd = dist(nb)
+                  if len(best) < ef or nd < -best[0][0]:
+                      heapq.heappush(todo, (nd, nb))
+                      heapq.heappush(best, (-nd, -nb))
+                      if len(best) > ef:
+                          heapq.heappop(best)
+          return [-i for _, i in sorted(best, reverse=True)]
+    hints:
+      - "Keep two collections: candidates to explore, closest first, and results, worst first."
+      - "Mark a node as visited when you first *see* it, not when you explore it. Otherwise it is added twice."
+      - "The stop rule compares the best remaining candidate with the worst result. If even that one is worse, nothing nearer is expected."
+    complexity: "For v visited nodes with up to m links each: O(v·m) distance computations, plus O(log v) for each heap operation"
+    say: |
+      "It is best-first search with a bounded result list. I use one heap for what to explore next and one for the best ef found so far. I stop when the closest unexplored node is worse than my worst result. With ef of 1 it is greedy and gets stuck in a local minimum. A larger ef lets it accept a step that looks worse, and that
+      is exactly why raising ef_search improves recall and costs latency. It can still miss a node, if no good path leads there."
+    why: "In the stuck example, node 1 is at distance 16 and has no better neighbour. The true nearest, node 4, is reached only through nodes 2 and 3, which are both farther than node 1. A list of two keeps that path alive. The test with node `[50]` shows the other limit: a node that nothing links to can never be found."
+    hint: "It is Dijkstra's shape, with distance to the query as priority and an early stop."
+  - id: ivf-border
+    type: trace
+    title: Search an IVF index by hand
+    level: 4
+    prompt: "The vectors have one dimension, so that you can calculate in your head. Distance is the plain difference."
+    setup: |
+      Three centroids and their lists, built by nearest centroid:
+
+      | Centroid | List |
+      |---|---|
+      | 10 | 7, 9, 14 |
+      | 20 | 16, 19, 25 |
+      | 40 | 38, 41, 45 |
+
+      The query is **14.9**, and you want the **2** nearest vectors.
+    steps:
+      - { q: "Which two vectors are the true nearest? Write the smaller one first, like `3, 5`.", a: ["14, 16", "14,16", "14 16", "14 and 16"], why: "The distances are 0.9 and 1.1. This is the exact answer, and everything else is judged against it." }
+      - { q: "With `probes = 1`, which list is scanned?", a: ["10", "the list of 10", "list 10"], why: "The query is 4.9 from centroid 10 and 5.1 from centroid 20. A tiny difference decides, because the query is almost on the border." }
+      - { q: "What is recall@2 with `probes = 1`, in percent?", a: ["50", "50%"], why: "The list gives 14 and 9. Of the true pair 14 and 16, only 14 was found." }
+      - { q: "With `probes = 2`, how many distances are computed in total, centroids included?", a: ["9"], why: "3 centroids + 3 vectors + 3 vectors. Recall rises to 100% for 3 more comparisons. On real lists, those 3 would be thousands." }
+      - { q: "Only 9 and 19 pass a filter `lang = 'de'`. With `probes = 1`, how many results are returned for LIMIT 2?", a: ["1", "one"], why: "List 10 contains only 9. The vector 19 passes the filter, but it is in a list that was never opened. There is no error, only a short result." }
+      - { q: "Later, 5,000 new vectors arrive with values between 90 and 95. What happens to the index?", a: ["All go into list 40, which becomes slow"], options: ["All go into list 40, which becomes slow", "A new centroid is created near 92", "They are spread evenly over the lists", "They are rejected until a rebuild"], why: "The centroids are fixed when the index is built. Queries near 92 scan 5,003 vectors. Rebuild the index when the data has moved." }
+    why: "Borders cost recall, filters shorten results, and drift costs speed. These are the three ways in which IVF fails, and none of them raises an error."
+  - id: disk-is-next
+    type: estimate
+    title: The bottleneck moves to the disk
+    level: 4
+    prompt: |
+      You compressed the index with binary quantisation, and it now fits in memory. For each query, the index gives **300 candidates**, whose full vectors are read for re-ranking. **40%** of those vectors are found in memory. Each of the others costs **one random read** from the SSD, which can do **90,000 random reads a second**.
+      You plan to use at most **half** of that, to leave room for everything else.
+
+      How many **queries a second** can this server take?
+    calc: "90000 * 0.5 / (300 * (1 - 0.4))"
+    answer: 250
+    unit: queries a second
+    within: 1.15
+    steps:
+      - "Reads you may use: `90,000 × 0.5 = 45,000` a second."
+      - "Reads for each query: `300 × 60% = 180`."
+      - "`45,000 ÷ 180 = 250` queries a second."
+      - "If 200 candidates give the same recall, it is `45,000 ÷ 120 = 375`."
+    why: |
+      Compression did not remove the cost, it moved it from memory to the disk. The number of candidates is now the main dial: more of them raise recall and lower throughput. So measure recall at 100, 200 and 300 candidates, and take the smallest that meets the target. Keeping half-precision vectors for the re-rank also lets more of them stay in memory.
+    hint: "Count the reads that one query sends to the disk, then divide."
+  - id: perfect-recall
+    type: bug
+    title: The recall test that always passes
+    level: 4
+    lang: python
+    prompt: |
+      This job measures the recall of an HNSW index in PostgreSQL with pgvector. It reports **1.00** every week, for every setting, even with `ef_search = 10`. Users say that results are missing. `SQL` is the same statement in both runs. Which line makes the test useless?
+    code: |
+      SQL = "SELECT id FROM passages ORDER BY embedding <=> %s LIMIT 10"
+
+      def recall_at_10(conn, queries, ef_search):
+          found = 0
+          for q in queries:
+              with conn.transaction():
+                  conn.execute("SET LOCAL enable_seqscan = off")
+                  truth = {r[0] for r in conn.execute(SQL, (q,))}
+              with conn.transaction():
+                  conn.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)}")
+                  got = {r[0] for r in conn.execute(SQL, (q,))}
+              found += len(truth & got)
+          return found / (10 * len(queries))
+    bug: "            conn.execute(\"SET LOCAL enable_seqscan = off\")"
+    fix: |
+      The reference must come from an exact search, so forbid the **index** scan:
+      ```python
+      conn.execute("SET LOCAL enable_indexscan = off")
+      ```
+      Check it once with `EXPLAIN`: the reference query must show a sequential scan and a sort.
+    why: |
+      Turning off sequential scans *forces* the index, so the "truth" is itself approximate. The test compares the index with the index. Both miss the same rows, so the score looks perfect. An evaluation needs a reference that is independent of the thing it tests. The same error appears when a model grades its own answers.
+    hint: "How is `truth` produced? Could it be missing a row?"
+  - id: empty-matter
+    type: sim
+    title: "\"Your search says there is no evidence\""
+    level: 5
+    role: Forward deployed engineer at a law firm
+    prompt: |
+      The firm has 40 million passages from 3,000 legal matters in PostgreSQL, with pgvector **0.8.7** and default settings. Each search is limited to one matter with `WHERE matter_id = ?`. There is an HNSW index on the embedding and no other index.
+    meters:
+      - { id: trust, label: Client trust, start: 45 }
+      - { id: recall, label: Search quality, start: 30 }
+    start: s1
+    nodes:
+      s1:
+        text: "A partner is angry: \"I asked for termination clauses in matter 2218. It found one. My trainee found eleven by hand.\" What do you do first?"
+        choices:
+          - { t: "Run her exact query twice, with the index and with index scans disabled, and compare", to: s2, fx: { trust: 10, recall: 5 }, say: "Exact search returns ten good passages. The index returns one. The embeddings are fine, and the index is losing them." }
+          - { t: "Try a stronger embedding model on matter 2218, since legal language is special", to: s1b, fx: { trust: -15 }, say: "Two days of work. The new model finds two passages through the index. The cause was somewhere else." }
+          - { t: "Change the prompt so that the assistant searches again when it finds little", to: s1b, fx: { trust: -10 }, say: "It now asks three times and gets the same passage three times." }
+      s1b:
+        text: "The partner has stopped using the tool. You still do not know at which stage the passages are lost."
+        choices:
+          - { t: "Compare index results with an exact search for the same query", to: s2, fx: { trust: 5, recall: 5 }, say: "Ten against one. In two minutes, you know that the loss is in retrieval, and not in the model." }
+          - { t: "Ask the vendor of the model for advice", to: fail, fx: { trust: -30 }, say: "They answer in a week. The firm has cancelled the pilot by then." }
+      s2:
+        text: "Matter 2218 has 2,300 passages out of 40 million. The index gives 40 candidates and then filters. You have access to the database. What do you change?"
+        choices:
+          - { t: "Add a B-tree index on matter_id, so that small matters are compared in full", to: s3, fx: { recall: 45, trust: 15 }, say: "The planner fetches 2,300 rows and sorts them by true distance. 15 ms, all ten found." }
+          - { t: "Raise hnsw.ef_search to its maximum of 1,000", to: s2b, fx: { recall: 3, trust: -5 }, say: "Slower, and still one or two results. `1,000 × 2,300 ÷ 40,000,000 = 0.06` expected matches by chance." }
+          - { t: "Turn on iterative scans, so that the index continues until ten rows pass", to: s2b, fx: { recall: 8, trust: -5 }, say: "It stops after about 20,000 visited rows. By chance that contains `20,000 × 2,300 ÷ 40,000,000 ≈ 1` match." }
+      s2b:
+        text: "Better by one or two results, and slower. The arithmetic says that the graph is the wrong tool for a filter this rare."
+        choices:
+          - { t: "Stop tuning the graph. Index matter_id, and compare all 2,300 rows", to: s3, fx: { recall: 40, trust: 10 }, say: "15 ms and full recall. The smaller the matter, the easier it gets." }
+          - { t: "Raise the limit to 40 million visited rows", to: slow, fx: { recall: 30, trust: -20 }, say: "It finds them after 50 seconds, by walking most of the graph at random." }
+      s3:
+        text: "Matters up to about 50,000 passages are now exact. The largest matter has 6 million, or 15% of the table. The planner uses the graph there. With default settings, about 6 of 40 candidates pass. What about that one?"
+        choices:
+          - { t: "Turn on iterative scans, and measure recall for each size of matter", to: s4, fx: { recall: 15, trust: 5 }, say: "At a 15% pass rate the scan needs only about a hundred rows. Recall@10 is 0.96 for the largest matter, and 1.00 for the small ones." }
+          - { t: "Leave it. The complaint was about small matters, and those are solved", to: partial, fx: { trust: -10, recall: -5 }, say: "The next complaint comes from the firm's biggest case, which has the most lawyers." }
+      s4:
+        text: "The partner asks: \"Can you guarantee that it finds everything?\""
+        choices:
+          - { t: "\"For small matters, it compares every passage. For the largest, it finds 96 of 100. For anything you file in court, there is a complete search. It takes a minute\"", to: s5, fx: { trust: 25 }, say: "She writes down \"96 of 100\" and \"complete search\". She can plan around honest numbers." }
+          - { t: "\"Yes. We found and fixed the cause, and all tests are passing\"", to: fail, fx: { trust: -35 }, say: "In March, a passage is missing from a court filing. Now the question is not about recall any more." }
+      s5:
+        text: "A colleague wants to upgrade to pgvector 1.0 tonight: \"Iterative scans are on by default there.\" One of your reports uses `WHERE embedding <=> $1 < 0.3`."
+        choices:
+          - { t: "Read the upgrade notes, rewrite that report's query, and repeat the recall and latency tests first", to: win, fx: { trust: 10, recall: 5 }, say: "The notes warn about precisely this: with iterative scans on, distance filters can become slow. You upgrade on Tuesday, with nothing to report." }
+          - { t: "Agree, since the new default is what you have configured by hand anyway", to: partial, fx: { trust: -10 }, say: "Search is fine. The report with the distance filter now takes minutes, and it blocks the Monday meeting." }
+      win: { text: "You located the loss before you changed anything, chose the plan by group size, and gave the client a number that she can use.", end: win }
+      partial: { text: "The main fault is repaired. One case that you had not measured found the client before you did.", end: partial }
+      slow: { text: "Complete results after 50 seconds. An index walk over most of the table is a slow way to do an exact scan.", end: partial }
+      fail: { text: "The firm no longer trusts the tool. With search, a silent gap is worse than an error message.", end: fail }
+    why: "Compare with exact search first. Then multiply candidates by pass rate. Rare filters belong to a normal index, common ones to the graph, and the client gets a measured number and not a guarantee."

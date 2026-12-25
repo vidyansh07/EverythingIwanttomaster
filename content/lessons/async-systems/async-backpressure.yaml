@@ -1,0 +1,297 @@
+id: async-backpressure
+track: async-systems
+title: Backpressure, load shedding and priority
+minutes: 35
+hook: |
+  A support tool sends every ticket to an AI summary service through a queue. On Monday, traffic is 20 percent above what the
+  workers can do. Nobody gets an error. At 11:00 the queue is 40 minutes deep, and agents have closed most tickets before the
+  summary arrives. The workers are 100 percent busy, and almost nothing they produce is useful.
+  **The queue did not absorb the overload. It hid it.**
+predict:
+  q: |
+    Workers finish 1,000 jobs a second, and 1,200 arrive. Clients give up after 5 seconds. The queue is first in, first out, and has
+    no size limit. After ten minutes, how many of the finished jobs are useful?
+  a: |
+    None. The backlog grows by 200 a second, so after ten minutes it holds 120,000 jobs, which is a wait of 120 seconds. Every job is
+    already dead when a worker picks it up. An overload of 20 percent caused a loss of **100 percent**.
+layers:
+  child: |
+    A cook can make ten pizzas an hour, and twelve people order. If the cook says yes to everybody, soon every pizza is late and
+    people have gone home. It is kinder to say at the door: "Sorry, full tonight." Then ten people eat hot pizza.
+  client: |
+    When demand is higher than capacity, somebody has to wait or hear "not now". If we do not choose, the system chooses at random, and
+    everyone gets a slow service. We agree with you in advance what goes first, for example payments before reports, so
+    that the important work stays fast on your busiest day.
+  engineer: |
+    When arrivals exceed capacity, a queue grows without limit, and its wait time passes the clients' deadlines. Then throughput stays
+    high, and goodput (useful work) falls to zero. Bound every queue. Push back on senders that can slow down, and
+    reject early for those that cannot. Drop expired work before you start it, and use criticality to decide who loses.
+diagram:
+  caption: Refuse early, by importance, before the work costs anything
+  nodes:
+    - { id: users, label: User requests, sub: cannot slow down, x: 0, y: 0, kind: actor }
+    - { id: batch, label: Nightly import, sub: can slow down, x: 0, y: 2, kind: service }
+    - { id: gate, label: Admission check, sub: criticality + deadline, x: 1, y: 1, kind: service }
+    - { id: hi, label: Critical queue, sub: short and bounded, x: 2, y: 0, kind: queue }
+    - { id: lo, label: Batch queue, sub: bounded, x: 2, y: 2, kind: queue }
+    - { id: work, label: Workers, sub: fixed concurrency, x: 3, y: 1, kind: compute }
+    - { id: db, label: Database, sub: the real limit, x: 4, y: 1, kind: store }
+  edges:
+    - { from: users, to: gate, label: "or 503, fast" }
+    - { from: batch, to: gate, label: "or 429, wait" }
+    - { from: gate, to: hi }
+    - { from: gate, to: lo }
+    - { from: hi, to: work, label: "90% of slots" }
+    - { from: lo, to: work, label: "10% of slots" }
+    - { from: work, to: db }
+  steps:
+    - { focus: [work, db], say: "Start from the right. The database allows a fixed amount of work, so the workers have a **fixed concurrency**." }
+    - { focus: [hi, lo], say: "Both queues are short. A full queue is a signal, not a place to store the problem." }
+    - { focus: [batch, gate], say: "The import can wait, so it gets a 429 and slows down. That is **backpressure**." }
+    - { focus: [users, gate], say: "People cannot be slowed down. When the critical queue is full, some get a fast 503. That is **load shedding**." }
+    - { focus: [hi, lo, work], say: "Batch work keeps a small share even on busy days, so it does not starve." }
+sections:
+  - h: What a queue can and cannot do
+    md: |
+      A queue turns a **short burst** into a short wait. It cannot fix a **lasting overload**, where work arrives faster than it leaves.
+
+      Two formulas are enough for most interviews:
+
+      - `wait = backlog ÷ service rate`
+      - `drain time = backlog ÷ (service rate - arrival rate)`
+
+      The second one surprises people. At 90 percent utilisation, only 10 percent of capacity is spare. One hour of outage then takes nine hours to drain. This
+      is why "it is back up" and "we are back to normal" are different messages.
+
+      Below capacity there is a trap too. As utilisation gets close to 100 percent, waiting time rises steeply, because random bursts find no
+      free worker. For a simple queue with random arrivals and one server, going from 80 to 95 percent busy makes the average time in the system four times longer.
+
+      So measure **the age of the oldest job**, not only the number of jobs. 50,000 small jobs may be two seconds of work, and 300 large ones may be an hour.
+  - h: Can the sender slow down?
+    md: |
+      This one question chooses your tool.
+
+      | Sender | Tool | Example |
+      |---|---|---|
+      | Can slow down | **Backpressure** | A consumer that pulls, TCP flow control, a `write()` that asks you to wait, a 429 with `Retry-After` |
+      | Cannot slow down | **Load shedding** | People, webhooks, sensors: refuse some of it quickly |
+      | Does not need it now | **Defer** | Put it in durable storage and do it tonight |
+
+      Backpressure must reach the *source*. If one service in the middle accepts everything into memory, the chain is broken there, and
+      that service is the one that crashes. The usual shape of this bug is an unbounded list between two loops.
+
+      Shedding must be **cheap and early**. If a rejection comes after authentication, two lookups and a parse, you still pay most of the cost. If rejecting costs half as much as serving,
+      an overload of three times can use all your capacity on saying no.
+    reveal:
+      q: Your service sheds load with a 503, and clients retry at once, three times each. What have you built?
+      a: |
+        An amplifier. Each refusal creates more arrivals. Shedding works only together with clients that respect it: retry budgets, backoff with jitter,
+        and a way to say "do not retry". Google's SRE book uses a separate "overloaded; don't retry" error for this.
+  - h: Choosing who loses
+    md: |
+      Under overload, "fair" is not the goal. Useful is.
+
+      **Drop dead work.** Send a deadline with each job, and check it when the job *leaves* the queue. A job that was fresh when it entered may be useless when it comes out.
+
+      **Consider newest first.** In overload, a first-in-first-out queue always serves the person who has waited longest and is most likely gone. Last in, first
+      out serves someone who is still there. Some systems use FIFO normally and switch when the queue does not empty.
+
+      **Criticality.** Google's SRE book describes four levels, from CRITICAL_PLUS and CRITICAL to SHEDDABLE_PLUS and SHEDDABLE. The level travels
+      with the request through every service. The last part matters: if a critical checkout calls a stock service without passing the level on, stock may shed it like a report.
+
+      Two dangers come with priorities. **Starvation**: low-priority work never runs, so reserve a small share for it. **Priority creep**: every team marks its work as critical, so
+      give each team a quota for the top level.
+  - h: Throttle at the client
+    md: |
+      Even a rejection costs the server something. In **adaptive throttling**, from the SRE book, each client counts its own requests and the ones the
+      backend accepted over the last two minutes, and refuses locally with this probability:
+
+      `max(0, (requests - K × accepts) ÷ (requests + 1))`
+
+      With `K = 2`, a client starts to refuse when fewer than half of its requests are accepted. It still sends some, so it notices when the backend recovers.
+      No central service is needed.
+
+      What about autoscaling? It helps in minutes, and overload kills in seconds. More workers also do harm when the limit is the database behind them. Shed first to survive, then scale if the
+      limit really is the workers.
+real:
+  name: AWS, October 2025, recovery that could not finish
+  md: |
+    On 20 October 2025, a DNS fault made DynamoDB unreachable in AWS's us-east-1 region. An internal EC2 system, the DropletWorkflow Manager, holds a lease for each
+    physical server and checks it through DynamoDB. During the fault, leases expired.
+
+    DynamoDB recovered at about 02:25 PDT, but new EC2 launches did not. So many servers needed a new lease at once that the
+    work took longer than its own timeout. It was queued again, and the queue grew. AWS's summary calls this **congestive collapse**. Engineers
+    limited incoming work and restarted hosts to empty the queues. All leases were back at 05:28, about three hours after the original fault was fixed.
+
+    The lesson: a system can stay broken after the cause has gone, because its own backlog keeps it down.
+numbers:
+  - { n: "backlog ÷ (service − arrival)", what: time to drain after an outage }
+  - { n: "≈ 3 hours", what: "from DynamoDB's recovery to all EC2 server leases restored, AWS, 20 October 2025" }
+  - { n: "K = 2", what: "the example multiplier for adaptive throttling in Google's SRE book" }
+  - { n: "4", what: "criticality levels described in the SRE book" }
+say: |
+  "A queue absorbs bursts, but not a lasting overload. If arrivals stay above capacity, the wait passes the client's deadline, and the workers stay busy with work that nobody wants. So I
+  bound every queue and watch the age of the oldest job. Then I ask whether the sender can slow down. If it can, such as an import, I use backpressure: pull-based consumers, or a 429 with a retry time.
+  If it cannot, such as a person, I reject early and cheaply. I drop expired jobs when they leave the queue, and I use criticality to choose who loses, with a small reserved share so that batch
+  work does not starve. Clients need retry budgets, or my rejections create more traffic. I scale out only if the workers are the limit, because more workers can finish off a database that is already struggling."
+traps:
+  - "Making the queue bigger to stop errors. You have changed fast failures into slow ones, and lost the signal."
+  - "Checking a job's deadline only when it enters the queue. The waiting happens after that."
+  - "Alerting on queue length alone. Age of the oldest job is what a user feels."
+  - "Adding workers when the database is the limit. Each extra worker makes every query slower."
+  - "Strict priority with no reserved share. The nightly job never runs in the busiest week, which may be when it is needed most."
+cards:
+  - { q: "How long does a backlog take to drain?", a: "Backlog ÷ (service rate − arrival rate). At 90% utilisation, one hour of outage takes nine hours." }
+  - { q: "Backpressure or load shedding: which question decides?", a: "Can the sender slow down? If yes, push back. If no, refuse early." }
+  - { q: "What is goodput?", a: "Work that finishes while somebody still wants it. In overload it can be zero while throughput is at its maximum." }
+  - { q: "Why might you serve the newest request first in overload?", a: "The oldest requests have probably passed their deadline. The newest still has a waiting client." }
+  - { q: "What is congestive collapse?", a: "Work takes longer than its timeout, so it is repeated, and the extra load keeps the system down after the first cause has gone." }
+  - { q: "Where should you check a job's deadline?", a: "When it leaves the queue, just before the expensive work." }
+links:
+  - { t: "Google SRE book: Handling Overload", u: "https://sre.google/sre-book/handling-overload/" }
+  - { t: "AWS: Summary of the DynamoDB disruption, October 2025", u: "https://aws.amazon.com/message/101925/" }
+  - { t: "AWS Builders' Library: Timeouts, retries and backoff with jitter", u: "https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter" }
+games:
+  - id: drain-time
+    type: estimate
+    title: When can you tell the client it is over?
+    level: 4
+    prompt: |
+      A document pipeline receives 900 files a second and can process 1,000. It was completely down for 20 minutes, and files kept arriving in the queue. It is now healthy, and
+      traffic has not changed. How many **minutes** until the queue is empty?
+    calc: "900*20*60/(1000-900)/60"
+    answer: 180
+    unit: minutes
+    within: 1.05
+    steps:
+      - "Backlog: `900 × 1,200 s = 1,080,000` files."
+      - "Spare capacity: `1,000 − 900 = 100` files a second. New files use the rest."
+      - "`1,080,000 ÷ 100 = 10,800 s = 180 minutes`."
+    why: "The common wrong answer is 18 minutes, which forgets that new work keeps arriving. Twenty minutes of outage costs three hours of delay. If you can add 200 files a second of capacity for a while, the drain takes one hour. That is a useful offer to make to the client."
+    hint: How much of the 1,000 a second is free for old work?
+  - id: fifo-lifo
+    type: output
+    title: Old customers or new ones?
+    level: 4
+    lang: python
+    prompt: "Two requests arrive each tick, and the server can finish one. A result is useful only if the request has waited less than 3 ticks. What does it print?"
+    code: |
+      from collections import deque
+
+      def useful(newest_first, ticks=12, patience=3):
+          queue, good = deque(), 0
+          for now in range(ticks):
+              queue.extend([now, now])
+              arrived = queue.pop() if newest_first else queue.popleft()
+              if now - arrived < patience:
+                  good += 1
+          return good
+
+      print(useful(False), useful(True))
+    answer: 5 12
+    why: "First in, first out: at tick `n` it serves a request from tick `n // 2`. At tick 5 the wait reaches 3, and every later result is useless. Newest first always serves a request that has just arrived, so all 12 are useful. The other 12 requests fail in both cases. Only newest first makes the server's own work count."
+    hint: "For the first call, write down which request leaves at ticks 0 to 5."
+  - id: pick-the-tool
+    type: sort
+    title: Push back, refuse, or do it later?
+    level: 4
+    prompt: "The system is over capacity, and you cannot add any. What is the best first response for each kind of load?"
+    buckets: ["Backpressure: slow the sender", "Shed: refuse some now", "Defer: store and do later"]
+    items:
+      - { t: "Your own export job reads rows faster than the customer's slow connection accepts them", b: 0, why: "You own the reader. It can stop reading until the connection is ready." }
+      - { t: "People press Search on a sale day. A result after 3 seconds is useless to them", b: 1, why: "People cannot be slowed down, and the answer has no value later. Refuse some fast, so that the rest get an answer." }
+      - { t: "Payment webhooks. The provider waits 10 seconds for an answer, and each event must be processed within the day", b: 2, why: "Write the event to durable storage, answer 200, and process it when there is room. Refusing depends on the provider's retries." }
+      - { t: "A partner's bulk upload tool, which follows 429 and Retry-After correctly", b: 0, why: "The sender understands the signal, and the upload can take longer." }
+      - { t: "Live location updates from cars, one each second. Only the newest position matters", b: 1, why: "Drop the old ones. The next update makes them worthless, so storing them buys nothing." }
+      - { t: "Monthly usage emails that share the workers with password resets", b: 2, why: "They can be sent tonight. Password resets cannot." }
+      - { t: "A Kafka consumer whose database is slow", b: 0, why: "It pulls. It can poll less, and the log keeps the data safely." }
+    why: "Two questions decide. Can the sender slow down? If not, does the work still have value later? Yes to the second means defer. No means shed."
+  - id: client-throttle
+    type: fill
+    title: The client that refuses its own requests
+    level: 4
+    prompt: "Complete adaptive throttling as in Google's SRE book. Counters cover the last two minutes, and `K` is 2. The client must keep refusing during an outage and must notice a recovery."
+    lang: python
+    text: |
+      def call(self, request):
+          p = max(0, (self.requests - K * self.___1___) / (self.requests + 1))
+          self.___2___ += 1                 # counts what the application asked for
+          if random.random() < ___3___:
+              raise LocallyThrottled()
+          response = self.backend.send(request)
+          if response.status != ___4___:
+              self.accepts += 1
+          return response
+      # Raising K from 2 to 3 sends ___5___ traffic to a backend that is refusing work.
+    blanks: [[accepts], [requests], [p], ["503"], [more]]
+    bank: [rejects, accepts_total, "1 - p", less, "200", K]
+    why: "`requests` rises even when the client refuses locally. If it did not, the ratio would improve while the backend is still down, and the client would flood it again. Some requests always pass, because `p` stays below 1, and their success raises `accepts` and lowers `p`. A larger `K` tolerates more refusals before the client holds back: recovery is noticed sooner, and the backend wastes more work on saying no."
+  - id: slow-reader
+    type: bug
+    title: The export that uses 4 GB
+    level: 3
+    lang: typescript
+    prompt: |
+      This endpoint streams a large table to a customer. On fast connections it is fine. For one customer on a slow link, memory grows until the pod is killed.
+      `rows()` is an async generator that reads 1,000 rows at a time from a cursor. Which line breaks the backpressure?
+    code: |
+      export async function exportOrders(db: Db, res: ServerResponse, signal: AbortSignal) {
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' })
+        for await (const row of db.rows('SELECT * FROM orders ORDER BY id', { signal })) {
+          res.write(JSON.stringify(row) + '\n')
+        }
+        res.end()
+      }
+    bug: "    res.write(JSON.stringify(row) + '\\n')"
+    fix: |
+      `write()` returns `false` when its buffer is full. Wait until it has drained:
+      ```ts
+      if (!res.write(JSON.stringify(row) + '\n')) await once(res, 'drain', { signal })
+      ```
+      `pipeline()` from `node:stream/promises` does this for you.
+    why: "The database cursor is pulled, so it could be slow. But nothing in the loop waits for the customer, so Node keeps every unsent row in memory. One ignored return value breaks the chain from the socket back to the database."
+    hint: "Which line learns that the customer is slow, and what does it do with that information?"
+  - id: collapse
+    type: sim
+    title: "Incident: busy workers, no results"
+    level: 5
+    role: On-call engineer for an AI document service
+    prompt: "A database fault slowed everything for 25 minutes. It was fixed ten minutes ago. The service is still down."
+    meters:
+      - { id: good, label: Useful results, start: 5 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "14:10. Workers are at 100 percent. Jobs time out after 30 seconds and go back to the queue. The queue holds 400,000 jobs and is growing. Successful jobs in the last minute: 12. What do you check first?"
+        choices:
+          - { t: "The age of jobs when a worker takes them, and how many are repeats", to: s2, fx: { trust: 0 }, say: "The average age is 19 minutes, and callers wait 60 seconds. 70 percent are repeats. The workers are busy with dead work." }
+          - { t: "The database again, since it caused the incident", to: s1b, fx: { trust: -10 }, say: "Its health check is green, but its connection pool is full: workers hold every connection. It is a victim now, not the cause." }
+          - { t: "Double the workers, since they are the ones at 100 percent", to: s1b, fx: { good: -5, trust: -15 }, say: "Now twice as many workers share the same database pool. Each job is slower, so more of them time out." }
+      s1b:
+        text: "14:20. No change. The queue holds 520,000 jobs. The client's team asks: \"The database is fixed, so why are we still down?\""
+        choices:
+          - { t: "Look at job age and repeats, and tell them that the backlog itself is now the problem", to: s2, fx: { trust: 10 }, say: "Job age is 25 minutes. The system is spending everything on answers that nobody is waiting for." }
+          - { t: "Raise the job timeout from 30 seconds to 10 minutes", to: longer, fx: { trust: -25 }, say: "Jobs stop repeating and finally finish. But they are finished in queue order, half an hour after the caller left." }
+      s2:
+        text: "You see congestive collapse: timeouts create repeats, and repeats create timeouts. You have to break the loop. Callers of interactive jobs have left. About 5,000 jobs are nightly contracts that must be done today."
+        choices:
+          - { t: "Limit new intake, drop interactive jobs older than 60 seconds, and move the contracts to their own queue", to: s3, fx: { good: 60, trust: 10 }, say: "Useful results jump within a minute. Nothing that anybody still needs is lost." }
+          - { t: "Empty the whole queue, since it is the fastest way", to: purged, fx: { good: 65, trust: -30 }, say: "Service returns at once. At 17:00, legal asks where the contracts are." }
+          - { t: "Let it drain by itself, now that the database is healthy", to: longer, fx: { trust: -30 }, say: "It cannot drain. Each finished second creates more repeats than results." }
+      s3:
+        text: "14:30. New requests succeed in 3 seconds. Intake is limited to 40 percent, and a quarter of users see \"busy, try again\". Your manager wants the limit removed now."
+        choices:
+          - { t: "Raise it in steps: 60, 80, 100 percent, watching the age of the oldest job at each step", to: s4, fx: { good: 20, trust: 5 }, say: "At 80 percent the age rises for a moment, then falls. By 14:45 everything is open." }
+          - { t: "Remove the limit at once, since the graphs are green", to: again, fx: { good: -50, trust: -30 }, say: "Every waiting client retries in the same ten seconds. Job age passes 30 seconds, and the loop starts again." }
+      s4:
+        text: "Stable. Which change goes first in the follow-up list?"
+        choices:
+          - { t: "Bound the queue, and have workers skip expired jobs when they take them", to: win, fx: { trust: 15 }, say: "You test it: slow the database for five minutes in staging. The service sheds load, and recovers alone in under a minute." }
+          - { t: "Buy a larger database, so that it does not become slow again", to: bigger, fx: { trust: -5 }, say: "It makes the trigger less likely. The loop is still there, waiting for another trigger." }
+      win: { text: "You removed the **loop**, not only the trigger. The next slow database will cause some fast errors and then a quick recovery.", end: win }
+      bigger: { text: "The service is up, but the next fault of any kind can start the same collapse. Fix what keeps the system down, not only what pushed it.", end: partial }
+      purged: { text: "The service returned quickly, and 5,000 contracts have to be found and sent again by hand. Look at what is in a queue before you empty it.", end: partial }
+      longer: { text: "Two hours later, the workers are still busy with old jobs, and new users still wait. More patience does not help dead work.", end: fail }
+      again: { text: "A second collapse, 20 minutes after the first. A recovery needs a slow return of traffic.", end: fail }
+    why: "When a system stays down after its cause is fixed, look for the loop. Cut the intake, drop dead work, protect what still matters, and then let traffic back in steps."

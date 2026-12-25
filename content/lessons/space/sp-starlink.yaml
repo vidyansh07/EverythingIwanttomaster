@@ -1,0 +1,313 @@
+id: sp-starlink
+track: space
+title: How a satellite internet constellation works
+minutes: 35
+hook: |
+  On 24 July 2025, at about 19:13 UTC, Starlink customers around the world went offline together. The satellites were healthy, the dishes had power
+  and a clear sky, and still every terminal kept searching. The network came back mostly within two and a half hours.
+  **More than seven thousand satellites had no single point of failure. The software that directs them did.**
+predict:
+  q: |
+    A constellation doubles its number of satellites. Rural users get faster service. A dense city that was slow at 8 pm
+    improves far less than expected. What limits the city?
+  a: |
+    **Spectrum per area.** The number of satellites that can point a beam at the same small cell on the same frequencies is limited, or
+    the beams interfere. Once the city's cells already receive all the beams that the spectrum rules allow, extra satellites
+    overhead have nothing more to give them. Capacity is counted per cell, not per constellation.
+layers:
+  child: |
+    Imagine thousands of buses that never stop, passing over your house. You hand a letter to the bus that is above you now. It drops the letter at
+    a post office, or passes it to another bus. A few minutes later that bus is gone, so someone must always
+    tell you which bus is next.
+  client: |
+    Your dish talks to a satellite about 500 km up. The satellite passes the traffic to one of our ground stations, which connects to the normal internet.
+    Satellites move quickly, so a central planner tells your dish which one to use, again and again, all day. In
+    crowded areas you share the radio space with your neighbours. That is why the same product can be fast on a farm and slower in a city.
+  engineer: |
+    A LEO constellation is a cellular network whose towers move at 7.6 km/s. User terminals use phased arrays; satellites use spot
+    beams; traffic exits at a gateway in view, or crosses laser links to a distant one. A central scheduler reassigns the path about
+    every 15 seconds. Coverage comes from satellite count, capacity per user from spectrum reuse per cell.
+diagram:
+  caption: Two ways home. Direct to a gateway, or by laser when none is in view.
+  nodes:
+    - { id: sched, label: Global scheduler, sub: ground software, x: 2, y: 0, kind: compute }
+    - { id: sat1, label: Satellite A, x: 1, y: 1, kind: service }
+    - { id: sat2, label: Satellite B, x: 3, y: 1, kind: service }
+    - { id: dish, label: User terminal, sub: phased array, x: 0, y: 3, kind: actor }
+    - { id: gw1, label: Nearby gateway, x: 2, y: 3, kind: compute }
+    - { id: gw2, label: Distant gateway, x: 4, y: 3, kind: compute }
+    - { id: pop, label: Point of presence, sub: NAT and peering, x: 3, y: 5, kind: external }
+  edges:
+    - { from: sched, to: sat1, label: beam plan, dashed: true }
+    - { from: sched, to: sat2, dashed: true }
+    - { from: dish, to: sat1, label: Ku band }
+    - { from: sat1, to: gw1, label: Ka or E band }
+    - { from: sat1, to: sat2, label: laser }
+    - { from: sat2, to: gw2, label: downlink }
+    - { from: gw1, to: pop, label: fibre }
+    - { from: gw2, to: pop, label: fibre }
+  steps:
+    - { focus: [sched, sat1], say: "The scheduler knows where every satellite will be. It assigns satellites, beams, frequencies and gateways for the next slot." }
+    - { focus: [dish, sat1], say: "The flat dish steers its beam electronically towards satellite A. Nothing needs to turn." }
+    - { focus: [sat1, gw1, pop], say: "If a gateway is in view, the traffic goes straight down, then over fibre to a point of presence, where it joins the internet." }
+    - { focus: [sat1, sat2, gw2], say: "Over an ocean no gateway is in view. The traffic crosses a **laser link** to a satellite that can see one." }
+    - { focus: [sched, dish], say: "About 15 seconds later the plan is recomputed. Minutes later satellite A has set and another one takes over." }
+sections:
+  - h: Follow one packet
+    md: |
+      1. The laptop sends to the router, and the router to the **user terminal**: a flat panel with many small antennas. By shifting
+         the phase of each one, it points a beam at a moving satellite with no moving parts.
+      2. The terminal waits for its **time slot**, because neighbours share the channel, and transmits.
+      3. The satellite sends the traffic down to a **gateway**, a ground station with large antennas, or across a laser link first.
+      4. Fibre carries it to a **point of presence** (PoP). There the public IP address lives and the traffic joins the internet.
+
+      In a July 2025 update, Starlink reported a median peak-hour latency of 25.7 ms in the United States, with over 100 gateway sites there. The space part
+      is at most about 15 ms at 550 km and 25° elevation. The rest is slots, queues, processing and the distance to the gateway and PoP. That is why
+      adding gateways and PoPs near users is one of the strongest ways to cut latency.
+  - h: The network is planned, not discovered
+    md: |
+      Routers on the ground find paths by talking to each other. In a constellation the whole topology changes all the time, but **predictably**, because
+      orbits are physics. So a central scheduler computes assignments ahead of time and sends them out.
+
+      Researchers measured this from outside. The 2023 paper *Making Sense of Constellations* found latency shifts at seconds 12, 27, 42 and 57 of
+      each minute, at every location they tested. That is a **global 15-second schedule**. A later study saw brief changes at the
+      same instants even when the dish could stay on the same satellite. So a step at a slot boundary does not prove a satellite handover.
+
+      The trade-off is familiar. A central planner gives better allocation than local decisions, and it is a shared dependency for everyone.
+    reveal:
+      q: What should a satellite do when it loses contact with the planner?
+      a: |
+        Keep working on the last valid plan. Send plans ahead of time with an expiry, let the terminal fall back to a local rule such as "highest satellite I can
+        hear", and accept worse allocation. This is the same idea as serving stale data: a data plane should survive the loss of its control plane.
+  - h: Why cities are hard
+    md: |
+      The ground is divided into **cells**, and a satellite points spot beams at them. Two beams in one cell can use the same spectrum only
+      if they differ in polarisation or arrive from well-separated directions. So each cell has a ceiling in Gbit/s that all its
+      users share.
+
+      Consequences that interviewers like to test:
+
+      - More satellites help **sparse** areas first, then stop helping dense ones.
+      - Satellites cannot be parked over demand. Each spends much of its lap over oceans and deserts.
+      - A price or a waiting list per region is a capacity tool. It is load shedding by geography.
+      - Bigger satellites help if they form more and narrower beams. SpaceX designed its V3 satellite for about 1 Tbit/s of downlink.
+        Starship deployed the first operational batch of 26 in late September 2026, and 26 more in November.
+  - h: Lasers buy reach, not capacity
+    md: |
+      A laser link joins two satellites through vacuum. It serves ships, aircraft and countries with no gateway, and it can keep traffic inside one operator's
+      network. But every bit still has to come down somewhere. If a region's gateways are full, lasers can carry traffic to
+      quieter gateways, at the cost of delay and of capacity on every hop.
+
+      Pointing is the hard part. Two satellites up to thousands of kilometres apart must hold a very narrow beam on each other while they move.
+      Links to neighbours in the same plane are stable. Links between crossing planes change constantly, so the route changes too.
+  - h: Operating a fleet that nobody can visit
+    md: |
+      By December 2026 public trackers counted about 11,200 Starlink satellites in orbit. At that size, failure is a rate, not an event. The habits
+      are those of a large server fleet: staged software rollouts, canaries, automatic rollback, and hardware that is replaced, not repaired.
+
+      The new part is **collision avoidance**. In its FCC report for December 2025 to May 2026, SpaceX listed 207,152 avoidance manoeuvres. Its satellites move
+      when the chance of a collision is above 3 in 10 million, against an industry norm of 1 in 10,000. No operator can approve 1,100 manoeuvres a day
+      by hand, so the decision is automated. The weak point is then other operators: automation needs their positions and plans to be accurate.
+real:
+  name: The global outage of 24 July 2025
+  md: |
+    ThousandEyes measured a worldwide loss of service from about 19:13 UTC, for about two and a half hours. Terminals lost their satellite and looped through reconnection attempts.
+    Michael Nicolls, SpaceX's vice president of Starlink engineering, said the cause was a "failure of key internal software services that operate the core
+    network". The trade site ISPreview later reported a message to resellers that pointed to a software upgrade on ground-based compute clusters.
+    Lesson: redundancy in the data plane (thousands of satellites) does not protect you from one shared control plane.
+numbers:
+  - { n: "~11,200", what: "Starlink satellites in orbit, public trackers, December 2026" }
+  - { n: 25.7 ms, what: "median US peak-hour latency reported by Starlink, June 2025" }
+  - { n: 15 s, what: "length of the global scheduling interval, measured by researchers" }
+  - { n: "207,152", what: "avoidance manoeuvres, December 2025 to May 2026 (SpaceX report to the FCC)" }
+say: |
+  "I think of it as a cellular network where the towers move at 7.6 kilometres a second. The dish steers a beam electronically to a satellite, the satellite
+  sends traffic down to a gateway or across lasers to one, and it joins the internet at a point of presence. Because orbits are
+  predictable, a central scheduler plans who talks to whom, and measurements show it does so about every 15 seconds. Coverage comes from satellite count, but
+  capacity in a city is limited by spectrum per cell, so more satellites help farms before they help cities. The risk I would design against
+  is the shared control plane. In July 2025 a core software failure took the whole network down while the satellites were fine."
+traps:
+  - "Dividing total constellation capacity by subscribers. Most satellites are over water at any moment, and the limit is per cell."
+  - "Saying lasers make the network faster for everyone. They add reach. A user near a gateway gains nothing."
+  - "Treating thousands of satellites as full redundancy. They share the scheduler, the software release and the ground core."
+  - "Blaming every 15-second latency step on a handover. The whole allocation changes at that boundary."
+cards:
+  - { q: "Why does a constellation use a central scheduler where the internet uses distributed routing?", a: "The topology changes constantly but predictably, so paths and beams can be computed ahead of time." }
+  - { q: "What limits speed in a dense cell?", a: "Spectrum: the number of non-interfering beams that can serve the same area." }
+  - { q: "What do laser links add, and what do they not add?", a: "They add reach where no gateway is in view. They do not raise the capacity of a cell." }
+  - { q: "What failed in the Starlink outage of July 2025?", a: "Internal software services that run the core network, not the satellites." }
+  - { q: "How can a dish follow a satellite without moving?", a: "A phased array shifts the phase of many small antennas to steer the beam electronically." }
+  - { q: "Why are avoidance manoeuvres automated?", a: "There were over 200,000 in six months. People cannot decide at that rate." }
+links:
+  - { t: "Making Sense of Constellations (arXiv 2307.00402)", u: "https://arxiv.org/abs/2307.00402" }
+  - { t: "A Multifaceted Look at Starlink Performance (arXiv 2310.09242)", u: "https://arxiv.org/abs/2310.09242" }
+  - { t: "ThousandEyes analysis of the July 2025 outage", u: "https://www.thousandeyes.com/blog/starlink-outage-analysis-july-24-2025" }
+games:
+  - id: ship-the-scheduler
+    type: order
+    title: Release a new scheduler without a global outage
+    level: 4
+    prompt: |
+      You own the software that assigns every dish to a satellite. A new version is ready. Every step must use the evidence of the one before, and customer risk may grow only in small steps. Order the release.
+    items:
+      - "Replay recorded days of real demand and orbits through the new version, offline"
+      - "Run it beside the live scheduler, compare both plans, and send nothing to satellites"
+      - "Let it control one small region at a quiet hour, with the old version ready to take over"
+      - "Turn it off on purpose in that region, and confirm that dishes keep working on their last plan until the old version takes over"
+      - "Extend region by region, with a pause at each step that includes an evening peak"
+      - "Remove the old version, after the new one has run everywhere for an agreed period"
+    why: "Offline, then shadow, then a small region. The step that teams skip is the fourth: proving that the way *back* works while only one region is at stake. A scheduler is shared by everybody, so a release that reaches all regions at once can take down every healthy satellite."
+  - id: festival-cell
+    type: estimate
+    title: How many homes fit in one cell?
+    level: 4
+    prompt: |
+      Assume that one cell may receive 8 beams at once without interference, and that each beam carries 1.2 Gbit/s to that cell. At 9 pm, 60 percent of homes are active
+      and an active home uses 4 Mbit/s on average. The operator keeps 20 percent of the capacity free. The operator then **doubles its satellites**, but the
+      8-beam limit stays. How many homes can this cell now support?
+    calc: "8*1200*0.8/(0.6*4)"
+    answer: 3200
+    unit: homes
+    within: 1.15
+    hint: "Which number in the prompt does the doubling change?"
+    steps:
+      - "Cell ceiling: `8 × 1.2 = 9.6 Gbit/s`."
+      - "Usable after the reserve: `9.6 × 0.8 = 7.68 Gbit/s`."
+      - "Average demand per home: `0.6 × 4 = 2.4 Mbit/s`."
+      - "`7,680 / 2.4 = 3,200` homes. Doubling the satellites changes nothing, because the beam limit is already reached."
+    why: "The numbers are invented, but the shape is real. Capacity per area has a ceiling set by spectrum reuse. To raise it you need narrower beams, more spectrum or fewer users per cell."
+  - id: fifteen-second-steps
+    type: choice
+    title: The steps at :12, :27, :42 and :57
+    level: 4
+    prompt: |
+      You ping from dishes in Spain, Chile and Japan. At all three sites, latency jumps to a new level at seconds 12, 27, 42 and 57 of every minute, and stays
+      flat in between. Sometimes a jump happens although the dish reports the same satellite. What explains all of it?
+    options:
+      - { t: "A global controller recomputes the path and channel allocation on a fixed 15-second clock", ok: true, why: "Same instants on three continents means one synchronised schedule. The allocation can change without a change of satellite." }
+      - { t: "Each dish hands over when its satellite drops below the minimum elevation angle", why: "Those moments depend on local geometry. They would differ between sites and come minutes apart." }
+      - { t: "TCP congestion control is probing for bandwidth and backing off every 15 seconds", why: "Ping does not use TCP, and probes at three sites would not line up to the second." }
+      - { t: "The three sites share one congested point of presence that flushes its buffers", why: "Spain, Chile and Japan would not normally leave through one site. Queues also build and drain gradually, not in steps." }
+    why: "Synchronised behaviour in distant places points to a shared clock or a shared controller. The same reasoning finds cron storms in ordinary systems."
+  - id: fewest-handovers
+    type: code
+    title: Fewest satellites for one long call
+    level: 5
+    fn: fewestSatellites
+    prompt: |
+      A call lasts from second `0` to second `T`. Each satellite pass is `[start, end]`: the dish can use it in that window. When you change satellites, both must be
+      usable together for at least `overlap` seconds, so the next pass must have `start <= currentEnd - overlap`.
+
+      Return the **smallest number of satellites** that covers the whole call, or `-1` if it cannot be covered. The first pass must start at or before `0`. A pass that ends at or after `T` finishes the job.
+      Aim for better than O(n²): there can be thousands of passes.
+    starter: |
+      function fewestSatellites(passes, T, overlap) {
+        // passes: [[start, end], ...] in any order
+        return -1;
+      }
+    tests:
+      - { in: [[[0, 100], [80, 200], [50, 150]], 200, 10], out: 2 }
+      - { in: [[[0, 100], [95, 200]], 200, 10], out: -1 }
+      - { in: [[[0, 100], [90, 200]], 200, 10], out: 2 }
+      - { in: [[[-50, 300]], 200, 10], out: 1 }
+      - { in: [[[5, 300]], 200, 0], out: -1 }
+      - { in: [[], 60, 5], out: -1 }
+      - { in: [[[0, 60], [10, 90], [40, 160], [70, 170], [150, 260], [145, 240], [230, 330]], 320, 10], out: 4 }
+      - { in: [[[0, 30], [0, 120], [20, 100], [100, 180], [110, 240], [60, 200]], 230, 10], out: 2 }
+      - { in: [[[0, 50], [0, 50], [50, 100]], 100, 0], out: 2 }
+    solution: |
+      function fewestSatellites(passes, T, overlap) {
+        const p = [...passes].sort((a, b) => a[0] - b[0]);
+        let i = 0, count = 0, end = 0, limit = 0;
+        while (true) {
+          let best = -Infinity;
+          while (i < p.length && p[i][0] <= limit) best = Math.max(best, p[i++][1]);
+          if (best <= end) return -1;
+          count++;
+          end = best;
+          if (end >= T) return count;
+          limit = end - overlap;
+        }
+      }
+    python: |
+      def fewestSatellites(passes, T, overlap):
+          p = sorted(passes)
+          i = count = end = limit = 0
+          while True:
+              best = float("-inf")
+              while i < len(p) and p[i][0] <= limit:
+                  best = max(best, p[i][1])
+                  i += 1
+              if best <= end:
+                  return -1
+              count += 1
+              end = best
+              if end >= T:
+                  return count
+              limit = end - overlap
+    hints:
+      - "At each change you may pick any pass that starts early enough. Which one leaves you best placed for the next change?"
+      - "The pass that ends latest is never worse: everything reachable from a shorter one is reachable from it."
+      - "Sort by start. Move one pointer forward and remember the latest end seen. If the end does not grow, there is a gap."
+    complexity: "O(n log n) time for the sort, then one linear scan. O(n) space for the sorted copy."
+    say: "I sort by start time and always take the reachable satellite that stays visible longest. That choice is safe because any later pass I could reach from another satellite, I can also reach from the one that ends later. The overlap only moves the cut-off earlier. If no reachable pass extends the end, there is a gap, and I return minus one. The sort dominates at n log n."
+    why: "Greedy interval covering. A real scheduler also weighs beam load and obstructions, so the longest pass is not always the best one. Say so after you have solved it."
+  - id: clinics-offline
+    type: sim
+    title: "Incident: forty clinics, one satellite provider"
+    level: 5
+    role: Forward deployed engineer for a hospital group
+    prompt: "Forty rural clinics use your scheduling and triage app over one satellite internet provider. At 14:20 all of them drop off at once."
+    meters:
+      - { id: care, label: Clinics able to work, start: 20 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "Your dashboard shows 40 of 40 clinics unreachable since 14:20. Your servers are healthy, and city hospitals on fibre work. What does the pattern tell you to do?"
+        choices:
+          - { t: "Check what the 40 sites share: look at the provider's status and call two clinics by phone", to: s2, fx: { trust: 5 }, say: "Both clinics say the dish shows \"searching\". Outage reports are coming in from several countries." }
+          - { t: "Roll back this morning's app release", to: s1b, fx: { care: 0, trust: -10 }, say: "Nothing changes. The release was also live in the city hospitals, which never went down." }
+          - { t: "Ask all 40 clinics to power-cycle their dishes", to: s1b, fx: { care: -10, trust: -15 }, say: "The dishes now have to search the sky from the beginning. Forty nurses have been climbing on chairs." }
+      s1b:
+        text: "Twelve minutes lost. Forty sites in three countries failed in the same second. City hospitals are fine."
+        choices:
+          - { t: "Say the cause is what these sites share, and check the provider", to: s2, fx: { trust: 5 }, say: "The provider is down in many countries. It is not you, and you cannot fix it." }
+          - { t: "Send technicians to the largest clinic", to: late, fx: { trust: -25 }, say: "Four hours of driving to look at a healthy dish." }
+      s2:
+        text: "It is a worldwide provider outage, with no estimate. The clinics have patients waiting. The operations lead asks: \"What do we do in the next ten minutes?\""
+        choices:
+          - { t: "Start the paper fallback, and move the 11 clinics that have a mobile signal to phone hotspots", to: s3, fx: { care: 45, trust: 15 }, say: "Eleven clinics are online in minutes. The rest work on paper with today's printed list." }
+          - { t: "Tell them that the provider is working on it and that you will report back", to: s2b, fx: { care: -10, trust: -20 }, say: "\"I can read their status page myself. What do my nurses do?\"" }
+      s2b:
+        text: "Thirty minutes later there is still no estimate. Two clinics have started sending patients home."
+        choices:
+          - { t: "Start the paper process, and use mobile hotspots where there is a signal", to: s3, fx: { care: 35, trust: 5 }, say: "Late, but it works. Care resumes." }
+          - { t: "Wait. These outages are usually short", to: late, fx: { care: -10, trust: -25 }, say: "This one takes another hour and a half." }
+      s3:
+        text: "Service returns after two and a half hours. Forty clinics reconnect at once and send their queued records. What do you watch?"
+        choices:
+          - { t: "Let the queues drain with random delays, and check for duplicate patient records", to: s4, fx: { care: 15, trust: 5 }, say: "Two duplicates are caught, because each record has an id created at the clinic." }
+          - { t: "Close the incident, because everyone is green", to: partial, fx: { trust: -15 }, say: "The next day a nurse finds three patients entered twice, with different allergies." }
+      s4:
+        text: "The hospital group asks how to prevent this. A colleague suggests a second dish from the same provider at each site."
+        choices:
+          - { t: "Propose a different path (mobile or another operator) at the critical sites, and an app that works offline everywhere", to: win, fx: { care: 10, trust: 15 }, say: "\"So the next outage is an inconvenience.\" They approve twelve sites first." }
+          - { t: "Agree to the second dish, since it doubles the hardware", to: partial, fx: { trust: -10 }, say: "Both dishes would have searched the same sky for the same silent network." }
+      win: { text: "You read the pattern, restored work before restoring the network, and removed the shared dependency.", end: win }
+      partial: { text: "The clinics are back, but the same failure would hurt them again.", end: partial }
+      late: { text: "The network came back without you. The client remembers that nobody had a plan for the two hours in between.", end: fail }
+    why: "Failures at the same second in distant places mean a shared dependency. When you cannot fix it, restore the *work*. Afterwards, add a path that does not share the cause."
+  - id: symptom-to-layer
+    type: match
+    title: Match the complaint to the layer
+    level: 4
+    prompt: "Each customer has one cause. Match it."
+    pairs:
+      - { l: "Service drops for a few seconds at the same points in the sky. A map of failures shows one dark patch to the north", r: "A tree or roof blocks part of the dish's view" }
+      - { l: "Fast at 5 am, slow at 9 pm. Neighbours in the same town see the same curve", r: "The cell has reached its shared spectrum ceiling" }
+      - { l: "Works well, but websites think the user is in the next country", r: "The public address belongs to a distant point of presence" }
+      - { l: "Latency rose from 30 to 110 ms after a nearby gateway closed for repair. Speed is unchanged", r: "Traffic now crosses laser links to a farther ground station" }
+      - { l: "Every customer in the world loses service in the same minute", r: "A central software service has failed" }
+    decoys: ["One satellite has failed", "The router's Wi-Fi channel is crowded"]
+    why: "Use the scope to find the layer. One place in the sky: the dish. One town in the evening: the cell. One region with extra delay: the route. Everywhere: the control plane."

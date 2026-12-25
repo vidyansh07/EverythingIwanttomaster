@@ -1,0 +1,327 @@
+id: async-workflows
+track: async-systems
+title: Durable workflows and retries that do not hurt
+minutes: 40
+hook: |
+  An insurer's claim agent reads a document, asks a model for a decision, waits up to three days for a human to approve,
+  then pays. On day two you deploy. The process that was waiting is gone, along with its local variables.
+  The simple answer is to start again. But the model may decide differently this time, and some claims were paid one
+  second before the deploy.
+  **How do you write a function that survives its own server?**
+predict:
+  q: |
+    A workflow engine restarts your function from the first line after a crash. The function calls `reserve()`,
+    `charge()` and `email()`, and the crash came after `charge()` was recorded. How can the engine run the function from
+    the top without charging again?
+  a: |
+    It keeps a history of results. On restart it runs your code again, but when the code reaches `charge()`, the engine
+    returns the **saved result** instead of calling it. Your variables get the same values, and real work resumes at
+    `email()`. This is called *replay*. It works only if your code takes the same path each time.
+layers:
+  child: |
+    You are building a big model over many days, and you tick each step in a notebook. If someone knocks the table, you do
+    not start again. You read the ticks, and go on from the first step without one.
+  client: |
+    Some of your processes last for days and cross several systems. We record every finished step, so a crash, a deploy or a
+    provider outage pauses the process and does not lose it. When a provider is down, we retry gently and stop at a clear
+    limit. Payments carry a reference, so a repeated request does not pay twice.
+  engineer: |
+    A durable workflow engine persists an event history and rebuilds state by replaying deterministic code against it.
+    Side effects live in activities, which run at least once, so they need idempotency keys. Retries need an error
+    class, capped exponential backoff with jitter, a deadline and a budget, and they should happen at one layer only.
+diagram:
+  caption: Crash after step 2, resume on another worker
+  nodes:
+    - { id: client, label: API, x: 0, y: 1, kind: service }
+    - { id: engine, label: Workflow engine, sub: timers and task queues, x: 1, y: 1, kind: service }
+    - { id: history, label: Event history, sub: append only, x: 1, y: 3, kind: store }
+    - { id: w1, label: Worker 1, sub: crashes, x: 2, y: 0, kind: compute }
+    - { id: w2, label: Worker 2, sub: replays, x: 2, y: 2, kind: compute }
+    - { id: pay, label: Payment provider, x: 4, y: 1, kind: external }
+  edges:
+    - { from: client, to: engine, label: start claim-17 }
+    - { from: engine, to: history, label: record results }
+    - { from: engine, to: w1, label: task }
+    - { from: engine, to: w2, label: task again }
+    - { from: w1, to: pay, label: "key claim-17" }
+    - { from: w2, to: pay, label: "same key", dashed: true }
+  steps:
+    - { focus: [client, engine, history], say: "Starting the workflow writes the first event. The workflow id, `claim-17`, stops a second start for the same claim." }
+    - { focus: [engine, w1, pay], say: "Worker 1 takes the pay task and calls the provider with the idempotency key `claim-17`." }
+    - { focus: [w1], say: "The provider pays. Worker 1 dies **before** reporting the result. The engine knows only that the task started." }
+    - { focus: [engine, history, w2], say: "The task times out. Worker 2 takes over and rebuilds its variables by replaying the history." }
+    - { focus: [w2, pay], say: "It must call the provider again, because no result was recorded. The same key makes the provider return the first payment." }
+    - { focus: [engine, history], say: "The result is recorded. From now on, replay returns it without any call." }
+sections:
+  - h: Replay, and the rule it forces on you
+    md: |
+      Temporal, and engines like it, split your program in two:
+
+      | | Workflow code | Activity code |
+      |---|---|---|
+      | Job | Decide what happens next | Touch the world: APIs, databases, models |
+      | On recovery | Runs again from the top | Not run again if its result was recorded |
+      | Rule | Must be **deterministic** | Must be **idempotent** |
+
+      *Deterministic* means: with the same history, the code asks for the same steps in the same order. So workflow code must
+      not read the clock, use random numbers, call the network or read an environment variable directly. Use the engine's own
+      versions, which record their answers.
+
+      An LLM call is the clearest case. The model may answer differently next time, so the call goes in an
+      activity. Once the answer is in the history, the decision is fixed, and replay after a crash cannot choose another path.
+
+      Waiting is cheap. "Sleep for three days" or "wait for approval" is a stored timer or event, not a blocked thread.
+  - h: Changing code while old runs are alive
+    md: |
+      You add a fraud check between `reserve` and `charge`. A run that began last week replays with the new code. The code asks
+      for `fraud_check`, but the history says that `charge` came next. The engine stops with a non-determinism error.
+
+      Three ways out:
+
+      - **Version branch** (Temporal calls it a patch). Runs whose history has already passed this point take the old path. All others take
+        the new one. You delete the old branch when no old run is left.
+      - **Pin old runs to old workers.** This is simple when runs last minutes. It is painful when they last months.
+      - **Restart the run** with its state as input, if every earlier step is safe to repeat.
+
+      Test this before each deploy: download real histories and replay them against the new code in CI.
+
+      History also has a size. Temporal's documentation gives a limit of 51,200 events or 50 MB for one execution, with
+      warnings from 10,240 events or 10 MB. A loop that runs for months must *continue as new*: end this run, and start a
+      fresh one with the current state. Keep large files in object storage, and pass the reference.
+  - h: Four limits on every retry
+    md: |
+      A retry is extra load, sent at the moment when the other side is weakest. Give it four limits.
+
+      1. **Which errors.** Retry timeouts, 429 and 503. Do not retry a declined card or a 400. The hundredth attempt will get
+         the same answer.
+      2. **How fast.** Use exponential backoff with a cap and **full jitter**: `sleep = random(0, min(cap, base × 2^attempt))`. Without
+         jitter, clients that failed together come back together.
+      3. **How long.** Pass a deadline down the call chain. Work that finishes after the caller has left is waste.
+      4. **How many in total.** Google's SRE book describes a per-client **retry budget**: retry only while retries are
+         below 10 percent of requests. When everything fails, load grows about 1.1 times, not 3 times.
+
+      Also choose **one layer** to retry. If a browser, a gateway and a service each try 3 times, one click can become 27 calls
+      at the bottom.
+    reveal:
+      q: An activity has no maximum number of attempts, and the provider returns 400 because a postcode is missing. What do you see in production?
+      a: |
+        A workflow that looks alive and never moves. Temporal's default activity policy retries without a limit on attempts,
+        and backs off up to 100 times the first interval. Mark validation errors as non-retryable, set a total time limit, and
+        alert on high attempt counts. Otherwise the customer is your alert.
+  - h: Timeouts are three questions, not one
+    md: |
+      - **Start-to-close**: how long may one attempt run? The engine needs this to notice a dead worker.
+      - **Schedule-to-close**: how long may all attempts take together? This is the business limit.
+      - **Heartbeat**: how long may a long task stay silent? A two-hour export that reports progress every 10 seconds is declared
+        dead within the heartbeat timeout, not after two hours. It can also resume from its last reported position.
+
+      Do you need an engine at all? One step that takes seconds needs a queue and an idempotent handler. An engine pays off when a process has
+      several steps, waits for people or timers, or must answer "where is claim 17 now?". The price is a new system to
+      run and the determinism rule, which every developer on the team must learn.
+real:
+  name: Netflix moves cloud operations to Temporal
+  md: |
+    Netflix deploys through Spinnaker. One of its services, Clouddriver, runs operations such as creating a server group.
+    Netflix's December 2025 post says that about 4 percent of deployments used to fail because of *transient* faults in those
+    operations. The team moved execution to Temporal workflows. The post reports that these failures dropped to 0.0001 percent,
+    and that much home-grown retry and orchestration code could be deleted.
+
+    The cloud did not become more reliable. The process learned to survive a failure in the middle.
+numbers:
+  - { n: "4% → 0.0001%", what: "deployments failing from transient faults, in Netflix's December 2025 post" }
+  - { n: "51,200 events", what: "Temporal's documented limit for one execution's history (or 50 MB)" }
+  - { n: "attempts ^ layers", what: "calls at the bottom when every layer retries by itself" }
+  - { n: "10%", what: "per-client retry budget described in Google's SRE book" }
+say: |
+  "I would use a durable workflow when a process has several steps, waits for people, and must survive deploys. The engine
+  records each step's result and rebuilds state by replaying my code, so the workflow code must be deterministic, and all side effects
+  go into activities. Activities run at least once, so I give each payment an idempotency key based on the business id,
+  not on the attempt. For retries, I separate permanent errors from temporary ones, use exponential backoff with full
+  jitter, set a total deadline, and retry at one layer only. Before a deploy, I replay real histories against the new code, because
+  runs that started last month are still alive. If the job is one short step, I would not use an engine. A
+  queue and an idempotent handler are enough."
+traps:
+  - "Saying the engine makes activities run exactly once. A worker can finish the work and die before reporting it."
+  - "Creating the idempotency key inside the activity with a random id. Each attempt then looks like a new payment."
+  - "Changing the order of steps in workflow code while old runs are still open."
+  - "Adding retries at every layer \"for safety\". The attempts multiply when the system is weakest."
+  - "Backing off without jitter. The retries arrive in waves instead of a crowd, but they still arrive together."
+cards:
+  - { q: "What is replay in a workflow engine?", a: "The engine runs the workflow code again and returns recorded results for finished steps, so that state is rebuilt without repeating the work." }
+  - { q: "Which part must be deterministic and which must be idempotent?", a: "Workflow code must be deterministic. Activities must be idempotent." }
+  - { q: "Why must an LLM call be an activity?", a: "Its answer can change between calls. Recording the answer fixes the path, so replay cannot choose a different one." }
+  - { q: "What is the full jitter formula?", a: "sleep = random(0, min(cap, base × 2^attempt))" }
+  - { q: "Three layers with 3 attempts each: how many calls can one request cause?", a: "3 × 3 × 3 = 27 at the lowest layer." }
+  - { q: "What does a heartbeat timeout add to a start-to-close timeout?", a: "It detects a dead worker early in a long task, and the last heartbeat can carry progress to resume from." }
+  - { q: "Why does a workflow continue as new?", a: "To start a fresh, small history before the size limit, while keeping its id and current state." }
+links:
+  - { t: "Netflix: How Temporal Powers Reliable Cloud Operations", u: "https://netflixtechblog.com/how-temporal-powers-reliable-cloud-operations-at-netflix-73c69ccb5953" }
+  - { t: "AWS Architecture Blog: Exponential Backoff And Jitter", u: "https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/" }
+  - { t: "Google SRE book: Handling Overload", u: "https://sre.google/sre-book/handling-overload/" }
+  - { t: "Temporal: system limits", u: "https://docs.temporal.io/cloud/limits" }
+games:
+  - id: replay-output
+    type: output
+    title: Which calls really happen?
+    level: 4
+    lang: python
+    prompt: |
+      This is a tiny workflow engine. The worker dies once, at a bad moment, and the workflow is started again with the
+      same history. What does it print?
+    code: |
+      history, calls = {}, []
+      crash = {"charge"}
+
+      def activity(name):
+          if name in history:
+              return history[name]
+          calls.append(name)
+          if name in crash:
+              crash.remove(name)
+              raise SystemError("worker died")
+          history[name] = f"{name}-ok"
+          return history[name]
+
+      def workflow():
+          for step in ["reserve", "charge", "email"]:
+              activity(step)
+
+      while True:
+          try:
+              workflow()
+              break
+          except SystemError:
+              pass
+
+      print(" ".join(calls))
+    answer: reserve charge charge email
+    why: "`reserve` was recorded, so replay skips it. `charge` ran, but the worker died before its result was recorded, so it runs again. This is why a recorded step runs once and an unrecorded step runs *at least* once. The payment needs an idempotency key."
+    hint: Look at what happens first inside `activity`, the call or the record.
+  - id: key-per-attempt
+    type: bug
+    title: Two payments, one claim
+    level: 4
+    lang: python
+    prompt: |
+      This Temporal activity pays an insurance claim. Each claim is paid once in its life. The provider honours idempotency keys
+      for 30 days. On a day when the provider was slow, 14 claims were paid twice. Which line is at fault?
+    code: |
+      @activity.defn
+      async def pay_claim(claim: Claim) -> str:
+          info = activity.info()
+          log.info("paying", claim=claim.id, attempt=info.attempt)
+          key = f"{info.workflow_id}:{info.activity_id}:{info.attempt}"
+          try:
+              result = await provider.pay(claim.iban, claim.cents, idempotency_key=key, timeout=10)
+          except InvalidIban as e:
+              raise ApplicationError(str(e), non_retryable=True)
+          return result.payment_id
+    bug: '    key = f"{info.workflow_id}:{info.activity_id}:{info.attempt}"'
+    fix: |
+      Use an identity that belongs to the business action and stays the same for every attempt:
+      ```python
+      key = f"pay-claim:{claim.id}"
+      ```
+    why: |
+      The provider took 11 seconds. The call timed out at 10, although the payment went through. Attempt 2 had a new key, so
+      the provider saw a new payment. The key must name the *intention* (pay this claim), never the attempt. Shortening or lengthening the
+      timeout only changes how often this happens.
+    hint: What does the provider compare to decide that it has seen this payment before?
+  - id: long-lived-runs
+    type: choice
+    title: Add a step to runs that live 90 days
+    level: 5
+    prompt: |
+      Loan workflows wait up to 90 days for documents, then run `charge_fee`. A new law says that a `sanctions_check` must run before any
+      fee is charged **from Monday**. There are 8,000 open runs. Most are still waiting for documents. How do you ship the change?
+    options:
+      - { t: "Add the check behind a version branch, so any run that has not yet reached the fee takes the new path", ok: true, why: "Replay of a run that already charged finds the old path in its history and follows it. Every run still waiting reaches the branch as new work, and does the check." }
+      - { t: "Keep the old workers for open runs, and send only the runs that start on Monday to new workers", why: "This is safe for replay, but thousands of open runs would charge fees without the check for up to 90 days. It breaks the law." }
+      - { t: "Insert the call before `charge_fee` and deploy, since waiting runs have not executed that line", why: "It works for waiting runs, but any open run that has already recorded `charge_fee` fails on replay with a non-determinism error." }
+      - { t: "End all open runs and start them again from the beginning with the new code on Monday", why: "Earlier steps would run again for 8,000 customers, including document requests that they have already answered." }
+    why: "Two needs decide it: old histories must still replay, and open runs must get the new rule. Only a branch inside the workflow gives both."
+    hint: "Split the open runs into two groups: those that have passed the fee, and those that have not."
+  - id: hidden-multiplier
+    type: estimate
+    title: Count the calls at the bottom
+    level: 4
+    prompt: |
+      A database becomes slow and every call to it times out. Normal traffic is 800 user requests a second, one database call each.
+      The mobile app makes up to 3 attempts. The gateway is set to `max_retries: 2`. The order service makes up to 4
+      attempts. Every layer uses all its attempts. How many calls a second does the database receive once retries are in full flow?
+    calc: "800*3*(1+2)*4"
+    answer: 28800
+    unit: calls per second
+    within: 1.05
+    steps:
+      - "`max_retries: 2` means 1 first try plus 2 retries, so 3 attempts."
+      - "Attempts multiply through layers: `3 × 3 × 4 = 36`."
+      - "`800 × 36 = 28,800` calls a second."
+    why: "The database gets 36 times its normal load when it is already slow, so it cannot recover. If only the order service retried, it would be 4 times. With a 10 percent retry budget there, about 1.1 times."
+  - id: polite-retry
+    type: fill
+    title: Write the polite retry
+    level: 4
+    prompt: "Complete a retry loop that is safe for a payment, uses **full jitter**, and never works past the caller's deadline."
+    lang: python
+    text: |
+      def pay(claim_id, cents, deadline, base=0.2, cap=20.0):
+          key = f"pay:{___1___}"
+          attempt = 0
+          while True:
+              try:
+                  return provider.pay(cents, key=key, timeout=___2___ - time.time())
+              except ___3___:
+                  raise                      # the same request will always get this answer
+              except TimeoutError:
+                  wait = random.uniform(___4___, min(cap, base * 2 ** ___5___))
+                  if time.time() + wait >= deadline:
+                      raise
+                  time.sleep(wait)
+                  attempt += 1
+    blanks: [[claim_id], [deadline], [CardDeclined], ["0"], [attempt]]
+    bank: ["uuid4()", cap, ConnectionError, base, cents, "time.time()"]
+    why: "The key names the claim, so attempts are recognised as one payment. A new `uuid4()` would be made on every call to `pay`, so a caller that tries again after a crash would pay twice. The timeout shrinks to the time that is left. A declined card is final. Jitter starts at 0, which spreads callers over the whole interval, and the exponent grows with each attempt."
+  - id: provider-returns
+    type: sim
+    title: "Incident: the payout provider comes back"
+    level: 5
+    role: Forward deployed engineer at an insurer
+    prompt: "Payouts run in durable workflows. The provider has been down for two hours, and 6,000 payout workflows are waiting."
+    meters:
+      - { id: money, label: Payment safety, start: 80 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "10:00. The client's finance lead writes: \"6,000 workflows are stuck. Please cancel them and we will pay by hand.\" You see that the workflows are in backoff, up to 100 seconds between attempts. About 200 calls had timed out just as the outage began."
+        choices:
+          - { t: "Ask for five minutes. Explain that nothing is lost, and list the 200 unclear payments", to: s2, fx: { trust: 10 }, say: "You separate two groups: 5,800 that surely did not pay, and 200 that may have paid. That changes the conversation." }
+          - { t: "Cancel them all, as the client asked, and export a list to pay by hand", to: s1b, fx: { money: -35, trust: 5 }, say: "The export says \"not paid\" for all 6,000. For about 200 of them, that is a guess." }
+          - { t: "Tell the client to wait, since the engine retries by itself", to: s2b, fx: { trust: -20 }, say: "True for most of them. But finance hears that you have not looked." }
+      s1b:
+        text: "Finance has paid the first 40 by hand. One claimant reports two payments. Their case was among the calls that timed out."
+        choices:
+          - { t: "Stop the manual run, and check the 200 unclear cases with the provider first", to: s2, fx: { money: 15, trust: -10 }, say: "Awkward, but it stops the damage at one double payment." }
+          - { t: "Continue, and refund any doubles later", to: doubles, fx: { money: -40, trust: -30 }, say: "Getting money back from claimants is slow, and sometimes impossible." }
+      s2b:
+        text: "10:20. The provider's status page says \"recovering, please limit traffic to 50 requests a second\". Your workflows know nothing about that."
+        choices:
+          - { t: "Limit the payout task queue to 40 a second across all workers", to: s3, fx: { trust: 15 }, say: "The limit lives at the queue, so it holds for any number of workers." }
+          - { t: "Rely on jitter to spread the calls", to: crush, fx: { money: -10, trust: -20 }, say: "Jitter spreads 6,000 calls over at most 100 seconds. That is still 60 or more a second, and new claims come on top." }
+      s2:
+        text: "10:20. The provider says it is recovering, and asks everyone to stay below 50 requests a second. 6,000 workflows will retry within the next 100 seconds."
+        choices:
+          - { t: "Limit the payout task queue to 40 a second, then let the workflows continue", to: s3, fx: { trust: 10 }, say: "6,000 at 40 a second takes two and a half minutes. The provider holds." }
+          - { t: "Raise the maximum backoff to one hour so that the load is lower", to: slowly, fx: { trust: -15 }, say: "New backoff settings reach runs slowly, and then a payout may wait an hour after the provider is healthy." }
+      s3:
+        text: "Payouts are flowing. The 200 unclear payments are next in line, with the same idempotency keys as before. The provider mentions that its key store was restored from a backup taken **before** the outage."
+        choices:
+          - { t: "Pause those 200, and compare them with the provider's transaction list before any retry", to: win, fx: { money: 20, trust: 15 }, say: "Of the 200, 31 had already been paid. With the key records gone, a retry would have paid them again." }
+          - { t: "Let them retry, because the keys make it safe", to: thirtyone, fx: { money: -40, trust: -20 }, say: "The keys were correct. The memory of them was gone." }
+      win: { text: "You separated *not done* from *unknown*, controlled the return, and checked the one assumption that idempotency rests on: the other side must remember the key.", end: win }
+      slowly: { text: "Nothing was paid twice, but healthy payouts waited up to an hour. A rate limit controls load. A long backoff only hides it.", end: partial }
+      thirtyone: { text: "31 claimants were paid twice. An idempotency key is only as good as the memory behind it.", end: partial }
+      crush: { text: "The recovering provider fell over again at 10:23. A recovery needs a limit on total rate, not only spread-out retries.", end: fail }
+      doubles: { text: "By noon, about 30 people had been paid twice, and the auditors were asking who approved the list.", end: fail }
+    why: "After an outage, ask three questions. Which work is not done, and which is unknown? How fast may the backlog return? What does my duplicate protection depend on?"

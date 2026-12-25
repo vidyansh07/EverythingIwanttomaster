@@ -1,0 +1,343 @@
+id: fs-auth
+track: full-stack
+title: Sessions, JWTs, OAuth and OIDC
+minutes: 40
+hook: |
+  At 16:55 an employee is fired. At 16:56 the administrator disables her account. At 21:30 she opens the app on her phone and downloads the customer list.
+  Every service checked her token, and every service said it was valid. **It was. That was the problem.**
+predict:
+  q: |
+    Your API trusts a signed token that lasts 24 hours, and checks only the signature and the expiry time. You press "log out this user everywhere".
+    What must be true for that button to work immediately?
+  a: |
+    Something must be checked on each request that you can change **now**: a session record, a list of revoked tokens, or a version number for the user. A signed token alone cannot be
+    taken back, because the check never asks anyone. No network call and instant revocation do not go together.
+layers:
+  child: |
+    A cloakroom ticket only has a number. The shop looks in its book, and can cross you out. A festival wristband shows everything on it. Guards need no book, but they cannot take it back from far away.
+  client: |
+    Your staff sign in with your own company login, so we never see their passwords. When someone leaves, you switch off their account in one place. We agree with you
+    how many minutes it may take until every open session ends, and we test it.
+  engineer: |
+    A session is a random reference to state on the server. A JWT is a signed statement that carries the state. OAuth delegates access to an API, and OIDC adds an ID token that proves a login to a client.
+    Validate signature, issuer, audience and time. Use authorization code with PKCE. In a browser app, prefer to keep tokens on the server behind a cookie.
+diagram:
+  caption: Authorization code with PKCE, and tokens that never reach the browser
+  nodes:
+    - { id: browser, label: Browser, x: 0, y: 0, kind: actor }
+    - { id: app, label: App backend, sub: the OAuth client, x: 3, y: 0, kind: service }
+    - { id: store, label: Session store, x: 4, y: 0, kind: store }
+    - { id: idp, label: Identity provider, sub: "login, consent, MFA", x: 0, y: 3, kind: external }
+    - { id: api, label: Orders API, sub: checks aud and scope, x: 4, y: 2, kind: service }
+  edges:
+    - { from: browser, to: app, label: cookie }
+    - { from: browser, to: idp, label: signs in }
+    - { from: app, to: idp, label: code + verifier }
+    - { from: app, to: store, label: tokens }
+    - { from: app, to: api, label: access token }
+  steps:
+    - { focus: [browser, app], say: "The user opens the app. The backend makes a random `state`, `nonce` and PKCE *verifier*, keeps them, and redirects the browser to the identity provider." }
+    - { focus: [browser, idp], say: "The redirect carries `state`, `nonce` and the **hash** of the verifier. The user signs in there. Your app never sees the password." }
+    - { focus: [idp, browser, app], say: "The provider sends the browser back with a one-time `code` and the same `state`. The code alone is not enough to get tokens." }
+    - { focus: [app, idp], say: "The backend sends the code and the original verifier directly to the provider. The provider hashes it, compares, and returns tokens." }
+    - { focus: [app, store], say: "The backend validates the ID token, stores the tokens, and gives the browser only a random session id in an `HttpOnly` cookie." }
+    - { focus: [app, api], say: "To call an API, the backend adds the access token. The API checks that the token was issued **for it**." }
+sections:
+  - h: Reference or statement
+    md: |
+      | | Server session | JWT access token |
+      |---|---|---|
+      | What the client holds | A random id | Signed claims, readable by anyone |
+      | Check | Look it up | Verify the signature locally |
+      | Revoke | Delete the record | Wait for expiry, or add a lookup |
+      | Good for | Your own web app | Many services, or an API outside your system |
+
+      A JWT is **signed, not encrypted**. Anyone who holds it can read it. And "stateless" ends on the day someone asks for instant logout.
+
+      The usual compromise is a short access token of 5 to 15 minutes, and a long refresh token kept in a database. Revocation happens at the next refresh. For the few actions
+      where minutes matter, such as changing bank details, ask the server.
+
+      For a normal web app with one backend, a session cookie is simpler and safer. Reach for JWTs when a service must trust a login that it did not perform.
+  - h: What a verifier must check
+    md: |
+      A valid signature only proves *who made* the token. It does not prove that it was made for you, now, for this purpose. Check in this order:
+
+      1. **Algorithm** from your own configuration, never from the token's header.
+      2. **Signature** with a key that belongs to the expected issuer.
+      3. **`iss`**: exactly the issuer you trust.
+      4. **`aud`**: your own API or client id.
+      5. **`exp` and `nbf`**, with a small tolerance for clock differences.
+      6. **Permission**: scopes, and then whether *this user* may touch *this record*.
+
+      A missing `aud` check creates a *confused deputy*. A small internal app that users sign in to can take the tokens it receives and use them against your payroll API.
+    reveal:
+      q: Why is it wrong to send an ID token to your API as proof of login?
+      a: |
+        The ID token's audience is the client app. It says "this user signed in to this app". The API needs an access token, whose audience is the API and which carries scopes. If the API
+        accepts ID tokens, it accepts something that was never meant to grant access.
+  - h: OAuth is not login, OIDC is
+    md: |
+      **OAuth 2.0** answers: *may this app call that API for this user?* It says nothing about who the user is. **OpenID Connect** adds the missing part: an ID token with `iss`, `sub`, `aud` and `nonce`.
+
+      Three random values protect the flow, and each one stops a different attack:
+
+      - **`state`** ties the answer to the browser that started. It stops an attacker from finishing *their* login in *your* browser.
+      - **PKCE** ties the code to the party that asked for it. A stolen code cannot be exchanged without the verifier.
+      - **`nonce`** ties the ID token to this login, so that an old one cannot be used again.
+
+      RFC 9700, the OAuth security best practice from January 2025, requires PKCE for public clients and exact matching of redirect addresses, and says to avoid the implicit flow. OAuth 2.1 collects these rules in one document, and was still a draft in autumn 2026.
+
+      For machines without a user, the *client credentials* grant gives the service its own identity. For an AI agent, prefer a token that names the **user** it acts for, with narrow scopes. Then the agent cannot do more than that person could.
+  - h: Refresh tokens, cookies and identity in real life
+    md: |
+      With **refresh token rotation**, each refresh returns a new refresh token and marks the old one as used. If a used one appears again, two parties have it. You cannot know which is the thief, so revoke the
+      whole family and ask for a new login.
+
+      Cookies need `HttpOnly` (scripts cannot read it), `Secure`, and `SameSite=Lax`, and a new session id at login. XSS can still *act* as the user while the page is open, but it cannot carry the session away.
+
+      In business software, the hard part is identity, not cryptography. Use the pair **(`iss`, `sub`)** as the user's key. An email address can change, be given to another person, or be set
+      by an administrator of a *different* company. And single sign-on only controls new logins. To end existing access when somebody leaves, you need short sessions, or a signal such as SCIM deprovisioning that deletes them.
+real:
+  name: Storm-0558 and the wrong key, 2023
+  md: |
+    From 15 May 2023, a group that Microsoft calls Storm-0558 read email at about 25 organisations, including government agencies. They had acquired a signing key for **consumer** Microsoft accounts, and used it to forge tokens.
+    A consumer key should be useless for company mailboxes. But Microsoft had published both kinds of key at a common endpoint since 2018, and its mail system did not check that the key's scope fitted the token. So the mail
+    system accepted **enterprise** mail requests signed with a consumer key. The mathematics was correct. The question "is this key allowed to speak for this issuer?" was not asked.
+numbers:
+  - { n: "5 to 15 min", what: "common lifetime for an access token, and so the worst-case delay for revocation" }
+  - { n: "RFC 9700", what: "OAuth 2.0 security best current practice, January 2025" }
+  - { n: "RFC 8725", what: "best current practice for JWTs" }
+  - { n: "~4 KB", what: "size limit of one cookie in browsers, which large JWTs can exceed" }
+  - { n: "~25", what: "organisations whose email was reached in the Storm-0558 attack" }
+say: |
+  "For my own web app I use a server session in an HttpOnly cookie, because I can delete it. I use JWTs when several services must check a login without calling me, and I keep them short because I cannot take them back. Login goes through OIDC with authorization code
+  and PKCE. State protects the browser, PKCE protects the code, and nonce protects the ID token. Every API checks signature, issuer, audience and expiry, and then checks whether this user may touch this record. I key users
+  on issuer and subject, never on email. When a client asks how fast a fired employee loses access, I give a number in minutes, and I say which mechanism produces it."
+traps:
+  - "\"JWTs are more secure than sessions.\" They are easier to verify in many places and harder to revoke."
+  - "Storing long-lived tokens in `localStorage`. One injected script can send them away and use them for weeks."
+  - "Reading the algorithm or the key address from the token's header. The attacker wrote that header."
+  - "Linking accounts by email across identity providers. An administrator of one tenant can then become a user of another."
+cards:
+  - { q: "OAuth or OIDC: which one proves who the user is?", a: "OIDC, through the ID token. OAuth alone only grants access to an API." }
+  - { q: "What does PKCE protect?", a: "The authorization code. Only the party that holds the original verifier can exchange it." }
+  - { q: "What does `state` protect against?", a: "Login CSRF: an attacker makes the victim's browser finish a login that the attacker started." }
+  - { q: "What should happen when a used refresh token appears again?", a: "Revoke the whole token family and require a new login. Two parties hold the token." }
+  - { q: "Which claims identify a user permanently in OIDC?", a: "`iss` and `sub` together. Email can change or be reassigned." }
+  - { q: "Whose id is in `aud` of an ID token, and of an access token?", a: "ID token: the client app. Access token: the API that should accept it." }
+  - { q: "Can you read a normal signed JWT without the key?", a: "Yes. The content is only base64url-encoded. The signature prevents changes, not reading." }
+links:
+  - { t: "RFC 9700: OAuth 2.0 security best current practice", u: "https://www.rfc-editor.org/rfc/rfc9700.html" }
+  - { t: "OpenID Connect Core 1.0", u: "https://openid.net/specs/openid-connect-core-1_0.html" }
+  - { t: "Microsoft on the Storm-0558 key", u: "https://msrc.microsoft.com/blog/2023/09/results-of-major-technical-investigations-for-storm-0558-key-acquisition/" }
+games:
+  - id: fired-at-five
+    type: trace
+    title: When does she really lose access?
+    level: 5
+    prompt: "A client's security lead asks how fast a fired employee is locked out. Work out the real times."
+    hint: "For each door, ask who is consulted at that moment. If nobody is, only the clock can close it."
+    setup: |
+      Her account is disabled at the identity provider at **16:56**.
+
+      - **Orders API**: accepts signed access tokens that live 15 minutes, and tolerates 1 minute of clock difference. It asks nobody. Her phone got its current token at 16:50.
+      - **Refresh**: the phone asks the identity provider for a new token when the old one stops working. The provider checks the account.
+      - **Web dashboard**: its own server session, 12 hours from login, never extended. It does not ask the provider after login. She logged in at 09:30.
+    steps:
+      - { q: "Until what time (hh:mm) does the Orders API accept her token?", a: ["17:06", "17.06"], why: "Issued 16:50, plus 15 minutes, plus 1 minute of tolerance. Disabling the account changed nothing inside the token." }
+      - { q: "Her phone then tries to refresh. What happens?", a: ["Refused, because the provider checks the account"], options: ["Refused, because the provider checks the account", "A new token, because the refresh token has not expired", "A new token, because the signature is valid"], why: "Refresh is the moment when somebody is asked. This is the reason to keep access tokens short." }
+      - { q: "Until what time (hh:mm) does the web dashboard let her in?", a: ["21:30", "21.30"], why: "Single sign-on controlled the login at 09:30 and nothing after it. The session is still alive, 12 hours after login." }
+      - { q: "You add a job that receives disabled accounts from the provider every 40 minutes, next at 17:10, and deletes their sessions. Until what time (hh:mm) does the dashboard let her in now?", a: ["17:10", "17.10"], why: "A session can be deleted, so the delay is now the delay of the signal." }
+      - { q: "In the worst case, how many minutes after disabling can a dashboard session survive with this job?", a: ["40", "40 minutes", "40 min"], why: "The account may be disabled just after a run. Tell the client the worst case, not today's lucky 14 minutes." }
+      - { q: "The client demands that API access ends within 5 minutes, always. The API must still ask nobody, and keeps its 1 minute of tolerance. What is the longest token lifetime in minutes?", a: ["4", "4 minutes", "4 min"], why: "A token may be issued just before the account is disabled. Lifetime plus tolerance must be at most 5." }
+    why: "\"We have single sign-on\" is not an answer to this question. Each door has its own delay: token lifetime plus tolerance, or session lifetime, or the interval of the signal. Give the worst number for each."
+  - id: defence-pairs
+    type: match
+    title: Which attack does each check stop?
+    level: 4
+    prompt: "Match each protection to the attack that it is there to stop."
+    pairs:
+      - { l: "`state` compared in the callback", r: "A victim's browser is made to finish a login that the attacker started" }
+      - { l: "PKCE verifier", r: "A code copied from a log or redirect is exchanged by someone else" }
+      - { l: "`nonce` in the ID token", r: "An ID token from an earlier login is presented again to the client" }
+      - { l: "`aud` checked by the API", r: "A token issued for a harmless internal app is used against payroll" }
+      - { l: "Rotation with reuse detection", r: "A copied refresh token is used for weeks beside the real user" }
+      - { l: "A new session id at login", r: "The attacker plants a known session id before the victim signs in" }
+      - { l: "`HttpOnly` on the cookie", r: "An injected script sends the session id to another server" }
+    decoys: ["An employee with valid access downloads too many records"]
+    why: "Each random value ties two things together: `state` ties the answer to the browser, PKCE ties the code to the requester, and `nonce` ties the ID token to this login."
+  - id: tenant-takeover
+    type: bug
+    title: The administrator who became someone else
+    level: 5
+    lang: python
+    prompt: |
+      Any company can sign up for your product and connect **its own** identity provider. A tester signed up with a new company and entered another customer's account. All signature checks passed.
+      `idp` is the provider that this login was started with. Which line makes the attack possible?
+    code: |
+      def finish_login(request, idp):
+          saved = request.session.pop("login")
+          if not hmac.compare_digest(request.args["state"], saved["state"]):
+              abort(400)
+          tokens = idp.exchange(code=request.args["code"], verifier=saved["verifier"])
+          claims = jwt.decode(
+              tokens["id_token"],
+              key=idp.key_for(tokens["id_token"]),
+              algorithms=["RS256"],
+              audience=idp.client_id,
+              issuer=idp.issuer,
+          )
+          if claims["nonce"] != saved["nonce"]:
+              abort(400)
+          user = User.get_or_create(email=claims["email"])
+          request.session.regenerate()
+          request.session["user_id"] = user.id
+          return redirect("/home")
+    bug: "    user = User.get_or_create(email=claims[\"email\"])"
+    fix: |
+      Use the provider's stable identity as the key, and treat email as display data:
+      ```python
+      user = User.get_or_create(issuer=claims["iss"], subject=claims["sub"],
+                                defaults={"email": claims["email"], "tenant_id": idp.tenant_id})
+      ```
+      If you must link an existing account by email, ask the user to prove control of it first, and accept a provider only for domains that its company has verified.
+    why: |
+      The tester controls their own identity provider, so they can create a user there with the email `cfo@victim.example`. The provider signs that claim correctly. Your code then finds the CFO's account in a **different tenant**.
+      The token is genuine, and the issuer is one you accepted. It simply has no authority over that address.
+    hint: "Everything about the token is checked. Who decides what goes into each claim?"
+  - id: rotate-families
+    type: code
+    title: Detect the stolen refresh token
+    level: 4
+    fn: refreshLog
+    prompt: |
+      Write `refreshLog(events)`, the core of refresh token rotation. Process the events in order and return one result for each.
+
+      - `["login", t]`: starts a new family whose active token is `t`. Result: `"ok"`
+      - `["refresh", old, t]`: the caller shows `old` and would receive `t`.
+        - `old` is the active token of a living family: `old` becomes used, and `t` becomes active. Result: `"ok"`
+        - `old` was already used, and its family is alive: revoke the family. Result: `"revoked"`
+        - anything else (unknown token, or revoked family): `"denied"`
+
+      A token `t` that was not handed out (result not `"ok"`) does not exist. All offered tokens are different.
+    starter: |
+      function refreshLog(events) {
+        const active = new Set()
+        return events.map(([kind, token, next]) => {
+          if (kind === 'login') { active.add(token); return 'ok' }
+          if (!active.delete(token)) return 'denied'
+          active.add(next)
+          return 'ok'
+        })
+      }
+    tests:
+      - { in: [[[login, a], [refresh, a, b], [refresh, b, c]]], out: [ok, ok, ok] }
+      - { in: [[[login, a], [refresh, a, b], [refresh, a, x], [refresh, b, c]]], out: [ok, ok, revoked, denied] }
+      - { in: [[[refresh, ghost, x], [refresh, x, z]]], out: [denied, denied] }
+      - { in: [[[login, a], [login, p], [refresh, a, b], [refresh, a, x], [refresh, p, q]]], out: [ok, ok, ok, revoked, ok] }
+      - { in: [[[login, a], [refresh, a, b], [refresh, b, c], [refresh, a, x], [refresh, a, z], [refresh, c, d]]], out: [ok, ok, ok, revoked, denied, denied] }
+      - { in: [[[login, a], [refresh, a, b], [refresh, a, x], [refresh, x, w], [login, n], [refresh, n, m]]], out: [ok, ok, revoked, denied, ok, ok] }
+      - { in: [[]], out: [] }
+    solution: |
+      function refreshLog(events) {
+        const familyOf = new Map()   // token -> family object
+        return events.map(([kind, token, next]) => {
+          if (kind === 'login') {
+            familyOf.set(token, { active: token, alive: true })
+            return 'ok'
+          }
+          const family = familyOf.get(token)
+          if (!family || !family.alive) return 'denied'
+          if (family.active !== token) {
+            family.alive = false
+            return 'revoked'
+          }
+          family.active = next
+          familyOf.set(next, family)
+          return 'ok'
+        })
+      }
+    python: |
+      def refreshLog(events):
+          family_of = {}
+          out = []
+          for kind, token, *rest in events:
+              if kind == "login":
+                  family_of[token] = {"active": token, "alive": True}
+                  out.append("ok")
+                  continue
+              family = family_of.get(token)
+              if family is None or not family["alive"]:
+                  out.append("denied")
+              elif family["active"] != token:
+                  family["alive"] = False
+                  out.append("revoked")
+              else:
+                  family["active"] = rest[0]
+                  family_of[rest[0]] = family
+                  out.append("ok")
+          return out
+    hints:
+      - "You must remember used tokens. If you delete them, theft looks the same as an unknown token."
+      - "Let every token of a family point to one shared family record."
+      - "A known token in a living family that is not the active one must have been used before."
+    complexity: "O(1) for each event. Memory grows with the number of tokens, so delete families after their maximum lifetime."
+    say: |
+      "Each login starts a family with one active token. A refresh swaps the active token. If I see a used token again, two parties hold it, and I cannot tell which is the thief, so I revoke the family. In production the swap must be one
+      atomic update. I also allow a few seconds of grace, because two browser tabs or a lost response can repeat a refresh honestly."
+    why: "Rotation without reuse detection helps little: a thief who refreshes first simply becomes the user. The detection makes the theft visible."
+  - id: valid-but-wrong
+    type: choice
+    title: Valid token, wrong door
+    level: 4
+    prompt: |
+      Your company's identity provider issues tokens for 60 internal apps. Eve runs one of them, a lunch-ordering app with its own API. A finance manager uses it, so Eve's API receives a valid access token for that manager. Eve sends the token to the payroll API and gets the salaries.
+      Which missing check in the payroll API allows this?
+    lang: typescript
+    code: |
+      const { payload } = await jwtVerify(token, companyKeys, {
+        algorithms: ['RS256'],
+        issuer: 'https://login.company.example',
+      })
+      const user = await users.find(payload.sub)
+      if (!user.roles.includes('finance')) throw new Forbidden()
+      return payroll.listFor(user)
+    options:
+      - { t: "The audience. The token was issued for the lunch API, and payroll must accept only tokens issued for payroll", ok: true, why: "With `audience: 'payroll-api'`, a token meant for another API is refused, even though its signature and user are genuine." }
+      - { t: "The nonce. Payroll must check that the token contains the random value that was created when the login started", why: "The nonce belongs to the ID token and is checked by the client that started the login. An API did not start it and has no value to compare." }
+      - { t: "The algorithm. Payroll must read it from the token's header, so that it uses the method that the issuer chose", why: "This would open a new hole. The header is under the attacker's control, and the fixed `RS256` here is correct." }
+      - { t: "The expiry. Payroll must refuse old tokens, because the manager's token was captured some time before it was used", why: "`jwtVerify` refuses an expired token by default. Also, Eve can use the token seconds after she receives it." }
+    why: "The user is right and the role is right. Eve borrowed them. `aud` answers a question that no other claim answers: was this token meant for me?"
+  - id: bank-dashboard
+    type: design
+    title: Login for a bank's dashboard
+    level: 5
+    prompt: "A bank's operations team will use your React dashboard. It has one backend, which calls four internal APIs. Choose the login design. You cannot afford everything."
+    budget: 10
+    unit: complexity points
+    needs:
+      - Staff sign in with the bank's own identity provider, which supports OIDC
+      - An injected script must never be able to read a token
+      - Security staff can end one user's dashboard session within seconds
+      - The four internal APIs check calls without asking a central service each time
+      - "Another website cannot trigger actions with a user's cookie"
+    parts:
+      - { id: bff, name: Backend as the OAuth client, cost: 3, note: Tokens stay on the server }
+      - { id: cookie, name: "HttpOnly, Secure session cookie", cost: 1, note: Holds a random id only }
+      - { id: store, name: Session store in Redis, cost: 2, note: One record for each session }
+      - { id: pkce, name: "Authorization code with PKCE", cost: 1, note: "With state and nonce" }
+      - { id: csrf, name: SameSite cookie and Origin check, cost: 1, note: For every request that changes data }
+      - { id: short, name: "10-minute JWTs, one audience each", cost: 2, note: Checked locally by each API }
+      - { id: spa, name: "Tokens in localStorage", cost: 1, note: The React app calls the APIs directly }
+      - { id: long, name: 24-hour JWTs, cost: 1, note: Fewer refreshes }
+      - { id: deny, name: Shared token denylist, cost: 4, note: Each API asks it on every call }
+      - { id: own, name: Your own password login with MFA, cost: 6, note: Full control of the login page }
+    checks:
+      - { label: Staff use the bank's login safely, all: [pkce], none: [own], why: "The bank already has an identity provider. A second password store adds risk and breaks central offboarding. The code flow needs PKCE, state and nonce." }
+      - { label: Scripts cannot read tokens, all: [bff, cookie], none: [spa], why: "Anything in `localStorage` is readable by every script on the page. Keep tokens on the server and give the browser an HttpOnly cookie." }
+      - { label: A session ends within seconds, all: [store], why: "Delete the record, and the next request with that cookie fails. The access token never left the backend, so nobody can continue to use it." }
+      - { label: APIs verify locally and tightly, all: [short], none: [long, deny], why: "A denylist is a central call on every request, which the bank ruled out. A 24-hour token is too long to live with if it leaks." }
+      - { label: Other sites cannot ride on the cookie, all: [csrf], why: "The browser attaches cookies by itself. The moment you use a cookie, you must handle CSRF." }
+    model: [bff, cookie, store, pkce, csrf, short]
+    why: "Six parts, exactly 10 points. The session gives instant control at the front door, and short JWTs give cheap local checks behind it. You do not have to choose one of them for the whole system."
+    hint: "Two different places need two different credentials: the browser, and the internal APIs."

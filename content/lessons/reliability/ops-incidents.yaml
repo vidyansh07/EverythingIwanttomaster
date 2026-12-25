@@ -1,0 +1,266 @@
+id: ops-incidents
+track: reliability
+title: Running an incident and writing the postmortem
+minutes: 35
+hook: |
+  14:07. Logins fail for a third of your users. Nine engineers join the call. Two of them restart the same service at the same moment, one is quietly changing the
+  database, and a director asks for an estimate every three minutes. **Nobody knows who decides.**
+  The technical fault needs one command to repair. It takes 70 minutes until someone runs it.
+predict:
+  q: |
+    You are the most experienced engineer on the call, and you probably know the system best. Should you lead the incident?
+  a: |
+    Usually not, if somebody else can. You are the best person to *investigate*. If you also lead, one of the two jobs stops: either you disappear into the logs and nobody coordinates, or your knowledge is unused.
+    The leader needs calm, an overview and the right to decide. The leader does not need to know the code best.
+layers:
+  child: |
+    When the kitchen floods, one person says who does what. One turns off the water, one saves the books, one calls the plumber. If everybody runs to the tap, the books get wet. Later, you ask how to stop it from happening
+    again, not who is stupid.
+  client: |
+    When something breaks, one named person leads, others repair, and one person keeps you informed at fixed times. We bring the service back first and study the cause second. After that you get a written
+    report with what happened, what it meant for you, and what we have changed so that it does not come back.
+  engineer: |
+    Separate command, operations and communication. Reduce impact with the most reversible action before you know the root cause. Keep a timestamped log of facts, theories and actions. Then write a blameless review that looks for the conditions
+    that made the failure possible and slow to stop, with owned and dated actions.
+diagram:
+  caption: Who talks to whom during an incident
+  nodes:
+    - { id: alert, label: Alert or report, x: 0, y: 1, kind: external }
+    - { id: ic, label: Incident commander, sub: "decides, does not type", x: 1, y: 1, kind: actor }
+    - { id: ops, label: Operations lead, sub: only one who changes, x: 2, y: 0, kind: actor }
+    - { id: comms, label: Communications, sub: update every 30 min, x: 2, y: 2, kind: actor }
+    - { id: scribe, label: Incident log, sub: "facts, theories, actions", x: 2, y: 1, kind: store }
+    - { id: prod, label: Production, x: 3, y: 0, kind: service }
+    - { id: clients, label: Clients and managers, x: 3, y: 2, kind: actor }
+    - { id: review, label: Blameless review, sub: within a week, x: 3, y: 1, kind: compute }
+    - { id: actions, label: Tracked actions, x: 4, y: 1, kind: queue }
+  edges:
+    - { from: alert, to: ic }
+    - { from: ic, to: ops, label: decision }
+    - { from: ic, to: comms, label: status }
+    - { from: ic, to: scribe }
+    - { from: ops, to: prod, label: one change }
+    - { from: comms, to: clients }
+    - { from: scribe, to: review, label: timeline }
+    - { from: review, to: actions, label: owner + date }
+  steps:
+    - { focus: [alert, ic], say: "Declare early. The first person on the call leads until somebody takes over **by saying so aloud**." }
+    - { focus: [ic, ops, prod], say: "Only operations changes production, and makes one change at a time. If three people change three things, you cannot tell which one helped." }
+    - { focus: [ic, comms, clients], say: "One person answers all questions from outside, at fixed times. The director's question now has an address." }
+    - { focus: [ic, scribe], say: "The log keeps facts, theories and actions apart. It also lets a new person catch up in two minutes." }
+    - { focus: [scribe, review, actions], say: "The log becomes the timeline of the review. The review ends in actions that have an owner and a date." }
+sections:
+  - h: The first ten minutes
+    md: |
+      1. **Declare it.** Say: "This is an incident, severity 2, and I am the incident commander." A false alarm costs ten minutes. A late start can cost an hour.
+      2. **Measure impact in user terms.** "One third of logins fail, all regions, since 13:58." The error rate of one pod is not impact.
+      3. **Give out roles**: commander, operations, communications. On a small team, one person can hold two roles, but never all three for long.
+      4. **Ask what changed.** Look at deploys, config, flags, certificates, traffic and vendors since 13:50. Changes cause a large share of incidents, so this is a good first question. It is not proof.
+      5. **Set the next checkpoint.** "Rafael looks at the auth deploy, Mina at the database. We meet again at 14:20."
+
+      Severity decides who wakes up, and nothing else. Agree on the levels beforehand, by impact: for example, severity 1 means that most users cannot do their main job.
+  - h: Reduce the pain before you know the cause
+    md: |
+      Your first goal is fewer hurt users, not understanding. Ask for each option: how quickly does it act, how likely is it to help, and **can we undo it?**
+
+      | Action | Speed | Danger |
+      |---|---|---|
+      | Turn off a feature flag | Seconds | The flag was never tested in the off state |
+      | Roll back | Minutes | New data that the old version cannot read |
+      | Move traffic away | Minutes | The other region cannot carry it |
+      | Restart | Minutes | Destroys evidence, and all caches start cold |
+      | Fix forward | Tens of minutes | Untested code, written under stress |
+
+      Save evidence first if it takes seconds: a stack dump, the output of a few commands, one sick machine taken out of the load balancer but left running.
+    reveal:
+      q: A restart fixed the problem. Is the incident over?
+      a: |
+        The *impact* is over. The cause is still there, and you may have deleted the evidence. If a leak filled the memory over nine days, you have bought about nine days. Lower the severity, keep the review, and write down when you expect it to return.
+  - h: Think in theories that can be wrong
+    md: |
+      Under stress, people find one story and collect support for it. Work against this:
+
+      - Say it as a theory with a test: "**If** it is the deploy, pods on the old version must be healthy. Can someone check two of them?"
+      - Look for what *does not* fit. If the error rate goes up and down every five minutes, which of your theories explains five minutes?
+      - Do not give two events one cause only because they happened together.
+      - At every checkpoint, read the list aloud: what we know, what we think, what we have excluded.
+  - h: The postmortem
+    md: |
+      **Blameless** does not mean that nothing is written down. It means that you assume people acted sensibly with the information that they had, and you ask why it looked sensible. "Dana ran the wrong command" ends the analysis. "The production and staging
+      prompts look the same, and the tool did not ask for confirmation" gives you two things to repair.
+
+      A good document has: a summary, the impact in numbers, a timeline, how it was detected, contributing causes, what helped, what made it slower, and actions. Large failures rarely have *one* root cause. Look for causes in four groups: what triggered it, what let it spread, what hid it, what slowed the recovery.
+
+      Actions need an owner, a date and a check. "Be more careful" and "improve monitoring" are wishes. "Reject config files above 1 MB at build time, Ana, 14 March, tested with a 2 MB file" is an action.
+  - h: Where the numbers mislead
+    md: |
+      Average time to repair is a popular metric and a weak one. Incidents are few and very different, so one long night moves the average more than a year of good work. Do not use it to compare teams. More useful: how was it detected, by us or by a client? Did the same cause return? Are the actions finished?
+real:
+  name: Cloudflare, 18 November 2025
+  md: |
+    At 11:20 UTC, large parts of Cloudflare's network began to return errors. A change to database permissions made one query return duplicate rows. This doubled the size of a file used by the bot detection system. The proxy software had a fixed limit for that file, and it crashed.
+
+    The file was made again every five minutes, and *sometimes it was good*, because only part of the database had the new permissions. So the network broke, recovered and broke again. That does not look like a bad config. Cloudflare's
+    own report says that the team first suspected **a very large attack**. Its status page, hosted elsewhere, also went down at the same time. That was a coincidence, and it made the attack theory stronger.
+
+    Most traffic was flowing again by 14:30, after the team stopped the new files and put back an old one. All systems were normal at 17:06. The report was public on the same day.
+numbers:
+  - { n: "11:20 → 14:30 UTC", what: "main impact of the Cloudflare outage on 18 November 2025, from its own report" }
+  - { n: "1", what: "number of people who make changes in production at one time" }
+  - { n: "15-30 min", what: "a common interval for updates, sent even when there is nothing new" }
+say: |
+  "First I declare it and separate the roles: one person commands, one changes production, one talks to people outside. I describe impact in user terms. Then I look for the fastest action that we can undo, usually a rollback or a flag, and I do not wait for the root cause. I treat every explanation as a theory with a test, and I write down what we have excluded. Updates go out at
+  fixed times, also when there is no news. Afterwards I run a blameless review. I ask what triggered it, what let it spread, what hid it and what slowed us down, and each action gets an owner, a date and a way to prove that it works."
+traps:
+  - "Telling an incident story in which you alone save the day. Interviewers listen for roles, communication and what changed afterwards."
+  - "\"The root cause was human error.\" That is the point where the analysis should begin."
+  - "Investigating for 40 minutes while a rollback was available."
+  - "Promising a repair time that you invented. Promise the time of the next update instead."
+cards:
+  - { q: "Which three roles do you separate first in an incident?", a: "Command, operations (changes to production) and communication." }
+  - { q: "What is the first goal: the cause or less impact?", a: "Less impact, with a fast action that can be undone. The cause comes later." }
+  - { q: "What do you promise when you have no estimate?", a: "The time of the next update." }
+  - { q: "Why should only one person change production at a time?", a: "Otherwise you cannot tell which change helped or hurt." }
+  - { q: "What four groups of causes does a good postmortem look for?", a: "What triggered it, what let it spread, what hid it, and what slowed the recovery." }
+  - { q: "Why is average time to repair a weak metric?", a: "Incidents are few and very different, so one long case dominates the average." }
+links:
+  - { t: "Cloudflare outage on November 18, 2025", u: "https://blog.cloudflare.com/18-november-2025-outage/" }
+  - { t: "Google SRE Book: Managing Incidents", u: "https://sre.google/sre-book/managing-incidents/" }
+  - { t: "Google SRE Book: Postmortem Culture", u: "https://sre.google/sre-book/postmortem-culture/" }
+games:
+  - id: five-minute-pulse
+    type: trace
+    title: Test the attack theory
+    level: 5
+    prompt: "Use the evidence to choose between theories. The case is made up, but its shape is close to Cloudflare's 2025 outage."
+    setup: |
+      ```
+      11:20  5xx errors jump to 40% in all regions
+      11:25  errors fall to 1%          (nobody did anything)
+      11:30  errors jump to 40%
+      11:32  status page is down. It runs at another company
+      11:35  errors fall to 1%
+      11:40  errors jump to 40%, and now stay there
+      ```
+      Known facts: incoming requests per second are normal. The last code deploy was yesterday. A job builds a rules file every five minutes and sends it to all servers. At 11:05, someone began to roll out a permission change, database node by database node.
+    steps:
+      - { q: "One person says: \"We are under attack.\" Which known fact speaks most strongly against a flood of traffic?", a: ["Incoming requests per second are normal"], options: ["Incoming requests per second are normal", "The last code deploy was yesterday", "All regions are affected", "The status page is down"], why: "A flood should be visible as more requests. All regions and a dead status page would both fit an attack, so they cannot decide." }
+      - { q: "\"No deploy today, so it is not something that we changed.\" What is wrong with this sentence?", a: ["Config and data files also change production"], options: ["Config and data files also change production", "Yesterday's deploy must have a delayed effect", "Deploys never cause errors in all regions"], why: "A new rules file reaches every server every five minutes. Without a gate, that is a deployment 288 times a day." }
+      - { q: "Which known part has the same rhythm as the errors?", a: ["The job that builds the rules file"], options: ["The job that builds the rules file", "The code deploy", "The status page", "The permission change itself"], why: "The state changes only at five-minute steps. The permission change happened at 11:05 and spread slowly. It has no five-minute rhythm of its own." }
+      - { q: "What explains *good* files between the *bad* ones, and only bad ones from 11:40?", a: ["The job reads a random database node, and more and more nodes have the new permissions"], options: ["The job reads a random database node, and more and more nodes have the new permissions", "The attacker pauses every five minutes, and then stops pausing", "Servers restart by themselves every five minutes"], why: "While the change spreads, the result depends on which node answers. When all nodes are changed, every file is bad. One theory now explains all three observations." }
+      - { q: "What should the team do *first*?", a: ["Stop the job and send the last good file to all servers"], options: ["Stop the job and send the last good file to all servers", "Finish the permission change on all nodes", "Find out why the servers crash on this file", "Block traffic from the countries with most requests"], why: "It is quick, it can be undone, and it works even if the details of the theory are wrong. Understanding the crash can wait until users are back." }
+    why: "A good theory explains the *rhythm* as well as the start. And the dead status page was a coincidence: one more observation that somebody should mark as \"not explained\", instead of adding it to a favourite story."
+  - id: command-the-call
+    type: sim
+    title: "Incident: nine people and no leader"
+    level: 5
+    role: Incident commander
+    prompt: "Logins fail for a third of users. You join the call at 14:07. You know the process, but you are not the login expert."
+    meters:
+      - { id: users, label: Users who can log in, start: 65 }
+      - { id: order, label: Control of the call, start: 25 }
+    start: s1
+    nodes:
+      s1:
+        text: "Nine voices. \"I am restarting auth.\" \"Me too.\" \"Is it the database?\" Rafael, who wrote the login service, is typing and says nothing."
+        choices:
+          - { t: "\"I am incident commander. Stop all changes. Who is changing something right now? Rafael, you have operations.\"", to: s2, fx: { order: 45 }, say: "Two restarts stop. Then a quiet voice: \"I was raising the connection limit.\" Nobody else knew." }
+          - { t: "\"Rafael, you know this system best. Will you lead, please?\"", to: s1b, fx: { order: -5, users: -5 }, say: "He says yes and keeps typing. The call has a leader on paper only." }
+          - { t: "Open the login service's logs yourself and look for the error", to: s1b, fx: { order: -15, users: -5 }, say: "Now ten people are investigating. A third restart begins." }
+      s1b:
+        text: "14:16. No plan, and three different restarts. The director joins: \"Who is in charge here?\""
+        choices:
+          - { t: "\"I am. All changes stop now. Rafael has operations, Mina has communication. Next status is at 14:20.\"", to: s2, fx: { order: 45 }, say: "The noise stops. You lost nine minutes, and not the incident." }
+          - { t: "\"We all are. The team knows the system.\"", to: chaos, fx: { order: -20, users: -20 }, say: "Two people roll back two different services at the same time." }
+      s2:
+        text: "Rafael: \"Since the 13:55 release, a third of the login pods reject valid tokens. I can see it. Give me 20 minutes and I will find out why.\" A rollback takes 5 minutes. The release changed no data."
+        choices:
+          - { t: "\"Take one bad pod out of traffic and keep it for study. Then roll back the rest now.\"", to: s3, fx: { users: 32, order: 10 }, say: "Logins recover at 14:19. Rafael has a sick pod to examine, without users on it." }
+          - { t: "\"Good, take the 20 minutes. If we understand it, we fix it once.\"", to: s2b, fx: { users: -10 }, say: "At 14:35 he has half an idea. Support has 1,100 tickets." }
+          - { t: "\"Roll back the release and yesterday's database upgrade too, to be safe.\"", to: s2c, fx: { users: -15, order: -10 }, say: "The database downgrade needs a restart. Now logins are at zero." }
+      s2b:
+        text: "14:35. \"Ten more minutes\", says Rafael. The rollback is still available."
+        choices:
+          - { t: "\"No. We roll back now, and you keep one bad pod.\"", to: s3, fx: { users: 40 }, say: "It works. It would have worked at 14:13 as well." }
+          - { t: "\"Fine, ten more. You are very close.\"", to: slow, fx: { users: -10 }, say: "It is 25 minutes in the end. The fix is one line. The client's note about it is longer." }
+      s2c:
+        text: "14:24. The database is back after its restart. You changed two things and made the first problem bigger."
+        choices:
+          - { t: "Say so in the log, keep the database as it is, and roll back only the release", to: s3, fx: { users: 45, order: 5 }, say: "Logins recover. The review will include your own decision, too." }
+          - { t: "Fail over to the other region, because this one is no longer trustworthy", to: slow, fx: { users: -10 }, say: "The other region runs the same release. A third of its logins fail as well." }
+      s3:
+        text: "Error rate: normal for ten minutes. The director wants to know who approved the release, and asks to end the call. What do you do?"
+        choices:
+          - { t: "Confirm with a real login and with support, then close, and set a review with the question \"why did the release checks pass?\"", to: win, fx: { order: 15 }, say: "The review finds that the canary had no login traffic. That is a repair, not a name." }
+          - { t: "Give the name, because the director has a right to the facts, and end the call", to: blame, fx: { order: -20 }, say: "In the next incident, the person who sees it first waits eleven minutes before speaking." }
+      win: { text: "One leader, one change, a rollback before the explanation, and a review that found a hole in the process. Total: about 15 minutes after you took over.", end: win }
+      slow: { text: "Users waited for a diagnosis that they did not need. The rollback was ready the whole time.", end: partial }
+      blame: { text: "The service is well. The team has learned to hide things, and that will cost more than this outage.", end: partial }
+      chaos: { text: "Nobody can say which change did what. The incident ends at 16:50, by exhaustion.", end: fail }
+    why: "Take command aloud, stop parallel changes, choose the action that can be undone, and keep one piece of evidence. Then ask about the process, not about the person."
+  - id: rollback-or-diagnose
+    type: estimate
+    title: What is the rollback worth?
+    level: 4
+    prompt: |
+      Checkout fails for everyone, and you lose 400 orders a minute. Plan A: repair forward, which takes 25 minutes and surely works. Plan B: roll back first, which takes 6 minutes and works with a
+      probability of 70 percent. If it does not help, you then start the 25-minute repair. How many orders does plan B save **on average**, compared with plan A?
+    calc: "400*(25-(6+0.3*25))"
+    answer: 4600
+    unit: orders
+    within: 1.15
+    steps:
+      - "Plan A: 25 minutes."
+      - "Plan B, on average: `6 + 0.3 × 25 = 13.5` minutes."
+      - "Difference: `11.5 minutes × 400 = 4,600` orders."
+    why: "B's worst case is 31 minutes, only 6 longer than A. The rollback pays off whenever its chance of success is above `6 ÷ 25 = 24` percent. With two people you can do even better: one rolls back while the other prepares the repair."
+  - id: blameless-lines
+    type: sort
+    title: Edit this postmortem
+    level: 4
+    prompt: "You review a colleague's draft. Which lines can stay, which blame a person, and which use hindsight (they describe what somebody *could* have known or done, instead of what happened)?"
+    buckets: [Keep it, Blames a person, Hindsight]
+    items:
+      - { t: "The engineer was careless and ran the script in production", b: 1, why: "\"Careless\" judges a person and explains nothing. Ask what made the two environments look the same." }
+      - { t: "If the team had looked at the queue graph at 09:10, it would have seen the problem", b: 2, why: "Nobody had a reason to look at 09:10. Ask why no alert pointed there." }
+      - { t: "The alert fired at 09:12 and reached a rota that had been empty since the team was reorganised", b: 0, why: "A fact, and a condition that can be repaired." }
+      - { t: "The runbook described a command that was removed in the March release", b: 0, why: "It shows what slowed the recovery." }
+      - { t: "It should have been obvious that the disk was the cause", b: 2, why: "It is obvious to people who already know the ending." }
+      - { t: "The deploy tool shows staging and production in the same colour and does not ask for confirmation", b: 0, why: "This explains why a sensible person made this mistake." }
+      - { t: "Operations ignored the warning because they do not take alerts seriously", b: 1, why: "It guesses at an attitude. A fact would be: \"The warning fired 214 times that week without a real problem.\"" }
+      - { t: "The on-call engineer raised the timeout because the runbook recommended it for this error", b: 0, why: "It names an action together with its reason. Blameless does not mean hiding who did what." }
+    why: "Test each line with one question: does it lead to something that we can change? A judgement about character does not, and \"should have\" does not either."
+  - id: action-items
+    type: choice
+    title: Which actions would change the next outage?
+    level: 5
+    prompt: |
+      A 400 MB customer file made the import worker run out of memory. The queue delivered the job again to the next worker, and so on, until all 12 workers were in a restart loop. The first person to notice was the client, after 50 minutes. Select **all** actions that would have made *this* outage smaller or shorter, even if a different kind of file causes the next crash.
+    options:
+      - { t: "After 3 deliveries, move a job to a dead-letter queue and alert", ok: true, why: "It limits the spread: any job that kills workers stops after three crashes, whatever its size." }
+      - { t: "Alert if the oldest import job has waited longer than 10 minutes", ok: true, why: "It measures the user's pain and works for any cause. It would have saved about 40 minutes." }
+      - { t: "Run each import in a child process with its own memory limit, and mark the job as failed if it is killed", ok: true, why: "A dangerous file then ends one job and not the worker. The other jobs continue, whatever was wrong with the file." }
+      - { t: "Reject files above 300 MB, the highest size that the client normally sends", why: "It stops this file only. The next crash will come from a small file with a strange format, and a real file of 310 MB will be refused." }
+      - { t: "Remind all engineers to test with large files before a release", why: "A reminder has no owner, no date and no test. It is forgotten in a month." }
+      - { t: "Double the memory of each worker", why: "It moves the limit. A file of 900 MB, or another bug, starts the same loop." }
+    why: "The file was the trigger. The outage came from the *spread* (endless redelivery) and the *silence* (no alert for 50 minutes). Repair those, and many other triggers become small."
+    hint: The question asks for protection against a different file, too.
+  - id: hand-over
+    type: explain
+    title: Hand over the command
+    level: 4
+    audience: The next incident commander, who has just woken up
+    seconds: 60
+    prompt: |
+      It is 02:00, and you have led for four hours. Facts: uploads fail for clients in Europe since 21:50. The storage vendor confirmed a fault at 23:10. You moved half of the traffic to the US region at 00:30, with approval for non-personal files only.
+      It was not the 21:30 deploy: it was rolled back at 22:15 without any effect. Mina has operations, Tom has communication, and the next client update is at 02:30. Hand over aloud.
+    rubric:
+      - Begins with the current impact on users, not with the history
+      - Separates facts from theories, and says what has been excluded and why
+      - Names the change that is active now, and its limit (only non-personal files)
+      - Names who has which role, and the next fixed time
+      - Ends with an explicit transfer that the other person confirms
+    model: |
+      "Status: clients in Europe still cannot upload personal files. Other files work, because since 00:30 they go to the US region. We have approval for non-personal files only, so please do not widen that. The cause is a fault at our storage vendor, which they confirmed at 23:10.
+      It is not our 21:30 deploy. We rolled it back at 22:15, and nothing changed. Mina has operations, Tom has communication. The next client update is due at 02:30, and Tom has a draft. The vendor's next call is the open point. That is everything. You are incident commander now. Please say it back to me."
+    why: "The most dangerous handover mistakes are a forgotten limit and a theory that somebody already excluded. \"Say it back to me\" catches both in ten seconds."

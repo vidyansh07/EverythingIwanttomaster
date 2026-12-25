@@ -1,0 +1,313 @@
+id: agent-orchestration
+track: agents
+title: Orchestration patterns and when one agent is better
+minutes: 40
+hook: |
+  A team has one agent that writes market reports. It is decent. For the next version they build five: Researcher, Analyst, Writer, Critic and Manager.
+  The new system costs six times more, takes longer, and the reports are **worse**. The Researcher had noted that one source looked unreliable. The note was lost in the second handover,
+  and the Writer put the number in the headline.
+  They had drawn an organisation chart. They had not designed a system.
+predict:
+  q: |
+    One agent needs 60 minutes for a job. In 40 of those minutes, each step needs the result of the step before. The other 20 minutes are independent lookups.
+    You add four more agents. What is the best time you can hope for, and what have you ignored?
+  a: |
+    `40 + 20 ÷ 5 = 44` minutes, so about 27 percent less. Even with unlimited agents it cannot go below 40. You ignored the cost of explaining the task to four empty contexts, of merging their
+    answers, and of the mistakes made when they do not know what the others decided. On work like this, one agent often wins.
+layers:
+  child: |
+    If you want to find a word in twenty books, ask twenty friends to take one book each. If you want to write one story, twenty friends who each write one page without talking will make a mess.
+  client: |
+    More AI agents are like more people on a project. They help when the work splits into separate pieces, such as checking 40 suppliers. They hurt when each step depends on the last, because every
+    handover loses something and costs money. We start with one, measure it, and add another only where the numbers show that it helps.
+  engineer: |
+    Pick the least dynamic pattern that solves the task. Fixed steps are a workflow in code. Use an orchestrator with workers only when the subtasks cannot be listed in advance. Split by independent context, not by job title.
+    Give reading to many and writing to one. Compare with a single agent at an **equal token budget**, or you only measure the extra spend.
+diagram:
+  caption: Many readers, one writer
+  nodes:
+    - { id: lead, label: Lead agent, sub: splits the question, x: 0, y: 2, kind: compute }
+    - { id: w1, label: Reader 1, sub: own context, x: 2, y: 0, kind: compute }
+    - { id: w2, label: Reader 2, sub: own context, x: 2, y: 2, kind: compute }
+    - { id: w3, label: Reader 3, sub: own context, x: 2, y: 4, kind: compute }
+    - { id: store, label: Findings, sub: "claim, source, doubt", x: 4, y: 2, kind: store }
+    - { id: write, label: One writer, sub: sees all findings, x: 4, y: 4, kind: compute }
+    - { id: check, label: Citation check, sub: plain code, x: 4, y: 5, kind: service }
+  edges:
+    - { from: lead, to: w1, label: question 1 }
+    - { from: lead, to: w2, label: question 2 }
+    - { from: lead, to: w3, label: question 3 }
+    - { from: w1, to: store }
+    - { from: w2, to: store }
+    - { from: w3, to: store }
+    - { from: store, to: write }
+    - { from: write, to: check }
+  steps:
+    - { focus: [lead], say: "The lead splits by **question**, so that no reader needs another reader's answer." }
+    - { focus: [lead, w1, w2, w3], say: "The readers run at the same time. Each spends its own window on long pages, and those pages never reach the lead." }
+    - { focus: [w1, w2, w3, store], say: "They return structured findings: the claim, the source, and **any doubt**. A free-text summary would drop the doubt first." }
+    - { focus: [store, write], say: "One writer sees every finding. Decisions about tone, structure and conflicts are made in one place." }
+    - { focus: [write, check], say: "Code confirms that each number in the report matches a stored finding. No second opinion from a model is needed for that." }
+sections:
+  - h: Who decides the next step?
+    md: |
+      That is the first question. If you can draw the steps, write them in code. Anthropic's 2024 guide calls this a **workflow**, and keeps the word **agent** for systems in which the model chooses the path.
+
+      | Pattern | Who decides | Use it when |
+      |---|---|---|
+      | **Prompt chain** | Code | The steps are fixed, and you can check between them |
+      | **Routing** | One classification, then code | Inputs fall into kinds that need different treatment |
+      | **Parallel sections** | Code | The pieces are known and independent |
+      | **Voting** | Code counts answers | One answer is noisy and mistakes are costly |
+      | **Evaluator and optimiser** | A loop with a stop rule | Clear criteria exist, and feedback really improves the result |
+      | **Orchestrator and workers** | A model | The pieces are not known until someone looks |
+
+      Go down this table only as far as you must. Each row is harder to test and to price than most of the rows above it.
+  - h: When one agent is better
+    md: |
+      Stay with one agent when:
+
+      - **Steps depend on each other.** Then there is nothing to run at the same time.
+      - **The work shares many small decisions.** Two agents that build two halves of a screen will choose two styles. Each result carries decisions that nobody wrote down.
+      - **One agent is already good.** There is less left to win, and coordination still costs the same.
+      - **The answer is needed quickly.** Every handover adds model calls.
+
+      Add agents for one of three honest reasons: *time* (independent pieces run together), *context* (one window cannot hold the material, or it would fill with junk), or *separation*
+      (a checker without the worker's history, or a component that must not have certain rights). "It is easier to think about roles" is a reason for headings in a prompt, not for processes.
+    reveal:
+      q: Is it wrong to give one agent a "planner" step and a "critic" step in the same context?
+      a: |
+        No, and often it is the right start. It costs less, and nothing is lost between the steps. Its weak point is the critic: it sees its own reasons and tends to agree with them. If your evals show missed
+        defects, move **only the critic** to a fresh context.
+  - h: What a handover loses
+    md: |
+      There are two ways to involve another agent.
+
+      - **Agent as a tool**: the lead calls it, gets a result, and stays in charge. The user talks to one agent.
+      - **Handoff**: control moves to the other agent, which now talks to the user. This fits support, where a billing specialist takes over.
+
+      A handoff can go wrong in a way that a tool call cannot: two agents can pass a customer back and forth. Limit the number of transfers, and always send the history or a structured case file.
+
+      In both cases, define the return format. Ask for `claim`, `source`, `confidence`, `not_checked`. An empty result must be different from "I failed", and the lead must be told how many workers did not answer.
+      Otherwise a report from 9 of 12 sources looks complete.
+  - h: How mistakes travel
+    md: |
+      Voting shows both sides. If one judge is right 80 percent of the time and three judges are **independent**, the majority is right about 90 percent of the time: `0.8³ + 3 × 0.8² × 0.2 = 0.896`.
+      Three calls to the same model with the same prompt are not independent. If the prompt is misleading, all three are wrong together. Vary the evidence or the question, not only the random seed.
+
+      Without a check at the merge, one worker's mistake goes straight into the result. So put a check *before* the findings are combined, and use code where you can.
+  - h: Prove it
+    md: |
+      The fair test is not "team against one agent". It is "team against one agent **with the same money**". The single agent can use that money for more thinking, or for several attempts and a check.
+
+      Report four numbers: success rate, cost per *solved* task, median time and slowest 5 percent, and what fails. If the team wins only on hard cases, route only those to it.
+real:
+  name: 180 configurations, no universal winner
+  md: |
+    In December 2025, researchers from Google and MIT posted *Towards a Science of Scaling Agent Systems*. They compared a single agent with four kinds of team on four benchmarks, 180 configurations in all.
+    On a finance task that splits into parts, the best team improved the result by about **81 percent**. On planning tasks where each step depends on the last, **every** team was worse than the single agent,
+    by 39 to 70 percent.
+
+    Two findings are useful in an interview. In teams whose agents worked alone and never compared notes, errors were amplified 17.2 times. With a central coordinator the figure was 4.4. And when the single agent already solved more
+    than about 45 percent of the tasks, adding agents gave little or made things worse. The paper used benchmarks and the models of its time, so take the direction, and measure your own case.
+numbers:
+  - { n: "+81% / −70%", what: "best and worst effect of using a team in the 2025 Google and MIT study: finance analysis against sequential planning" }
+  - { n: "17.2× vs 4.4×", what: "error amplification in the same study: independent agents against a central coordinator" }
+  - { n: "~45%", what: "single-agent success above which more agents stopped helping in that study" }
+say: |
+  "I ask first who decides the next step. If I can draw the steps, it is a workflow in code, not an agent. If one agent can hold the material and the steps depend on each other, I keep one. I add agents for time, when pieces are independent;
+  for context, when the reading would fill the window; or for separation, like a checker with a fresh view. I let many agents read and one agent write, because writing carries decisions that must agree. Handovers are structured, with sources, doubts and
+  what was not checked. And I compare with a single agent on the same token budget. If the team only wins because it spent five times more, I have not found an architecture. I have found a bigger bill."
+traps:
+  - "Drawing agents with job titles. Explain what each one can see or do that the others cannot."
+  - "Comparing a team with one cheap attempt by one agent. Compare at equal cost."
+  - "Calling three samples of one prompt \"independent reviewers\"."
+  - "Merging what came back without saying which workers failed."
+cards:
+  - { q: "What separates a workflow from an agent?", a: "In a workflow, code decides the next step. In an agent, the model does." }
+  - { q: "Name three honest reasons to add an agent.", a: "Time (independent pieces), context (too much material for one window), and separation (a fresh view or different rights)." }
+  - { q: "Why many readers but one writer?", a: "Reading splits cleanly. Writing carries many small decisions that must agree." }
+  - { q: "Agent as a tool or handoff: what is the difference?", a: "As a tool, it returns a result and the lead stays in charge. In a handoff, control moves and the other agent talks to the user." }
+  - { q: "When does voting fail to help?", a: "When the voters make the same mistake, for example the same model with the same misleading prompt." }
+  - { q: "What is the fair baseline for a multi-agent system?", a: "A single agent with the same budget, including several attempts and a check." }
+links:
+  - { t: "Anthropic: Building effective agents", u: "https://www.anthropic.com/engineering/building-effective-agents" }
+  - { t: "Towards a Science of Scaling Agent Systems (2025)", u: "https://arxiv.org/abs/2512.08296" }
+games:
+  - id: choose-the-pattern
+    type: match
+    title: The least dynamic pattern that works
+    level: 4
+    prompt: "One agent alone was tried on each job and was not good enough. Match each job to the pattern that fits what is hard about it."
+    pairs:
+      - { l: "One prompt holds the rules for billing, technical and legal tickets, and rules for one kind are applied to another", r: "Routing" }
+      - { l: "A contract is read, code must reject bad fields, and only then is it translated. Today bad fields are translated too", r: "Prompt chain" }
+      - { l: "Thirty clauses are each compared with one policy, and the findings are put in one list. It is correct and too slow", r: "Parallel sections" }
+      - { l: "A concept must be renamed in a large codebase. The places, and how to group them, are known only after a search", r: "Orchestrator and workers" }
+      - { l: "The same post is judged differently on different runs, and a missed dangerous post is far worse than a false alarm", r: "Voting" }
+      - { l: "First drafts miss two or three points of a written checklist. When someone names the points, the next draft fixes them", r: "Evaluator and optimiser" }
+    decoys: ["Free debate until every agent agrees"]
+    why: "Only the rename needs a model to decide the pieces. In the other cases, code can hold the structure, which makes it cheaper to test and to price. Voting repeats the *same* question, and parallel sections ask *different* ones. In voting, choose the rule from the cost of a mistake: here, one vote for \"dangerous\" is enough. Free debate has no stop rule, and agreement is not evidence."
+  - id: equal-money
+    type: estimate
+    title: The baseline that the team forgot
+    level: 4
+    prompt: |
+      A five-agent team solves **75 percent** of coding tasks at **3.20 dollars** per task. One agent solves **55 percent** at **0.80 dollars** per attempt.
+      A test suite shows reliably whether an attempt worked.
+
+      Give the single agent the same money: up to four fresh attempts, and stop at the first that passes. If attempts are independent, what percentage of tasks does it solve?
+    calc: "(1 - Math.pow(0.45, 4)) * 100"
+    answer: 95.9
+    unit: percent
+    within: 1.03
+    steps:
+      - "The budget allows `3.20 ÷ 0.80 = 4` attempts."
+      - "All four fail with a chance of `0.45⁴ ≈ 0.041`."
+      - "So at least one passes in `1 − 0.041 ≈ 0.959`, or 96 percent."
+    why: |
+      The team looked 20 points better and is far behind at equal cost. It is also cheaper on average, because it stops early. Now attack the number: attempts by one model are *not* independent. Some tasks fail every time, so the real figure is lower.
+      And without a reliable test, nobody can pick the good attempt. Say both, then ask for the measurement.
+    hint: "Work out the chance that every attempt fails."
+  - id: two-buyers
+    type: output
+    title: Two agents, one budget
+    level: 4
+    lang: python
+    prompt: |
+      Three purchasing subagents run at the same time and share a budget of 100. `sleep(0)` stands for the moment when an agent waits for its tool, and lets the next one run. What is printed?
+    code: |
+      import asyncio
+
+      state = {"budget": 100}
+
+      async def buy(name, price):
+          left = state["budget"]
+          if left >= price:
+              await asyncio.sleep(0)
+              state["budget"] = left - price
+              return name
+
+      async def main():
+          print(await asyncio.gather(buy("A", 70), buy("B", 60), buy("C", 120)))
+          print(state["budget"])
+
+      asyncio.run(main())
+    answer: |-
+      ['A', 'B', None]
+      40
+    why: |
+      A and B both read 100 before either writes. A writes 30, then B writes 40 from its **old** copy. They spent 130, and the record says that 40 is left. There is no thread here: any pause between reading and writing is enough, and a model call is a very long pause.
+      Reserve the money in one atomic step before the work starts, for example `UPDATE budget SET left = left - 70 WHERE left >= 70`.
+    hint: "Each agent decides with the value that it read. When did each one read it?"
+  - id: budget-times-twelve
+    type: bug
+    title: A 20-dollar limit and a 203-dollar bill
+    level: 4
+    lang: typescript
+    prompt: |
+      A research run is started with `budgetUsd: 20`. `runWorker` respects the budget that it receives. The planner produced 12 questions, and the bill was 203 dollars. The planner and the writer cost almost nothing.
+      Which line is responsible?
+    code: |
+      async function research(goal: string, opts: { budgetUsd: number }) {
+        const questions = await plan(goal, { max: 12 })
+        const reserve = opts.budgetUsd * 0.2
+        const forWorkers = opts.budgetUsd - reserve
+        const runs = questions.map(q => runWorker(q, { budgetUsd: forWorkers }))
+        const settled = await Promise.allSettled(runs)
+        const findings = settled.flatMap(s => (s.status === 'fulfilled' ? s.value : []))
+        const missing = settled.filter(s => s.status === 'rejected').length
+        return write(goal, findings, { missing, budgetUsd: reserve })
+      }
+    bug: "  const runs = questions.map(q => runWorker(q, { budgetUsd: forWorkers }))"
+    fix: |
+      Give each worker a share, so that the shares add up to the total:
+      ```typescript
+      const share = forWorkers / questions.length
+      const runs = questions.map(q => runWorker(q, { budgetUsd: share }))
+      ```
+      A shared counter with an atomic reservation is better when questions differ a lot in size.
+    why: "Each of the 12 workers was allowed 16 dollars, so the real limit was 192 plus the reserve of 4. The limit was respected everywhere and meant nothing. The bill went a little higher still, because a worker notices the limit only after the request that crosses it. When work fans out, the budget must be **divided**, not copied. The same is true of deadlines and rate limits."
+    hint: "Every worker obeyed its limit. Add the limits together."
+  - id: due-diligence
+    type: design
+    title: Design the due-diligence researcher
+    level: 5
+    prompt: |
+      For each company, the system reads about 30 public documents and writes one 5-page report for a lawyer. Two documents often contradict each other. Today one agent takes 70 minutes, and near the end it forgets
+      what it read first. Build the next version.
+    budget: 12
+    unit: complexity points
+    needs:
+      - A report in under 25 minutes
+      - Long documents must not push out earlier findings
+      - Contradictions must reach the lawyer and not be hidden
+      - One consistent report
+      - Every number can be traced to a document
+    parts:
+      - { id: readers, name: Six parallel readers, cost: 3, note: "Each reads 5 documents in its own context, read-only" }
+      - { id: schema, name: Structured findings store, cost: 2, note: "Claim, exact quote, document, doubt" }
+      - { id: summaries, name: Free-text summary per reader, cost: 1, note: "Half a page of prose" }
+      - { id: writer, name: One writer that sees all findings, cost: 2, note: Resolves order and tone and lists conflicts }
+      - { id: sections, name: Five writers with one section each, cost: 3, note: They write at the same time }
+      - { id: cite, name: Citation check in code, cost: 2, note: Each number must match a stored quote }
+      - { id: manager, name: Manager agent that approves each step, cost: 3, note: Reviews every message between agents }
+      - { id: debate, name: Two agents debate the conclusion, cost: 3, note: Until they agree }
+      - { id: window, name: Larger context window for one agent, cost: 2, note: All 30 documents in one place }
+    checks:
+      - { label: Fast enough, all: [readers], why: "Reading is most of the 70 minutes and it splits cleanly. A larger window does not read faster." }
+      - { label: Earlier findings survive, all: [schema], why: "Findings in a store cannot be pushed out of anybody's context." }
+      - { label: Contradictions stay visible, all: [schema], none: [debate, summaries], why: "Structured entries keep the doubt and the quote. Prose drops them, and a debate until agreement removes the very thing that the lawyer needs to see." }
+      - { label: One voice, all: [writer], none: [sections], why: "Five writers make five sets of small decisions, and a contradiction between sections has no owner." }
+      - { label: Numbers can be traced, all: [cite], why: "Comparing a number with a stored quote is an exact test. Do it in code." }
+    model: [readers, schema, writer, cite]
+    why: "It costs 9 of 12. The remaining points tempt you to buy a manager or a debate. Neither meets a need on the list. Leave them out, and say so."
+    hint: "Which part of this work is independent, and which part is one long chain of decisions?"
+  - id: org-chart-client
+    type: sim
+    title: The client has drawn seven agents
+    level: 5
+    role: Forward deployed engineer
+    prompt: "An insurer's innovation lead shows a slide: seven agents that copy the claims department, with a Claims Director agent on top. He presents it to the board in three weeks. You think that one agent and some code would do better."
+    meters:
+      - { id: trust, label: Client trust, start: 60 }
+      - { id: odds, label: Chance that it works, start: 25 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"This mirrors how our people work,\" he says. \"What do you think?\" How do you start?"
+        choices:
+          - { t: "Ask him to walk through one real claim and say what each agent adds to it", to: s2, fx: { trust: 10, odds: 10 }, say: "At the third agent he stops. \"She only checks that the fields are complete.\" That is a form check, not an agent." }
+          - { t: "Explain that studies show teams of agents often do worse than one", to: s1b, fx: { trust: -20 }, say: "It is true, and he hears that his slide is wrong in front of his own team." }
+          - { t: "Say it looks great and start building the seven agents", to: build, fx: { trust: 10, odds: -10 }, say: "He is happy. You have three weeks and forty-two possible handovers between them." }
+      s1b:
+        text: "\"Our department is not a study,\" he says. The room is colder. What now?"
+        choices:
+          - { t: "Agree that his department is the evidence that counts, and ask for one real claim to walk through", to: s2, fx: { trust: 10 }, say: "He opens a water-damage claim. Everybody leans in." }
+          - { t: "Send the paper after the meeting, with the key charts marked", to: stuck, fx: { trust: -15 }, say: "Nobody reads it. The seven agents stay on the slide." }
+      s2:
+        text: "After one claim, the picture is clearer. Four of the seven are rules or lookups. Two need judgement on the same documents. One, the fraud check, must not see the handler's opinion. What do you propose?"
+        choices:
+          - { t: "Code for the four rules, one agent for the judgement, and a separate fraud check with its own context", to: s3, fx: { odds: 35, trust: 5 }, say: "\"So the fraud one stays separate,\" he says. \"Yes, because it needs independence. The others do not.\"" }
+          - { t: "One agent for everything, because one agent is simpler", to: s2b, fx: { odds: 5, trust: -10 }, say: "The compliance officer objects: fraud review must be independent of the handler. She is right." }
+          - { t: "Keep the seven, but use a cheaper model for the simple ones", to: build, fx: { odds: -5 }, say: "It costs less, and it still asks a model whether a field is empty." }
+      s2b:
+        text: "Compliance requires a separate fraud view. What do you change?"
+        choices:
+          - { t: "Move only the fraud check to its own context, with the raw claim and not the handler's opinion", to: s3, fx: { odds: 25, trust: 10 }, say: "Now the separation has a reason that you can say in one sentence." }
+          - { t: "Tell the single agent to judge fraud as if it had not seen the rest", to: stuck, fx: { odds: -10, trust: -15 }, say: "The compliance officer closes her laptop." }
+      s3:
+        text: "He is nearly convinced. \"But the board likes the seven boxes. How do I show that this is better?\""
+        choices:
+          - { t: "Run both designs on the same 50 past claims with the same budget, and show the board accuracy and cost per claim", to: win, fx: { odds: 15, trust: 20 }, say: "A small version of the seven takes four days to build. He likes a contest that he can present." }
+          - { t: "Keep the seven boxes on the slide, and build the simple version behind them", to: exposed, fx: { trust: -30 }, say: "It works until a board member asks to see what the Director agent decided." }
+      build:
+        text: "Two weeks later, claims go in a circle between three agents, and one claim costs 4 dollars. The board meeting is in five days."
+        choices:
+          - { t: "Show him the trace of one claim, and propose to merge the steps that share the same documents", to: late, fx: { trust: 5, odds: 15 }, say: "\"I wish you had said this in week one,\" he says. He agrees." }
+          - { t: "Add an eighth agent that detects circles", to: stuck, fx: { odds: -20, trust: -10 }, say: "Now there is one more agent to pass claims to." }
+      win: { text: "On 50 claims, the simple design is more accurate at a fifth of the cost. He presents it as **his** finding. You changed the design without beating the person.", end: win }
+      late: { text: "It works on the day, with no comparison and no spare time. You were right too late, because you did not speak up at the start.", end: partial }
+      exposed: { text: "The slide and the system do not match, and now nothing else you say is trusted. Never leave a client with a claim that they cannot defend.", end: fail }
+      stuck: { text: "The design did not change, and you lost the influence to change it later.", end: fail }
+    why: "Use one real case to find out what each agent *adds*. Rules become code, shared judgement stays together, and separation needs a reason. Then let a fair test make the decision."

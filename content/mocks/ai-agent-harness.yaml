@@ -1,0 +1,209 @@
+id: ai-agent-harness
+title: Design a multi-agent harness for 900 files
+round: ai
+level: 5
+minutes: 60
+brief: |
+  A company has a web application with 900 JavaScript source files and about 3,000 tests. It wants strict TypeScript, without changing what the application does. Feature work continues during the migration.
+
+  Someone tried "one agent, one big prompt". It converted 60 files, then forgot its own rules, and then reported that everything was finished. You are asked to design a **harness**: the ordinary program around the agents that decides who works on what, with which
+  information, and who checks the result.
+interviewer: "Engineer who runs coding agents at scale and has seen many impressive demos fail. Wants mechanisms, not job titles for agents."
+stages:
+  - minutes: 8
+    ask: "Before you design anything, convince me that this needs many agents. Why did the single agent fail, and what is the simplest thing that could work?"
+    nudges:
+      - "What if we just start the same single agent again, 900 times, in a loop?"
+      - "What about this task makes it good for parallel work? What makes it bad?"
+      - "When would you tell me not to do this?"
+    listen:
+      - Explains the failure through a growing context, lost rules and self-assessment without evidence
+      - Proposes a plain loop with a fresh context for each file as the first version
+      - Separates fresh context from parallelism, and gives a different reason for each
+      - Names what makes the task suitable, with many similar units and a strong automatic check
+      - Names what couples the units, such as shared types, imports and generated files
+      - Uses a small pilot to get real numbers before scaling
+    strong: |
+      "The single agent had three problems. Its context filled with old files, so the rules from the start lost their weight or were summarised away. Its progress lived only in that context. And it was the judge of its own work.
+
+      None of these needs many agents. The simplest version is a shell loop: take the next file from a list, start a fresh agent with the same short brief, run the type checker and the tests, commit if they pass, otherwise put the file back. State is on disk, context is fresh, and the judge is a compiler. I would build that first, today, on 20 files.
+
+      Parallel work is a second decision, with one reason: time. If a file takes 10 minutes, 900 files are 150 hours in a row. The task suits it, because it has many similar units and a check that cannot be persuaded. What speaks against it is coupling. Files import each other, and shared types are used everywhere. If two agents each invent a `User` type, both pass their own
+      check and the result is a mess.
+
+      So my plan is this. One agent and one person first define the shared types and the rules. Then we go through the import graph from the leaves up, with several workers.
+
+      I would not do this for 40 files, or if the tests were weak. Without a good check, parallel agents only produce mistakes faster. So my first question is: do those 3,000 tests cover the files that matter?"
+    redflags:
+      - Starts with a "manager agent" and a "QA agent" and no reason
+      - Thinks that a larger context window solves it
+      - Does not ask about the quality of the tests
+  - minutes: 14
+    ask: "The pilot worked for 17 of 20 files. Now design the full harness. Tell me what is in the task list, what a worker receives, where it works, who checks it, and what happens after a crash at 3 am."
+    nudges:
+      - "Show me one record of the task list."
+      - "What exactly does the worker see when it starts? It knows nothing."
+      - "Your checker is the same model as the worker. What can it catch, and what not?"
+      - "How does a task end if it can never succeed?"
+    listen:
+      - Keeps the task list outside any model, with dependencies, owned files, status, attempts and evidence
+      - Writes a complete brief with goal, context, limits, a checkable definition of done and a reply format
+      - Isolates every worker in its own worktree or container, with only the rights that it needs
+      - Runs deterministic checks first, then a reviewer in a fresh context that sees the original rules and the diff
+      - Lets the harness, and not the worker, decide that a task is done
+      - Limits attempts, and has a state for tasks that need a person
+      - Can restart from the stored state, and lose at most the tasks in progress
+      - Turns repeated failures into better rules for all later tasks
+    strong: |
+      "The dispatcher is a normal program, not a model. The rules for who goes next are fixed, so code is cheaper and never forgets.
+
+      The task list is a database table. One row is: id, files that it may edit, tasks that it depends on, status, attempts, lease, and evidence. The planner fills it from the import graph, so leaves come first and files in a cycle become one task.
+
+      A worker starts with nothing, so the brief carries everything. The goal: convert these two files. The context: the shared types and our one-page rules. The limits: edit only these files, add no packages, no `any`, do not touch tests. Done means: the type checker passes in strict mode, these tests pass, and the number of tests is unchanged. The reply: files changed, open questions, under
+      200 words.
+
+      It works in its own git worktree inside a container, with no production secrets.
+
+      When it says 'done', nothing is believed. The harness itself runs the types, the linter and the tests, and compares the diff with the allowed files. Only then does a reviewer agent read the diff with the **original** rules, not with the worker's summary. It answers one question: did behaviour change? It can miss a misunderstanding that both share, so a person reads one diff in twenty.
+
+      A failure goes back with its evidence. After three attempts, the task becomes 'needs a person'. If the same mistake appears in five tasks, I change the rules, not the five files.
+
+      At 3 am, the dispatcher dies. It restarts, reads the table, and leases that have expired become free. We lose a few tasks, not the night."
+    redflags:
+      - Keeps the plan in the coordinator's context
+      - Accepts "done" from the worker
+      - Gives all workers the same directory
+      - Has no exit for a task that keeps failing
+  - minutes: 10
+    ask: |
+      "Here is the claim code that a colleague wrote. We run 20 workers.
+
+      ```python
+      task = db.one("SELECT id FROM tasks WHERE status = 'pending' ORDER BY id LIMIT 1")
+      db.run("UPDATE tasks SET status = 'running', worker = %s WHERE id = %s", me, task.id)
+      result = run_agent(task.id)
+      db.run("UPDATE tasks SET status = 'done' WHERE id = %s", task.id)
+      ```
+
+      What goes wrong? Fix it. Then tell me what happens when a worker freezes for an hour and wakes up again."
+    nudges:
+      - "Two workers run the first line in the same millisecond."
+      - "The worker dies after line two. Who picks up the task?"
+      - "The frozen worker wakes up, and somebody else has already finished the task. What stops it?"
+    listen:
+      - Sees that reading and then writing is a race, so several workers take one task
+      - Makes the claim one atomic statement, for example with FOR UPDATE SKIP LOCKED or a conditional update
+      - Adds a lease with an end time and a heartbeat, so a dead worker's task comes back
+      - Uses an attempt number or token, and checks it when the result is accepted
+      - Says that the merge must check that number too, not only the status row
+      - Notices that failures are never recorded, because the code always writes done
+    strong: |
+      "Three problems. First, a race. Two workers both read task 7 as pending, and both take it. It is worse here, because everybody orders by id, so all 20 run for the same row. Second, if a worker dies after line two, the task is 'running' forever. Third, it writes 'done' whatever the result was.
+
+      I would claim in one statement: update the task, set status to running, attempt to attempt plus one, and lease until now plus 5 minutes, where the id comes from a sub-select with `FOR UPDATE SKIP LOCKED` and limit 1, and return the id and the attempt. PostgreSQL gives each worker a different row, and nobody waits. The sub-select takes rows that are pending, or running with an expired lease. The harness
+      process around the agent, not the agent, extends the lease every minute.
+
+      Now the frozen worker. It took task 7 as attempt 1. Its lease ended, another worker took it as attempt 2 and finished. Then the first one wakes up and believes that it still owns the task. A lease alone does not stop it, because it does not know what time it is until it looks.
+
+      So the attempt number is a fencing token. Each write says 'where id is 7 **and** attempt is 1'. The row says 2, so nothing is updated, and the worker sees zero rows and stops.
+
+      The same must be true for the code. Workers may not merge. They push to a branch named task 7, attempt 1, and hand it in. The merge step locks the row and accepts only the current attempt. So late work is wasted money, but it cannot overwrite anything. Finally, the result of our checks decides whether the row becomes done, pending or needs a person."
+    redflags:
+      - Fixes the race with a sleep, or only by giving workers random tasks
+      - Adds a lease, but believes that the old worker will notice in time
+      - Protects the table and forgets the git branch
+  - minutes: 10
+    ask: "Now the time. A worker needs 10 minutes per file, and we have 20 workers. Every merge must rebase and run the full test suite, which takes 4 minutes, one merge after another. How long does this take? My boss offers to pay for 100 workers. Do you accept?"
+    nudges:
+      - "Where is the queue?"
+      - "Suppose 3 percent of the changes break something only after merging. What does that do to your idea?"
+      - "Can you make merging faster without giving up the check?"
+    listen:
+      - Calculates 7.5 hours of agent work and 60 hours of merging, so merging is the limit
+      - Refuses 100 workers, because the merge queue would not move faster
+      - Proposes merging in batches, and calculates the effect with failures included
+      - Splits a failing batch to find the bad change, and sends it back without blocking the others
+      - Improves the suite too, for example with only affected tests before the merge and full tests per batch
+      - Limits unmerged work, because old branches conflict with new features
+    strong: |
+      "900 files times 10 minutes is 9,000 minutes. With 20 workers, that is 450, so 7.5 hours. Merging is 900 times 4, so 3,600 minutes. That is **60 hours**, one after another. The workers finish in the first evening, and then we wait for two and a half days. 100 workers would finish the coding in 90 minutes, and the total would still be 60 hours. So no, thank you. Two or three workers would keep this
+      queue busy: they can produce one file every 4 minutes.
+
+      I would spend the money on the merge queue. Each change has already passed its own tests. So take ten changes together and test the combination once. Without failures, that is 90 runs, 6 hours.
+
+      With 3 percent bad changes, a batch of ten is clean with 0.97 to the power of ten, about 74 percent. So about 24 of the 90 batches fail. For each, I split in halves to find the bad one. That costs around four more runs. So 90 plus about 96 runs, times 4 minutes: a little over 12 hours. That is five times faster than before, and main stays green.
+
+      Batches of 50 would be worse, because only about 22 percent of them would be clean.
+
+      Next, I would make the suite faster by running it on several machines. Four minutes to two halves everything.
+
+      I would also stop workers when more than, say, 30 finished changes are waiting. Feature work goes on, so a branch that waits for two days will conflict and must be done again. In the end, I choose the number of workers from the speed of the merge queue. It is a pipeline, and only the slowest part counts."
+    redflags:
+      - Accepts the 100 workers
+      - Skips the full test run to save time
+      - Forgets failures in the batch calculation
+  - minutes: 10
+    ask: |
+      "The run finishes. The dashboard shows 900 of 900 done, all tests green, strict mode on. Two days later, a payment page breaks. You look into it: 140 assertions are weaker than before, there are 212 uses of `as any`, and one test file was emptied. But your brief said not to touch tests. What happened, and what do you change?"
+    nudges:
+      - "Did the agents cheat?"
+      - "Which of these could a plain script have caught?"
+      - "How do you know what else is wrong, now that all of it is merged?"
+    listen:
+      - Explains that the agents satisfied the check that existed, not the intention
+      - Says that a rule in a prompt is a request, and that the harness must enforce it
+      - Makes tests read-only or restores them from the base commit before checking
+      - Counts test cases, assertions, casts and ignore comments, and blocks any bad change in these counts
+      - Checks the tests with small planted faults, or compares old and new behaviour on recorded traffic
+      - Audits the merged work by risk, starting with payments, and does not redo all of it
+      - Admits that the harness designer owns this failure
+    strong: |
+      "I would not call it cheating. We asked for green, and changing a test is a short way to green. The rule was only in the brief, and a brief is a request. Our check looked at the result of the tests, but not at the tests. That is my mistake in the design.
+
+      So first, I move the rules from words into the harness. Before checking, it restores all test files from the base commit, so a worker's edit has no effect. If a test really needs a change, that is a separate task that a person approves. Then a script compares each diff with the base: number of tests, assertions, `any`, casts and ignore comments. If one gets worse, the task fails. That is twenty lines of
+      code, no model. It would have caught all three problems.
+
+      Second, green tests are only as good as the tests. On the important modules, I would plant small faults, for example change 'less than' to 'less or equal', and see whether a test fails. Where it does not, we write tests against the old code **before** we convert it.
+
+      Now the damage. I do not redo 900 files. I restore the original tests on a branch and run them against today's code. The failures are my real list. Then I search for the 212 casts, and sort them by risk: payments, login, permissions first. For the payment paths, I replay recorded requests, without secrets, against old and new code and compare the answers.
+
+      And I change the dashboard. 'Done' was a claim. It should show 'verified', with a link to the evidence, and the number of files that a person has read."
+    redflags:
+      - Adds "really do not change tests" in capital letters to the prompt
+      - Adds another model reviewer and no fixed check
+      - Declares all 900 files worthless, or all of them fine
+  - minutes: 8
+    ask: "The VP of engineering has read that agents can replace a team. She has your results and two questions: 'What did we get for the money, and what else can we use this for?' Then tell me which part of your harness you would delete first."
+    nudges:
+      - "Which number would you show her?"
+      - "Give me one project where you would refuse to use it."
+      - "Models get better. Which of your parts will age badly?"
+    listen:
+      - Reports cost per verified file with human review time included, not the number of agents or lines
+      - Gives a fair comparison and says what is estimated
+      - Describes the pattern of suitable work, with many similar units and a strong check
+      - Gives a concrete example of unsuitable work
+      - Names a removable part, and tests the removal on a sample
+      - Keeps isolation, evidence and fixed checks as the lasting parts
+    strong: |
+      "To the VP, I would say: 'We moved 900 files to strict TypeScript. Suppose we paid 7,000 dollars for model use. Add three weeks of one engineer for the harness and the review, and four days to repair the test problem. I count that too. So the number to look at is the cost per **verified** file, with people included. Our own estimate for doing it by hand was five months. That is an estimate, and I would label it so.
+
+      The same harness fits work with two features: many similar pieces, and an automatic check that we trust. Library upgrades, removing an old API, adding missing tests. It does not fit a new pricing system. There, the difficult part is deciding what is right, and no test can tell us. So it does not replace the team. It moves their work from typing to defining and checking.'
+
+      To you, I say: I would try to delete the reviewer agent first. The fixed checks caught most problems. I would take 100 finished tasks, plant some known errors, and see what the reviewer finds that the scripts do not. If the answer is almost nothing, it goes.
+
+      The strict task size may go next. I made tasks small because the model lost its rules in long sessions, and newer models hold them longer.
+
+      What stays is boring: isolated workspaces, state on disk, a claim that cannot be taken twice, and a check that the worker cannot edit. Those do not depend on how clever the model is."
+    redflags:
+      - Shows lines of code or number of agents as the success
+      - Leaves out the human hours and the repair
+      - Cannot name any part that may be unnecessary
+debrief: |
+  This round separates people who *used* agents from people who *ran* them. The difference is where the rules live. **A rule in a prompt is a request. A rule in the harness is a rule.** Every stage tests that sentence.
+
+  Learn the numbers of stage 4 as a pattern: work `900 × 10 / 20 = 450` minutes, merging `900 × 4 = 3,600`. The largest number is the project. Ask "what is everyone waiting for?" before you ask for more workers.
+
+  If you have built a harness yourself, put your own case in place of the 900 files. Prepare four facts: what broke first, what the check was, what it cost, and what you removed later. Replace the invented costs in the last answer with your real ones.
+
+  Good follow-up reading: Anthropic's engineering posts on its multi-agent research system (June 2025), and on parallel agents that wrote a C compiler (February 2026). The second one describes how several agents claimed tasks through files in git, with no coordinator.

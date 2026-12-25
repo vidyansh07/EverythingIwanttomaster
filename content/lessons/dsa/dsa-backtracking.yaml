@@ -1,0 +1,401 @@
+id: dsa-backtracking
+track: dsa
+title: Backtracking and pruning
+minutes: 40
+hook: |
+  A hospital wants a rota: 12 shifts, 6 nurses, and a page of rules. A developer writes a program that tries every rota and then checks the rules. There are `6^12`, about 2.2 billion, rotas.
+  It is still running the next morning. A colleague moves **one check up three lines**, so that a rota is dropped as soon as the first two shifts break a rule. It finishes before she sits down.
+  The algorithm did not change. What changed is how early it learns that it is wrong.
+predict:
+  q: |
+    You place 8 queens on a chessboard so that none attacks another. Choosing any 8 of the 64 squares gives 4.4 billion boards. One queen per row gives `8^8`, about 16.8 million. Which small change
+    brings the search to about 2,000 positions?
+  a: |
+    Check each queen **at the moment you place it**, and go to the next row only if it is safe. One bad pair in the first two rows removes `8^6 = 262,144` boards at once. The search then makes only 2,057 calls and
+    finds all 92 solutions.
+layers:
+  child: |
+    You are in a maze with a piece of chalk. At each corner you pick a path. If it ends in a wall, you walk back to the last corner, wipe your mark, and try the next path. If you can see the wall from the corner, you do not walk
+    there at all. That second trick is what makes you fast.
+  client: |
+    Some problems, such as rotas, packing and matching software versions, have more combinations than anybody can check. We build the answer one decision at a time and stop as soon as a partial plan breaks a rule or cannot beat the best plan so far.
+    We still get the best answer. If the rules are very loose or the problem is very large, we agree on a time limit and accept a good answer instead.
+  engineer: |
+    Backtracking is depth-first search over partial solutions, with one mutable state that you change before the recursive call and restore after it. The worst case stays exponential. Pruning removes a subtree when you can prove that it holds no valid or no better solution.
+    The gain depends on how near the root you cut, so the order of decisions matters as much as the checks.
+diagram:
+  caption: "Four queens: most of the tree is never visited"
+  nodes:
+    - { id: root, label: Empty board, x: 2, y: 0, kind: actor }
+    - { id: a, label: "Row 0: column 0", x: 0, y: 1, kind: service }
+    - { id: b, label: "Row 0: column 1", x: 4, y: 1, kind: service }
+    - { id: a2, label: "Row 1: column 2", sub: row 2 has no square, x: 0, y: 2, kind: external }
+    - { id: a3, label: "Row 1: column 3", sub: row 3 has no square, x: 1, y: 2, kind: external }
+    - { id: b3, label: "Row 1: column 3", x: 4, y: 2, kind: service }
+    - { id: sol, label: "Solution 1,3,0,2", x: 4, y: 4, kind: store }
+  edges:
+    - { from: root, to: a }
+    - { from: root, to: b }
+    - { from: a, to: a2 }
+    - { from: a, to: a3 }
+    - { from: b, to: b3 }
+    - { from: b3, to: sol, label: "0, then 2" }
+  steps:
+    - { focus: [root, a], say: "**Choose** column 0 in row 0. Mark the column and the diagonals as taken." }
+    - { focus: [a, a2], say: "**Explore** row 1. Columns 0 and 1 are attacked, so try column 2. Now row 2 has no safe square. This branch is dead before row 3 is considered." }
+    - { focus: [a, a3], say: "**Undo** column 2 and try 3. Row 2 has one safe square, but row 3 has none. Undo again." }
+    - { focus: [root, b], say: "Column 0 is exhausted. Undo it, and all marks must be exactly as they were at the start. Try column 1." }
+    - { focus: [b, b3, sol], say: "The only safe path is 1, 3, 0, 2. By mirror symmetry, starting in column 2 gives the other solution, so half of the tree can be skipped." }
+sections:
+  - h: One skeleton
+    md: |
+      ```python
+      def search(path):
+          if complete(path):
+              answers.append(path[:])          # copy, because path keeps changing
+              return
+          for choice in options(path):
+              if not allowed(path, choice):    # prune before the call, not after
+                  continue
+              path.append(choice)              # choose
+              search(path)                     # explore
+              path.pop()                       # undo
+      ```
+
+      **Invariant**: when `search` returns, the shared state is exactly as it was when `search` was called. If you change three things (a used set, a running sum, a counter), you must undo three things. An early `return True` in the middle may skip the undo.
+      That is fine only if you stop the whole search at that point.
+
+      The alternative is to pass new objects down, for example `path + [choice]`. There is nothing to undo, but each step copies O(n). In an interview, start with whichever you can write without errors, and name the other.
+  - h: Count the tree before you write it
+    md: |
+      | You choose | Leaves | Size that fits in about a second |
+      |---|---|---|
+      | Subsets of n items | `2^n` | n about 20 to 25 |
+      | Orders of n items | `n!` | n about 10 |
+      | One of k options, n times | `k^n` | depends on both |
+
+      Say this number first. It shows whether plain search is enough or whether pruning must do the work. Then add the price of each leaf: copying a path of length n makes subsets `O(n × 2^n)`.
+
+      Compare it with dynamic programming. If the question asks *how many* or *what is the best*, and different paths meet in the same state, use DP. If it asks to **list every solution**, you cannot be faster than the size of the output, and backtracking is the natural tool.
+    reveal:
+      q: "An interviewer asks for all ways to split a string into dictionary words. Would you add a memo?"
+      a: |
+        A memo of the *lists* does not help the worst case, because the output itself can be exponential. But a small memo of "can this suffix be split at all?" is very useful. It cuts dead branches, for example for `aaaaaaab`, where there is no answer and plain search is exponential.
+  - h: Four ways to cut
+    md: |
+      1. **Feasibility.** The partial solution already breaks a rule, or some later position has no option left. The second form is called *forward checking*.
+      2. **Bound.** You look for the best answer, and even an optimistic estimate for this branch cannot beat the best so far. This is *branch and bound*. The estimate must be optimistic, otherwise you may cut the best answer away.
+      3. **Symmetry.** Two branches are the same after renaming. With identical workers, giving a job to empty worker 2 or to empty worker 3 is the same plan. Try only one.
+      4. **Order.** This does not cut by itself, but it makes the other cuts happen earlier. Decide the most constrained position first. Place the largest job first. Find a good answer early, so that the bound is tight.
+
+      Every cut needs one sentence of proof. "The sum is already above the target" is correct only if no later number is negative. Interviewers often change exactly that condition.
+  - h: Duplicates without a set
+    md: |
+      With `[1, 1, 6]`, a simple search produces the same combination twice. You could collect results in a set, but you would still *explore* the duplicates. Instead sort the input and skip a value that equals the previous one **at the same depth**:
+
+      `if i > start and nums[i] == nums[i − 1]: continue`
+
+      Read it like this: at this position in the combination, I have already tried a 1. A second 1 *deeper* in the same path is a different matter and must be allowed. The condition `i > start` separates these two cases.
+  - h: When it still explodes
+    md: |
+      Sometimes the search makes a bad choice at the top and discovers it only at the bottom. Then it tries every combination of the innocent decisions in between, and each one fails for the same reason. This is called *thrashing*.
+
+      Forward checking helps, because the conflict shows immediately. Stronger solvers **learn**: they find which earlier decisions caused the failure, record "never these two together", and jump back directly to one of them. Modern SAT solvers and package managers work this way.
+      In real projects, do not write this yourself. Give a constraint solver the rules and a time limit.
+    reveal:
+      q: "Your bound is an optimistic estimate that costs O(n²) to calculate, and it cuts 30 percent of the nodes. Should you keep it?"
+      a: "Probably not, if a node costs O(1) without it. A cut must save more time than it costs at all the nodes where it does *not* cut. Measure nodes visited and total time, not only nodes."
+real:
+  name: Why pip sometimes downloads many versions of one package
+  md: |
+    Since version 20.3, pip has a resolver that backtracks. It picks a version of a package, reads what that version requires, and continues. If a later requirement contradicts an earlier choice, it goes back and tries another version. The requirements are in the package's metadata, so pip may have to download
+    version after version of one package just to read them. Pip's documentation says plainly that this is not a bug, and that pip cannot know in advance how many choices it will reconsider. The usual advice is to add constraints, for example a lower limit for a version. That is pruning, done by the user. The `uv` tool uses the PubGrub
+    algorithm: when `a 2` and `b 2` cannot agree on `c`, it records that `a 2` and `b 2` never go together, so it does not discover the same conflict again.
+numbers:
+  - { n: "2,057", what: "calls to solve 8 queens when each queen is checked as it is placed" }
+  - { n: "10! = 3.6M", what: "orders of 10 items; 12! is already 479 million" }
+  - { n: "2^20 ≈ 1M", what: "subsets of 20 items" }
+say: |
+  "There are k choices for each of n jobs, so the full tree is k to the n. That is 4 to the 12th, about 17 million, so plain search might pass, but pruning makes it safe. I place the largest jobs first, because they cause conflicts early. I skip a branch if a worker's load would reach the best answer so far, since loads only grow.
+  And if several workers have the same load, I try only one, because the others are the same plan with different names. The worst case is still exponential. For hundreds of jobs I would say so, and use a heuristic or a solver with a time limit."
+traps:
+  - "Appending `path` instead of a copy. At the end, all answers are the same empty list."
+  - "Checking rules only when the solution is complete. The code looks tidy, but it visits every leaf."
+  - "Claiming that pruning improves the worst-case complexity. Usually it does not. Say that it helps typical inputs, and explain why."
+  - "Cutting on `sum > target` when the input may contain negative numbers."
+cards:
+  - { q: "What must be true when a backtracking call returns?", a: "The shared state is exactly as it was before the call." }
+  - { q: "What must a branch-and-bound estimate never do?", a: "Be pessimistic. If it underrates a branch, it can cut away the best answer." }
+  - { q: "In combinations with duplicates, why `i > start` and not `i > 0`?", a: "To skip an equal value only at the same depth. Deeper in the path, the second copy must be allowed." }
+  - { q: "What is forward checking?", a: "After each choice, check that every undecided position still has an option. If not, undo at once." }
+  - { q: "What is thrashing?", a: "An early bad choice fails only at the bottom, so the search repeats the same failure for every combination in between." }
+  - { q: "Backtracking or DP: what decides?", a: "Use DP to count or optimise when paths share states. Use backtracking to list solutions, or when the state is the whole history." }
+links:
+  - { t: "pip: dependency resolution and backtracking", u: "https://pip.pypa.io/en/stable/topics/dependency-resolution/" }
+  - { t: "uv resolver internals (PubGrub)", u: "https://docs.astral.sh/uv/reference/internals/resolver/" }
+games:
+  - id: is-the-cut-safe
+    type: sort
+    title: "Name the cut, or reject it"
+    level: 5
+    prompt: "Each line is a rule that skips a branch. Which kind is it? Put it in *Unsafe* if it can throw away a correct answer."
+    buckets: [Feasibility, Bound, Symmetry, Unsafe]
+    items:
+      - { t: "Sudoku: stop as soon as an empty cell has no possible digit", b: 0, why: "Some position has no option left, so no solution lies below. This is forward checking." }
+      - { t: "Cheapest tour: stop if the cost so far plus the cheapest road out of each remaining city is not below the best", b: 1, why: "The estimate is optimistic. If even that cannot win, nothing below can." }
+      - { t: "Cheapest tour: stop if the cost so far plus the average road for each remaining city is not below the best", b: 3, why: "The true remaining cost can be lower than the average, so the best tour can be cut." }
+      - { t: "Identical trucks: put the next parcel in only one of the empty trucks", b: 2, why: "The empty trucks differ only by name." }
+      - { t: "Positive and negative numbers: stop when the running sum is above the target", b: 3, why: "A later negative number can bring the sum back." }
+      - { t: "Largest value in a bag: stop if the value so far plus the value of all undecided items does not exceed the best", b: 1, why: "Taking everything that is left is an optimistic estimate, because it ignores the weight limit." }
+      - { t: "Eight queens: place the first queen only in the left half, and add the mirror image of each solution", b: 2, why: "Every solution on the right half is a mirror image of one on the left half." }
+      - { t: "Fixed-length shifts: stop when more hours must still be covered than the remaining staff can work", b: 0, why: "Later positions cannot be filled, whatever you choose. The rule is about validity, not about being better." }
+    why: "Ask for the proof. Feasibility: nothing valid below. Bound: nothing better below. Symmetry: the same thing exists elsewhere. If the proof needs an assumption that the task does not give, the cut is unsafe."
+    hint: "For each estimate, ask: can the truth ever be better than this number?"
+  - id: symmetry-gain
+    type: estimate
+    title: What is symmetry worth?
+    level: 4
+    prompt: |
+      You assign 16 **different** jobs to 4 **identical** workers and check 10 million complete assignments per second. Without symmetry there are `4^16` assignments.
+      You then count two assignments as the same if they differ only in the workers' names. Roughly how many **seconds** does the full search take now? Ignore assignments that leave a worker empty, because they are rare.
+    calc: "Math.pow(4,16)/24/1e7"
+    answer: 17.9
+    unit: seconds
+    within: 1.3
+    steps:
+      - "`4^16 = 2^32`, about 4.3 billion assignments. That takes about 430 seconds."
+      - "Four workers can be renamed in `4! = 24` ways, so each real plan is counted 24 times."
+      - "`4.3 billion / 24` is about 179 million plans."
+      - "At 10 million per second: about 18 seconds."
+    why: "Symmetry divides the work by a constant, here 24. With 20 jobs, the time is 256 times larger again. So symmetry is a cheap first step, but bounds and good ordering must do the main work."
+    hint: "In how many ways can you exchange the names of four workers?"
+  - id: lost-combination
+    type: bug
+    title: The missing combination
+    level: 4
+    lang: python
+    prompt: |
+      This should return every different combination of numbers that adds up to `target`. Each list entry may be used once. All numbers are positive. For `[1, 1, 6]` and target 8 it returns nothing, but `1 + 1 + 6` is correct. Which line is at fault?
+    code: |
+      def combinations(nums, target):
+          nums = sorted(nums)
+          found, path = [], []
+
+          def search(start, left):
+              if left == 0:
+                  found.append(path[:])
+                  return
+              for i in range(start, len(nums)):
+                  if nums[i] > left:
+                      break
+                  if i > 0 and nums[i] == nums[i - 1]:
+                      continue
+                  path.append(nums[i])
+                  search(i + 1, left - nums[i])
+                  path.pop()
+
+          search(0, target)
+          return found
+    bug: "            if i > 0 and nums[i] == nums[i - 1]:"
+    fix: |
+      ```python
+      if i > start and nums[i] == nums[i - 1]:
+      ```
+    why: |
+      The skip should mean "I already tried this value *at this depth*". With `i > 0`, the second 1 is always skipped, also when the first 1 is already in the path. So no combination can hold two equal numbers.
+      With `i > start`, the first item in each loop is always allowed. The `break` is correct, because the numbers are sorted and positive.
+    hint: "After the first 1 is chosen, what is `start`, and may the second 1 be chosen?"
+  - id: four-queens
+    type: trace
+    title: Four queens by hand
+    level: 4
+    prompt: "Place one queen in each row, from row 0 to row 3. Try columns from 0 to 3. Go deeper only if the square is safe."
+    setup: "A square is safe if no earlier queen is in the same column or on the same diagonal. Diagonal means that the row distance equals the column distance. Write columns like `1,2`."
+    steps:
+      - { q: "The first queen is in row 0, column 0. Which columns are safe in row 1?", a: ["2,3", "2, 3", "2 3", "2 and 3"], why: "Column 0 is taken and column 1 is on the diagonal." }
+      - { q: "Row 1 takes column 2. How many safe squares does row 2 have?", a: ["0", "none", "zero"], why: "Columns 0 and 2 are taken. Columns 1 and 3 are on the diagonals of the queen in row 1." }
+      - { q: "Undo. Row 1 takes column 3. Which column is safe in row 2?", a: ["1"], why: "Column 2 is on a diagonal of both earlier queens. Columns 0 and 3 are taken." }
+      - { q: "Row 2 takes column 1. What happens next?", a: ["Row 3 has no safe square, so undo rows 2 and 1, then move row 0"], options: ["Row 3 has no safe square, so undo rows 2 and 1, then move row 0", "Row 3 takes column 2, and a solution is found", "Row 3 has no safe square, so row 2 tries column 3", "The search ends with no solution"], why: "Column 2 is next to the queen in row 2 on the diagonal, and the other three are taken. Row 2 has no other safe square, and row 1 has no column after 3." }
+      - { q: "Row 0 now takes column 1. What is the first full solution? Write the columns for rows 0 to 3.", a: ["1,3,0,2", "1, 3, 0, 2", "1 3 0 2", "1302"], why: "Row 1 can use only column 3, row 2 only column 0, and row 3 only column 2." }
+      - q: "A candidate marks the column and both diagonals, but forgets to remove one diagonal mark when undoing. What does a test show?"
+        a: ["Solutions are missing, because old marks block safe squares"]
+        options: ["Solutions are missing, because old marks block safe squares", "Wrong boards appear, because attacks are not seen", "The search never ends, because squares are tried again", "The results are correct, but the search is slower"]
+        why: "Old marks forbid too much, never too little. So every board returned is valid, and a test that checks only validity passes. Compare the *number* of solutions with a known value, such as 2 for four queens or 92 for eight."
+    why: "Notice what was saved: after rows 0 and 1 took columns 0 and 2, the search never looked at row 3. In code, three sets (columns, `row + column`, `row − column`) make each check O(1)."
+  - id: fairest-load
+    type: code
+    title: Share jobs as evenly as possible
+    level: 4
+    prompt: |
+      `minutes[i]` is the length of job `i`, a positive integer. Give every job to one of `k` identical workers. Return the smallest possible value of the **longest** total time of any worker. An empty list returns 0.
+
+      There are at most 12 jobs and 12 workers, so `k^n` can be close to 9 trillion. Plain search is not enough.
+    fn: minLongest
+    starter: |
+      // minutes: number[], k: number
+      function minLongest(minutes, k) {
+        return 0
+      }
+    tests:
+      - {"in": [[3, 2, 3], 3], "out": 3}
+      - {"in": [[1, 2, 4, 7, 8], 2], "out": 11}
+      - {"in": [[5], 3], "out": 5}
+      - {"in": [[], 2], "out": 0}
+      - {"in": [[10, 10, 10, 1], 2], "out": 20}
+      - {"in": [[7, 6, 5, 4, 3, 2], 1], "out": 27}
+      - {"in": [[8, 7, 6, 5, 4], 2], "out": 15}
+      - {"in": [[9, 9, 9, 9], 4], "out": 9}
+      - {"in": [[38, 37, 33, 29, 28, 26, 25, 21, 19, 17, 14, 11], 4], "out": 75}
+    solution: |
+      function minLongest(minutes, k) {
+        if (minutes.length === 0) return 0
+        const jobs = [...minutes].sort((a, b) => b - a)           // big jobs first
+        const total = jobs.reduce((a, b) => a + b, 0)
+        const floor = Math.max(jobs[0], Math.ceil(total / k))     // no plan can be better than this
+        const load = new Array(k).fill(0)
+        let best = total
+
+        function place(i) {
+          if (i === jobs.length) { best = Math.max(...load); return }
+          const tried = new Set()
+          for (let w = 0; w < k && best > floor; w++) {
+            if (tried.has(load[w])) continue                      // same load, same plan
+            tried.add(load[w])
+            if (load[w] + jobs[i] >= best) continue               // cannot beat the best
+            load[w] += jobs[i]
+            place(i + 1)
+            load[w] -= jobs[i]
+          }
+        }
+        place(0)
+        return best
+      }
+    python: |
+      def minLongest(minutes, k):
+          if not minutes:
+              return 0
+          jobs = sorted(minutes, reverse=True)
+          floor = max(jobs[0], -(-sum(jobs) // k))
+          load = [0] * k
+          best = sum(jobs)
+
+          def place(i):
+              nonlocal best
+              if i == len(jobs):
+                  best = max(load)
+                  return
+              tried = set()
+              for w in range(k):
+                  if best == floor:
+                      return
+                  if load[w] in tried or load[w] + jobs[i] >= best:
+                      continue
+                  tried.add(load[w])
+                  load[w] += jobs[i]
+                  place(i + 1)
+                  load[w] -= jobs[i]
+
+          place(0)
+          return best
+    hints:
+      - "Start with plain search: for each job, try every worker, keep the loads, and record the smallest maximum."
+      - "If a worker's load would reach or pass the best answer so far, this branch cannot improve it. Why is that safe here?"
+      - "If two workers have the same load at this moment, does it matter which one gets the job?"
+      - "Sort jobs from long to short, and stop completely if you reach `max(longest job, ceil(total / k))`."
+    complexity: "Exponential in the worst case, O(k^n); O(n + k) for the state"
+    say: |
+      "This is a scheduling problem that is NP-hard in general, so I use branch and bound, and the small limits confirm it. I place long jobs first, so that conflicts come early. I skip a worker if the new load is not below the best so far, which is safe because loads only grow. I also try each different load only once, because workers are identical.
+      If I reach the lower bound, I stop. For a thousand jobs I would use longest-job-first as a heuristic and say how far from the best it can be."
+    why: "When a complete plan is reached, its maximum is always below `best`, because each step was checked. That is why the code may assign without comparing. A plain greedy method (longest job to the least loaded worker) fails for `[8, 7, 6, 5, 4]` with two workers: it gives 17, and the best is 15."
+  - id: resolve-versions
+    type: code
+    title: Resolve package versions
+    level: 5
+    prompt: |
+      There are `n` packages. Package `i` has versions `1` to `counts[i]`. Each entry `[i, v, j, w]` in `conflicts` means that version `v` of package `i` and version `w` of package `j` cannot be installed together (`i ≠ j`, in any order).
+
+      Install exactly one version of each package. Prefer new versions: make package 0 as new as possible, then package 1, and so on. Return the list of versions, or `[]` if there is no solution.
+
+      There are up to 14 packages with up to 4 versions. In one test, a choice for package 0 conflicts with **every** version of package 13. If you notice this only at package 13, you repeat the same failure millions of times.
+    fn: resolve
+    starter: |
+      // counts: number[], conflicts: [i, v, j, w][]
+      function resolve(counts, conflicts) {
+        return []
+      }
+    tests:
+      - {"in": [[2, 2], []], "out": [2, 2]}
+      - {"in": [[2, 2], [[0, 2, 1, 2]]], "out": [2, 1]}
+      - {"in": [[3, 2, 2], [[0, 3, 1, 1], [0, 3, 1, 2]]], "out": [2, 2, 2]}
+      - {"in": [[1, 1], [[0, 1, 1, 1]]], "out": []}
+      - {"in": [[1], []], "out": [1]}
+      - {"in": [[2, 2, 2], [[0, 2, 1, 2], [1, 1, 2, 1], [2, 2, 0, 2]]], "out": [1, 2, 2]}
+      - {"in": [[2, 2], [[1, 2, 0, 2], [1, 1, 0, 2]]], "out": [1, 2]}
+      - {"in": [[2, 2, 2], [[0, 1, 1, 1], [0, 1, 1, 2], [0, 2, 2, 1], [0, 2, 2, 2]]], "out": []}
+      - {"in": [[1, 2, 2], [[0, 1, 2, 2], [1, 2, 2, 2], [1, 2, 2, 1]]], "out": [1, 1, 1]}
+      - {"in": [[4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4], [[0, 4, 13, 1], [0, 4, 13, 2], [0, 4, 13, 3], [0, 4, 13, 4], [0, 3, 13, 1], [0, 3, 13, 2], [0, 3, 13, 3], [0, 3, 13, 4], [0, 2, 1, 4], [12, 4, 13, 4], [2, 4, 3, 4]]], "out": [2, 3, 4, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3]}
+    solution: |
+      function resolve(counts, conflicts) {
+        const n = counts.length
+        const clash = counts.map(c => Array.from({ length: c + 1 }, () => []))
+        for (const [i, v, j, w] of conflicts) { clash[i][v].push([j, w]); clash[j][w].push([i, v]) }
+        const blocked = counts.map(c => new Array(c + 1).fill(0))    // how many chosen versions forbid this one
+        const chosen = []
+
+        const hasOption = j => {
+          for (let w = 1; w <= counts[j]; w++) if (blocked[j][w] === 0) return true
+          return false
+        }
+        function pick(i) {
+          if (i === n) return true
+          for (let v = counts[i]; v >= 1; v--) {
+            if (blocked[i][v]) continue
+            for (const [j, w] of clash[i][v]) blocked[j][w]++
+            chosen.push(v)
+            const alive = clash[i][v].every(([j]) => j < i || hasOption(j))
+            if (alive && pick(i + 1)) return true
+            chosen.pop()
+            for (const [j, w] of clash[i][v]) blocked[j][w]--
+          }
+          return false
+        }
+        return pick(0) ? chosen : []
+      }
+    python: |
+      def resolve(counts, conflicts):
+          n = len(counts)
+          clash = [[[] for _ in range(c + 1)] for c in counts]
+          for i, v, j, w in conflicts:
+              clash[i][v].append((j, w))
+              clash[j][w].append((i, v))
+          blocked = [[0] * (c + 1) for c in counts]     # how many chosen versions forbid this one
+          chosen = []
+
+          def pick(i):
+              if i == n:
+                  return True
+              for v in range(counts[i], 0, -1):
+                  if blocked[i][v]:
+                      continue
+                  for j, w in clash[i][v]:
+                      blocked[j][w] += 1
+                  chosen.append(v)
+                  alive = all(j < i or 0 in blocked[j][1:] for j, _ in clash[i][v])
+                  if alive and pick(i + 1):
+                      return True
+                  chosen.pop()
+                  for j, w in clash[i][v]:
+                      blocked[j][w] -= 1
+              return False
+
+          return chosen if pick(0) else []
+    hints:
+      - "Go through packages in order and try versions from new to old. Why is the first complete solution also the preferred one?"
+      - "After each choice, mark the versions that it forbids in later packages. If a later package has no version left, undo immediately."
+      - "Two different choices can forbid the same version. If you undo one of them with a true/false flag, what goes wrong?"
+      - "Use a counter for each version. Add 1 when you choose and subtract 1 when you undo."
+    complexity: "O(4^14) in the worst case; each step costs time proportional to the conflicts of the chosen version"
+    say: |
+      "Choices are made in priority order and from new to old, so the first full solution is the preferred one. The danger is thrashing: package 0 is wrong, but I notice only at the last package. So I do forward checking. Each choice increases a counter on the versions that it forbids, and if some package has no version left, I undo at once.
+      I use counters and not flags, because two choices may forbid the same version. A real resolver goes further and records the cause of each conflict, as PubGrub does."
+    why: "The counter is the detail that interviewers check. With a flag, undoing one choice would allow a version that another active choice still forbids. That breaks the rule that undo must restore the exact earlier state."

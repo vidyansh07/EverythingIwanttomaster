@@ -1,0 +1,190 @@
+id: ai-rag-legal
+title: RAG for a law firm with ethical walls
+round: ai
+level: 5
+minutes: 60
+brief: |
+  A law firm with 1,100 lawyers (made up for this round) wants to ask questions over its own documents: contracts, court filings, emails and memos. There are 4 million documents, partly scanned,
+  in a document management system. Every document belongs to a **matter**, which is one case for one client.
+
+  Some matters are separated by **ethical walls**. The firm acts for two competitors, and lawyers on one side must not learn anything about the other side, not even that a matter exists. A walled document in one answer could cost the firm a client and a
+  professional complaint. Lawyers will put the answers into advice that they sign.
+interviewer: "Principal engineer at a legal AI company, former search engineer. Quiet, precise, and asks for the failure case of every design."
+stages:
+  - minutes: 6
+    ask: "The managing partner says: 'I want ChatGPT for our documents.' Turn that into something we can build. What do you ask, and what do you decide?"
+    nudges:
+      - "What kinds of question will they ask? Give me three that need different systems."
+      - "Which is worse here, a wrong answer or no answer?"
+    listen:
+      - Collects real questions and separates looking up a fact, summarising a matter and finding every document
+      - States that a leak and an unsupported statement are worse than no answer
+      - Asks how access rights are stored, how often they change and who can change them
+      - Asks about document versions, scans, languages and where the data may be processed
+      - Picks one narrow first group and one question type, with a measure of success
+    strong: |
+      "I would sit with five lawyers and collect fifty questions that they asked a colleague last month. I expect three kinds. 'What is the liability cap in the Hansen supply agreement?' is a lookup. 'Summarise this matter for a new associate' needs many documents from one place.
+      'Which of our client's contracts have a change of control clause?' needs **every** match. The usual search and answer pattern fits the first, partly fits the second, and fails on the third. So I would start with the first and say so.
+
+      Then I agree the order of harms. Showing a walled document is worst. Next is a confident answer that the source does not support. A missing answer is annoying, but acceptable. So the system must be allowed to say 'I did not find this'.
+
+      I ask three technical questions. Where do the access rights live, and how fast does a change have to take effect? How do we know which version of a contract is the signed one? And may client documents leave the country, or go to a model provider at all? Some client agreements will forbid it.
+
+      The first release is one practice group, lookup questions only, inside one matter at a time. Success is that a lawyer opens the cited page and agrees with the answer in at least nine of ten cases, with no leaks at all."
+    redflags:
+      - Treats all questions as the same retrieval problem
+      - Does not mention ethical walls until asked
+      - Suggests fine-tuning a model on the firm's documents
+  - minutes: 14
+    ask: "Take the lookup questions. Walk me from a scanned PDF in the document system to an answer with a citation. I care about the details, so tell me the numbers and why you chose each step."
+    nudges:
+      - "How do you cut a contract into chunks? What breaks if you cut every 500 tokens?"
+      - "How big is the index? Do the arithmetic."
+      - "A lawyer searches for 'clause 14.3(b)'. Does your embedding model find it?"
+      - "How would you know whether a bad answer came from search or from the model?"
+    listen:
+      - Keeps page and position during text recognition, so a citation can open the right place
+      - Cuts along clauses, and adds document title, parties, date and section path to each chunk
+      - Handles defined terms and cross-references, not only the nearest paragraph
+      - Combines keyword and vector search, merges by rank, and reranks a larger candidate set
+      - Estimates the index size with stated assumptions
+      - Measures retrieval alone, for example recall at 20 on labelled questions, separately from the answer
+    strong: |
+      "Text recognition first. I keep the page number and the box of every line, because the citation must open the exact place. Pages with low recognition confidence are marked. A wrong digit in a liability cap is worse than a missing page.
+
+      Then I cut by structure, not by length. A cut every 500 tokens separates 'the cap does not apply' from the cap. So one chunk is one clause, with a header in front: document, parties, date, status, section path. I also index the definitions of each contract, because 'Losses' means what clause 1 says.
+
+      Size: 4 million documents times 15 chunks is 60 million. With 1,024 dimensions of 4 bytes, that is about 245 gigabytes of raw vectors. Stored as 8-bit integers, it is about 61, plus the graph. That is a few machines, not a research project.
+
+      Search is hybrid. Vectors find 'may the buyer walk away if ownership changes'. Keywords find '14.3(b)' and party names, which embeddings blur. I take 100 from each, merge by rank, and let a reranker choose about 12. Then I add the definitions and the clauses that they refer to.
+
+      The model answers only from those, and returns each claim with a chunk id and an exact quote.
+
+      I measure in two places. Is the right clause in the top 12, on 200 questions labelled by lawyers? And given the right clause, is the answer right? If the first number is low, a better model will not help."
+    redflags:
+      - Uses fixed-size chunks with no reason
+      - Uses only vector search for clause numbers and names
+      - Has no way to separate a retrieval failure from an answer failure
+  - minutes: 12
+    ask: "Now the walls. A lawyer works for client A. The firm also acts for A's competitor, behind a wall. Show me that nothing leaks. And I mean nothing, not only the text of a document."
+    nudges:
+      - "You search first and remove forbidden results afterwards. What can go wrong?"
+      - "The wall was put up at 10:00. The index was updated at 02:00 last night. It is 10:05."
+      - "What about your caches, your logs and your eval set?"
+      - "Can the user learn that a matter exists without seeing any document?"
+    listen:
+      - Applies the filter inside the search, before ranking, and gives reasons for not filtering afterwards
+      - Checks rights again against the live source for each selected chunk, before the model sees it
+      - Takes the user's identity from the login and never from the prompt or the model
+      - Includes hidden paths such as answer caches, summaries, suggestions, logs, traces and counts
+      - Fails closed when the rights service does not answer
+      - Returns the same message for "nothing exists" and "not allowed"
+      - Tests with planted documents on both sides of a wall, on every release
+    strong: |
+      "Two checks, at two times.
+
+      The first is inside the search. Each chunk carries its matter id. From the login, I get the list of matters that this lawyer may see, and the search runs only over those. If I searched everything and removed results afterwards, two things would break. All top results might be forbidden, so the user gets an empty
+      page although good answers exist. And the difference itself is a signal.
+
+      But the index copy of the rights is old. In your example, the wall is eight hours newer than the index. So the second check asks the live system about each chosen chunk, **before** the text goes to the model. After the model has read it, it is too late, because an answer can leak without a citation. If the rights system does not reply, the chunk is
+      removed.
+
+      Then I look for side doors. An answer cache must have the rights in its key, or it serves client A's answer to the other side. I would simply not share answers between users. Summaries made from several matters are not allowed. Autocomplete must not suggest a hidden client name. Traces contain document text, so they need the same walls, and so do the eval cases that we copy from
+      them.
+
+      'You are not allowed to see this' tells you that it exists. So the message is always 'I found nothing that you have access to'.
+
+      To prove it, I plant documents with unique codes on both sides of test walls. Every release runs hundreds of questions as users on the wrong side, and one code in any answer, count or log stops it."
+    redflags:
+      - Puts access rules in the system prompt
+      - Only filters after retrieval, or only hides the citation
+      - Forgets caches and logs when asked for "nothing"
+  - minutes: 10
+    ask: |
+      "It is in use. A partner complains. She asked: 'What is the termination notice period in the Orion lease?' The answer was '90 days', with a correct link to clause 22.1, and clause 22.1 does say 90 days. But the right answer is 180 days. How did that happen, and what do you change?"
+    nudges:
+      - "The quote was real. Your citation check passed. So what did it fail to check?"
+      - "How would your system know that another document changes this one?"
+      - "How do you find out how many other answers have the same problem?"
+    listen:
+      - Suggests an amendment, side letter or later version that replaced the clause
+      - Separates three checks, that the quote exists, that it supports the claim, and that it is still in force
+      - Looks at the trace to see whether the amendment was indexed, retrieved or ignored
+      - Models the relation between documents, such as amends, replaces, signed and draft, as data
+      - Shows conflicting sources and dates to the user when the order is unclear
+      - Measures the size of the problem on a labelled set of amended contracts
+    strong: |
+      "My first guess is an amendment. The lease says 90 days, and a later letter changed it to 180. Our check proved that the quote exists and that it supports the sentence. It did not ask whether the clause is **still in force**. Those are three different questions.
+
+      I would open the trace and see where the 180 was lost. One: the amendment was never indexed, perhaps a bad scan or an email attachment. Two: it was indexed but not retrieved. That is likely, because amendments say 'In clause 22.1, replace 90 with 180', and never mention a lease termination. Three: it was retrieved and the model ignored it. Each has a
+      different fix.
+
+      For the second, similarity search is the wrong tool. This is a relation, so I store it as data. During import, I extract 'amends document X, clause Y, from this date', and people confirm uncertain links. When search selects a clause, code always fetches everything that amends it. The model sees both, with dates.
+
+      If the order is not clear, the answer shows it: 'The lease says 90 days. A letter of 3 March 2024 changes this to 180. Is the letter signed?' A lawyer prefers that to false confidence.
+
+      Then I measure. I ask the group for 50 contracts that have amendments, write one question for each changed clause, and run old and new. I also search past answers that cite an amended clause, and tell those users. That list matters more than the fix."
+    redflags:
+      - Blames the model for hallucinating
+      - Answers with "newer documents first" as a ranking rule, so drafts and unrelated files win
+      - Fixes this one contract and does not look for others
+  - minutes: 12
+    ask: "New request. A client is being sold, and the team must list every contract that contains a change of control clause. There are 22,000 contracts in the data set. Missing one is expensive. Can they use your system?"
+    nudges:
+      - "Why does a top 12 search not work, even a very good one?"
+      - "You sampled 300 rejected contracts and found no mistakes. What can you promise the client?"
+      - "Who decides that the recall is good enough?"
+    listen:
+      - Says no to the lookup system, because it returns a few best matches and cannot promise completeness
+      - Reads every contract once with structured extraction, as a batch job
+      - Prefers recall over precision, and sends uncertain cases to people
+      - Estimates missed contracts from a random sample of the rejected ones
+      - Uses the rule of three, and turns 0 of 300 into about 200 possible misses
+      - Reports the limits to the client in plain words, and lets the lawyers decide the threshold
+    strong: |
+      "Not with the lookup system. It finds the best 12 passages. This question needs a decision on each of 22,000 contracts. So I change the shape: read every contract once.
+
+      It is a batch job. For each contract, the model returns yes, no or unsure, with the quote and the page. The clause often has no title and hides inside 'assignment' or 'default', so I run over every section and give the model the lawyers' own definition with examples. Code checks that each quote exists. I tune it for recall: a
+      false alarm costs a lawyer two minutes, and a miss could cost much more. Bad scans go straight to people.
+
+      Say that it marks 1,800 and rejects 20,200. Lawyers read the 1,800. For the rejected ones, we draw 300 at random, and lawyers read them without knowing the machine's answer. Suppose they find zero.
+
+      That sounds perfect, and it is not. With zero in 300, the 95 percent upper limit is about 3 divided by 300, so 1 percent. One percent of 20,200 is about 200 contracts. If all 1,800 are right, recall might be only about 90 percent in the worst case. To promise less than about 20 misses, we would need zero in roughly 3,000.
+
+      So I would sample more where risk is high, such as the largest contracts, and add a keyword search as an independent second method. Then the lawyers choose the threshold. That is a legal judgement, and I give them the numbers for it."
+    redflags:
+      - Increases top-k to 500 and calls it complete
+      - Says that zero errors in the sample means zero errors
+      - Gives an accuracy number that hides the rare class
+  - minutes: 6
+    ask: "The managing partner has a vendor slide that says 'hallucination-free'. She asks why ours cannot promise that. Answer her."
+    nudges:
+      - "She is about to sign with the vendor. Be careful with your tone."
+      - "What can you promise?"
+    listen:
+      - Explains that finding real sources reduces invented content but does not remove wrong use of a source
+      - Uses outside evidence correctly, with its date and its limits
+      - Does not attack the vendor, and gives a test that works for both products
+      - Says exactly what is guaranteed by code, and what is only measured
+      - Keeps the lawyer responsible for the final check, and makes that check quick
+    strong: |
+      "I would love to have that slide. But I cannot sign it, and I would ask the vendor what they mean by it.
+
+      There are two kinds of error. One is an invented source. We can nearly remove that, because our software checks that each quote exists in your documents before you see it. The other is a real source, used wrongly: an old version, or a clause that says something slightly different. Nobody can promise zero there.
+
+      Researchers at Stanford tested leading legal research products in 2024. They reported wrong or badly supported answers in more than one in six questions, for tools that were sold as safe from this. Those products have changed since then, and they search public law, not your files. So I use it as a warning, not as a prediction.
+
+      Here is what I can promise. You will never see a quote that is not in the document. Each statement opens the page in one click. If we find nothing, it says so. And each month, you get our error rate, measured by your own lawyers.
+
+      Before you sign, let us give both products the same 100 questions from your closed matters, including twenty with amendments. Your associates mark the answers without knowing which product wrote them. That takes about a week, and then you decide with your own evidence."
+    redflags:
+      - Promises zero errors to win the deal
+      - Quotes an old study as if it described today's products
+      - Insults the competitor instead of offering a test
+debrief: |
+  Each stage breaks the design of the stage before. Similarity search works for lookups. It then fails for rights, for amendments and for completeness, each time for a different reason. A strong candidate names the reason:
+  **rights are a rule, amendments are a relation, and completeness needs a full scan.** None of them is a ranking problem.
+
+  The hardest moment is the sample of 300 with no errors. Learn the rule of three: with zero failures in `n` random cases, the 95 percent upper limit is about `3 / n`. Then multiply it by the size of the group. The same small percentage can mean two contracts or two hundred.
+
+  Source for the last stage: Magesh and colleagues, *Hallucination-Free? Assessing the Reliability of Leading AI Legal Research Tools* (preprint May 2024, journal version 2025).

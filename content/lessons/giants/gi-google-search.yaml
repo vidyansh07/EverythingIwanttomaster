@@ -1,0 +1,344 @@
+id: gi-google-search
+track: giants
+title: "Google Search: crawl, index, rank"
+minutes: 35
+hook: |
+  Before 2010, a page that Google had just crawled waited for a chain of about 100 batch jobs before anyone could find it. To add
+  one new page, the system reprocessed a large part of the web. Then Google rebuilt the pipeline so that **each page is indexed on its own**.
+  Documents in the results became 50 percent younger on average. The price was twice the machines. Why was that a good trade?
+predict:
+  q: |
+    You have crawled 1 billion pages. Today you crawl 1 million more, and many of them link to old pages or copy them.
+    Why can you not simply add 1 million entries to the index and stop there?
+  a: |
+    Because a page changes facts about **other** pages. A new page may be the better copy of an old one, so the old entry must be replaced.
+    Its links change the link signals of the pages that it points to. So a small input can touch rows anywhere in a huge store.
+    A batch system must rescan everything. An incremental system must update several rows safely, which needs transactions.
+layers:
+  child: |
+    Robots walk through a giant library all day and write down which book contains which word. When you ask a question, helpers look
+    in those notes, not in the books. A quick helper picks a thousand books. A careful helper reads a few of them and chooses the best ten.
+  client: |
+    Google does three separate jobs. It collects pages, organises them, and answers questions. The first two happen before you ask.
+    When you ask, cheap checks remove almost everything, and expensive checks examine only the few pages left. That is why it is both fast and good.
+  engineer: |
+    Four subsystems on different clocks: a politeness-bound crawler, an incremental indexing pipeline over Bigtable, a tiered document-sharded serving
+    path, and a ranking cascade in which cost per document rises as the candidate set shrinks. Behavioural data feeds back into ranking.
+diagram:
+  caption: Pages flow along the top, all day. Questions flow along the bottom, in milliseconds
+  nodes:
+    - { id: web, label: The web, x: 0, y: 0, kind: external }
+    - { id: crawl, label: Crawler, sub: polite and prioritised, x: 1, y: 0, kind: compute }
+    - { id: repo, label: Page repository, sub: rows by URL, x: 2, y: 0, kind: store }
+    - { id: build, label: Index builder, sub: one page at a time, x: 3, y: 0, kind: compute }
+    - { id: index, label: Index tiers, x: 4, y: 0, kind: store }
+    - { id: clicks, label: Click history, x: 1, y: 1, kind: store }
+    - { id: user, label: Searcher, x: 0, y: 2, kind: actor }
+    - { id: front, label: Query service, x: 1, y: 2, kind: service }
+    - { id: rank, label: Heavy rankers, x: 2, y: 2, kind: compute }
+    - { id: leaf, label: Index shards, sub: cheap scoring, x: 4, y: 2, kind: service }
+  edges:
+    - { from: web, to: crawl, label: fetch }
+    - { from: crawl, to: repo }
+    - { from: repo, to: build, label: change event }
+    - { from: build, to: index }
+    - { from: index, to: leaf, label: loaded into }
+    - { from: user, to: front, label: query }
+    - { from: front, to: rank }
+    - { from: rank, to: leaf, label: ask all shards }
+    - { from: front, to: clicks, dashed: true }
+    - { from: clicks, to: rank, dashed: true, label: signal }
+  steps:
+    - { focus: [web, crawl], say: "The crawler chooses *which* URL to fetch next, and limits how often it visits one host." }
+    - { focus: [crawl, repo, build], say: "Saving a page marks the row as changed. That change starts the indexing work for this page." }
+    - { focus: [build, index], say: "The builder picks one main copy among duplicates, extracts signals, and writes the index." }
+    - { focus: [user, front, leaf], say: "A query is rewritten and sent to the shards. Each returns only its best few matches, with cheap scores." }
+    - { focus: [leaf, rank], say: "Expensive models then rescore a small list. They would be far too slow for all matches." }
+    - { focus: [front, clicks, rank], say: "What people click becomes a signal for later. This loop is powerful, and it can fool itself." }
+sections:
+  - h: "Crawling: the web is larger than your budget"
+    md: |
+      Fetching is easy. **Choosing** is hard. The list of known but not yet fetched URLs is called the *frontier*. Three forces shape it:
+
+      - **Politeness.** One host may receive only so many requests at once. So a fast crawler needs many hosts in progress, not many threads on one host.
+      - **Value.** A news home page changes every minute. A 2009 forum thread never does. Revisit by expected change and importance.
+      - **Traps.** A calendar with a "next month" link has infinite pages. Limit depth and URL patterns for each host.
+
+      Then come copies. Google's 2007 paper on near-duplicates turned each page into a 64-bit **SimHash**. Similar pages get similar bits.
+      On 8 billion pages, two pages whose fingerprints differ in **at most 3 bits** could reasonably be called near-duplicates.
+
+      Crawling and indexing are different permissions. `robots.txt` controls **fetching**. A `noindex` tag controls **appearing in results**, and Google must fetch the page to read it.
+      There is also a size limit. In a March 2026 post, Google said that Googlebot reads up to **2 MB** of one URL. PDF files get 64 MB.
+  - h: "Indexing: from a nightly batch to one page at a time"
+    md: |
+      The old system was a chain of MapReduce jobs. Its delay was the length of the whole chain, even for one page. The replacement, called **Caffeine**, runs on
+      **Percolator**, described in a 2010 paper. It adds two things to Bigtable, which itself has only single-row transactions:
+
+      1. **Transactions across rows**, with snapshot isolation. A client writes locks into the rows and names one lock as the **primary**.
+         The transaction is committed at the moment when the primary lock is replaced by a write record.
+      2. **Observers.** Code that runs when a column changes. Saving a page triggers parsing, which triggers clustering of duplicates, and so on.
+
+      No central coordinator remembers the transaction. If a client dies, the next reader that meets an old lock looks at the **primary** row and finishes or
+      cancels the work.
+    reveal:
+      q: Percolator is slower and costs more per page than MapReduce. When is the old batch system still the better choice?
+      a: |
+        When a large share of the data changes in each run. Percolator makes many small remote calls per page. A batch job streams data
+        from disk in order. If you reprocess everything anyway, for example after changing the parser, batch wins. Incremental wins when changes are a small part of the store.
+  - h: "Serving: do almost no work per document"
+    md: |
+      The index is split by document, and every shard answers every query. The neighbouring lesson on search design covers why. At this scale, three more ideas matter:
+
+      - **Tiers.** Put the documents most likely to be useful in a small, fast tier. Go to the large tier only if the small one gives too few good results.
+      - **Early termination.** Store the maximum possible score for each block of a posting list. If a block cannot beat the current tenth-best result, skip it without reading it.
+        This idea is known as *block-max WAND*.
+      - **Caching has a ceiling.** Google has said for years that about 15 percent of daily queries have never been seen before. No result cache can answer those.
+  - h: "Ranking is a cascade"
+    md: |
+      | Stage | Documents | Cost of each | Typical signals |
+      |---|---|---|---|
+      | Retrieve | billions to thousands | almost zero | word match, stored page quality |
+      | Score | thousands to hundreds | small | links, freshness, click history |
+      | Rerank | tens | large | language models that read the text |
+
+      The numbers are rough, but the shape is universal: **cost per document rises while the number of documents falls**. The same shape works for RAG.
+      The weakness is clear too. A page that the first stage misses can never be rescued by the best model.
+
+      **PageRank** counts links as votes, where a vote from an important page is worth more. It is computed before any query, so it is free at query time.
+      Clicks are stronger and more dangerous. In the US antitrust trial, Google's vice president of Search described **Navboost**, a system that uses about 13 months of click data. But people click
+      the top result partly *because it is on top*. If you use raw click rate as quality, today's winner stays the winner.
+real:
+  name: Caffeine and Percolator
+  md: |
+    Google moved web indexing to Caffeine in 2010. The Percolator paper (Peng and Dabek, OSDI 2010) reports that the average document went through the new pipeline
+    about **100 times faster** than before, and that the average age of documents in search results fell by **50 percent**. It is honest about the price: Caffeine used
+    about **twice the resources** of the old system for the same crawl rate. Google paid for freshness with hardware, on purpose.
+numbers:
+  - { n: "5 trillion+/year", what: "searches, by Google's own figure in early 2025; about 160,000 a second on average" }
+  - { n: "15%", what: "daily queries that Google says it has never seen before" }
+  - { n: "2 MB", what: "how much of one HTML page Googlebot reads (Google, March 2026)" }
+  - { n: "64 bits, distance 3", what: "near-duplicate rule in Google's 2007 SimHash paper" }
+  - { n: "2× cost, 50% fresher", what: "the Caffeine trade, in the 2010 Percolator paper" }
+say: |
+  "I split search into work done before the question and work done after it. Before: a crawler picks URLs by value and expected change, with a limit per host. Each saved page
+  triggers indexing on its own. Google moved from batch jobs to this model in 2010 with Percolator, which adds multi-row transactions to Bigtable. Results became fresher,
+  at about twice the cost. After: the query goes to all document shards, in tiers, and each shard skips blocks that cannot reach the top. Then a cascade ranks. Cheap signals cut
+  billions to thousands, and heavy language models read only tens. The main risks are recall in the first stage, the slowest shard, and click feedback, which must be corrected for position."
+traps:
+  - "Saying \"Google searches the web when you press Enter\". It searches an index that was built earlier."
+  - "Describing Search as PageRank. It is one old signal among many, and it does not depend on the query."
+  - "Using a language model to score every match. Do the multiplication first. It needs tens of times more hardware than reranking a short list."
+  - "Blocking a page in `robots.txt` to remove it from results. The crawler can then never read the `noindex` tag."
+  - "Treating clicks as pure truth. Position causes clicks."
+cards:
+  - { q: "Which new ability did Percolator add to Bigtable, and why did indexing need it?", a: "Multi-row transactions. One new page can change duplicates and links in many other rows." }
+  - { q: "In Percolator, what exactly makes a transaction committed?", a: "Replacing the primary lock with a write record. All other rows can be finished later." }
+  - { q: "What did Caffeine cost, and what did it buy?", a: "About twice the resources, for documents that were 50 percent younger on average in results." }
+  - { q: "`robots.txt` or `noindex`: which one removes a page from results?", a: "`noindex`. The page must stay crawlable so that the tag can be read." }
+  - { q: "Why does a ranking cascade exist?", a: "Good models are too expensive for all matches. Cheap stages shrink the list so that the costly stage sees only tens." }
+  - { q: "What can the reranker never fix?", a: "A good document that the first retrieval stage did not return." }
+  - { q: "What is position bias?", a: "Results get clicks because they are high on the page, not only because they are good." }
+links:
+  - { t: "Large-scale Incremental Processing Using Distributed Transactions and Notifications (Percolator, 2010)", u: "https://research.google/pubs/large-scale-incremental-processing-using-distributed-transactions-and-notifications/" }
+  - { t: "Inside Googlebot (Google Search Central, March 2026)", u: "https://developers.google.com/search/blog/2026/03/crawler-blog-post" }
+  - { t: "Block Search indexing with noindex", u: "https://developers.google.com/search/docs/crawling-indexing/block-indexing" }
+games:
+  - id: percolator-crash
+    type: trace
+    title: The client died in the middle of the commit
+    level: 5
+    prompt: "Follow a Percolator transaction whose client crashes. There is no coordinator to ask. The rows must tell the whole story."
+    setup: |
+      Transaction T marks page **A** as the main copy and page **B** as its duplicate. It writes both rows.
+
+      - Start timestamp: `10`. T writes its data and a lock at timestamp 10 in both rows. The lock in A is the **primary**. The lock in B says "my primary is A".
+      - T gets commit timestamp `15`.
+      - In row A, it replaces the lock with a write record: `at 15 → data from 10`.
+      - The client process dies. Row B still holds its lock.
+    steps:
+      - q: "Is T committed?"
+        a: ["Yes"]
+        options: ["Yes", "No", "Only for row A"]
+        why: "The commit point is the write record in the primary row. Row B is only unfinished housekeeping."
+      - q: "A reader with start timestamp 20 reads row B and finds the lock from timestamp 10. What must it do first?"
+        a: ["Check the primary row A"]
+        options: ["Return the older version of B", "Check the primary row A", "Delete the lock in B", "Wait until the client returns"]
+        why: "The lock may belong to a committed transaction. Returning old data could show A as changed and B as unchanged, which breaks the snapshot."
+      - q: "It finds the write record in A. It now repairs row B. Which commit timestamp does it write there?"
+        a: ["15"]
+        why: "It rolls T **forward** with T's own commit timestamp. Using a new timestamp would make one transaction appear at two moments."
+      - q: "Another reader has start timestamp 12. After the repair, does it see T's data in B?"
+        a: ["No"]
+        options: ["Yes", "No"]
+        why: "T committed at 15, which is after this reader's snapshot at 12. It correctly sees the older version."
+      - q: "Now change the story. The client dies **before** it touches the primary lock, so both locks remain and the client is known to be dead. A reader wants to cancel T. Which row's lock must it remove first?"
+        a: ["A"]
+        options: ["A", "B"]
+        why: "Commit and cancel must compete for the same single row. Bigtable makes changes to one row atomic, so only one side can win. If you clean B first, a client that was only slow could still commit A."
+    why: "Percolator turns a multi-row question into a single-row question: *what does the primary row say?* That is how it lives without a coordinator."
+    hint: One row decides the fate of the whole transaction.
+  - id: polite-crawler
+    type: code
+    title: Write the polite crawler
+    level: 4
+    prompt: |
+      Your crawler makes **one fetch per second**, starting at second 0. Each page is `[url, host, priority]`.
+      After a fetch from a host at second `t`, the next fetch from **that host** may happen at `t + gap` or later.
+
+      At each second, fetch the highest-priority page among hosts that are ready. If priorities are equal, take the page that is earlier in the input. If no host is ready, do nothing in that second.
+      Return `[second, url]` pairs in order. `gap` is at least 1.
+    fn: crawlOrder
+    starter: |
+      function crawlOrder(pages, gap) {
+        // return [[second, url], ...]
+        return []
+      }
+    tests:
+      - { in: [[["a1", "a", 9], ["a2", "a", 8], ["b1", "b", 5]], 3], out: [[0, "a1"], [1, "b1"], [3, "a2"]] }
+      - { in: [[], 5], out: [] }
+      - { in: [[["x", "h1", 1], ["y", "h2", 1]], 2], out: [[0, "x"], [1, "y"]] }
+      - { in: [[["a1", "a", 1], ["a2", "a", 7], ["a3", "a", 3]], 1], out: [[0, "a2"], [1, "a3"], [2, "a1"]] }
+      - { in: [[["a1", "a", 9], ["a2", "a", 9], ["b1", "b", 1], ["c1", "c", 2]], 2], out: [[0, "a1"], [1, "c1"], [2, "a2"], [3, "b1"]] }
+      - { in: [[["a1", "a", 9], ["a2", "a", 8], ["a3", "a", 7], ["b1", "b", 6], ["b2", "b", 5], ["c1", "c", 1]], 4], out: [[0, "a1"], [1, "b1"], [2, "c1"], [4, "a2"], [5, "b2"], [8, "a3"]] }
+    solution: |
+      function crawlOrder(pages, gap) {
+        const queues = new Map()
+        pages.forEach(([url, host, pr], i) => {
+          if (!queues.has(host)) queues.set(host, { items: [], ready: 0 })
+          queues.get(host).items.push({ url, pr, i })
+        })
+        const before = (a, b) => b.pr - a.pr || a.i - b.i
+        for (const q of queues.values()) q.items.sort(before)
+        const out = []
+        let t = 0
+        while (out.length < pages.length) {
+          let best = null, soonest = Infinity
+          for (const q of queues.values()) {
+            if (!q.items.length) continue
+            soonest = Math.min(soonest, q.ready)
+            if (q.ready <= t && (!best || before(q.items[0], best.items[0]) < 0)) best = q
+          }
+          if (!best) { t = soonest; continue }
+          out.push([t, best.items.shift().url])
+          best.ready = t + gap
+          t++
+        }
+        return out
+      }
+    python: |
+      import heapq
+
+      def crawlOrder(pages, gap):
+          queues = {}
+          for i, (url, host, pr) in enumerate(pages):
+              heapq.heappush(queues.setdefault(host, []), (-pr, i, url))
+          ready = [(q[0][0], q[0][1], h) for h, q in queues.items()]   # hosts we may visit now
+          heapq.heapify(ready)
+          waiting, out, t = [], [], 0                                  # hosts by the time they are ready
+          while ready or waiting:
+              while waiting and waiting[0][0] <= t:
+                  _, h = heapq.heappop(waiting)
+                  heapq.heappush(ready, (queues[h][0][0], queues[h][0][1], h))
+              if not ready:
+                  t = waiting[0][0]
+                  continue
+              _, _, h = heapq.heappop(ready)
+              out.append([t, heapq.heappop(queues[h])[2]])
+              if queues[h]:
+                  heapq.heappush(waiting, (t + gap, h))
+              t += 1
+          return out
+    hints:
+      - "Keep one queue per host, sorted by priority. Only the first page of each host can be next."
+      - "Store for each host the second at which it becomes ready."
+      - "When nobody is ready, jump to the earliest ready time instead of counting seconds one by one."
+    complexity: "JavaScript version: O(n log n + n·h) for h hosts. Python version with two heaps: O(n log n)."
+    say: |
+      "Priority alone would hit one popular host again and again. So I keep two structures: per-host queues ordered by priority, and the time when each host may be visited again. A host moves from
+      waiting to ready when its time comes. This is the classic two-level crawl frontier, and at scale I shard it by host so that politeness needs no shared lock."
+    why: "This is the core of a real crawl frontier. Politeness is a property of the **host**, so the host is the unit of scheduling and of sharding."
+  - id: reranker-bill
+    type: estimate
+    title: 'What does "just use the big model" cost?'
+    level: 4
+    prompt: |
+      Assume 5 trillion searches a year, spread over 365 days, and a peak of **2 times** the average. A result cache answers **35 percent** of searches. For every other search, a language model reranks the top **30** documents.
+      Scoring one document takes **0.5 ms** of one accelerator.
+
+      You run **three equal regions**. If one of them is lost at peak, the other two must carry all searches and still be only **50 percent** busy, so that queues stay short. How many accelerators do you buy in total?
+    calc: "5e12/(365*86400) * 2 * 0.65 * 30 * 0.0005 / 0.5 * 3/2"
+    answer: 9275
+    unit: accelerators
+    within: 1.2
+    steps:
+      - "Peak rate: `5e12 / 31,536,000 × 2 ≈ 317,000` searches a second."
+      - "After the cache: `317,000 × 0.65 ≈ 206,000` a second."
+      - "Work: `206,000 × 30 × 0.0005 s ≈ 3,092` accelerator-seconds each second."
+      - "At 50 percent busy: `≈ 6,183`. This must fit into **two** regions."
+      - "Three regions: `6,183 × 3/2 ≈ 9,275`."
+    why: "Without the cascade, scoring 1,000 documents instead of 30 would need more than 300,000. That is why the shape of the cascade is a budget decision. Many people forget the last step: spare capacity for a lost region adds half again. A larger cache helps less than it seems, because so many queries are new."
+    hint: The two regions that survive must hold the full amount. How much does the third one add?
+  - id: clicks-lie
+    type: bug
+    title: The winner that never loses
+    level: 5
+    lang: python
+    prompt: |
+      This job makes a click feature for ranking. Since launch, the order of popular queries has almost frozen. Better new pages that are tested in position 8 never rise, although people who notice them like them.
+      `EXAMINED[p]` is the measured share of people who even look at position `p`. Which line causes the problem?
+    code: |
+      EXAMINED = {1: 0.95, 2: 0.70, 3: 0.50, 8: 0.10}
+
+      def click_feature(log, prior=20):
+          clicks, chances = Counter(), Counter()
+          for row in log:
+              if row.position not in EXAMINED:
+                  continue
+              key = (row.query, row.url)
+              clicks[key] += int(row.clicked)
+              chances[key] += 1
+          return {k: (clicks[k] + 1) / (chances[k] + prior) for k in chances}
+    bug: "        chances[key] += 1"
+    fix: |
+      Count the chance that the result was seen, not that it was shown:
+      ```python
+      chances[key] += EXAMINED[row.position]
+      ```
+    why: |
+      Take two pages. Page X is shown 1,000 times in position 1 and gets 300 clicks. Page Y is shown 1,000 times in position 8 and gets 60. Raw rates say X wins, 30 percent against 6.
+      Per person who **looked**, X gets `300 / 950 = 32 percent`, and Y gets `60 / 100 = 60 percent`. The old formula rewards the position it assigned yesterday.
+      The prior is a separate, useful thing: it stops a page with 2 views and 2 clicks from jumping to the top.
+    hint: One table is loaded and then used only to skip rows.
+  - id: staging-in-results
+    type: choice
+    title: The staging site in the search results
+    level: 4
+    prompt: |
+      A client's staging site was public for a month. Its pages now appear in Google. A developer adds `noindex` to every page and, on the same day, adds `Disallow: /` to `robots.txt`.
+      Three weeks later, bare URLs with no description are still in the results. The site must stay reachable for testers without a login. What do you change?
+    options:
+      - { t: "Remove the `Disallow` rule and keep `noindex` until the pages are gone", ok: true, why: "Google must fetch a page to see `noindex`. The two rules cancel each other: the fetch ban hides the instruction to drop the page." }
+      - { t: "Remove `noindex` and keep the `Disallow` rule for some more weeks", why: "Blocking the fetch does not remove a known URL. It can still be listed when other pages link to it." }
+      - { t: "Move the `noindex` rule into the `robots.txt` file itself", why: "Google does not support `noindex` in `robots.txt`. It must be a meta tag or an HTTP header." }
+      - { t: "Send a sitemap of the production site so that it outranks staging", why: "A sitemap suggests URLs to crawl. It does not remove other URLs." }
+    why: "**Crawl permission and index permission are different systems.** For a staging site, a login is the proper protection, because `noindex` only hides pages from search engines that respect it."
+    hint: How would the crawler learn that the page says `noindex`?
+  - id: explain-enterprise-search
+    type: explain
+    title: "\"Why is our own search not like Google?\""
+    level: 4
+    audience: The chief operating officer of an insurance company with 400,000 internal documents
+    seconds: 90
+    prompt: "She says: \"Google finds anything in the whole web in half a second. We have far fewer documents, and our search is useless. Is our tool just bad?\" Answer out loud."
+    rubric:
+      - Agrees with her experience before explaining
+      - Gives a real reason that small collections are harder, such as few links, few clicks, or the need for the one right document
+      - Mentions that internal results must respect permissions
+      - Uses no jargon without explaining it
+      - Proposes a small, measurable first step
+    model: |
+      "You are right, and it is not only the tool. Google has two things that we do not. Millions of people link and click, and that tells Google which page is good. And for most questions, a hundred
+      pages would do. Here, one policy document is correct, five old versions look the same, and nobody has marked which is current. Our search must also hide what a person may not see. So I would not start by buying a
+      new product. I would collect 100 real questions from your teams and write down the right document for each. Then we remove old versions, use the titles and owners we already have, and measure how often the right one is in the
+      first three. In two weeks you will see one number, and we can decide from that."
+    why: "Scale is an advantage for ranking, not only a burden. The strong answer moves from excuses to a test set."

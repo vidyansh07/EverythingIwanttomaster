@@ -1,0 +1,351 @@
+id: ml-embeddings
+track: machine-learning
+title: Embeddings and similarity
+minutes: 35
+hook: |
+  A support team switches to a better embedding model on Monday. New tickets are stored with the new model. Two million
+  old tickets keep their old vectors. Both models return 1,024 numbers, so the database accepts everything and logs no
+  error. By Friday, agents say that search "forgot last year". **Every similarity score was computed correctly, between
+  numbers that had nothing to do with each other.**
+predict:
+  q: |
+    Two good models each turn the same sentence into 1,024 numbers. Why can you not compare a vector from one model with
+    a vector from the other, even though the length matches?
+  a: |
+    Because the axes have no fixed meaning. Training only controls how vectors sit **relative to each other** inside one
+    model. Rotate every vector in a model by the same angle and every similarity stays the same, so nothing pins
+    dimension 7 to one meaning. Two training runs end in two unrelated coordinate systems.
+layers:
+  child: |
+    Imagine a big map where every toy has a place. Cars are near trucks, and dolls are near teddies. To find a toy like
+    yours, you look at what is close by. If someone draws a new map, the old places are wrong. You must move all the toys.
+  client: |
+    We turn each document into a point on a map, so that documents about the same thing sit close together. Search then
+    means "find the nearest points", even if the words differ. The map learns closeness from examples, so we must choose
+    examples that match what your staff call "similar". When we change the map, every document must be placed again.
+  engineer: |
+    An embedding is a learned function to a vector space in which a chosen score, usually cosine or dot product, agrees with the
+    training pairs. The positives define what "similar" means, and the negatives define the resolution. Scores are only
+    comparable within one model version, one input format and one scoring function, and they are not probabilities.
+diagram:
+  caption: Changing the embedding model without mixing two coordinate systems
+  nodes:
+    - { id: docs, label: Document store, sub: source text, x: 0, y: 1, kind: store }
+    - { id: old, label: Model v1, x: 1, y: 0, kind: compute }
+    - { id: new, label: Model v2, x: 1, y: 2, kind: compute }
+    - { id: iold, label: Index v1, sub: v1 vectors only, x: 2, y: 0, kind: store }
+    - { id: inew, label: Index v2, sub: v2 vectors only, x: 2, y: 2, kind: store }
+    - { id: router, label: Search service, sub: picks one version, x: 3, y: 1, kind: service }
+    - { id: user, label: Support agent, x: 4, y: 1, kind: actor }
+  edges:
+    - { from: docs, to: old, label: live writes }
+    - { from: docs, to: new, label: backfill + live }
+    - { from: old, to: iold }
+    - { from: new, to: inew }
+    - { from: user, to: router }
+    - { from: router, to: iold, label: today }
+    - { from: router, to: inew, label: after cutover, dashed: true }
+  steps:
+    - { focus: [docs], say: "Keep the **source text**. A vector cannot be converted reliably into another model's vector, so the text is what makes a change possible." }
+    - { focus: [docs, old, iold], say: "Model v1 keeps serving. Live writes continue to reach index v1, so a rollback loses nothing." }
+    - { focus: [new, inew], say: "Model v2 fills a **separate** index: first live writes, then the backlog of old documents." }
+    - { focus: [router, iold, inew], say: "For a test set of queries, search both indexes and compare the results with human judgements. Do not compare raw scores between versions." }
+    - { focus: [router, inew, user], say: "Cut over. The service must embed the query with v2 **and** read index v2 in one switch. A thresholds file for v2 goes with it." }
+sections:
+  - h: The training pairs decide what "similar" means
+    md: |
+      Most embedding models learn by **contrast**. Take a pair that belongs together (the positive) and some that do not
+      (the negatives). Move the positive closer and push the negatives away. The common loss, InfoNCE, is a
+      multiple-choice question: *which of these candidates is the true partner?*
+
+      `loss = -log( exp(s(q, d+)/T) / sum over all candidates exp(s(q, d)/T) )`
+
+      `T` is the temperature. A small `T` puts most of the push on the hardest negatives.
+
+      So "similar" is not a fact about text. It is whatever your pairs said:
+
+      | Positive pair used in training | What "close" means afterwards |
+      |---|---|
+      | Question and the passage that answers it | Useful answer |
+      | Two sentences with the same meaning | Paraphrase |
+      | Two products viewed in one session | Substitute |
+      | Two products bought in one order | Goes together |
+
+      A phone and its case are far apart in row three and close in row four. If a client says "the similar items are bad",
+      ask which row they expected.
+  - h: Negatives set the resolution
+    md: |
+      In-batch training uses the other pairs in the batch as negatives. That is cheap, but random negatives are easy. A
+      model that only had to tell tax law from football learns "tax law" and stops. It never learns to separate the 2023
+      rule from the 2024 rule.
+
+      **Hard negatives** fix this: items that score high but are wrong. Take them from keyword search or from the
+      previous version of the model. The danger is the **false negative**, a good match that nobody labelled. If you push it away, you teach
+      the model a mistake. So check a sample by hand, and drop candidates that score almost as high as the positive.
+    reveal:
+      q: Your model finds the right topic but the wrong product version. Would a model with twice as many dimensions help?
+      a: |
+        Probably not. Nothing in training rewarded it for separating versions, so extra dimensions have no reason to
+        encode them. Add pairs in which the same page for another version is the negative. Or do not ask the
+        embedding at all: store the version as metadata and filter on it.
+  - h: Cosine, dot product and length
+    md: |
+      **Dot product** uses direction and length. **Cosine** divides the lengths away. For vectors of length 1, all three
+      common measures give the same order, because `|a - b|² = 2 - 2·cos(a, b)`.
+
+      For vectors that are *not* normalised, the choice matters. Length often carries something, such as popularity in a
+      recommender. Use the score that the model was trained with, as stated in its documentation.
+
+      There is a subtle trap. If a model was trained with a plain dot product, you can stretch one axis of the queries and
+      shrink the same axis of the items. Every dot product stays the same, so the training loss may not care. Every cosine changes. A 2024
+      paper from Netflix researchers showed that cosine on such models can give arbitrary results. You will reproduce it
+      by hand in a game below.
+  - h: A score is not a probability
+    md: |
+      A cosine of 0.82 does not mean "82 percent similar". In many text models even unrelated texts score well above zero.
+      The useful range differs by model, language and text length.
+
+      1. **Rank** with the score. That is what it was trained for.
+      2. If you need a cut-off, choose it from labelled pairs *for this model and this data*, then choose it again after
+         every model change.
+      3. Know the blind spots. "Refund approved" and "refund not approved" share almost every word and topic, so they are
+         often close. Part numbers and error codes need keyword search next to the vectors.
+      4. Respect the input format. Some retrieval models expect a different prefix for a query and for a document. If you forget it, there is
+         no error, only worse results.
+  - h: Changing the model or the size
+    md: |
+      Store the model name, version, prefix and size next to each vector. To change any of them, build a second index and switch
+      queries and index together, as in the diagram.
+
+      Some models are trained so that the first 256 of their numbers already form a usable embedding (**Matryoshka**
+      training). For those you may cut the vector, then **normalise it again**. With an ordinary model, the first 256
+      numbers are just an arbitrary part, and quality can drop sharply.
+
+      ```python
+      def shorten(v, k):
+          v = v[:k]                      # only for a model trained for this
+          return v / np.linalg.norm(v)   # a cut vector no longer has length 1
+      ```
+real:
+  name: "Airbnb: the negatives had to come from the same city"
+  md: |
+    Airbnb's 2018 work treats a search session like a sentence and each clicked listing like a word. It learned vectors for
+    4.5 million listings from more than 800 million click sessions. Two changes to the standard recipe carried the lesson. Guests
+    usually search one place at a time, so random negatives were mostly in **other** markets, and the model could win by learning
+    only geography. They added negatives from the same market. They also kept the listing that was finally booked as a
+    positive at every step, because a booking matters more than a click. The paper reports a 21 percent higher
+    click-through rate in the test on similar-listing recommendations.
+numbers:
+  - { n: "2 − 2·cos", what: "squared distance between two vectors of length 1, so all three measures rank alike" }
+  - { n: 4.5M / 800M, what: "listings and click sessions behind Airbnb's 2018 listing embeddings" }
+  - { n: "4 KB", what: "one 1,024-dimension vector in 32-bit floats, before any index overhead" }
+say: |
+  "An embedding maps text to a vector so that a simple score agrees with the training pairs. So my first question is what
+  the pairs were, because that defines similar: same meaning, answers the question, or bought together. The negatives
+  define how fine the distinctions are, so if the model confuses near neighbours I mine hard negatives and check them for
+  false ones. I use the score the model was trained with, and I treat it as a ranking, not a probability. Any threshold
+  comes from labelled data. The main production risk is changing models: vectors from two versions are not comparable, so I
+  build a second index, compare on a judged query set, and switch the query model and the index together."
+traps:
+  - "Mixing vectors from two models because the dimensions match. There is no error, only bad results."
+  - "Copying a threshold such as 0.8 from a blog post or from the previous model."
+  - "Saying \"cosine is always better than dot product\". It depends on how the model was trained."
+  - "Asking the embedding to handle what a filter does exactly: version, language, customer, date."
+cards:
+  - { q: "What defines \"similar\" for an embedding model?", a: "The positive pairs it was trained on. The negatives define how fine the distinctions are." }
+  - { q: "When do cosine, dot product and Euclidean distance rank items the same way?", a: "When all vectors have length 1, because the squared distance is 2 − 2·cos." }
+  - { q: "What is a hard negative, and what is its danger?", a: "A wrong item that scores high. It may be a good match that nobody labelled, so training pushes a correct answer away." }
+  - { q: "Why are vectors from two models not comparable?", a: "Training fixes only relative positions inside one model. Each model has its own coordinate system." }
+  - { q: "What must you do after cutting a Matryoshka vector to 256 numbers?", a: "Normalise it again, and check retrieval quality at that size." }
+  - { q: "Cosine 0.82: is it a match?", a: "Unknown. Scores are not probabilities. Set the cut-off from labelled pairs for that model and data." }
+links:
+  - { t: "Airbnb: Listing Embeddings in Search Ranking (2018)", u: "https://medium.com/airbnb-engineering/listing-embeddings-for-similar-listing-recommendations-and-real-time-personalization-in-search-601172f7603e" }
+  - { t: "Is Cosine-Similarity of Embeddings Really About Similarity? (2024)", u: "https://arxiv.org/abs/2403.05440" }
+games:
+  - id: cosine-flips
+    type: trace
+    title: Same model, opposite winner
+    level: 5
+    prompt: "A model was trained with a **plain dot product**. Compute by hand why cosine cannot be trusted on it."
+    setup: |
+      | Vector | Values |
+      |---|---|
+      | Query `q` | (1, 1) |
+      | Item `A` | (4, 1) |
+      | Item `B` | (2, 2) |
+
+      A second training run finds an equally good solution. In it, axis 1 of the query is multiplied by 2 and axis 1 of
+      the items is divided by 2. Axis 2 of the query is divided by 2 and axis 2 of the items is multiplied by 2.
+    steps:
+      - { q: "In run 1, what is the dot product of `q` and `A`?", a: ["5"], why: "`1×4 + 1×1 = 5`. For B it is `1×2 + 1×2 = 4`, so the dot product prefers A." }
+      - { q: "In run 1, which item has the higher **cosine** with `q`?", a: ["B"], options: ["A", "B", "They tie"], why: "B points in exactly the same direction as q, so its cosine is 1. For A it is `5 / (√2 × √17) ≈ 0.86`." }
+      - { q: "In run 2, `q` is (2, 0.5). What is `A` now? Write it as `x, y`.", a: ["2, 2", "2,2", "(2, 2)", "(2,2)"], why: "Axis 1: `4 ÷ 2 = 2`. Axis 2: `1 × 2 = 2`." }
+      - { q: "In run 2, what is the dot product of `q` and `A`?", a: ["5"], why: "`2×2 + 0.5×2 = 5`. The stretch and the shrink cancel. The training loss that uses dot products sees no difference." }
+      - { q: "In run 2, `B` is (1, 4). Which item has the higher cosine with `q`?", a: ["A"], options: ["A", "B", "They tie"], why: "A: `5 / (√4.25 × √8) ≈ 0.86`. B: `4 / (√4.25 × √17) ≈ 0.47`. The winner by cosine flipped, although the model makes the same predictions." }
+      - { q: "You need reliable cosine search from this kind of model. What is the soundest change?", a: ["Normalise the vectors during training, so the loss uses cosine"], options: ["Normalise the vectors during training, so the loss uses cosine", "Normalise the stored vectors after training", "Use Euclidean distance instead of cosine", "Train longer until both runs agree"], why: "The loss must see the measure that you use later. Normalising afterwards is exactly the cosine that just flipped, and longer training cannot choose between two solutions with equal loss." }
+    why: "A plain dot product leaves a free scale on each axis. The loss does not pin it, and cosine depends on it. Match the search score to the training score."
+    hint: "Cosine is the dot product divided by the two lengths."
+  - id: batch-dependent-vector
+    type: bug
+    title: The vector that changes with its neighbours
+    level: 5
+    lang: python
+    prompt: |
+      The same short sentence gets a different vector each night. When it is embedded alone, its search results are good. When
+      it is in a batch with a long document, they are poor. Which line is the cause?
+    code: |
+      def embed(texts):
+          batch = tokenizer(texts, padding=True, truncation=True, return_tensors="pt")
+          with torch.no_grad():
+              hidden = model(**batch).last_hidden_state      # [batch, tokens, dim]
+          mask = batch["attention_mask"].unsqueeze(-1).float()
+          total = hidden.sum(dim=1)
+          count = mask.sum(dim=1).clamp(min=1)
+          pooled = total / count
+          return F.normalize(pooled, dim=-1)
+    bug: "    total = hidden.sum(dim=1)"
+    fix: |
+      Leave out the padding positions before you add:
+      ```python
+      total = (hidden * mask).sum(dim=1)
+      ```
+    why: |
+      Padding fills short texts up to the longest text in the batch. The model still returns a vector for each padding
+      position, and this sum includes them all. A 6-token sentence next to a 500-token document is mostly padding. The
+      division by the true count looks suspicious, but it is right, and `normalize` removes any overall scale anyway. The direction
+      is what is damaged. A good test: embed one text alone and in a mixed batch, and require a cosine above 0.999.
+    hint: What does a 6-token sentence look like after `padding=True` next to a long document?
+  - id: which-lever
+    type: sort
+    title: Retrain, recalibrate, or do not use the vector
+    level: 4
+    prompt: |
+      A client's document search has these problems. The team can label data and fine-tune its embedding model. Which fix
+      goes to the cause?
+    buckets: [Train with better pairs, Choose the cut-off again, Use a filter or keywords, Embed everything again]
+    items:
+      - { t: "Results are on the right topic, but the model mixes up free-text notes about sprains and fractures. The notes carry no codes", b: 0, why: "It never had to separate them in training. Notes on neighbouring injuries are the missing hard negatives." }
+      - { t: "Users must never see documents from another customer", b: 2, why: "This is a rule with a right and wrong answer. Closeness cannot guarantee it." }
+      - { t: "After a full, clean move to a new model, ranking is better, but the \"no match found\" message appears on 60% of searches", b: 1, why: "Ranking is fine. The old cut-off is being applied to a model with another score range." }
+      - { t: "Half of the vectors came from last year's model, and search misses those documents", b: 3, why: "Two coordinate systems are in one index. No setting can repair that." }
+      - { t: "Searching for part `XK-4471-B` returns `XK-4417-B`", b: 2, why: "The two codes look alike to the model. An exact match on the code settles it." }
+      - { t: "\"Similar products\" shows five other phones, but the shop wanted cases and chargers", b: 0, why: "The model learned substitutes. Pairs from the same order teach \"goes together\"." }
+      - { t: "Documents were stored without the prefix that the model's documentation requires", b: 3, why: "The stored vectors were made in the wrong way. The model is fine, but the vectors must be made again." }
+      - { t: "Duplicate detection merges too many tickets that are only related. True duplicates do score higher than those", b: 1, why: "The order is right, and only the line between them is in the wrong place." }
+    why: "Ask first whether the **order** is right. If it is, move the cut-off. If not, ask whether the vectors are valid, then whether the training ever taught this distinction, and whether it should be the vector's job at all."
+  - id: migration-hours
+    type: estimate
+    title: How long until the new index has caught up?
+    level: 4
+    prompt: |
+      You must embed **40 million** documents of **350 tokens** each with a new model. The provider allows **5 million tokens a
+      minute**. Search queries on the new model's shared limit already use 30 percent of it. Meanwhile **1,000 new documents a minute** arrive,
+      and these must be embedded with the new model too. How many **hours** until the backlog is empty?
+    calc: "40e6*350 / (5e6*0.7 - 1000*350) / 60"
+    answer: 74.07
+    unit: hours
+    within: 1.1
+    steps:
+      - "Backlog: `40,000,000 × 350 = 14 billion` tokens."
+      - "Limit left after queries: `5M × 0.7 = 3.5M` tokens a minute."
+      - "New documents take `1,000 × 350 = 0.35M` a minute, which leaves `3.15M` for the backlog."
+      - "`14,000M ÷ 3.15M ≈ 4,444` minutes, or about `74` hours."
+    why: "The simple answer, 14 billion divided by the full 5 million, says 47 hours. You would promise two days and need more than three. In an interview, say what else uses the same limit. Then add that you also pay for two indexes during this time."
+  - id: mine-negatives
+    type: code
+    title: Mine hard negatives without poisoning the data
+    level: 4
+    prompt: |
+      Write `hardNegatives(q, docs, pos, k, margin)`.
+
+      - `q` is a query vector, `docs` is a list of vectors, and `docs[pos]` is the labelled positive.
+      - The score is the dot product.
+      - A document is allowed only if it is not the positive and its score is **at most** `score(positive) - margin`. Anything
+        closer may be an unlabelled good match.
+      - Return the indexes of the `k` highest-scoring allowed documents, best first. For equal scores, the lower index comes first.
+        Return fewer if there are not enough.
+    fn: hardNegatives
+    starter: |
+      function hardNegatives(q, docs, pos, k, margin) {
+        // return a list of indexes
+        return []
+      }
+    tests:
+      - { in: [[1, 0], [[10, 0], [9, 5], [6, 1], [1, 9], [-3, 2]], 0, 2, 2], out: [2, 3] }
+      - { in: [[1, 0], [[5, 0], [5, 1], [4, 0]], 0, 3, 1], out: [2] }
+      - { in: [[1, 1], [[8, 0], [3, 1], [1, 3], [0, 4], [2, 1]], 0, 2, 1], out: [1, 2] }
+      - { in: [[2, 1], [[1, 1], [0, 3], [1, 0]], 1, 1, 0], out: [0] }
+      - { in: [[1], [[1], [5], [9]], 0, 2, 1], out: [] }
+      - { in: [[1, -1, 2], [[1, 1, 1], [5, 1, 2], [0, -3, 3], [4, 0, 3], [2, 2, 4], [-1, 0, 1], [3, -1, 1], [6, 0, 4]], 3, 4, 2], out: [1, 4, 6, 0] }
+    solution: |
+      function hardNegatives(q, docs, pos, k, margin) {
+        const score = d => d.reduce((s, x, i) => s + x * q[i], 0)
+        const limit = score(docs[pos]) - margin
+        return docs
+          .map((d, i) => [score(d), i])
+          .filter(([s, i]) => i !== pos && s <= limit)
+          .sort((a, b) => b[0] - a[0] || a[1] - b[1])
+          .slice(0, k)
+          .map(([, i]) => i)
+      }
+    python: |
+      def hardNegatives(q, docs, pos, k, margin):
+          score = lambda d: sum(a * b for a, b in zip(q, d))
+          limit = score(docs[pos]) - margin
+          allowed = [(-score(d), i) for i, d in enumerate(docs) if i != pos and score(d) <= limit]
+          return [i for _, i in sorted(allowed)[:k]]
+    hints:
+      - "Compute the score of the positive first. It gives you the upper limit for all the others."
+      - "Filter before you sort. The positive itself passes the limit when the margin is 0, so exclude it by index."
+      - "Sort by score from high to low, then by index from low to high, and take the first k."
+    complexity: "O(n·d + n log n) time, O(n) space. A heap of size k gives O(n·d + n log k)."
+    say: "I score all documents, remove everything that is close to the positive or above it, and take the hardest of the rest. The margin removes likely false negatives. It has a cost: it also hides the cases where the model ranks a truly wrong item above the right one, so I send a sample of those to a human."
+    why: "Hard negatives teach fine distinctions, and the margin protects against teaching mistakes. For millions of documents, an approximate index gives the candidates and this rule filters them."
+  - id: forgot-last-year
+    type: sim
+    title: "Incident: \"search forgot last year\""
+    level: 5
+    role: Forward deployed engineer at a support-software client
+    prompt: "Five days after a model upgrade, agents cannot find old tickets. No alarm fired. The head of support is on the call."
+    meters:
+      - { id: quality, label: Search quality, start: 35 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "Latency and error rate are normal. The index holds 2.1 million vectors, all with 1,024 numbers. An engineer suspects the index settings. What do you check first?"
+        choices:
+          - { t: "Take ten known old tickets, embed their exact text with the live model, and compare with the stored vectors", to: s2, fx: { trust: 5 }, say: "The same text should score about 1.0 with itself. Old tickets score about 0.02. New ones score 1.0. The stored vectors are from another model." }
+          - { t: "Raise the index's search width to improve recall", to: s1b, fx: { trust: -10 }, say: "Latency doubles. An exact scan gives the same bad results, so the index was never the problem." }
+          - { t: "Lower the similarity cut-off so that old tickets pass", to: s1b, fx: { quality: -10, trust: -10 }, say: "Old tickets now appear, but in random order. Agents see nonsense at the top." }
+      s1b:
+        text: "An hour is gone and nothing is better. The head of support asks: \"Do you know what is wrong, or are you guessing?\""
+        choices:
+          - { t: "\"I was guessing. I will now test whether old tickets even match themselves\"", to: s2, fx: { trust: 5 }, say: "They score 0.02 with their own text. In five minutes you have a cause and proof." }
+          - { t: "\"The new model needs time to learn your data\"", to: fail, fx: { trust: -40 }, say: "It learns nothing in production. Two weeks later their own engineer finds the mixed index, and your explanation." }
+      s2:
+        text: "Cause found: 2 million vectors from v1 and 100,000 from v2 in one index, and queries use v2. Embedding everything again takes about 20 hours. Agents are working now. What do you do first?"
+        choices:
+          - { t: "Go back to v1 for queries, and embed the 100,000 new tickets with v1", to: s3, fx: { quality: 35, trust: 15 }, say: "It takes one hour. All tickets are in one coordinate system again. Quality is back to last week's level." }
+          - { t: "Start the 20-hour job in place, overwriting old vectors with v2 ones", to: s2b, fx: { trust: -10 }, say: "Search gets better hour by hour, but nobody can say which tickets are findable, and there is no way back." }
+          - { t: "Search with both models in the mixed index, and merge by score", to: s2b, fx: { quality: 5, trust: -10 }, say: "Each query vector still meets 'foreign' vectors, and the two score ranges cannot be compared. Results are a little better and impossible to explain." }
+      s2b:
+        text: "The head of support wants one clear statement: when can agents trust the search?"
+        choices:
+          - { t: "\"In one hour, on the old model. We then prepare the upgrade next to it, without touching the live index\"", to: s3, fx: { quality: 35, trust: 10 }, say: "You stop the in-place job. The old vectors are restored from yesterday's snapshot, and v1 serves again." }
+          - { t: "\"Tomorrow evening, when the job is finished\"", to: partial, fx: { quality: 25, trust: -20 }, say: "It does finish. The team lost another day, with no test that v2 is better for them." }
+      s3:
+        text: "Stable on v1. The client still wants the better model. How do you upgrade?"
+        choices:
+          - { t: "Fill a separate v2 index, compare both on 200 judged queries, and switch query model and index together", to: s4, fx: { quality: 15, trust: 10 }, say: "v2 finds the right ticket in the top five for 83% of queries, against 71% before. Now the upgrade has a number." }
+          - { t: "Fill a separate v2 index, and switch when its average score is higher than v1's", to: cutoff, fx: { trust: -15 }, say: "Average scores are 0.71 against 0.48. That only shows that the two models have different ranges, not that results are better." }
+      s4:
+        text: "On the day of the switch, someone notices the setting `min_score: 0.45`, tuned for v1. What now?"
+        choices:
+          - { t: "Set it again from the 200 judged queries on v2, and ship it with the switch", to: win, fx: { quality: 10, trust: 10 }, say: "The v2 cut-off is 0.62. Model, index and cut-off move together, and can be rolled back together." }
+          - { t: "Keep 0.45, because it was already tested", to: cutoff, fx: { quality: -10, trust: -10 }, say: "Almost everything on v2 scores above 0.45. The \"no match\" message disappears, and agents get weak results instead." }
+      win: { text: "One version in one index, judged on real queries, with its own cut-off. You also add a check that rejects a write whose model version differs from the index.", end: win }
+      partial: { text: "Search works again, but slowly restored and never measured. You cannot show that the upgrade was worth it.", end: partial }
+      cutoff: { text: "The vectors are clean, but a number from the old model decided something about the new one. Scores do not transfer between versions.", end: partial }
+      fail: { text: "A false explanation cost more than the fault. The client now checks every statement that you make.", end: fail }
+    why: "The test \"does a document match itself?\" separates a bad vector from a bad index in minutes. Then restore a consistent state first, and upgrade beside it."

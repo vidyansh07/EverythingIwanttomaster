@@ -1,0 +1,438 @@
+id: alg-strings
+track: algorithms
+title: Tries, KMP and rolling hashes
+minutes: 45
+hook: |
+  A 10 GB log archive is copied to a second data centre every night. The tool cuts it into blocks, compares fingerprints, and sends only the blocks that changed. That normally means a few megabytes.
+  One night somebody adds **a single character** at the start of the file. Every block now begins one position later. Every fingerprint is different, and the tool sends all 10 GB again.
+  The data is still there, one step to the right. How do you find it without comparing everything with everything?
+predict:
+  q: |
+    To find the moved blocks, you want the fingerprint of the 4,096 bytes that start at **every** position of a 10 GB file. Computing each one from scratch reads every byte 4,096 times.
+    Neighbouring windows share 4,095 bytes. What kind of fingerprint would let you use that?
+  a: |
+    One from which you can **remove the first byte and add a new last byte** in a few operations. A weighted sum has this property, and a hash such as SHA-256 does not, on purpose.
+    The time per position is then constant, whatever the size of the window.
+layers:
+  child: |
+    You look for the word "banana" in a long line of letters. When a letter does not fit, you do not walk back. You already know the letters you have just seen, so you know how much of the word is still good.
+  client: |
+    We search large texts, logs and files in one pass, however many words or rules you add. The same ideas let us copy only the changed parts of a file, and block thousands of forbidden phrases without slowing the chat.
+  engineer: |
+    KMP and Aho-Corasick turn patterns into automata that never move backwards in the text. A failure link points to the longest suffix of the current match that is also a prefix of a pattern. Rolling hashes give O(1) updates for a sliding window, but they only produce candidates. You must verify them, or accept a known risk.
+diagram:
+  caption: "Aho-Corasick for he, she and hers. Dashed links are failure links; links to the root are not drawn"
+  nodes:
+    - { id: root, label: root, x: 0, y: 1, kind: actor }
+    - { id: h, label: h, x: 1, y: 0, kind: service }
+    - { id: he, label: he, sub: "word: he", x: 2, y: 0, kind: store }
+    - { id: her, label: her, x: 3, y: 0, kind: service }
+    - { id: hers, label: hers, sub: "word: hers", x: 4, y: 0, kind: store }
+    - { id: s, label: s, x: 1, y: 2, kind: service }
+    - { id: sh, label: sh, x: 2, y: 2, kind: service }
+    - { id: she, label: she, sub: "word: she", x: 3, y: 2, kind: store }
+  edges:
+    - { from: root, to: h, label: h }
+    - { from: h, to: he, label: e }
+    - { from: he, to: her, label: r }
+    - { from: her, to: hers, label: s }
+    - { from: root, to: s, label: s }
+    - { from: s, to: sh, label: h }
+    - { from: sh, to: she, label: e }
+    - { from: sh, to: h, dashed: true }
+    - { from: she, to: he, dashed: true }
+    - { from: hers, to: s, dashed: true }
+  steps:
+    - { focus: [root, h, he, her, hers], say: "All words go into one tree of letters, a **trie**. Words with the same beginning share nodes." }
+    - { focus: [root, s, sh, she], say: "Read the text `shers`. After `s`, `h`, `e` we are at **she** and report it." }
+    - { focus: [she, he], say: "The failure link says: the longest ending of `she` that starts a word is `he`. So `he` ends here too, and we report it." }
+    - { focus: [she, he, her], say: "The next letter is `r`. Node she has no `r`. Follow the link to he, which has one. We never read a letter of the text twice." }
+    - { focus: [her, hers], say: "`s` leads to **hers**. Three words were found in one pass over five letters." }
+sections:
+  - h: "KMP: never read a letter twice"
+    md: |
+      The simple search tries every start position. On `aaaa...ab` in a text of `a`s it costs `O(n × m)`.
+
+      KMP keeps one number, `k`: how many letters of the pattern match **right now**. When the next letter does not fit, `k` falls to `fail[k − 1]`. `fail[i]` is the length of the longest proper prefix of the pattern that is also a suffix of `pattern[0..i]`. Shorter candidates follow by repeating the step.
+
+      ```python
+      def matches(pattern, text, fail):
+          k = 0
+          for i, ch in enumerate(text):
+              while k and (k == len(pattern) or ch != pattern[k]):
+                  k = fail[k - 1]
+              if ch == pattern[k]:
+                  k += 1
+              if k == len(pattern):
+                  yield i - k + 1
+      ```
+
+      Why is it linear with a loop inside a loop? `k` rises by at most 1 for each letter, and each inner step lowers it by at least 1. So there are at most `n` falls in total.
+
+      The table has a second use. `m − fail[m − 1]` is the shortest **period** of the pattern: the smallest shift that puts it on top of itself.
+    reveal:
+      q: "A language model streams its answer in small pieces. Why does KMP fit a stop phrase that can be cut between two pieces?"
+      a: |
+        The full state is the single number `k`. Keep it between pieces, and no old text must be stored or read again. A search inside each piece alone would miss a phrase that crosses the border.
+  - h: Many patterns at once
+    md: |
+      A **trie** has one node for each distinct prefix. A lookup costs the length of the word, however many words there are. It also answers questions that a hash map cannot: all words that begin with `pre`, or the *longest* stored prefix of a string.
+      Routers need the second one to choose the most specific network for an address.
+
+      **Aho-Corasick** adds KMP's failure links to a trie. Build the links level by level, because a link always points to a shorter prefix. Then one pass finds every occurrence of every pattern in `O(text + patterns + matches)`.
+
+      If you need only counts, do not walk the links at every letter. Count visits per node, and at the end add each node's count to its link target, deepest nodes first. This avoids a slow case such as `a, aa, aaa, ...`, where every letter ends many words.
+
+      The weak side is memory. A node with 256 child pointers of 8 bytes takes 2 KB. Real systems compress: they merge chains of single children (a **radix tree**), or keep child maps small.
+  - h: Rolling hashes
+    md: |
+      Read a window as a number in base `B`, modulo a prime `p`. To move one step:
+
+      `h = ((h − first × B^(m−1)) × B + next) mod p`
+
+      Precompute `B^(m−1)`. In a language with fixed-size numbers, check that no product overflows. In JavaScript, products above 2^53 lose digits **silently**.
+
+      Equal text gives equal hashes. Different text *sometimes* does too. There are three honest ways to use that:
+
+      1. **Verify** each candidate letter by letter. The result is exact.
+      2. **Accept a known risk** with a large hash. For `k` items and `N` possible values, the chance of any collision is about `k² / 2N`. A million items in 32 bits will collide. In 64 bits the chance is about 1 in 37 million.
+      3. **Never** trust it against an attacker. If base and prime are public, anyone can construct a collision. Choose the base at random, or use a cryptographic hash.
+  - h: Which one do I need?
+    md: |
+      | Situation | Tool |
+      |---|---|
+      | One pattern, text arrives as a stream | KMP |
+      | Thousands of patterns, one pass | Aho-Corasick |
+      | Prefix questions, longest matching prefix | Trie or radix tree |
+      | The same content at unknown positions | Rolling hash, then verify |
+      | Longest repeated part of a text | Binary search on the length with rolling hashes, or a suffix array |
+      | Fixed large text, many new patterns | Suffix array or another full-text index |
+
+      In production, call the library. CPython's `find` uses quick heuristics for common cases, and switches to the **two-way** algorithm for large inputs that would otherwise risk quadratic time. Say this in the interview, and then show that you can write KMP.
+real:
+  name: rsync
+  md: |
+    rsync solves the problem from the start of this lesson. In the 1996 report by Tridgell and Mackerras, the receiver cuts its old file into blocks and sends two checksums for each: a weak 32-bit rolling one and a strong 128-bit MD4. The sender slides a window over **every** byte position of the new file.
+    It searches in three levels: a table indexed by a 16-bit hash, then the 32-bit rolling value, then the strong checksum only for the few candidates that remain. The weak checksum is two sums modulo 2^16, so it moves by one byte with a few additions. It does not need to be good. It needs to be cheap, because it is computed at every position,
+    and the strong one protects against its mistakes. The whole exchange needs one round trip, which matters on slow links.
+numbers:
+  - { n: "O(n + m)", what: "KMP: text plus pattern, in the worst case" }
+  - { n: "k² / 2N", what: "chance that any two of k items share one of N hash values, when it is small" }
+  - { n: "2^53", what: "above this, JavaScript numbers lose integer digits" }
+  - { n: "32 + 128 bits", what: "weak and strong checksum per block in the 1996 rsync report" }
+say: |
+  "I have many patterns and one stream, so I build an Aho-Corasick automaton. It is a trie with failure links, and each link goes to the longest suffix of the current match that is also a prefix of some pattern. I read each character once and never go back, so the time is the text length plus the total pattern length, plus the matches.
+  For a single pattern the same idea is KMP. If I look for equal blocks at unknown positions I would use a rolling hash, and I would verify each candidate, because equal hashes do not prove equal text. If users control the input, I would not use a hash with a public base as an identity."
+traps:
+  - "Using `if` where KMP needs `while`. One fall may not be enough, and the state is then wrong."
+  - "Setting `k` to 0 after a full match. Overlapping matches are lost."
+  - "Reporting a rolling hash match without comparing the text."
+  - "Computing `B^m` in place of `B^(m−1)` for the letter that leaves the window."
+  - "In Aho-Corasick, reporting only the word at the current node. Shorter words that end here are found through the failure links."
+cards:
+  - { q: "What does fail[i] mean in KMP?", a: "The length of the longest proper prefix of the pattern that is also a suffix of pattern[0..i]." }
+  - { q: "Why is KMP linear despite its inner loop?", a: "k rises at most once per letter, and each inner step lowers it. The falls cannot outnumber the rises." }
+  - { q: "How do you read the shortest period of a string from its failure table?", a: "m − fail[m − 1]." }
+  - { q: "How do you roll a hash one step?", a: "Subtract the first character × B^(m−1), multiply by B, add the next character, all modulo p." }
+  - { q: "Why does rsync use two checksums?", a: "The weak one is cheap enough for every byte position. The strong one confirms the few candidates." }
+  - { q: "In what order do you build Aho-Corasick failure links?", a: "Level by level (BFS), because a link always points to a shorter prefix that must be ready." }
+  - { q: "What can a trie answer that a hash map cannot do well?", a: "All keys with a given prefix, and the longest stored prefix of a query." }
+links:
+  - { t: "The rsync algorithm (technical report)", u: "https://rsync.samba.org/tech_report/" }
+  - { t: "CPython notes on the two-way search algorithm", u: "https://github.com/python/cpython/blob/main/Objects/stringlib/stringlib_find_two_way_notes.txt" }
+games:
+  - id: pick-the-matcher
+    type: match
+    title: Give each job its structure
+    level: 4
+    prompt: "Each job has one best answer. Two structures are left over."
+    pairs:
+      - { l: "For each packet, choose the most specific of 900,000 address prefixes", r: Radix tree }
+      - { l: "Find 50,000 forbidden phrases in each message, in one pass", r: Aho-Corasick automaton }
+      - { l: "Detect one stop phrase in a stream that may cut it anywhere, without storing old text", r: KMP failure table }
+      - { l: "Find old 4 KB blocks of a file at any byte position in its new version", r: Rolling hash with a check of each candidate }
+      - { l: "Answer many substring searches that arrive later, against one fixed 1 GB text", r: Suffix array }
+      - { l: "For every position of a string, get the length of the match with the string's own beginning", r: Z-function }
+    decoys: [Bloom filter, Hash map of whole keys]
+    why: "Ask what is fixed and what arrives later. If the patterns are fixed, build an automaton from the patterns. If the text is fixed, build an index from the text. A Bloom filter can say that an exact block is probably known, but it cannot give its position. A hash map of whole keys answers \"is this exact string stored?\", but a packet's address is not itself a stored prefix, and a message is not itself a stored phrase."
+    hint: "Which side is known in advance: the patterns or the text?"
+  - id: failure-table
+    type: trace
+    title: Build the table, then use it
+    level: 4
+    prompt: "This pattern forces a second fall. Work it out on paper."
+    setup: |
+      Pattern: `a a b a a a b` at positions 0 to 6. `fail[i]` is the length of the longest proper prefix that is also a suffix of `pattern[0..i]`.
+    steps:
+      - { q: "What is fail[1]?", a: ["1"], why: "In `aa`, the prefix `a` is also a suffix. The whole string does not count, because the prefix must be proper." }
+      - { q: "What is fail[4]?", a: ["2"], why: "`aabaa` starts and ends with `aa`." }
+      - { q: "Now position 5, which is `a`. With 2 letters matched, the next expected letter is pattern[2] = `b`. What is k after **one** fall?", a: ["1"], why: "k becomes fail[1] = 1. The expected letter is now pattern[1] = `a`, which fits." }
+      - { q: "So what is fail[5]?", a: ["2"], why: "One letter was still matched and one more fits: 1 + 1 = 2. Check: `aabaaa` starts and ends with `aa`." }
+      - { q: "What is fail[6]?", a: ["3"], why: "The next expected letter is pattern[2] = `b`, and it fits. `aab` is both prefix and suffix." }
+      - { q: "Search the text `aabaabaaab`. After the first five letters, k = 5. The sixth letter is `b`. What is k after reading it?", a: ["3"], why: "Pattern[5] is `a`, not `b`. Fall to fail[4] = 2. Pattern[2] is `b`, so k becomes 3. Nothing in the text is read again." }
+      - { q: "At which start position (from 0) is the full match found?", a: ["3"], why: "The last four letters raise k to 7 at position 9. The match starts at 9 − 7 + 1 = 3. The simple method would have gone back to position 1." }
+      - { q: "What is the shortest period of the pattern?", a: ["4"], why: "7 − fail[6] = 7 − 3 = 4. The pattern moved by 4 lies on top of itself: `aaba` and then `aab`." }
+    why: "The table lists the next best match for each length. Building the table and searching the text use the same loop: when building, the pattern is searched in itself."
+  - id: false-stop
+    type: bug
+    title: The answer that ends too early
+    level: 5
+    lang: python
+    prompt: |
+      A chat server ends generation when the stop text `"\n\nUser:"` appears. The stream comes in pieces of any length. Sometimes an answer is cut although it contains only `"\n\nx\nUser:"`, with **one** line break before `User:`. The failure table is correct, and nobody calls `feed` after it returns `True`. Which line is at fault?
+    code: |
+      class StopDetector:
+          def __init__(self, stop):
+              self.stop = stop
+              self.fail = failure_table(stop)
+              self.k = 0
+
+          def feed(self, piece):
+              for ch in piece:
+                  if self.k and ch != self.stop[self.k]:
+                      self.k = self.fail[self.k - 1]
+                  if ch == self.stop[self.k]:
+                      self.k += 1
+                  if self.k == len(self.stop):
+                      return True
+              return False
+    bug: "            if self.k and ch != self.stop[self.k]:"
+    fix: |
+      One fall may not be enough. Repeat until the letter fits or nothing is matched:
+      ```python
+      while self.k and ch != self.stop[self.k]:
+          self.k = self.fail[self.k - 1]
+      ```
+    why: |
+      After two line breaks, `k = 2`. The letter `x` does not fit, and `k` falls to `fail[1] = 1`. `x` still does not fit, but the `if` runs only once, so `k` stays 1: the detector believes that the last letter was a line break.
+      The next real line break raises `k` to 2, and `User:` completes a false match. `k` is not reset between pieces, and that is correct. It is what makes a stop text work across a border.
+    hint: "Follow `k` through the three characters `\\n`, `\\n`, `x`. What should it be after `x`?"
+  - id: chunk-identity
+    type: choice
+    title: When equal hashes mean equal data
+    level: 5
+    prompt: |
+      A backup service for many companies cuts files into chunks, using a **rolling hash** to choose the cut points. The id of a chunk is a 64-bit polynomial hash with a published base and prime. If an id is already stored, the server keeps the old chunk and throws the new one away, **without comparing** them.
+      Any customer may upload any bytes. Chunks are shared by all servers and must still be recognised after a restart.
+
+      Which single change removes the most serious risk and keeps all of these properties?
+    options:
+      - { t: "Use SHA-256 of the chunk as its id, and keep the rolling hash only for the cut points", ok: true, why: "Nobody knows how to construct two inputs with the same SHA-256. The rolling hash only decides where to cut, so a collision there does no damage." }
+      - { t: "Choose a new random base each time a server starts, and keep 64 bits", why: "This helps for a hash table inside one process. Here, servers would give the same chunk different ids, and no chunk would be recognised after a restart." }
+      - { t: "Store a second polynomial hash with another published base and prime", why: "It protects against accidents, not attackers. Both hashes are linear, so somebody can solve for a difference that changes neither of them." }
+      - { t: "Keep the ids, and compare the bytes only for chunks larger than 1 MB", why: "An attacker uses a small chunk. The damage does not depend on size." }
+      - { t: "Use a published prime near 2^127, so that ids are twice as long", why: "Accidental collisions become very unlikely. Constructed ones stay possible, because the structure of the function has not changed." }
+    why: |
+      The risk is not bad luck. An attacker who can predict another customer's chunk uploads different bytes with the same id first. The customer's real chunk is then thrown away, and the restore returns the attacker's bytes.
+      A strong candidate also mentions that sharing chunks between customers leaks information: a fast upload tells you that somebody already has this file. Keeping a separate store for each customer closes that.
+    hint: "Separate two jobs: choosing where to cut, and proving that two chunks are the same."
+  - id: scan-patterns
+    type: code
+    title: Count every pattern in one pass
+    level: 5
+    prompt: |
+      Return how many times each of the `patterns` occurs in `text`, in the order of the patterns. Occurrences may overlap, and one pattern may be inside another. Patterns are not empty, but the same pattern may be given twice.
+
+      There may be 10,000 patterns with 200,000 letters in total, and a text of 1,000,000 letters. The counts themselves can be large, so your running time must **not** grow with the number of occurrences.
+    fn: countAll
+    starter: |
+      // patterns: string[], text: string
+      function countAll(patterns, text) {
+        return patterns.map(() => 0)
+      }
+    tests:
+      - {"in": [["he", "she", "his", "hers"], "ushers"], "out": [1, 1, 0, 1]}
+      - {"in": [["a", "aa", "aaa"], "aaaa"], "out": [4, 3, 2]}
+      - {"in": [["abcd", "bc"], "abcx"], "out": [0, 1]}
+      - {"in": [["ab", "ab"], "abab"], "out": [2, 2]}
+      - {"in": [["zz"], ""], "out": [0]}
+      - {"in": [["abab", "ba"], "abababab"], "out": [3, 3]}
+      - {"in": [["aab", "ab", "b"], "aaab"], "out": [1, 1, 1]}
+      - {"in": [["send", "sends", "end", "s a", "er", "reply", "relay race"], "the relay sends a packet and the server sends a reply"], "out": [2, 2, 2, 2, 2, 1, 0]}
+    solution: |
+      function countAll(patterns, text) {
+        const next = [new Map()], fail = [0], visits = [0]
+        const endOf = patterns.map(p => {               // 1. a trie of all patterns
+          let node = 0
+          for (const ch of p) {
+            if (!next[node].has(ch)) {
+              next[node].set(ch, next.length)
+              next.push(new Map())
+              fail.push(0)
+              visits.push(0)
+            }
+            node = next[node].get(ch)
+          }
+          return node
+        })
+
+        const step = (node, ch) => {                    // follow failure links until ch fits
+          while (node && !next[node].has(ch)) node = fail[node]
+          return next[node].get(ch) ?? 0
+        }
+        const order = [...next[0].values()]             // 2. failure links, shortest prefixes first
+        for (let i = 0; i < order.length; i++) {
+          for (const [ch, child] of next[order[i]]) {
+            fail[child] = step(fail[order[i]], ch)
+            order.push(child)
+          }
+        }
+
+        let node = 0
+        for (const ch of text) {                        // 3. one pass over the text
+          node = step(node, ch)
+          visits[node]++
+        }
+        for (let i = order.length - 1; i >= 0; i--) {   // 4. a match also ends every suffix of it
+          visits[fail[order[i]]] += visits[order[i]]
+        }
+        return endOf.map(end => visits[end])
+      }
+    python: |
+      def countAll(patterns, text):
+          nxt, fail, visits, end_of = [{}], [0], [0], []
+          for p in patterns:
+              node = 0
+              for ch in p:
+                  if ch not in nxt[node]:
+                      nxt[node][ch] = len(nxt)
+                      nxt.append({})
+                      fail.append(0)
+                      visits.append(0)
+                  node = nxt[node][ch]
+              end_of.append(node)
+
+          def step(node, ch):
+              while node and ch not in nxt[node]:
+                  node = fail[node]
+              return nxt[node].get(ch, 0)
+
+          order = list(nxt[0].values())
+          for node in order:                            # the list grows while we read it: a BFS queue
+              for ch, child in nxt[node].items():
+                  fail[child] = step(fail[node], ch)
+                  order.append(child)
+
+          node = 0
+          for ch in text:
+              node = step(node, ch)
+              visits[node] += 1
+          for node in reversed(order):
+              visits[fail[node]] += visits[node]
+          return [visits[e] for e in end_of]
+    hints:
+      - "Put all patterns into one trie, and remember the end node of each pattern."
+      - "`fail[node]` is the node of the longest proper suffix that is also in the trie. Compute it level by level: start from the parent's link and fall until the letter fits."
+      - "Read the text once, and only count how often you visit each node."
+      - "Each visit to a node is also an occurrence of the word at its failure link. Go through the nodes from deep to shallow and add each count to `visits[fail[node]]`."
+    complexity: "O(total pattern length + text length) time with constant-time child lookup, O(total pattern length) space"
+    say: |
+      "I build a trie of all patterns and add failure links in BFS order. Then I read the text once and count visits per node. A visit to a node means that the node's string ends here, and so do all its suffixes along the failure links. I do not walk those links for each letter.
+      I add the counts from deep nodes to shallow ones once at the end. So the time does not depend on the number of matches."
+    why: "Two errors are common. The first is to count only the word at the current node, which misses `he` inside `she`. The second is to walk all failure links at every letter, which becomes quadratic for patterns such as a, aa, aaa and so on."
+  - id: build-delta
+    type: code
+    title: Send only what changed
+    level: 5
+    prompt: |
+      The receiver has `oldText`. Cut it into blocks of exactly `size` characters, numbered from 0. A shorter rest at the end is not a block. Describe `newText` as a list in which a **number** means "copy this block" and a **string** means "insert this text".
+
+      Work greedily from left to right. If the next `size` characters equal a block, output its number (the **lowest** one if several blocks are equal) and jump over it. If not, the current character becomes literal text, and you move on by one. Join neighbouring literal characters into one string. Never output an empty string.
+
+      Texts can have 1,000,000 characters and `size` can be 1,000, so do not build a new fingerprint from scratch at every position.
+    fn: makeDelta
+    starter: |
+      // oldText: string, newText: string, size: number
+      function makeDelta(oldText, newText, size) {
+        return newText ? [newText] : []
+      }
+    tests:
+      - {"in": ["abcdefgh", "xxabcdefgh", 4], "out": ["xx", 0, 1]}
+      - {"in": ["abcdefgh", "abcdefgh", 4], "out": [0, 1]}
+      - {"in": ["abcdefgh", "abcdXefgh", 4], "out": [0, "X", 1]}
+      - {"in": ["", "hello", 3], "out": ["hello"]}
+      - {"in": ["hello", "", 3], "out": []}
+      - {"in": ["abab", "ababab", 2], "out": [0, 0, 0]}
+      - {"in": ["aaaaa", "aaaaaaa", 3], "out": [0, 0, "a"]}
+      - {"in": ["abcdef", "efcdab", 2], "out": [2, 1, 0]}
+      - {"in": ["abc", "abc", 5], "out": ["abc"]}
+      - {"in": ["the relay sends a packet and the server sends a reply", "today the relay sends a small packet and the server sends a reply", 6], "out": ["today ", 0, 1, 2, "small ", 3, 4, 5, 6, 2, "reply"]}
+    solution: |
+      function makeDelta(oldText, newText, size) {
+        const MOD = 1000000007, BASE = 257              // MOD * BASE stays below 2^53
+        const hash = s => { let h = 0; for (let i = 0; i < size; i++) h = (h * BASE + s.charCodeAt(i)) % MOD; return h }
+        let lead = 1                                    // BASE^(size - 1): the weight of the leaving character
+        for (let i = 1; i < size; i++) lead = lead * BASE % MOD
+
+        const blocks = new Map()                        // weak hash -> block numbers, lowest first
+        for (let b = 0; (b + 1) * size <= oldText.length; b++) {
+          const h = hash(oldText.slice(b * size, (b + 1) * size))
+          if (!blocks.has(h)) blocks.set(h, [])
+          blocks.get(h).push(b)
+        }
+
+        const out = []
+        let i = 0, start = 0, h = null                  // start: first character not sent yet
+        while (i + size <= newText.length) {
+          if (h === null) h = hash(newText.slice(i, i + size))
+          const piece = (blocks.get(h) ?? []).find(b => oldText.startsWith(newText.slice(i, i + size), b * size))
+          if (piece !== undefined) {
+            if (start < i) out.push(newText.slice(start, i))
+            out.push(piece)
+            i += size
+            start = i
+            h = null                                    // jumped: compute the next hash from scratch
+          } else {
+            if (i + size < newText.length) {
+              const without = (h - newText.charCodeAt(i) * lead % MOD + MOD) % MOD
+              h = (without * BASE + newText.charCodeAt(i + size)) % MOD
+            }
+            i++
+          }
+        }
+        if (start < newText.length) out.push(newText.slice(start))
+        return out
+      }
+    python: |
+      def makeDelta(old, new, size):
+          MOD, BASE = 1_000_000_007, 257
+          lead = pow(BASE, size - 1, MOD)
+
+          def full_hash(s):
+              h = 0
+              for ch in s:
+                  h = (h * BASE + ord(ch)) % MOD
+              return h
+
+          blocks = {}
+          for b in range(len(old) // size):
+              blocks.setdefault(full_hash(old[b * size:(b + 1) * size]), []).append(b)
+
+          out, i, start, h = [], 0, 0, None
+          while i + size <= len(new):
+              if h is None:
+                  h = full_hash(new[i:i + size])
+              match = next((b for b in blocks.get(h, []) if old.startswith(new[i:i + size], b * size)), None)
+              if match is not None:
+                  if start < i:
+                      out.append(new[start:i])
+                  out.append(match)
+                  i += size
+                  start, h = i, None
+              else:
+                  if i + size < len(new):
+                      h = ((h - ord(new[i]) * lead) * BASE + ord(new[i + size])) % MOD
+                  i += 1
+          if start < len(new):
+              out.append(new[start:])
+          return out
+    hints:
+      - "Store the hash of each old block in a map, with the list of block numbers."
+      - "Slide a window over the new text. Remove the first character with weight `BASE^(size − 1)`, multiply by `BASE`, and add the next character."
+      - "A hash match is only a candidate. Compare the text before you trust it."
+      - "After a copied block you jump by `size`. The window shares nothing with the last one, so compute its hash from scratch. This happens at most once per `size` characters, so it stays linear."
+    complexity: "O(old + new) expected time when blocks are mostly different, O(old / size) extra space"
+    say: |
+      "This is the core of rsync. I index the old blocks by a rolling hash and slide a window over every position of the new text. Moving the window costs constant time. When the hash is known I compare the real text, because equal hashes do not prove equality.
+      After a match I jump a whole block. Text that moved is found at any position, so one inserted character costs one literal, not the whole file. In the real protocol the two sides cannot compare text directly, so a strong checksum takes that role."
+    why: "Fixed positions fail after one insertion, because every later block moves. Sliding by one position repairs this, and the rolling hash makes it affordable. Without the comparison step, a rare collision would silently damage the file."

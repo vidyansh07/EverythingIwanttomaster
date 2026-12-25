@@ -1,0 +1,363 @@
+id: dsa-two-pointers-window
+track: dsa
+title: Two pointers and sliding windows
+minutes: 40
+hook: |
+  A payments team must reconcile 5 million card authorisations with 5 million settlements, both sorted by time. A first version
+  scans all settlements for each authorisation and is set to finish in about three days. A second version walks two fingers down the two lists,
+  never moving either finger back, and finishes in seconds. Both compare the same values. The second one can **prove** which
+  comparisons it may skip.
+predict:
+  q: |
+    A window grows to the right one step at a time. Inside that loop, a `while` loop shrinks it from the left. Two nested loops
+    over `n` items look quadratic. Why is the total work linear?
+  a: |
+    The left pointer never moves back. Over the whole run it can advance at most `n` times, however those steps are spread out.
+    The right pointer also moves `n` times. So there are at most `2n` moves in total.
+layers:
+  child: |
+    Two friends look for two books that together cost ten coins. The books stand in order of price. One friend starts at the
+    cheap end, the other at the expensive end. If the pair costs too much, the expensive friend steps down. If it costs too little,
+    the cheap friend steps up. They never walk back, and they never miss the right pair.
+  client: |
+    We compare your two reports in one pass instead of searching one report again for each line in the other. Doubling
+    your data doubles the time. With the old method, doubling the data made it four times slower.
+  engineer: |
+    Two pointers replace a search over pairs with a monotone walk. Each move discards a whole row or column of candidate pairs,
+    justified by order. A sliding window is the same idea on (left, right): when validity is monotone under extension, the best
+    left edge for each right edge never moves back, so the total work is O(n).
+diagram:
+  caption: One window step, and the promise it keeps
+  nodes:
+    - { id: grow, label: Move right, sub: add one item, x: 0, y: 1, kind: actor }
+    - { id: state, label: Window state, sub: "counts, sum", x: 1, y: 1, kind: store }
+    - { id: check, label: Valid?, x: 2, y: 1, kind: compute }
+    - { id: shrink, label: Move left, sub: remove one item, x: 2, y: 3, kind: service }
+    - { id: record, label: Record answer, x: 3, y: 1, kind: service }
+  edges:
+    - { from: grow, to: state }
+    - { from: state, to: check }
+    - { from: check, to: shrink, label: "no" }
+    - { from: shrink, to: state, label: update, dashed: true }
+    - { from: check, to: record, label: "yes" }
+  steps:
+    - { focus: [grow, state], say: "The right edge takes in **one** item, and the state is updated in O(1)." }
+    - { focus: [state, check], say: "Ask whether the window still obeys the rule, for example \"at most K different users\"." }
+    - { focus: [check, shrink, state], say: "If not, drop items from the left and undo their effect until the rule holds again." }
+    - { focus: [check, record], say: "Now the window is the **longest valid one ending here**. Every shorter one ending here is valid too." }
+    - { focus: [grow, shrink], say: "Both edges only move forward, so the whole run takes at most `2n` moves." }
+sections:
+  - h: Two shapes of the same idea
+    md: |
+      **Opposite ends.** Start at both ends of a sorted array and move inwards. For a target pair sum:
+
+      ```python
+      lo, hi = 0, len(a) - 1
+      while lo < hi:
+          total = a[lo] + a[hi]
+          if total == target: return lo, hi
+          if total < target: lo += 1     # a[lo] is too small even with the largest partner left
+          else: hi -= 1                  # a[hi] is too large even with the smallest partner left
+      ```
+
+      The comments *are* the proof. When `total < target`, `a[lo]` has just failed with its best remaining partner, so every
+      other pair that uses `a[lo]` fails as well. One comparison removes many pairs.
+
+      **Same direction.** Both pointers move right. Use this to merge two sorted lists, to keep a window, or to remove items in
+      place with a slow "write" pointer and a fast "read" pointer.
+  - h: Longest, shortest, and counting
+    md: |
+      The skeleton is the same, but the place where you record the answer changes.
+
+      | Goal | Shrink while the window is | Record |
+      |---|---|---|
+      | Longest valid window | invalid | after shrinking |
+      | Shortest valid window | **valid** | inside the shrink loop, before removing |
+      | Number of valid windows | invalid | add `right − left + 1` after shrinking |
+
+      The counting row needs a reason. After shrinking, every start from `left` to `right` gives a valid window that ends at
+      `right`. So you add them all at once, and each window is counted once, at its right edge.
+    reveal:
+      q: "The rule is \"exactly K different users\". Why does the plain window fail, and what is the usual repair?"
+      a: |
+        "Exactly K" is not monotone. A window can go from too few to right to too many as it grows, so for one right edge the
+        valid starts form a middle band, not everything from `left` on. The repair is
+        `exactly(K) = atMost(K) − atMost(K − 1)`. Each part is monotone, so you run the plain window twice.
+  - h: The precondition, stated precisely
+    md: |
+      A longest-window algorithm is correct when **every sub-window of a valid window is valid**. Then, if `[left, right]` is
+      invalid, extending it to the right cannot repair it, so `left` can be dropped for good.
+
+      - "Sum at most S" with non-negative numbers: holds.
+      - "Sum at most S" with negatives: fails. `[9, -8]` with S = 5 is valid although `[9]` is not.
+      - "At most K distinct", "no repeats", "max − min at most D": hold for any values.
+      - "Average at least A": fails, because a high value later can lift a poor window.
+
+      For the last one, subtract A from every value. "Average at least A" becomes "sum at least 0", which prefix sums can handle.
+      Changing the question is often easier than bending the window.
+  - h: State that can be undone
+    md: |
+      The left edge must remove its item in O(1). A sum, a count map and a "how many needs are met" counter can all do that. A
+      maximum cannot, because when the largest item leaves you do not know the next largest. For that you need a monotonic deque,
+      which the lesson on stacks and deques covers.
+
+      Count maps have a classic trap. In Python, `len(counts)` also counts keys whose value is zero, so delete a key when its
+      count reaches zero, or keep your own `distinct` counter.
+  - h: Greedy matching with two pointers
+    md: |
+      Suppose each request may be paired with one response that arrives between 1 and 6 ms after it. Both lists are sorted.
+      Look at the earliest unmatched item in each list:
+
+      - The response is too early for this request. It is also too early for all later ones. Drop the response.
+      - The response is too late. All later responses are later still. Drop the request.
+      - It fits. Pair them. If a best solution paired either one differently, you could swap to this pair and lose nothing.
+
+      The third line is an **exchange argument**. Interviewers ask for it because the code is short and the proof is the hard part.
+real:
+  name: PostgreSQL's merge join
+  md: |
+    When both inputs of a join are sorted on the join key, PostgreSQL can choose a merge join: it walks both in step, always advancing the
+    side with the smaller key. This is two pointers on disk-sized data. Duplicates make it harder. If the outer side has three
+    rows with key 7 and the inner side has two, all six pairs must come out. The executor (`nodeMergejoin.c`) therefore **marks**
+    the first inner row of a group and **restores** to it when the next outer row has the same key. In that one case a pointer
+    does go back, and the cost becomes the size of the output, not only the size of the inputs.
+numbers:
+  - { n: "2n moves", what: the upper bound for a window over n items }
+  - { n: "n(n+1)/2", what: the number of non-empty consecutive runs in n items }
+  - { n: 2 passes, what: the cost of an "exactly K" count }
+say: |
+  "I would use a sliding window. The rule is at most K distinct users, and any part of a valid window is also valid, so once a
+  left edge fails I never need it again. I extend the right edge, update a count map, and shrink from the left while there are
+  more than K users. After shrinking, all windows from left to right that end here are valid, so I add right minus left plus one.
+  Exactly K is at most K minus at most K minus one. Each pointer moves at most n times, so it is linear, with memory for K plus
+  one counters."
+traps:
+  - "Using a window on sums when values can be negative."
+  - "Recording a shortest window after the shrink loop, when it is already invalid."
+  - "Counting `exactly K` by adding one for each right edge, which misses the other valid starts."
+  - "Three-sum without skipping equal values, which returns the same triple many times."
+cards:
+  - { q: "Why is a window with an inner while loop O(n)?", a: "The left pointer only moves forward, so its moves add up to at most n over the whole run." }
+  - { q: "What property makes a longest-window algorithm correct?", a: "Every sub-window of a valid window is valid." }
+  - { q: "How many valid windows end at `right` after shrinking, for an at-most rule?", a: "`right − left + 1`." }
+  - { q: "How do you count windows with exactly K distinct items?", a: "atMost(K) − atMost(K − 1)." }
+  - { q: "Pair sum in a sorted array: why is it safe to drop a[lo] when the sum is too small?", a: "It was paired with the largest value left, so every other partner gives an even smaller sum." }
+  - { q: "Where do you record the answer for the shortest valid window?", a: "Inside the shrink loop, while the window is still valid." }
+links:
+  - { t: "PostgreSQL source: nodeMergejoin.c", u: "https://doxygen.postgresql.org/nodeMergejoin_8c_source.html" }
+games:
+  - id: what-breaks-the-window
+    type: choice
+    title: Which rules survive a plain window?
+    level: 5
+    prompt: |
+      You want the **longest** run of readings that obeys a rule. You use the standard loop: extend right, then shrink from the left
+      while the run breaks the rule. Readings are integers and **may be negative**.
+      For which rules is this loop always correct? Select all that apply.
+    options:
+      - { t: "No value appears more than twice", ok: true, why: "Removing items never creates an extra repeat, so every part of a valid run is valid." }
+      - { t: "The maximum minus the minimum is at most 10", ok: true, why: "A smaller run has a spread that is no larger. You need two deques to track it in O(1), but the loop logic is right, even with negatives." }
+      - { t: "The sum is at most 10", why: "A later negative value can repair a run that is too large, so dropping the left edge can lose the best answer." }
+      - { t: "The average is at most 10", why: "A low value later can pull the average down again. Validity can return as the run grows." }
+      - { t: "Even and odd readings appear equally often", why: "Balance comes and goes as the run grows. Use prefix scores and a hash map instead." }
+      - { t: "At most 3 readings are negative", ok: true, why: "The count of negatives never falls as the run grows. The *sign* of values matters only when the rule is a sum." }
+    why: "The test is not \"are there negatives?\" It is \"is every part of a valid run also valid?\" Negatives matter only when they can repair a broken rule."
+    hint: "For each rule, try to find a broken run that becomes valid when you add one more item."
+  - id: window-count-trace
+    type: trace
+    title: Count windows without listing them
+    level: 4
+    prompt: "Walk through the at-most-2 count, then turn it into exactly 2."
+    setup: |
+      Events: `A B A C C B`, at positions 0 to 5. The rule is **at most 2 different letters**.
+      For each right edge, shrink until the rule holds, then add `right − left + 1` to the total.
+    steps:
+      - { q: "After right = 2 (events `A B A`), what is the running total?", a: ["6"], why: "Left stays at 0, so you add 1, then 2, then 3." }
+      - { q: "Right moves to 3 and takes in `C`. Where does left stop?", a: ["2"], why: "Dropping the `A` at 0 is not enough, because another `A` sits at 2. Dropping the `B` at 1 leaves `A C`." }
+      - { q: "How much does right = 3 add?", a: ["2"], why: "The windows are `A C` and `C`: `3 − 2 + 1`." }
+      - { q: "After right = 5, what is the final at-most-2 total?", a: ["14"], why: "Right = 4 adds 3 for `A C C`. Right = 5 drops the `A` and adds 3 for `C C B`. `6 + 2 + 3 + 3 = 14`." }
+      - { q: "What is the at-most-1 total for the same events?", a: ["7"], why: "Each event adds 1, and the second `C` adds 2, because `C C` is also valid." }
+      - { q: "So how many windows have exactly 2 different letters?", a: ["7"], why: "`14 − 7`. They are `AB`, `ABA`, `BA`, `AC`, `ACC`, `CCB` and `CB`." }
+    why: "The window never lists the seven answers. It counts two larger sets that are easy to count, and subtracts."
+  - id: min-window-bug
+    type: bug
+    title: The window that is too greedy
+    level: 5
+    lang: python
+    prompt: |
+      This returns the shortest substring of `s` that contains every letter of `t`, with repeats. For `s = "ABXC", t = "ABC"` it
+      works. For `s = "XAYBC", t = "ABC"` it returns `XAYBC` instead of `AYBC`. Which line is wrong?
+    code: |
+      def min_window(s, t):
+          need = Counter(t)          # above 0: still missing, below 0: spare
+          missing = len(t)
+          left, best = 0, ""
+          for right, c in enumerate(s):
+              if need[c] > 0:
+                  missing -= 1
+              need[c] -= 1
+              while missing == 0:
+                  if not best or right - left + 1 < len(best):
+                      best = s[left:right + 1]
+                  need[s[left]] += 1
+                  if need[s[left]] >= 0:
+                      missing += 1
+                  left += 1
+          return best
+    bug: "            if need[s[left]] >= 0:"
+    fix: |
+      ```python
+      if need[s[left]] > 0:
+          missing += 1
+      ```
+      Only a positive value means that a required letter is missing again.
+    why: |
+      `X` is not in `t`. When it enters, `need["X"]` becomes −1. When it leaves, it returns to 0, which means "nothing owed".
+      The `>= 0` test treats that as a lost requirement, so shrinking stops too early. The two tests must mirror each other: `> 0`
+      before the decrement on the way in, and `> 0` after the increment on the way out.
+    hint: "Follow `need[\"X\"]` as X enters and then leaves the window."
+  - id: exactly-k-services
+    type: code
+    title: Sessions that touch exactly K services
+    level: 5
+    prompt: |
+      `events` lists service names in call order. Return how many consecutive runs mention **exactly** `k` different services (`k ≥ 1`).
+      There may be 200,000 events, so the answer can be in the billions and you cannot list the runs. Aim for O(n).
+    fn: countExactly
+    starter: |
+      // events: string[], k: number
+      function countExactly(events, k) {
+        return 0
+      }
+    tests: 
+      - {"in": [["a", "b", "a", "b", "c"], 2], "out": 7}
+      - {"in": [["a", "b", "a", "c", "d"], 3], "out": 3}
+      - {"in": [["a", "a", "a"], 1], "out": 6}
+      - {"in": [["a", "b"], 3], "out": 0}
+      - {"in": [[], 1], "out": 0}
+      - {"in": [["db", "api", "db", "db", "auth", "api"], 2], "out": 8}
+      - {"in": [["b", "a", "e", "c", "e", "d", "c", "d", "c", "e", "a", "a", "e", "d", "b", "c", "b", "d", "d", "a", "a", "e", "e", "c", "c", "c", "e", "d", "e", "d", "a", "a", "c", "d", "a", "a", "c", "e", "d", "c"], 3], "out": 92}
+    solution: |
+      function countExactly(events, k) {
+        const atMost = (limit) => {
+          if (limit === 0) return 0
+          const counts = new Map()
+          let left = 0, total = 0
+          for (let right = 0; right < events.length; right++) {
+            counts.set(events[right], (counts.get(events[right]) ?? 0) + 1)
+            while (counts.size > limit) {
+              const name = events[left++]
+              const c = counts.get(name) - 1
+              if (c === 0) counts.delete(name)
+              else counts.set(name, c)
+            }
+            total += right - left + 1
+          }
+          return total
+        }
+        return atMost(k) - atMost(k - 1)
+      }
+    python: |
+      from collections import defaultdict
+
+      def countExactly(events, k):
+          def at_most(limit):
+              if limit == 0:
+                  return 0
+              counts = defaultdict(int)
+              left = total = 0
+              for right, name in enumerate(events):
+                  counts[name] += 1
+                  while len(counts) > limit:
+                      old = events[left]
+                      counts[old] -= 1
+                      if counts[old] == 0:
+                          del counts[old]
+                      left += 1
+                  total += right - left + 1
+              return total
+
+          return at_most(k) - at_most(k - 1)
+    hints:
+      - "Solve \"at most k\" first. Is every part of a valid run valid?"
+      - "After shrinking, how many valid runs end at `right`? You can add them in one step."
+      - "Which runs are counted by at-most-k but not by at-most-(k − 1)?"
+    complexity: "O(n) time, O(k) memory"
+    say: |
+      "Exactly K is not monotone, so I count at most K and subtract at most K minus one. For at most K, I keep a count map, shrink
+      while it holds too many names, and add right minus left plus one, which is the number of valid runs ending here. Both passes
+      are linear. I delete a name when its count reaches zero, because the size of the map is my distinct count."
+    why: "You can also do it in one pass with two left edges, one for each limit. The version with two passes is easier to get right and has the same complexity."
+  - id: reconcile-ledgers
+    type: code
+    title: Match requests to responses
+    level: 4
+    prompt: |
+      Two logs lost their correlation ids. `requests` and `responses` are timestamps, each sorted in ascending order and possibly with repeats.
+      A response can belong to a request if `lo ≤ response − request ≤ hi`. Each item is used **at most once**.
+      Return the **largest** possible number of pairs, in O(n + m).
+    fn: matchPairs
+    starter: |
+      // requests, responses: sorted number[]; lo, hi: numbers with lo <= hi
+      function matchPairs(requests, responses, lo, hi) {
+        return 0
+      }
+    tests: 
+      - {"in": [[0, 10, 20], [5, 12, 25], 1, 6], "out": 3}
+      - {"in": [[0, 1, 2], [5], 1, 6], "out": 1}
+      - {"in": [[0, 1], [3, 4], 3, 3], "out": 2}
+      - {"in": [[0, 0, 5], [4, 9, 9], 4, 4], "out": 2}
+      - {"in": [[], [1, 2], 0, 5], "out": 0}
+      - {"in": [[1, 2, 3], [1, 2, 3], 1, 1], "out": 2}
+      - {"in": [[10, 20, 30], [1, 2, 3], 0, 5], "out": 0}
+      - {"in": [[2, 7, 14, 16, 21, 27, 31, 36, 44, 45, 49, 59, 63, 78, 85, 91, 94, 98, 113, 120], [20, 21, 35, 38, 38, 42, 45, 59, 59, 71, 71, 91, 97, 100, 101, 102, 106, 110, 114, 127], 3, 8], "out": 11}
+    solution: |
+      function matchPairs(requests, responses, lo, hi) {
+        let i = 0, j = 0, pairs = 0
+        while (i < requests.length && j < responses.length) {
+          const gap = responses[j] - requests[i]
+          if (gap < lo) j++
+          else if (gap > hi) i++
+          else { pairs++; i++; j++ }
+        }
+        return pairs
+      }
+    python: |
+      def matchPairs(requests, responses, lo, hi):
+          i = j = pairs = 0
+          while i < len(requests) and j < len(responses):
+              gap = responses[j] - requests[i]
+              if gap < lo:
+                  j += 1
+              elif gap > hi:
+                  i += 1
+              else:
+                  pairs += 1
+                  i += 1
+                  j += 1
+          return pairs
+    hints:
+      - "Look only at the earliest unmatched request and the earliest unmatched response."
+      - "If the response is too early for this request, can any later request use it?"
+      - "When they fit, show that pairing them never costs you a pair elsewhere."
+    complexity: "O(n + m) time, O(1) memory"
+    say: |
+      "I compare the earliest item in each list. A response that is too early for this request is too early for every later one, so I
+      drop it. A response that is too late means this request can never match, so I drop the request. If they fit, I pair them.
+      In any best solution I can swap to this pair. If both were matched elsewhere, their two partners also fit each other,
+      because both lists are sorted, so the count stays the same."
+    why: "Choosing the *closest* response for each request looks smarter and is wrong: it can use up a response that is the only option for a later request. Earliest with earliest is the choice you can prove."
+  - id: pick-the-skeleton
+    type: match
+    title: From goal to pointer rule
+    level: 4
+    prompt: "Match each goal to the pointer rule that solves it. All arrays are large."
+    pairs:
+      - { l: "Longest run with no repeated id", r: "Shrink while invalid, record after shrinking" }
+      - { l: "Shortest run with sum at least S, all values positive", r: "Shrink while valid, record before each removal" }
+      - { l: "Number of runs whose product is below P, all values at least 1", r: "Shrink while invalid, then add the window length" }
+      - { l: "Two values in a sorted list whose sum is closest to T", r: "Start at both ends; save the best pair, then move one end towards T" }
+      - { l: "Number of pairs in a sorted list with a sum below T", r: "Start at both ends; when the pair fits, add right − left and move the left end" }
+      - { l: "Common ids of two sorted lists", r: "Advance whichever list shows the smaller value" }
+    decoys: ["Restart the left pointer at zero for every right edge"]
+    why: "Longest shrinks to repair. Shortest shrinks because it can. Counting adds a whole group for each right edge. If you mix up the first two, the code runs and returns wrong answers."

@@ -1,0 +1,294 @@
+id: redis-locks-lua
+track: caching
+title: Distributed locks, Lua scripts and fencing tokens
+minutes: 40
+hook: |
+  A payout job takes a Redis lock for 30 seconds, so that only one server pays suppliers. One night, server A gets the lock and then its process freezes for
+  45 seconds. The lock expires. Server B takes it, pays everybody and finishes. Then A wakes up. **It has no idea that time has passed.** It continues at the next line, which is
+  "send payment". The lock worked exactly as documented, and every supplier was paid twice.
+predict:
+  q: |
+    Server A could check "do I still hold the lock?" just before it sends each payment. Does that solve the problem?
+  a: |
+    No. A can freeze **between** the check and the payment, and a network packet can be delayed after the check. A check in the client can never be close enough. The system that *receives*
+    the write has to refuse an old lock holder.
+layers:
+  child: |
+    You get a numbered ticket to use the slide. You fall asleep with ticket 33. The helper gives ticket 34 to the next child, who goes. When you wake up and run to the slide, the helper sees 33 and says:
+    "34 has already been here. You must get a new ticket."
+  client: |
+    We make sure a payment run happens once, even if a server freezes at the worst moment. A lock alone cannot promise that, because a frozen server does not know its lock has ended. So each run
+    also gets a number, and the payment records refuse anything with an older number.
+  engineer: |
+    A lease-based lock gives mutual exclusion only while clocks, pauses and network delays stay within the lease. For efficiency that is fine. For correctness, issue a monotonically increasing fencing token with
+    the lock, and have the resource reject tokens lower than the highest it has seen, or replace the lock with a constraint or transaction at the resource.
+diagram:
+  caption: The resource has the last word
+  nodes:
+    - { id: a, label: Worker A, sub: token 33, x: 0, y: 0, kind: compute }
+    - { id: b, label: Worker B, sub: token 34, x: 0, y: 2, kind: compute }
+    - { id: lock, label: Lock service, sub: lease + counter, x: 2, y: 1, kind: store }
+    - { id: db, label: Payments DB, sub: remembers highest token, x: 4, y: 1, kind: store }
+  edges:
+    - { from: a, to: lock, label: "lease, token 33" }
+    - { from: b, to: lock, label: "lease, token 34" }
+    - { from: a, to: db, label: "late write, 33", dashed: true }
+    - { from: b, to: db, label: "write, 34" }
+  steps:
+    - { focus: [a, lock], say: "A takes a 30-second lease and gets token **33**. Then its process freezes." }
+    - { focus: [lock], say: "The lease expires. The lock service cannot tell a frozen worker from a dead one." }
+    - { focus: [b, lock], say: "B takes the lease and gets token **34**." }
+    - { focus: [b, db], say: "B writes with token 34. The database records 34 as the highest token it has seen." }
+    - { focus: [a, db], say: "A wakes up and writes with token 33. The database compares 33 with 34 and **refuses**. A learns that it lost." }
+sections:
+  - h: "First question: what happens if two workers run?"
+    md: |
+      **Efficiency lock.** If two workers run, you waste some work: a report is built twice, or a cache is refilled twice. One Redis key with an expiry is enough.
+
+      **Correctness lock.** If two workers run, something is *wrong*: money moves twice, or a file is corrupted. A lock with an expiry is not enough by itself, whichever product you use.
+
+      Many "locks" should not be locks at all:
+
+      | Need | Better than a lock |
+      |---|---|
+      | Pay invoice 881 only once | A unique constraint on the invoice id, or an idempotency key at the provider |
+      | Never sell below zero stock | `UPDATE ... SET stock = stock - 1 WHERE id = 5 AND stock > 0` |
+      | Workers share a job table | `SELECT ... FOR UPDATE SKIP LOCKED` |
+      | Two people edit one document | A version column, checked in the `UPDATE` |
+  - h: The single-instance lock, done properly
+    md: |
+      Take it with one command, so that it can never exist without an expiry:
+
+      ```text
+      SET lock:payout 9f1c-random NX PX 30000
+      ```
+
+      Release it only if the value is still yours. The check and the delete must be one step, so use a script:
+
+      ```lua
+      if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+      end
+      return 0
+      ```
+
+      Since Redis 8.4 (November 2025) there is a command for this: `DELEX lock:payout IFEQ 9f1c-random`.
+
+      A long job can **renew**: a background task extends the expiry every 10 seconds, with the same ownership check. Renewal has its own failure. If the thread that renews lives and the thread that works hangs,
+      the lock is held for ever by a worker that does nothing. So set a maximum total time.
+  - h: Why the lease can always end too early
+    md: |
+      A program can stop between any two lines: garbage collection, a paused virtual machine, a laptop lid, a page read from a slow disk. A packet can arrive late.
+      Martin Kleppmann's 2016 article makes the point with an incident at GitHub, where packets were delayed by about 90 seconds.
+
+      Redis adds one more reason. Replication is asynchronous. If the primary dies just after it granted the lock, the promoted replica may not know, and it grants the **same lock again**.
+
+      **Redlock** answers that failover problem: take the lock on a majority of five independent Redis servers, within a small part of the lease time. The debate is worth knowing. Kleppmann argued that it still depends on timing assumptions and gives no
+      fencing token. Redis's author, Salvatore Sanfilippo, answered that a check of the elapsed time after taking the lock covers many delays, and that no lock with an expiry can cover a pause *after* that check. Both agree on that last point, and it
+      is the one that matters to you: **the resource must defend itself**.
+    reveal:
+      q: "Where can the increasing number come from, and is Redis `INCR` good enough?"
+      a: |
+        From any system that agrees on one order: a database sequence, or ZooKeeper's transaction id, or an etcd revision. `INCR` works until a failover loses the last increments. Then the counter goes **back**, and either new
+        workers are refused, or two workers get the same token. For correctness, take the number from the database that also checks it.
+  - h: The check at the resource
+    md: |
+      The check must be atomic with the write. In SQL it is one condition:
+
+      ```sql
+      UPDATE payout_run
+         SET status = 'sent', token = 34
+       WHERE run_date = '2026-12-24' AND token <= 34;
+      ```
+
+      Zero rows changed means "a newer worker exists, stop now". Use `<=`, not `<`, because the same worker may write several times.
+
+      Some resources cannot compare tokens: an email provider, a bank's old API. Then record the intent first, in a table with a unique key, and send with an **idempotency key**, so that the provider drops
+      the repeat. If the provider offers neither, you can choose only between "maybe twice" and "maybe never". Say that to the client before you build.
+  - h: "Lua: atomic, but not a transaction"
+    md: |
+      Redis runs a script from start to end, and no other command runs in between. That makes "read, decide, write" safe without a lock. The limits:
+
+      - **It blocks everyone.** Keep scripts short. After 5 seconds Redis starts answering other clients with `BUSY`, but it does not stop the script.
+      - **No rollback.** If the script fails halfway, the earlier writes stay. Check everything first, then write.
+      - **Name every key in `KEYS`.** In a cluster all of them must be in one slot, so use hash tags.
+      - **`EVALSHA` can answer `NOSCRIPT`** after a restart or failover, because the script cache is not durable. Client libraries usually fall back to `EVAL`. Check yours.
+      - Numbers returned to the client are cut to integers. Return decimals as strings.
+real:
+  name: Google's Chubby gives lock holders a sequencer
+  md: |
+    The 2006 paper on **Chubby**, Google's lock service, already treats this as a known problem. A process can take a lock, send a request, and die. Another process takes the lock and works, and then the first
+    request arrives late. Chubby lets a lock holder ask for a **sequencer**: a string with the lock's name, its mode and its generation number. The holder passes it along with each request. The receiving server checks that it is still
+    valid, and rejects the request if it is not. For servers that cannot check, Chubby offers a *lock-delay*: after a holder fails, nobody else can take the lock for a while, up to one minute. The paper calls this imperfect,
+    but useful with servers that nobody can change.
+numbers:
+  - { n: ~90 s, what: "packet delay in a GitHub incident, cited in Kleppmann's article" }
+  - { n: 3 of 5, what: "servers that must grant a Redlock" }
+  - { n: 5 s, what: "default time before Redis answers BUSY because of a slow script" }
+say: |
+  "I first ask what happens if two workers run at once. If it only wastes work, one Redis key set with NX and an expiry is fine, released by a script that checks my random value. If it causes damage, a lock with an expiry is not enough, because a worker can freeze, lose the lease, and
+  wake up without knowing. Then the resource must protect itself. Each lock comes with an increasing number, and the database refuses a number lower than the highest it has seen. Often I can remove the lock completely, with a unique constraint or a conditional update. For read-decide-write steps inside
+  Redis I use a short Lua script, because it runs atomically. It has no rollback, so I validate before I write."
+traps:
+  - "\"I check that I still own the lock just before I write.\" The process can freeze after the check."
+  - "\"Redlock fixes it.\" It addresses failover between Redis nodes. It does not stop a paused client."
+  - "`SETNX` followed by a separate `EXPIRE`. A crash between them leaves a lock that never ends."
+  - "Thinking that an error in a Lua script undoes the writes before it."
+cards:
+  - { q: "What is a fencing token?", a: "A number that grows with every lock grant. The resource refuses writes with a number lower than the highest it has seen." }
+  - { q: "Efficiency or correctness lock: what is the test?", a: "Ask what happens if two workers run. Wasted work means efficiency. Damage means correctness." }
+  - { q: "Why does a check in the client not replace fencing?", a: "The client can pause, or its packet can be delayed, after the check." }
+  - { q: "What does Redlock protect against, and what not?", a: "It handles the loss of single Redis nodes. It does not handle a client that pauses beyond its lease." }
+  - { q: "Is a Lua script in Redis a transaction?", a: "It is atomic and isolated, but it has no rollback. Writes before an error stay." }
+  - { q: "Why is INCR in Redis a weak source of fencing tokens?", a: "A failover can lose the last increments, so tokens can go back or repeat." }
+links:
+  - { t: "How to do distributed locking (Kleppmann, 2016)", u: "https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html" }
+  - { t: "Is Redlock safe? (Sanfilippo, 2016)", u: "https://www.antirez.com/news/101" }
+  - { t: "Redis: distributed locks", u: "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/" }
+games:
+  - id: lock-or-not
+    type: sort
+    title: Do you need a lock at all?
+    level: 4
+    prompt: "All state is in PostgreSQL unless the line says otherwise. Choose the lightest solution that is still correct."
+    buckets: ["No lock: a constraint or conditional update", "A Redis lease is enough", "Lease plus fencing check"]
+    items:
+      - { t: "Rebuild an expensive report. Building it twice wastes 40 seconds of CPU", b: 1, why: "Two builders give the same result. You only want to avoid waste." }
+      - { t: "Accept a voucher code once for each customer", b: 0, why: "A unique constraint on (customer, voucher) decides, even with a thousand servers." }
+      - { t: "A 20-minute job rewrites one shared file on a storage server you control. Two writers would corrupt it", b: 2, why: "The job is long and cannot be one transaction. The storage server must refuse the older writer." }
+      - { t: "Reserve one of the last three seats", b: 0, why: "One conditional update: take a seat only if it is still free." }
+      - { t: "Send a \"cache is cold\" warning to a chat channel. Two warnings would be a small annoyance", b: 1, why: "A rare duplicate does no damage, so an occasional failure of the lease is fine." }
+      - { t: "One leader streams position updates to a robot arm. An old leader's command after a new leader starts would be dangerous", b: 2, why: "The arm's controller must know which leader is newest, and ignore the others." }
+      - { t: "Move an order from `paid` to `shipped` once, although two workers received the message", b: 0, why: "`UPDATE ... WHERE status = 'paid'`. The second worker changes zero rows." }
+    why: "If the decision and the write fit in one database statement, let the database decide. Locks are for work that is longer than one statement. Fencing is for long work where an overlap causes damage."
+  - id: fencing-output
+    type: output
+    title: Fence the job, or fence the row?
+    level: 5
+    lang: python
+    prompt: |
+      Two ways to remember the highest token: one number for the whole job, or one number for each row. Worker A holds token 33 and wakes up late. Worker B holds token 34.
+      The program prints how many writes are refused with each method. What does it print?
+    code: |
+      def refused(writes, per_row):
+          highest = {}
+          count = 0
+          for token, row in writes:
+              scope = row if per_row else "job"
+              if token < highest.get(scope, 0):
+                  count += 1
+              else:
+                  highest[scope] = token
+          return count
+
+      writes = [(33, "r1"), (34, "r1"), (33, "r2"), (34, "r2"), (33, "r2"), (33, "r3")]
+      print(refused(writes, per_row=False), refused(writes, per_row=True))
+    answer: "3 1"
+    why: |
+      With one number for the job, every write from A after B's first write is refused: three of them. With one number per row, A is refused only where B has **already been**. Its late writes to `r2` and `r3` get in, and `r3` keeps
+      the old worker's data. So the check must cover everything the lock protects. A `token` column on each row, without a check on the job, is a common mistake.
+    hint: "For each late write by A, ask: has this scope seen 34 yet?"
+  - id: paused-worker
+    type: trace
+    title: Who was allowed to pay?
+    level: 5
+    prompt: "Walk through a night when three protections fail in different ways."
+    setup: |
+      The lock is one Redis key with a 30-second lease. A failover replica exists. The payments table stores the highest token seen (it starts at 32) and refuses **lower** tokens. Tokens come from `INCR` in the same Redis.
+
+      - 02:00:00: A takes the lock and gets token **33**. Then it freezes.
+      - 02:00:31: B takes the lock and gets token **34**. It has not written yet.
+    steps:
+      - { q: "02:00:40: A wakes up and writes with token 33. Does the payments table accept it?", a: ["Yes"], options: ["Yes", "No"], why: "The highest token seen is still 32. Fencing refuses a worker only after a *newer* one has written." }
+      - { q: "02:00:41: B writes a different payment with token 34. Accepted?", a: ["Yes"], options: ["Yes", "No"], why: "34 is higher than 33. The table now stores 34." }
+      - { q: "02:00:42: A writes again with token 33. Accepted?", a: ["No"], options: ["Yes", "No"], why: "From here on, A is locked out. A must stop as soon as it sees a refusal." }
+      - { q: "So A and B both wrote. What still prevents one invoice from being paid by both?", a: ["A unique constraint on the invoice"], options: ["A unique constraint on the invoice", "The lease", "The random value in the lock"], why: "Fencing puts the writers in order: once B has written, nothing from A gets in. It does not remove what A wrote earlier. A constraint protects each single invoice." }
+      - { q: "02:00:50: the Redis primary dies. The replica had not received B's lock or the last `INCR`. C takes the lock on the new primary. Which token does it get?", a: ["34"], why: "The replica's counter says 33, so the next value is 34 again. B already has 34." }
+      - { q: "B is still working. C writes with token 34. Does the table accept it?", a: ["Yes"], options: ["Yes", "No"], why: "Equal tokens are allowed, because the table thinks it is the same worker. B and C now both write. Tokens must come from a store that cannot go back." }
+    why: "Fencing needs three things: numbers that never repeat, an atomic check at the resource, and a rule for work that was already done. Miss one, and there is a night when it fails."
+    hint: "Keep a note of the highest token the table has *seen*, which is different from the highest token that was issued."
+  - id: renew-script
+    type: fill
+    title: Extend the lease, if it is still yours
+    level: 4
+    lang: lua
+    prompt: |
+      A worker extends its lock every 10 seconds. The script must not extend someone else's lock, and must not create a lock that has already expired. Complete the script and the line that takes the lock.
+      Times are in **milliseconds**.
+    text: |
+      -- KEYS[1] lock key   ARGV[1] my random value   ARGV[2] lease in milliseconds
+      if redis.call('___1___', KEYS[1]) == ___2___ then
+        return redis.call('___3___', KEYS[1], ARGV[2])
+      end
+      return 0
+
+      -- To take the lock at the start:
+      -- SET lock:payout <random> ___4___ ___5___ 30000
+    blanks: [[GET, get], ["ARGV[1]"], [PEXPIRE, pexpire], [NX, nx], [PX, px]]
+    bank: [EXPIRE, SETEX, EXISTS, "ARGV[2]", "KEYS[1]", XX, EX]
+    why: |
+      `EXPIRE` counts seconds, so 30000 would lock everybody out for more than 8 hours. `EXISTS` returns 1 and says nothing about the owner. If the reply is 0, the worker has lost the lock and must stop, not take it again and continue.
+  - id: sliding-window-mistake
+    type: bug
+    title: The limiter that never forgives
+    level: 5
+    lang: lua
+    prompt: |
+      This script should allow 100 requests per user in each fixed 60-second window. It is called with ARGV = 100, 60. A customer who sends a steady 50 requests a minute, well under the limit, gets blocked
+      after about two minutes and is **never** unblocked. Which line causes it?
+    code: |
+      local key = KEYS[1]
+      local limit = tonumber(ARGV[1])
+      local window = tonumber(ARGV[2])
+
+      local count = redis.call('INCR', key)
+      redis.call('EXPIRE', key, window)
+
+      if count > limit then
+        return {0, redis.call('TTL', key)}
+      end
+      return {1, limit - count}
+    bug: "redis.call('EXPIRE', key, window)"
+    fix: |
+      Start the timer only when the window starts:
+      ```lua
+      if count == 1 then
+        redis.call('EXPIRE', key, window)
+      end
+      ```
+      Because the whole script is atomic, the key can no longer exist without an expiry. In separate commands, a crash after `INCR` could leave a counter that never ends.
+    why: |
+      Every request, including refused ones, moves the expiry 60 seconds into the future. With a request every 1.2 seconds, the key never expires and the counter only grows. After 100 requests, which takes two minutes, everything is refused.
+      Redis 8.8 (May 2026) added `INCREX`, a single command for window counters with a limit and an expiry.
+    hint: "Follow the TTL of the key over three requests, one second apart."
+  - id: supplier-payouts
+    type: design
+    title: Pay 5,000 suppliers, each exactly once
+    level: 5
+    prompt: |
+      A nightly job pays 5,000 suppliers through a bank API. The API accepts an idempotency key and remembers it for 7 days. Three servers can run the job. Servers freeze, and Redis can fail over.
+      A single run must finish in 30 minutes, and one server needs 25. You may spend 7 points.
+    budget: 7
+    unit: complexity points
+    needs:
+      - No supplier is paid twice for the same night, even if a server freezes and wakes up
+      - If a server dies halfway, another one finishes the rest
+      - Normally only one server does the work
+      - Finance can see the state of every payment
+    parts:
+      - { id: lease, name: Redis lease with renewal, cost: 2, note: Usually one server at a time }
+      - { id: redlock, name: Redlock on five Redis servers, cost: 5, note: Survives the loss of two lock servers }
+      - { id: rows, name: Payout table with one unique row per supplier and night, cost: 2, note: "States: planned, sent, confirmed" }
+      - { id: idem, name: "Idempotency key: supplier + date", cost: 1, note: Sent with every bank call }
+      - { id: random, name: "Idempotency key: new UUID per attempt", cost: 1, note: Unique for every request }
+      - { id: check, name: Check the lock before each bank call, cost: 1, note: One extra Redis call }
+      - { id: memory, name: Keep progress in the worker's memory, cost: 0, note: Fast and simple }
+      - { id: tx, name: One database transaction around the whole run, cost: 1, note: All or nothing }
+    checks:
+      - { label: A payment is never repeated, all: [idem], none: [random], why: "A frozen server can always send one more request. Only the bank can drop it, and only if the key is the same on every attempt." }
+      - { label: Another server can continue, all: [rows], none: [memory], why: "Progress must live outside the server that dies." }
+      - { label: Usually one worker, any: [lease, redlock], why: "The bank protects correctness here, so the lock only saves work. A simple lease is enough for that." }
+      - { label: Finance sees the state, all: [rows], none: [tx], why: "One long transaction hides every row until the end, and a rollback forgets payments that the bank already made." }
+    model: [rows, idem, lease]
+    why: "Table, stable key and simple lease cost 5. Redlock makes the lock harder to lose, but it cannot stop a frozen server, and it uses the budget that the real protections need. Checking the lock before each call only makes the gap smaller."
+    hint: "Assume the lock fails tonight. Which parts still stop a double payment?"

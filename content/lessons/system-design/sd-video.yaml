@@ -1,0 +1,284 @@
+id: sd-video
+track: system-design
+title: Design video upload, transcoding and streaming
+minutes: 40
+hook: |
+  A teacher uploads a two-hour lecture from a hotel network. At 94 percent, the connection drops and the upload **starts again from zero**.
+  When it finally works, one server converts the file for five hours. Then a student on a train presses play and sees a spinner,
+  because the only version is 8 megabits a second. Three failures, three places, one missing idea: **cut everything into small pieces**.
+predict:
+  q: |
+    A two-hour film is cut into 4-second segments, and each is converted into 6 quality levels. How many independent jobs is that?
+    And why can a player switch from one level to another in the middle of a scene?
+  a: |
+    `7,200 / 4 = 1,800` segments, times 6 is **10,800 jobs**, which can run on many machines at once. The player can switch because every
+    quality level is cut at **exactly the same moments**, and each segment begins with a complete picture. So segment 57 in low quality can
+    follow segment 56 in high quality.
+layers:
+  child: |
+    A film is a long train. We break it into many small wagons, and we make each wagon in big and small sizes. If your road is
+    narrow, you get small wagons. If the road becomes wide, the next wagon can be a big one. The train never stops.
+  client: |
+    Your staff can upload large files from poor connections, and continue where they stopped. We prepare each video in several qualities at
+    the same time, so it is ready in minutes. Each viewer's player chooses the best quality for their connection, second by second.
+    Copies near your viewers keep it fast, and your delivery bill low.
+  engineer: |
+    Clients send multipart uploads directly to object storage. A durable workflow splits the source, transcodes segments in parallel into a
+    ladder with aligned keyframes, and packages them for HLS and DASH. Players do the adaptation. Segments are immutable, so a CDN serves almost
+    all bytes, and origin load follows the number of titles, not of viewers.
+diagram:
+  caption: Bytes go around your API, not through it
+  nodes:
+    - { id: up, label: Uploader, x: 0, y: 0, kind: actor }
+    - { id: api, label: Video API, sub: metadata only, x: 2, y: 0, kind: service }
+    - { id: raw, label: Raw bucket, x: 0, y: 2, kind: store }
+    - { id: flow, label: Workflow, sub: "split, fan out, join", x: 2, y: 2, kind: queue }
+    - { id: work, label: Transcode workers, sub: one segment each, x: 3, y: 1, kind: compute }
+    - { id: out, label: Segment bucket, x: 4, y: 2, kind: store }
+    - { id: cdn, label: CDN, x: 4, y: 4, kind: service }
+    - { id: view, label: Player, sub: picks the quality, x: 2, y: 4, kind: actor }
+  edges:
+    - { from: up, to: api, label: start upload }
+    - { from: up, to: raw, label: "parts, direct" }
+    - { from: raw, to: flow, label: object created }
+    - { from: flow, to: work }
+    - { from: work, to: out }
+    - { from: flow, to: api, label: mark ready }
+    - { from: out, to: cdn, label: on first miss }
+    - { from: cdn, to: view, label: segments }
+  steps:
+    - { focus: [up, api], say: "The API checks the user and the quota, then returns short-lived signed URLs. It never touches the video bytes." }
+    - { focus: [up, raw], say: "The browser sends parts of about 16 MB directly to storage, several at a time. A failed part is sent again alone." }
+    - { focus: [raw, flow], say: "Completion starts a **durable workflow**. It checks the file, reads its length, and plans the segments." }
+    - { focus: [flow, work, out], say: "Hundreds of workers each convert a short piece. A crash loses seconds of work, not hours." }
+    - { focus: [flow, api], say: "When every segment of the first quality levels exists, the manifest is written and the video becomes ready." }
+    - { focus: [out, cdn, view], say: "The player reads the manifest and asks the CDN for segments. It chooses the quality of each next segment itself." }
+sections:
+  - h: Upload without touching the bytes
+    md: |
+      If a 20 GB file passes through your API servers, a few hundred uploads fill their network and memory. Use **multipart upload
+      directly to object storage**, with signed URLs from your API.
+
+      - Amazon S3 allows at most **10,000 parts**, and each part except the last must be at least 5 MiB. So a 100 GB file needs parts of 10 MB or more.
+        Choose the part size from the file size.
+      - The client keeps a list of finished parts. After a restart it asks which parts exist, and sends only the rest.
+      - Add a rule that deletes unfinished uploads after some days. Otherwise abandoned parts are invisible, and you pay for them.
+      - Do not trust the file. Read the real format, length and size with a probe in a sandbox. Video decoders are a large attack surface.
+  - h: Split, transcode, join
+    md: |
+      A **codec** stores a few complete pictures, called keyframes, and describes other frames as changes. You can cut only at a keyframe.
+      So the splitter finds clean cut points, workers convert each piece, and the encoder is told to place a keyframe at the **same timestamps in every quality level**.
+
+      The pipeline is a graph: `probe → split → (segment × quality) → package → publish`, with audio, thumbnails, captions and
+      moderation beside it. Run it in a workflow engine that stores progress. Each task is idempotent, because it writes to a name made from
+      `video / quality / segment`. If a task runs twice, it writes the same object.
+
+      Publish early. When 480p and 720p are complete, let people watch, and add 4K later. "Ready to watch" is what the user cares about, not
+      "all work done".
+    reveal:
+      q: Why not make segments 1 second long, so that everything adapts faster?
+      a: |
+        Each segment must begin with a keyframe, and keyframes are large. Shorter segments mean a higher bitrate for the same quality, and many more requests and
+        files. Very long segments adapt slowly and delay the start. For on-demand video, most teams choose between 2 and 10 seconds; 6 is a common target for HLS.
+  - h: The ladder, and who chooses
+    md: |
+      The set of quality levels is the **ladder**. The player measures its own download speed and buffer, and asks for each next segment at the level that
+      fits. This is **adaptive bitrate streaming**. The server does not decide, so it can be a simple file server.
+
+      | Level | Typical H.264 bitrate |
+      |---|---|
+      | 360p | about 0.8 Mbps |
+      | 720p | about 3 Mbps |
+      | 1080p | about 5 to 6 Mbps |
+
+      One ladder for all titles wastes money. A cartoon looks perfect at a bitrate where a football match falls apart. Netflix made **per-title
+      encoding** popular: test-encode a title, then choose its own best levels.
+
+      Newer codecs such as AV1 need fewer bits for the same quality, and much more computing to encode. Encoding is paid **once per video**. Delivery is paid
+      **once per view**. So spend AV1 effort on videos that will be watched often.
+  - h: Delivery is a caching problem
+    md: |
+      One million people at 5 Mbps is **5 terabits a second**. No origin should serve that. Segments never change, so give them a cache time of a
+      year. Manifests of live streams change every few seconds, so cache them for about a second.
+
+      - **Protect the origin.** On a premiere, many edge locations miss the same segment together. Use a shield layer, one regional cache that all edges ask,
+        with request coalescing.
+      - **Protect the content.** Signed URLs or cookies stop link sharing. They do not stop a subscriber from recording. Film studios require DRM,
+        where the player gets a decryption key from a licence server.
+      - **Views follow a long tail.** A small share of titles gets most views. Move the rest to cheaper storage, and keep the original so that you can
+        encode it again.
+  - h: What changes when it is live
+    md: |
+      Live removes your second chance. You encode in real time, so each quality level must keep up with the clock. Delay is roughly the segment length times the
+      number of segments that the player buffers. With 6-second segments and three in the buffer, viewers are 18 seconds behind, plus encoding
+      and network time. Low-latency HLS and DASH send small parts of a segment before it is complete. For a two-way conversation you
+      need WebRTC, which gives up easy CDN caching to get delays below a second.
+real:
+  name: YouTube's video coding units
+  md: |
+    In the 2021 paper *Warehouse-Scale Video Acceleration*, Google describes the **VCU**, a chip that it built to transcode video for YouTube.
+    On live production work, it reports **20 to 33 times better efficiency** than its previous well-tuned system without the accelerator.
+    The hardware alone was not enough. The software cuts videos into chunks, spreads them over many chips, and decides which videos deserve the expensive
+    codecs.
+numbers:
+  - { n: "10,000 / 5 MiB", what: "maximum parts, and minimum part size, for an S3 multipart upload" }
+  - { n: "5 Tbps", what: "one million viewers at 5 Mbps" }
+  - { n: "20–33×", what: "efficiency gain of YouTube's VCU, in Google's 2021 paper" }
+  - { n: "segment length × buffered segments", what: "rough minimum delay of ordinary live HLS" }
+say: |
+  "The main idea is to cut everything into pieces. Uploads go directly to object storage in parts, so a dropped connection costs one part, and my API
+  never carries video bytes. A durable workflow splits the source and transcodes each segment and quality level as a small idempotent job, so a two-hour film is ready in
+  minutes. Keyframes are aligned across levels, so the player can switch at any segment. I publish when the common levels are done, and
+  add expensive ones later. Segments never change, so a CDN with an origin shield serves almost everything. Encoding is paid once and delivery per view, so I
+  use AV1 only for popular titles."
+traps:
+  - "Sending uploads through the API servers. They become a slow and expensive proxy."
+  - "Letting each quality level place its own keyframes. Files play alone, and break when the player switches."
+  - "Counting finished segments with a counter. Retried tasks are counted twice."
+  - "Encoding every upload in every codec. Most videos are hardly watched, so that work is never repaid."
+  - "Saying the server picks the quality. In HLS and DASH, the player does."
+cards:
+  - { q: "Why upload parts directly to object storage?", a: "API servers carry only metadata, and a network failure costs one part, not the whole file." }
+  - { q: "Why must keyframes be at the same timestamps in all quality levels?", a: "A player can switch only at a picture that needs no earlier frames. Aligned cuts make each segment boundary a safe switch point." }
+  - { q: "Who chooses the quality in adaptive streaming, and from what?", a: "The player, from measured download speed and the seconds left in its buffer." }
+  - { q: "When is an expensive codec such as AV1 worth it?", a: "When saved delivery over all views costs more than the extra encoding, so for popular titles." }
+  - { q: "What does an origin shield do?", a: "All edges ask one regional cache on a miss, so one new segment causes about one request to the origin." }
+  - { q: "Signed URL or DRM?", a: "A signed URL controls who can fetch the file. DRM controls who can decrypt it, and on which device." }
+links:
+  - { t: "RFC 8216: HTTP Live Streaming", u: "https://www.rfc-editor.org/rfc/rfc8216" }
+  - { t: "Google: Warehouse-Scale Video Acceleration (ASPLOS 2021)", u: "https://research.google/pubs/warehouse-scale-video-acceleration-co-design-and-deployment-in-the-wild/" }
+  - { t: "Amazon S3 multipart upload limits", u: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html" }
+games:
+  - id: transcode-fleet
+    type: estimate
+    title: Size the transcoding fleet
+    level: 4
+    prompt: |
+      Users upload **100 hours of video every minute**. Each second of video needs **12 CPU core-seconds** for the whole quality ladder. To absorb peaks, you
+      plan for machines to be **60 percent** busy on average. How many CPU cores do you need?
+    calc: "100*60*12/0.6"
+    answer: 120000
+    unit: cores
+    within: 1.2
+    steps:
+      - "100 hours per minute is 6,000 minutes per minute. So 6,000 seconds of video arrive **each second**."
+      - "Work arriving each second: `6,000 × 12 = 72,000` core-seconds, so 72,000 fully busy cores."
+      - "At 60 percent use: `72,000 / 0.6 = 120,000` cores."
+    why: "The key step is the ratio: hours per minute is 60 seconds per second. This number also explains why the largest platforms build their own chips."
+    hint: "First convert the upload rate into *seconds of video per second*."
+  - id: player-brain
+    type: trace
+    title: Be the player
+    level: 4
+    prompt: "Choose the quality and follow the buffer. The first stall is avoidable."
+    setup: |
+      Segments are **4 seconds** long. The levels are **800, 1600, 3000 and 6000 kbps**. The rule: take the highest level that is at most
+      **0.8 × the speed of the last download**. The first segment always uses 800. Playback starts when the first segment has arrived, so the buffer then holds 4 seconds.
+    steps:
+      - { q: "Segment 1 (3,200 kilobits) arrives in 0.8 seconds. What speed was measured, in kbps?", a: ["4000", "4,000"], why: "`3,200 / 0.8 = 4,000` kbps." }
+      - { q: "Which level is chosen for segment 2, in kbps?", a: ["3000", "3,000"], why: "`0.8 × 4,000 = 3,200`. The highest level at or below that is 3000." }
+      - { q: "The network drops to 2,400 kbps. How many seconds does segment 2 take to download?", a: ["5"], why: "`3,000 × 4 = 12,000` kilobits. `12,000 / 2,400 = 5` seconds." }
+      - { q: "The buffer held 4 seconds. For how many seconds does the video stall?", a: ["1"], why: "The viewer used 4 seconds of video while waiting 5." }
+      - { q: "Which level is chosen for segment 3, in kbps?", a: ["1600", "1,600"], why: "`0.8 × 2,400 = 1,920`, so 1600 fits and 3000 does not." }
+      - { q: "Which change to the rule would have prevented this stall?", a: ["Stay at the lowest level until the buffer holds about 10 seconds"], options: ["Stay at the lowest level until the buffer holds about 10 seconds", "Measure speed over the last download only, but use 0.9 instead of 0.8", "Make segments 10 seconds long", "Cache segment 2 closer to the viewer"], why: "One fast download says little about the next. A small buffer cannot absorb a mistake, so early choices must be careful. The viewer's own connection was the limit, so a nearer cache would not help." }
+    why: "Throughput tells you what was possible. The buffer tells you how large a mistake you can afford. Good players use both."
+  - id: av1-break-even
+    type: estimate
+    title: From how many views does AV1 pay?
+    level: 5
+    prompt: |
+      Encoding one course video in AV1, in addition to H.264, costs **$18** of computing. An average view is **1.5 hours at 4 Mbps** in H.264. AV1 needs **30 percent** fewer
+      bits. Only **60 percent** of views are on devices that play AV1. Your CDN costs **$0.01 per GB**.
+
+      After how many views is the AV1 encoding paid back? Use 1 GB = 1,000 MB. The prices are assumptions for this exercise.
+    calc: "18/((4e6*1.5*3600/8/1e9)*0.3*0.6*0.01)"
+    answer: 3704
+    unit: views
+    within: 1.25
+    steps:
+      - "Data per H.264 view: `4 Mbps × 5,400 s = 21,600 megabits = 2.7 GB`."
+      - "Saved in one AV1 view: `2.7 × 0.3 = 0.81 GB`."
+      - "Averaged over all views: `0.81 × 0.6 = 0.486 GB`, which is `$0.00486`."
+      - "Break-even: `18 / 0.00486 ≈ 3,700` views."
+    why: "Most uploads never reach 3,700 views, so encoding all of them in AV1 loses money. This is why platforms encode again **after** a video becomes popular. A bigger CDN price or longer views move the point down."
+    hint: "Compare one cost per video with one saving per view. Not every view can use the saving."
+  - id: fan-in
+    type: bug
+    title: Published with a hole in the middle
+    level: 5
+    lang: python
+    prompt: |
+      Once in a few thousand videos, playback stops at a random segment that returns 404. Those videos were marked ready **before** all segments existed. The
+      queue delivers tasks **at least once**. Which line is the cause?
+    code: |
+      def on_task(video_id, quality, n):
+          name = f"{video_id}/{quality}/{n}.m4s"
+          storage.put(name, transcode(video_id, quality, n))
+          done = redis.incr(f"done:{video_id}")
+          total = db.task_count(video_id)
+          if done >= total:
+              write_manifest(video_id)
+              db.mark_ready(video_id)
+          queue.ack()
+    bug: '    done = redis.incr(f"done:{video_id}")'
+    fix: |
+      Count **distinct** finished tasks:
+      ```python
+      redis.sadd(f"done:{video_id}", f"{quality}/{n}")
+      done = redis.scard(f"done:{video_id}")
+      ```
+      A table with a unique row per task works too, and survives the loss of Redis. A workflow engine does this for you.
+    why: |
+      A worker that dies after `incr` but before `ack` gets its task delivered again, and the counter rises twice for one segment. The storage write is
+      idempotent, but the counter is not. So the counter reaches the total while one real segment is still missing. Making the manifest twice is harmless.
+      Making it early is not.
+    hint: "Go through the function line by line. Which lines give a different result when the same task runs twice?"
+  - id: switch-glitch
+    type: choice
+    title: It breaks only when the quality changes
+    level: 5
+    prompt: |
+      Viewers on changing mobile networks report frozen or damaged pictures for a moment. Viewers on stable connections, fast or slow, see nothing wrong.
+      Every quality level plays perfectly from start to end when tested alone. CDN hit rates and segment download times are normal. What do you check first?
+    options:
+      - { t: "Whether all levels have keyframes and segment cuts at the same timestamps", ok: true, why: "The fault appears only at a switch. If a segment in the new level does not start with a complete picture at the same moment, the decoder has nothing correct to build on until the next keyframe." }
+      - { t: "Whether the CDN is evicting the less popular quality levels too early", why: "Eviction would cause slow downloads and pauses, and would hurt viewers on stable slow connections too. Download times are normal." }
+      - { t: "Whether the top quality level needs more bandwidth than mobile networks have", why: "That would cause buffering at a high level, followed by a clean switch down. It would not damage the picture." }
+      - { t: "Whether the workers sometimes write incomplete segments during a retry", why: "An incomplete segment would also break the test in which one level plays from start to end." }
+      - { t: "Whether signed URLs expire in the middle of the video for some viewers", why: "An expired URL gives an error for everyone who watches long enough, not only at quality changes." }
+    why: "Look for what is different between the good and the bad cases. Here the only difference is *switching*, so the fault is in the relation between levels, not inside one level."
+  - id: course-platform
+    type: design
+    title: Build the video platform for a training company
+    level: 5
+    prompt: |
+      A training company adds 3,000 videos a day, up to 20 GB each, often from bad networks. A two-hour video must be watchable within 20 minutes. Viewers have between 1 and
+      50 Mbps. A few hundred videos get almost all views. Courses are paid.
+    budget: 12
+    unit: complexity points
+    needs:
+      - "Uploads survive a lost connection, without loading the API"
+      - "A two-hour video is watchable within 20 minutes"
+      - "Playback works from 1 to 50 Mbps"
+      - "Delivery cost falls for the most watched videos"
+      - "Only paying students can fetch segments"
+    parts:
+      - { id: multi, name: Direct multipart upload, cost: 2, note: Signed URLs to object storage }
+      - { id: proxy, name: Upload through the API, cost: 1, note: One simple endpoint }
+      - { id: seg, name: Segment-parallel workflow, cost: 3, note: Many small idempotent jobs }
+      - { id: big, name: One large machine per video, cost: 2, note: "Whole file, about real-time speed" }
+      - { id: ladder, name: H.264 ladder with aligned cuts, cost: 2, note: Every upload }
+      - { id: av1all, name: AV1 for every upload, cost: 4, note: Smallest files }
+      - { id: av1hot, name: "AV1 after 5,000 views", cost: 2, note: Triggered by the view count }
+      - { id: cdn, name: CDN with origin shield, cost: 2, note: Immutable segments }
+      - { id: signed, name: Signed cookies, cost: 1, note: Checked at the edge }
+      - { id: regions, name: Active origins in 3 regions, cost: 4, note: Full copies of all segments }
+    checks:
+      - { label: Uploads survive bad networks, all: [multi], none: [proxy], why: "A single 20 GB request through the API starts again from zero, and uses your servers' bandwidth." }
+      - { label: Watchable in 20 minutes, all: [seg], why: "One machine at about real-time speed needs two hours for a two-hour video. Only parallel segments meet the limit." }
+      - { label: Plays from 1 to 50 Mbps, all: [ladder], why: "A ladder of levels with aligned cuts lets each player adapt." }
+      - { label: Popular videos cost less to deliver, all: [cdn, av1hot], none: [av1all], why: "Encoding is paid per video, delivery per view. AV1 for thousands of unwatched videos is never repaid." }
+      - { label: Only paying students can watch, all: [signed], why: "The CDN must be able to refuse a shared link without asking your API." }
+    model: [multi, seg, ladder, av1hot, cdn, signed]
+    why: "This uses exactly 12. Three active origins are tempting, but the CDN already serves viewers from nearby, and nobody asked to survive the loss of a region."
+    hint: "Which costs are paid once for each video, and which for each view?"

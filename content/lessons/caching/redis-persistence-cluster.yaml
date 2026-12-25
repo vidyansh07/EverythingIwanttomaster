@@ -1,0 +1,348 @@
+id: redis-persistence-cluster
+track: caching
+title: Persistence, replication, Sentinel and Cluster
+minutes: 45
+hook: |
+  A payments team hears "OK" from Redis for every balance update. The primary's machine dies. A replica takes over in twenty seconds, exactly as
+  planned. Every graph turns green. The next morning, finance finds 340 updates that **both the application and Redis had confirmed**, and that exist nowhere.
+  No component failed to do its job. "OK" never meant what the team thought it meant.
+predict:
+  q: |
+    A Redis primary has two replicas and writes an append-only file with the default setting, one sync to disk per second. It answers "OK" to a write.
+    At that moment, on how many disks is the write guaranteed to be stored, and how many replicas are guaranteed to have it?
+  a: |
+    **Zero and zero.** By default the reply is sent after the change is made in memory. The disk sync follows within about a second, and replication is asynchronous. Usually the
+    delay is tiny. "Usually" is the word that fails during a crash.
+layers:
+  child: |
+    You tell your teacher the answer, and she says "OK". She will write it in her book in a moment, and her helper will copy the book. If she drops everything before
+    writing, your answer is gone, although she said OK.
+  client: |
+    Redis can keep copies on disk and on other machines, and it can switch to a copy in seconds if a machine fails. In that switch, the last moments of changes may be lost.
+    That is fine for baskets and sessions. For money, we keep the official record in a database that does not confirm until the change is stored safely.
+  engineer: |
+    RDB is a point-in-time snapshot from a forked child. AOF is a log of writes with a chosen fsync policy. Replication is asynchronous by default, so failover can drop acknowledged writes. Sentinel automates failover for one dataset.
+    Cluster shards 16,384 hash slots over many primaries, and elects replicas through votes from a majority of primaries.
+diagram:
+  caption: Three shards, one failed primary
+  nodes:
+    - { id: client, label: Client, sub: caches the slot map, x: 0, y: 1, kind: actor }
+    - { id: p1, label: Primary 1, sub: slots 0-5460, x: 2, y: 0, kind: store }
+    - { id: p2, label: Primary 2, sub: slots 5461-10922, x: 2, y: 1, kind: store }
+    - { id: p3, label: Primary 3, sub: slots 10923-16383, x: 2, y: 2, kind: store }
+    - { id: r1, label: Replica 1, sub: a few ms behind, x: 4, y: 0, kind: store }
+    - { id: r2, label: Replica 2, x: 4, y: 1, kind: store }
+    - { id: r3, label: Replica 3, x: 4, y: 2, kind: store }
+  edges:
+    - { from: client, to: p1 }
+    - { from: client, to: p2 }
+    - { from: client, to: p3 }
+    - { from: p1, to: r1, label: async, dashed: true }
+    - { from: p2, to: r2, label: async, dashed: true }
+    - { from: p3, to: r3, label: async, dashed: true }
+  steps:
+    - { focus: [client, p1, p2, p3], say: "`CRC16(key) mod 16384` gives the slot. The client keeps a map of slots to nodes and goes directly to the right primary. There is no proxy." }
+    - { focus: [p1, r1], say: "Primary 1 answers OK, and *then* sends the write to its replica. The gap is usually milliseconds." }
+    - { focus: [p1, p2, p3], say: "Primary 1 stops answering. When a **majority of primaries** report it, it is marked as failed." }
+    - { focus: [r1, p2, p3], say: "Replica 1 asks the primaries for votes. Two of three is a majority, so it takes over slots 0-5460." }
+    - { focus: [client, r1], say: "The client's map is out of date. It refreshes the map and finds the new owner. Writes that were still in the gap are **gone**." }
+sections:
+  - h: Two ways to disk
+    md: |
+      **RDB** is a snapshot. Redis forks a child process, and the child writes the whole dataset to one compact file. Restarts are fast and files are easy to copy away. You lose
+      everything since the last snapshot, which may be minutes.
+
+      **AOF**, the append-only file, records each write command. The `appendfsync` setting decides when the operating system must put it on the disk:
+
+      | Setting | Power loss can cost | Price |
+      |---|---|---|
+      | `always` | Nothing that was acknowledged by this node | Waits for the disk before replying |
+      | `everysec` (default) | About one second | Small |
+      | `no` | Whatever the system had not written, perhaps 30 seconds | Smallest |
+
+      The AOF grows, so Redis rewrites it in the background. Since version 7 it is a set of files: a base, normally in RDB format, plus increments. If only the Redis **process** dies, `everysec`
+      loses very little, because the data is already with the operating system. A **power** loss is what costs the second.
+
+      AOF is off by default (`appendonly no`). Check it before you say "we have persistence".
+  - h: What a fork really costs
+    md: |
+      `fork` gives the child the same memory pages as the parent. A page is copied only when the parent changes it. This is **copy-on-write**. Two costs follow.
+
+      - **A pause.** The kernel must copy the page table. For tens of gigabytes this can stop all clients for tens or hundreds of milliseconds.
+      - **Extra memory.** Every page changed during the snapshot exists twice. A write-heavy server can need much more memory than its dataset. With *transparent huge pages*, one
+        small write copies 2 MB instead of 4 KB, so switch that feature off.
+
+      This is why a Redis that uses 90 percent of the machine's memory often dies at the moment of a snapshot.
+  - h: Replication, and the promise it does not make
+    md: |
+      The primary streams its writes to replicas and does not wait. A replica that disconnects for a short time asks to continue from its **offset**. This works if the primary's
+      **backlog** still holds the missing bytes. The default backlog is only **1 MB**. Outside it, the replica needs a **full resync**: the primary forks, sends everything, and keeps
+      buffering new writes in the meantime. If several replicas reconnect together, this can bring down a primary that was healthy.
+
+      Tools that reduce the loss window:
+
+      - `WAIT 1 100` blocks until one replica has the write in memory, or 100 ms pass. It returns the count. It does **not** undo the write if the count is 0.
+      - `WAITAOF` (since 7.2) waits for the sync to disk, locally or on replicas.
+      - `min-replicas-to-write` with `min-replicas-max-lag` makes a primary refuse writes when it has lost its replicas. This limits how long an isolated primary collects writes that will be thrown away.
+
+      None of these makes Redis strongly consistent. A failover may still promote a replica that does not have the write.
+    reveal:
+      q: "Why must a primary with persistence switched off never restart automatically?"
+      a: |
+        It restarts **empty**, still believing that it is the primary. Its replicas connect, find a different history, do a full resync, and copy the emptiness. You had three copies, and a helpful
+        restart script deleted all of them.
+  - h: "Sentinel or Cluster?"
+    md: |
+      | | Sentinel | Cluster |
+      |---|---|---|
+      | Purpose | Failover for one dataset | Failover **and** sharding |
+      | Data limit | One machine's memory | Many machines |
+      | Who decides | Sentinel processes, a separate group | The primaries themselves |
+      | Client | Asks Sentinel where the primary is | Keeps a slot map, follows `MOVED` |
+      | Commands on several keys | All work | Only when all keys are in one slot |
+
+      Sentinel has two numbers that people mix up. The **quorum** is how many Sentinels must agree that the primary is down. The failover itself then needs a vote from a **majority** of all Sentinels. So
+      two Sentinels are not enough: lose the machine with the primary and one Sentinel, and the other cannot form a majority.
+
+      Do not choose Cluster early. If the data fits on one machine and one core is enough, Sentinel (or a managed service) is less work and has no cross-slot limits.
+  - h: Slots, hash tags and moving data
+    md: |
+      `slot = CRC16(key) mod 16384`. If the key contains `{...}` with something inside, only that part is hashed. So `{user:7}:cart` and `{user:7}:profile` share a
+      slot, and you can use them together in `MULTI`, in Lua or in `MGET`. Without the tag you get a `CROSSSLOT` error. The danger is a tag that is too broad: `{tenant:1}` puts your
+      largest customer on one shard.
+
+      Two redirects look alike. **`MOVED`** means "this slot lives there now, update your map". **`ASK`** means "this one key may already be there, ask once, keep your map". `ASK` appears while a slot is being moved key by key.
+      Newer versions move whole slots atomically: Valkey 9.0 (October 2025) and Redis 8.4 (November 2025) both added this.
+
+      During a failover, slots with no owner give errors. By default (`cluster-require-full-coverage yes`) the **whole** cluster then stops accepting queries, not only the missing slots.
+real:
+  name: "Twilio, July 2013: when the primary came back wrong"
+  md: |
+    On 18 July 2013 Twilio's billing system charged some customers' cards again and again. Its post-mortem describes the chain. A short network interruption disconnected all replicas of the Redis that held account balances. They all
+    reconnected and asked for a **full resync at the same time**, which overloaded the primary. Staff restarted the primary. It read a wrong configuration file and started as a **replica of itself**: read-only, with the balances gone.
+    The billing code saw empty balances and charged cards to top them up. It could not write the new balance, so on the next use it charged again. Twilio reported that 1.4 percent of customers were affected. Two lessons still hold: plan
+    for all replicas resyncing together, and never charge money if you could not first record that you are charging.
+numbers:
+  - { n: "16,384", what: "hash slots in Redis Cluster" }
+  - { n: 1 MB, what: "default replication backlog: 33 ms of history at 30 MB/s" }
+  - { n: ~1 s, what: "acknowledged writes at risk on power loss with appendfsync everysec" }
+  - { n: 15 s, what: "default cluster-node-timeout, before failure detection even starts to count votes" }
+say: |
+  "Redis persistence has two forms. Snapshots are compact but lose minutes. The append-only file loses about a second with the default sync, or nothing on that node with sync on every write, which is slower. Replication is asynchronous, so when a primary
+  dies, writes it already confirmed can be lost. I can shrink that window with WAIT and with min-replicas settings, but I cannot close it, so I keep money in a database with synchronous commits. For availability I use Sentinel if the data fits on one node.
+  I use Cluster when I need to shard: 16,384 slots, clients that know the map, and hash tags for keys that must be used together. In operations, I leave memory for the fork and I make the replication backlog much larger than one megabyte."
+traps:
+  - "\"We have replicas, so we do not need backups.\" A `FLUSHALL` or a bad deploy reaches every replica in milliseconds."
+  - "\"WAIT makes writes synchronous and safe.\" It counts replicas in memory, and it does not undo a write that did not reach them."
+  - "Two Sentinels, or a cluster with two primaries. Neither can form a majority after one loss."
+  - "Letting a process manager restart a primary that has no persistence."
+cards:
+  - { q: "What does Redis's OK promise by default?", a: "The write is applied in the primary's memory. Not on disk, and not on a replica." }
+  - { q: "When does a replica need a full resync?", a: "When the missing part of the stream is no longer in the primary's backlog, or the replication history differs." }
+  - { q: "Sentinel: quorum or majority?", a: "The quorum agrees that the primary is down. A majority of all Sentinels must authorise the failover." }
+  - { q: "MOVED or ASK?", a: "MOVED: the slot has a new owner, update the map. ASK: try the other node for this one request only." }
+  - { q: "Why does a snapshot need extra memory?", a: "Pages changed while the child writes are copied, so they exist twice." }
+  - { q: "What does a hash tag do?", a: "Only the text inside the first {...} is hashed, so related keys share a slot." }
+links:
+  - { t: "Redis persistence documentation", u: "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/" }
+  - { t: "Redis Cluster specification", u: "https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/" }
+  - { t: "Twilio billing incident post-mortem (2013)", u: "https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html" }
+games:
+  - id: lost-write
+    type: trace
+    title: The write that was confirmed and lost
+    level: 5
+    prompt: "Follow one shard through a network split. Decide what survives."
+    setup: |
+      Primary **P** has one replica **R** in a cluster of three shards. `cluster-node-timeout` is the default, 15 seconds. `min-replicas-to-write` is 0.
+
+      At 12:00:00 the network isolates P **together with one client, X**. All other nodes and clients are on the other side. X keeps writing to P.
+    steps:
+      - q: "At 12:00:05, X runs `SET cart 7`. What does P answer?"
+        a: [OK]
+        options: [OK, An error, Nothing until R answers]
+        why: "P does not wait for replicas, and it does not yet know that it is isolated."
+      - q: "R is promoted on the other side. Client Y reads `cart` there. Does it see 7?"
+        a: ["No"]
+        options: ["Yes", "No", "Only after 15 seconds"]
+        why: "R never received the write."
+      - q: "P cannot reach a majority of primaries. What does P do after roughly the node timeout?"
+        a: [It stops accepting queries]
+        options: [It stops accepting queries, It keeps accepting writes until the network heals, It asks X to vote]
+        why: "A primary in a minority stops on its own. This limits the loss to a window of about the node timeout, not zero."
+      - q: "The network heals. What happens to `cart 7`?"
+        a: [It is discarded]
+        options: [It is discarded, It is merged by timestamp, It overwrites the value on R]
+        why: "R now has the newer configuration epoch. P becomes its replica and copies R's data. Redis has no merge step."
+      - q: "You set `min-replicas-to-write 1` and `min-replicas-max-lag 10` before the incident. After about how many seconds of isolation does P refuse writes?"
+        a: ["10", "10 seconds", "10s"]
+        why: "P has not heard from R for more than 10 seconds, so it has no good replica. The window shrinks from 15 to about 10 seconds. It does not disappear."
+      - q: "X had used `WAIT 1 100` after the write and got 0. What is the state of the write on P at that moment?"
+        a: [Applied on P]
+        options: [Applied on P, Rolled back, Queued until a replica returns]
+        why: "`WAIT` reports. It does not undo. Your code must decide what 0 means for the user."
+    why: "Every setting changes the **size** of the window. None closes it. If losing one confirmed write is unacceptable, Redis should not be the only record of it."
+  - id: failover-order
+    type: order
+    title: From silence to a new primary
+    level: 4
+    prompt: "A cluster primary's machine loses power. Put the failover steps in order."
+    items:
+      - "Other nodes get no answer from it for the node timeout, and each marks it as *possibly* failing"
+      - "Reports spread by gossip until a majority of primaries agree, and it is marked as failed"
+      - "Its replicas wait a short delay. The one with the most data waits least"
+      - "The best replica raises the epoch and asks all primaries for their vote"
+      - "A majority of primaries vote yes, each at most once in this epoch"
+      - "The replica takes over the slots and announces it to every node"
+      - "Clients get redirects from other nodes, refresh their slot map, and reach the new primary"
+    why: "The replica needs votes from *primaries*, so a cluster that lost most of its primaries cannot repair itself, however many replicas it has. The delay by data age is a preference, not a guarantee, that the freshest replica wins."
+    hint: "One node's suspicion is not enough. What must happen before any replica may ask for votes?"
+  - id: cow-memory
+    type: estimate
+    title: How much memory does the snapshot need?
+    level: 4
+    prompt: |
+      A Redis holds 40 GB. A snapshot takes 80 seconds. During that time it gets 25,000 writes a second to random keys spread over all the data.
+      Assume each write changes one 4,096-byte page, almost never the same page twice. About how many **extra** gigabytes does copy-on-write need? Use 1 GB = 10^9 bytes.
+    calc: "25000*80*4096/1e9"
+    answer: 8.2
+    unit: GB
+    within: 1.25
+    steps:
+      - "Writes during the snapshot: `25,000 × 80 = 2,000,000`."
+      - "Each copies one page: `2,000,000 × 4,096 bytes ≈ 8.2 GB`."
+      - "Real use is a little less, about 7.4 GB, because some writes hit a page that was already copied."
+      - "With 2 MB huge pages there are only about 20,000 pages. Two million random writes touch all of them, so you would need up to 40 GB more."
+    why: "The payload may be 20 bytes, but memory is copied by page. So plan headroom from the *write rate × snapshot time*, and disable transparent huge pages."
+  - id: key-slot
+    type: code
+    title: Find the shard, with hash tags
+    level: 4
+    prompt: |
+      Implement `keySlot(key)`, as a cluster client does it. Keys are ASCII.
+
+      **Which part to hash:** find the first `{`. If there is a `}` after it, and at least one character between that `{` and the first `}` after it, hash only those characters. Otherwise hash the whole key.
+
+      **CRC16 (the XMODEM variant):** start with `crc = 0`. For each byte: `crc ^= byte << 8`. Then 8 times: if the top bit (`0x8000`) is set, `crc = (crc << 1) ^ 0x1021`, else `crc = crc << 1`. Keep only 16 bits each time.
+
+      Return `crc mod 16384`.
+    fn: keySlot
+    starter: |
+      function keySlot(key) {
+        let crc = 0
+        return crc % 16384
+      }
+    tests:
+      - { in: ["123456789"], out: 12739 }
+      - { in: [foo], out: 12182 }
+      - { in: ["{user1000}.following"], out: 3443 }
+      - { in: ["{user1000}.followers"], out: 3443 }
+      - { in: ["user1000"], out: 3443 }
+      - { in: ["foo{}{bar}"], out: 8363 }
+      - { in: ["foo{{bar}}zap"], out: 4015 }
+      - { in: ["foo{bar}{zap}"], out: 5061 }
+      - { in: ["{}"], out: 15257 }
+      - { in: ["order:42:items"], out: 9919 }
+    solution: |
+      function keySlot(key) {
+        const open = key.indexOf('{')
+        if (open !== -1) {
+          const close = key.indexOf('}', open + 1)
+          if (close > open + 1) key = key.slice(open + 1, close)
+        }
+        let crc = 0
+        for (let i = 0; i < key.length; i++) {
+          crc ^= key.charCodeAt(i) << 8
+          for (let b = 0; b < 8; b++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff
+        }
+        return crc % 16384
+      }
+    python: |
+      def keySlot(key):
+          start = key.find("{")
+          if start != -1:
+              end = key.find("}", start + 1)
+              if end > start + 1:
+                  key = key[start + 1:end]
+          crc = 0
+          for byte in key.encode():
+              crc ^= byte << 8
+              for _ in range(8):
+                  crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+          return crc % 16384
+    hints:
+      - "Solve the tag first, then hash. They are two separate problems."
+      - "For `foo{}{bar}` the first pair is empty, so you hash the whole key. You do not go on to the second pair."
+      - "Mask with `0xffff` after every shift, or the number grows beyond 16 bits."
+    complexity: "O(L) time for a key of length L, O(1) space"
+    say: "The client computes the slot itself, so it can go straight to the right node. The hash tag rule is what makes multi-key operations possible: I choose which keys live together. The slot count is fixed at 16,384, so adding a node moves slots and never changes a key's slot."
+    why: "These expected values match `CLUSTER KEYSLOT` on a real Redis. Fixed slots are the design idea: resharding changes the slot-to-node map, not the key-to-slot function. With `hash mod number_of_nodes`, adding a node would move almost every key."
+  - id: resync-storm
+    type: sim
+    title: "Incident: three replicas ask for everything"
+    level: 5
+    role: On-call engineer
+    prompt: "A 5-second network interruption just ended. The Redis primary holds 30 GB of session and basket data. AOF is off. Automatic snapshots are off too: an hourly job makes one, and the last is 50 minutes old."
+    meters:
+      - { id: data, label: Data safety, start: 60 }
+      - { id: site, label: Site health, start: 45 }
+    start: s1
+    nodes:
+      s1:
+        text: "The primary answers in 900 ms instead of 1 ms. All three replicas show `master_link_status:down`. The primary's log says \"Full resync requested\" three times. What do you do?"
+        choices:
+          - { t: "Compare the size of the backlog with the data written in 5 seconds", to: s2, fx: { site: -3 }, say: "The backlog is 1 MB. In 5 seconds the primary wrote 60 MB. Every replica fell out of it and wants all 30 GB." }
+          - { t: "Restart the primary, because it is the one that is slow", to: empty, fx: { data: -60, site: -40 }, say: "It returns with the snapshot from 50 minutes ago. The replicas ask for a resync, and copy that." }
+          - { t: "Promote a replica by hand", to: s1b, fx: { site: -10, data: -10 }, say: "The replica dropped its old data to load the new copy. It is half full, and it would be a primary with missing data. You stop just in time." }
+      s1b:
+        text: "The primary still holds the only complete copy. It is getting slower: network output is at the limit."
+        choices:
+          - { t: "Leave the primary running, and find out why the replicas need everything", to: s2, fx: { site: -5 }, say: "Backlog: 1 MB. Written during the interruption: 60 MB. That explains it." }
+          - { t: "Restart it, to be quick", to: empty, fx: { data: -60, site: -40 }, say: "50 minutes of baskets are gone, on every node." }
+      s2:
+        text: "Three full copies are fighting for one network link. Nothing finishes, and the output buffers for the replicas keep growing. Reads and writes both suffer."
+        choices:
+          - { t: "Detach two replicas and let one finish its resync", to: s3, fx: { site: 25, data: 5 }, say: "One transfer gets the whole link. Latency falls to 40 ms. In four minutes you have a second complete copy." }
+          - { t: "Raise the backlog to 1 GB now, and wait", to: s2b, fx: { site: -10 }, say: "It is a good setting for the *next* interruption. It does not help replicas that already need a full copy." }
+          - { t: "Remove the output buffer limits, so that the transfers do not stop", to: oom, fx: { site: -30, data: -40 }, say: "The buffers now grow without a limit, in the memory of your only complete copy." }
+      s2b:
+        text: "The larger backlog is set. The three transfers still compete, and one failed and started again."
+        choices:
+          - { t: "Detach two replicas now", to: s3, fx: { site: 25 }, say: "The remaining one finishes in four minutes." }
+          - { t: "Keep waiting. One of them must finish first", to: slowend, fx: { site: -20 }, say: "They finish after 35 minutes of slow pages." }
+      s3:
+        text: "The primary and one replica are healthy. Two replicas are detached. What next?"
+        choices:
+          - { t: "Attach the second, wait until it is in sync, then the third. Set the backlog to 1 GB before that", to: win, fx: { site: 20, data: 25 }, say: "Each resync runs alone. The next 5-second interruption will need a partial resync of 60 MB." }
+          - { t: "Attach both now, because the primary looks fine", to: again, fx: { site: -20 }, say: "Two copies at once. Latency climbs to 600 ms again." }
+      again:
+        text: "Slow again, at the busiest hour. You know this picture."
+        choices:
+          - { t: "Detach one, finish one at a time, and set the backlog to 1 GB", to: partial, fx: { site: 20, data: 15 }, say: "It works. The second slowdown was avoidable." }
+          - { t: "Restart the primary to clear the buffers", to: empty, fx: { data: -50, site: -40 }, say: "The snapshot is now over an hour old." }
+      win: { text: "You protected the only complete copy, gave one transfer the whole link, and fixed the backlog that turned 5 seconds into an incident.", end: win }
+      partial: { text: "No data lost, but customers had two slow periods. One change at a time.", end: partial }
+      slowend: { text: "Nothing was lost, and customers had 35 slow minutes that four could have solved.", end: partial }
+      empty: { text: "The slow primary was the only complete copy, and you restarted it without persistence. Every node now agrees on old data.", end: fail }
+      oom: { text: "The primary used all its memory and the operating system killed it. It was the only complete copy.", end: fail }
+    why: "Before you restart anything, ask **where the only good copy is**. Then reduce parallel work. Size the backlog as write rate × the longest interruption you want to survive, with room to spare."
+  - id: conf-for-sessions
+    type: fill
+    title: Write the configuration for a login store
+    level: 4
+    lang: bash
+    prompt: |
+      This Redis holds login sessions, not a cache. Requirements: losing about a second on power failure is acceptable, and logins must not wait for the disk; an isolated primary must stop taking writes; when memory is full, refuse new logins and never silently log out existing users;
+      survive a 60-second replica disconnect at 5 MB of writes a second without a full resync. Fill in the values.
+    text: |
+      appendonly ___1___
+      appendfsync ___2___
+      min-replicas-to-write ___3___
+      min-replicas-max-lag 10
+      maxmemory-policy ___4___
+      repl-backlog-size ___5___
+    blanks: [["yes"], [everysec], ["1"], [noeviction], [512mb]]
+    bank: ["no", always, "0", allkeys-lru, volatile-ttl, 1mb, 64mb]
+    why: |
+      `everysec` accepts about a second of loss; `always` makes every login wait for the disk. `min-replicas-to-write 0` switches that check off. Sessions have a TTL, so `volatile-ttl` would log out real users early. The backlog must hold
+      `60 × 5 = 300 MB`, so 64 MB is too small.

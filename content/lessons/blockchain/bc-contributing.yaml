@@ -1,0 +1,297 @@
+id: bc-contributing
+track: blockchain
+title: "Contributing to blockchain clients and standards"
+minutes: 35
+hook: |
+  In November 2016 a developer sent Bitcoin Core a small speed-up. One check seemed to run twice, so the second one was removed for
+  blocks. Good reviewers approved it. Nearly two years later someone noticed that, without it, a miner could **spend the same coin twice
+  inside one transaction and create bitcoin from nothing**. The patch was there to make block checks a little faster.
+predict:
+  q: |
+    You find a bug that lets one crafted message crash the client that runs a large share of Ethereum's nodes. You already have a fix. Why is
+    opening a normal pull request the wrong next step?
+  a: |
+    A public fix is a public description of the attack. Operators need days to upgrade and an attacker needs minutes to read the diff. Report
+    it **privately** through the project's security contact. The team ships the fix, waits for upgrades, and explains it afterwards.
+layers:
+  child: |
+    Thousands of people play one game with the same rulebook, but each has built their own board. To change a rule, everybody must change it at
+    the same moment. So you talk first, write it down exactly, test it on practice boards and choose a day.
+  client: |
+    Public networks have no product manager. Changes come from open proposals that several independent teams build and test together. If
+    your business depends on a change, you can take part: write the case, fund the work, and expect months or years, not weeks.
+  engineer: |
+    Consensus code is a specification with many implementations, where bug compatibility is part of the contract. Contributions divide into
+    local changes that one client can ship alone, and protocol changes that need a numbered proposal, a reference implementation, shared tests
+    and a coordinated activation.
+diagram:
+  caption: The path of an Ethereum core change
+  nodes:
+    - { id: idea, label: Idea in the forum, x: 0, y: 0, kind: actor }
+    - { id: draft, label: Draft EIP, sub: number and exact spec, x: 1, y: 0, kind: store }
+    - { id: spec, label: Python spec + tests, sub: execution-specs, x: 2, y: 0, kind: compute }
+    - { id: calls, label: All Core Devs calls, sub: client teams decide, x: 2, y: 2, kind: actor }
+    - { id: devnet, label: Devnets, sub: every client together, x: 3, y: 0, kind: compute }
+    - { id: testnet, label: Public testnets, sub: "Sepolia, then Hoodi", x: 4, y: 0, kind: compute }
+    - { id: main, label: Mainnet, sub: one activation time, x: 4, y: 2, kind: service }
+  edges:
+    - { from: idea, to: draft }
+    - { from: draft, to: spec }
+    - { from: spec, to: devnet }
+    - { from: draft, to: calls, label: proposed }
+    - { from: calls, to: devnet, label: considered }
+    - { from: devnet, to: testnet, label: scheduled }
+    - { from: testnet, to: main }
+  steps:
+    - { focus: [idea, draft], say: "Discuss first. Then an editor checks the **format** and assigns a number. A number does not mean approval." }
+    - { focus: [draft, spec], say: "A core change needs an exact spec, a Python implementation and tests that every client can run." }
+    - { focus: [calls, devnet], say: "Client teams decide on open calls. *Considered* means that they will try it on a developer network." }
+    - { focus: [devnet, testnet], say: "All clients must agree with each other here. Most disagreements between clients are found on devnets." }
+    - { focus: [testnet, main], say: "The activation time is built into each release. Operators upgrade before it, or their nodes leave the chain." }
+sections:
+  - h: "First question: who must change with you?"
+    md: |
+      Before writing code, sort your idea into one of four kinds. This decides everything else.
+
+      | Kind | Who must agree | Example |
+      |---|---|---|
+      | Client-only | The maintainers of one client | Faster database reads, better logs |
+      | Interface or networking | Several clients, step by step | A new peer message |
+      | Application standard | Wallets and contract authors, by choice | An ERC such as ERC-20 |
+      | Consensus rule | Every node, at one moment | A new opcode or gas price |
+
+      Moving an idea **up** this table is a gift to yourself. Many "protocol changes" turn out to be possible as a contract standard or a client
+      option. Experienced reviewers ask this first: "Does this need a fork?"
+  - h: The proposal systems
+    md: |
+      **Ethereum.** An EIP moves through Draft, Review, Last Call (typically 14 days) and Final. After six months without activity it becomes
+      Stagnant. Application standards live in a separate ERC repository. Being Final is not the same as being in an upgrade. For that, EIP-7723
+      defines a second ladder for each upgrade: *Proposed, Considered, Scheduled, Included*, or *Declined*. A scheduled change must have a Python
+      implementation with tests.
+
+      **Bitcoin.** BIP-3, now in use, has four statuses: Draft, Complete, Deployed and Closed. The BIP editors do not judge popularity. Bitcoin
+      Core maintainers do not decide consensus rules for the network either. Such a change needs long public discussion, wide technical agreement
+      and activation by users and miners.
+
+      **Others.** Solana uses SIMDs, BNB Chain uses BEPs. The XRP Ledger uses XLS documents plus an on-chain amendment vote.
+    reveal:
+      q: "An EIP is Final. Does that prove it is live on mainnet?"
+      a: |
+        Not for every type. A Final **ERC** is a stable document, and nobody has to use it. Check a **Core** EIP against the upgrade's meta EIP.
+        "Included" there means activated. Saying "it has an EIP" to a client tells them only that somebody wrote it down.
+  - h: How to become useful in one month
+    md: |
+      1. **Run it.** Sync a testnet node of one client. Read its logs until you understand them.
+      2. **Review before you write.** Test an open pull request and report exactly what you did. Bitcoin Core treats review as a contribution of its
+         own, and review is what most projects lack.
+      3. **Reproduce an issue.** A failing test for an open bug is welcome everywhere.
+      4. **Then send a small, focused change.** One purpose per pull request. Bitcoin Core's guide advises new contributors against refactoring
+         requests, because the review costs more than the gain.
+
+      Choose a codebase in your language. **Lodestar** is an Ethereum consensus client in TypeScript. **execution-specs** is the Ethereum
+      execution layer in readable Python. Geth and Prysm use Go. Lighthouse and Reth use Rust.
+
+      In Bitcoin Core reviews, `Concept ACK` means "I agree with the goal". `ACK <commit>` means "I reviewed this exact version". A `NACK` must
+      come with a reason. If you used an AI tool, you still own each line: the guide says that authors must fully understand and test
+      their own changes, and that a pull request may be closed if they do not.
+  - h: Why consensus code is different
+    md: |
+      In normal software, correct output is enough. Here **identical** output is required, including for strange input. Two clients that disagree on
+      one transaction in a million will split the network on the day someone sends it. So the tools are different:
+
+      - **Shared test vectors** that every client runs.
+      - **Differential fuzzing:** give random input to several clients and compare results.
+      - **Bug compatibility:** if the network has accepted an odd behaviour, that behaviour is now the rule.
+      - **Several clients.** They catch each other's bugs, but only if none has too large a share.
+real:
+  name: "CVE-2018-17144 in Bitcoin Core"
+  md: |
+    A pull request in late 2016 skipped a duplicate-input check during block validation, as it had already run when a transaction entered the mempool. But a
+    miner can put a transaction into a block that no mempool has seen. In versions 0.14.x such a block crashed nodes. From 0.15.0 to 0.16.2, later
+    changes made it worse: the block could be accepted and **inflate the supply**. The flaw was reported privately on 17 September 2018 and version 0.16.3
+    followed the next day. The first public notes mentioned only the crash. The inflation risk was disclosed after more operators had upgraded. It
+    was never used on mainnet. The lesson for review: ask *who relies on this check*, and on **every** path that leads here.
+numbers:
+  - { n: 14 days, what: "typical length of Last Call for an EIP" }
+  - { n: 6 months, what: "without activity before an EIP becomes Stagnant" }
+  - { n: "41% / 38%", what: "Geth and Nethermind shares in the October 2025 snapshot on ethereum.org" }
+  - { n: 1 day, what: "from private report to fixed release for CVE-2018-17144" }
+say: |
+  "I first ask who must change with me. A client improvement needs one maintainer team. A contract standard needs adoption. A consensus change needs
+  every node at the same moment, so it needs a written spec, a reference implementation, shared tests, developer networks and an activation date. An
+  EIP number is not approval, and Final does not mean live. I would start by running a client and reviewing open pull requests, because review
+  is what is scarce. In consensus code I look for differences between clients, not only for errors, since identical results matter more than elegant ones. And a
+  security bug goes to the private channel first, even if I already have the fix."
+traps:
+  - "Opening with a large refactor or a wave of typo fixes. Both cost reviewers time and earn no trust."
+  - "Saying \"the core developers will decide\" about Bitcoin's rules. Maintainers merge code. Users choose what they run."
+  - "Treating an EIP number as a promise. Most drafts never reach an upgrade."
+  - "Fixing odd behaviour in consensus code because it looks wrong. If the network accepted it, the fix is a fork."
+cards:
+  - { q: "What question comes before any protocol proposal?", a: "Does this need a fork, or can a client change or a contract standard do it?" }
+  - { q: "What are the stages for getting an EIP into one upgrade?", a: "Proposed, Considered, Scheduled, Included. Or Declined." }
+  - { q: "What is the difference between Concept ACK and ACK with a commit?", a: "The first agrees with the goal. The second says that this exact version was reviewed." }
+  - { q: "What caused CVE-2018-17144?", a: "A duplicate-input check was skipped for blocks, on the assumption that the mempool had already done it." }
+  - { q: "What is differential fuzzing?", a: "Giving the same random input to several implementations and comparing the results." }
+  - { q: "Which Ethereum codebases suit a Python or TypeScript developer?", a: "execution-specs in Python, and the Lodestar consensus client in TypeScript." }
+links:
+  - { t: "EIP-1: purpose and guidelines", u: "https://eips.ethereum.org/EIPS/eip-1" }
+  - { t: "EIP-7723: network upgrade inclusion stages", u: "https://eips.ethereum.org/EIPS/eip-7723" }
+  - { t: "Contributing to Bitcoin Core", u: "https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md" }
+  - { t: "CVE-2018-17144 full disclosure", u: "https://bitcoincore.org/en/2018/09/20/notice/" }
+games:
+  - id: who-must-agree
+    type: sort
+    title: Does this need a fork?
+    level: 4
+    prompt: "A client wants each of these on Ethereum. What is the lightest route that works?"
+    buckets: ["Pull request to one client", "Application standard (ERC)", "Core EIP and network upgrade"]
+    items:
+      - { t: "Store old receipts in a compressed format on disk", b: 0, why: "Nobody else can see how your disk is arranged." }
+      - { t: "Make reading a storage slot cheaper in gas", b: 2, why: "Gas decides whether a transaction succeeds, so all nodes must agree." }
+      - { t: "A common function that wallets can call to preview a vault withdrawal", b: 1, why: "It is a contract interface. It works when people choose to adopt it, as with ERC-4626." }
+      - { t: "Execute transactions of a block on several cores, with the same final state", b: 0, why: "How you compute is local. What you compute is consensus." }
+      - { t: "Let contracts read the current slot number", b: 2, why: "A new opcode changes execution. EIP-7843 proposes this for Glamsterdam." }
+      - { t: "Refuse to forward transactions below a chosen tip from your own node's pool", b: 0, why: "Pool policy is local. Such transactions are still valid in blocks." }
+      - { t: "A standard message format for signing in to websites with a wallet", b: 1, why: "Wallets and sites agree on it. Consensus never sees it. ERC-4361 is the real example." }
+      - { t: "Reject blocks that contain more than 21 blobs", b: 2, why: "Block validity is the definition of consensus." }
+    why: "Test: can one node do it alone without rejecting a block that others accept? If yes, it is a client change."
+  - id: missing-check
+    type: bug
+    title: The check that was "already done"
+    level: 5
+    lang: python
+    prompt: "This function returns the fee of a transaction or raises `Invalid`. It is called for new pool transactions and for transactions inside a received block. Which line lets a **miner** create coins?"
+    code: |
+      def check_transaction(tx, utxos, from_block):
+          points = [i.outpoint for i in tx.inputs]
+          if not points or not tx.outputs:
+              raise Invalid("empty")
+          if not from_block and len(set(points)) != len(points):
+              raise Invalid("duplicate input")
+          if any(p not in utxos for p in points):
+              raise Invalid("missing or spent input")
+          if any(o.value < 0 for o in tx.outputs):
+              raise Invalid("negative output")
+          total_in = sum(utxos[p].value for p in points)
+          total_out = sum(o.value for o in tx.outputs)
+          if total_out > total_in:
+              raise Invalid("spends more than it has")
+          return total_in - total_out
+    bug: "    if not from_block and len(set(points)) != len(points):"
+    fix: |
+      Check on every path:
+      ```python
+      if len(set(points)) != len(points):
+      ```
+    why: |
+      The author assumed that a block's transactions have passed the pool. A miner can write one that never did. It lists the same 10-coin output twice,
+      so `total_in` is 20 and 20 coins may be paid out. This is the pattern of CVE-2018-17144. If you must save the work, cache the result **by
+      transaction id** after a real check, and do not guess from the caller.
+    hint: "Which transactions does a node see for the first time inside a block?"
+  - id: signed-division
+    type: output
+    title: Two languages, two chains
+    level: 4
+    lang: python
+    prompt: |
+      You port the EVM's signed division `SDIV` to Python for a differential test. The EVM rounds **towards zero**. The remainder `SMOD` takes the
+      sign of the first number. What does this print?
+    code: |
+      def sdiv(a, b):
+          if b == 0:
+              return 0
+          q = abs(a) // abs(b)
+          return -q if (a < 0) != (b < 0) else q
+
+      a, b = -7, 2
+      print(a // b, sdiv(a, b))
+      print(a % b, a - b * sdiv(a, b))
+      print(sdiv(a, 0))
+    answer: |
+      -4 -3
+      1 -1
+      0
+    why: |
+      Python rounds down, so `-7 // 2` is `-4`. The EVM gives `-3`. The remainders are `1` and `-1`. The EVM also returns 0 for division by zero and does
+      not fail. A client in Python that uses `//` directly agrees with everyone on positive numbers for years, then splits off on the first negative one.
+      Test vectors must include negative numbers, zero and the limits.
+  - id: eip-ladder
+    type: order
+    title: From idea to mainnet
+    level: 4
+    prompt: "A client asks how their gas change could reach mainnet. Put the path of a successful Ethereum core change in order, using the EIP-7723 stages."
+    items:
+      - "Discuss the problem on the forum and look for earlier attempts"
+      - "Open a pull request with the Draft EIP, and an editor assigns the number"
+      - "Ask for it to be Proposed for Inclusion in a named upgrade"
+      - "Client teams move it to Considered and try it on a developer network"
+      - "It is stable on a devnet and becomes Scheduled for Inclusion"
+      - "The upgrade activates on the public testnets"
+      - "Client teams agree on a mainnet date and publish releases with that time built in"
+      - "Operators upgrade, the time passes on mainnet, and the EIP is listed as Included"
+    why: "Glamsterdam shows the last steps: Sepolia on 6 October 2026, Hoodi on 15 December 2026, and mainnet tentatively on 26 January 2027. Each step can send a change back. The mainnet date comes **after** testnets have run well, so nobody can promise a client that date at the draft stage."
+  - id: crash-report
+    type: choice
+    title: You found a remote crash
+    level: 5
+    prompt: |
+      While fuzzing you find that one 300-byte peer message crashes a consensus client with about 40 percent of Ethereum's stake. You have a two-line
+      fix. Nobody seems to be using the bug. What do you do first?
+    options:
+      - { t: "Report it with a reproduction to the client's private security contact, and offer the fix there", ok: true, why: "The team can check other versions, prepare a release and choose the timing. Silence protects operators until they can upgrade." }
+      - { t: "Open a pull request titled \"fix length check\" without mentioning the risk", why: "People watch such repositories for exactly this kind of quiet fix. The diff points to the crash, and no operator knows that it is urgent." }
+      - { t: "Publish the details at once, so that operators can switch to another client", why: "Moving 40 percent of stake takes days. An attacker needs one script. Taking 40 percent offline would stop finality." }
+      - { t: "Send the message on mainnet once, to prove that the bug is real", why: "Proof belongs on a private network. On mainnet it is an attack, whatever your intention." }
+      - { t: "Tell the other client teams in the public developer chat, so that they can check their own code", why: "The other teams should hear of it, but through the security contact and in private." }
+    why: |
+      40 percent offline leaves 60 percent, below the two thirds that finality needs. The impact goes far beyond one team. Coordinated disclosure means
+      private report, fix, release, time to upgrade, then full publication. It ends in openness. It does not start there.
+    hint: "Compare two times: how long an attacker needs after reading, and how long operators need to upgrade."
+  - id: first-pull-request
+    type: sim
+    title: Your first serious pull request
+    level: 4
+    role: New contributor
+    prompt: "A client you use has a slow database query. You want your work merged and you want to be trusted afterwards."
+    meters:
+      - { id: trust, label: Maintainer trust, start: 30 }
+      - { id: progress, label: Progress, start: 10 }
+    start: s1
+    nodes:
+      s1:
+        text: "Block import spends 9 percent of its time in one function. Your local change makes it 30 percent faster, and an AI assistant helped to write it. You also spotted messy code around it. What do you send?"
+        choices:
+          - { t: "An issue with a benchmark that others can run, and a question whether a fix is wanted", to: s2, fx: { trust: 20, progress: 15 }, say: "A maintainer answers the next day: \"Nice find. Yes, please. Watch the reorg path.\"" }
+          - { t: "One pull request with the speed-up and the clean-up of the surrounding file", to: s1b, fx: { trust: -15, progress: 10 }, say: "1,900 changed lines. After two weeks: \"What changes behaviour here?\"" }
+          - { t: "Twenty small spelling fixes first, to build a history", to: s1c, fx: { trust: -10 }, say: "Three are merged. Then a maintainer asks you to stop, because each one costs a review." }
+      s1b:
+        text: "No one will review 1,900 mixed lines in this code."
+        choices:
+          - { t: "Close it, thank them, and open a 60-line change with only the speed-up and a benchmark", to: s2, fx: { trust: 20, progress: 10 }, say: "Now the review starts within two days." }
+          - { t: "Ask daily when it will be merged", to: closed, fx: { trust: -25 }, say: "A bot marks it as stale. Nobody objects." }
+      s1c:
+        text: "You have commits, but no reputation."
+        choices:
+          - { t: "Send the benchmark as an issue, and ask whether a fix is wanted", to: s2, fx: { trust: 20, progress: 15 }, say: "This is the first message from you that helps them." }
+          - { t: "Continue with more spelling fixes in the documentation", to: closed, fx: { trust: -20 }, say: "Your account is now on a list of accounts to skip." }
+      s2:
+        text: "A reviewer writes: \"NACK. During a reorg this cache may return a value from the old branch.\" You did not think of reorgs."
+        choices:
+          - { t: "Write a test that performs a reorg, see it fail, fix it, and say that they were right", to: s3, fx: { trust: 30, progress: 25 }, say: "\"Good test. We did not have one for this.\" The test alone was worth merging." }
+          - { t: "Paste the AI assistant's explanation of why the cache is safe", to: s2b, fx: { trust: -30 }, say: "The explanation is fluent and wrong. The reviewer points to the line." }
+          - { t: "Reply that all existing tests pass", to: s2b, fx: { trust: -10 }, say: "\"They pass because none of them covers this. That is my point.\"" }
+      s2b:
+        text: "The reviewer has one more message in them. You can still turn this round."
+        choices:
+          - { t: "Say that you do not understand the reorg path yet, read it, and return with a failing test", to: s3, fx: { trust: 20, progress: 20 }, say: "Honesty resets the conversation. Two days later you are back with a proper fix." }
+          - { t: "Ask another maintainer to overrule the NACK", to: closed, fx: { trust: -30 }, say: "They read the thread and agree with the reviewer." }
+      s3:
+        text: "Two reviewers have written `ACK` with your commit hash. Then you notice a badly named variable."
+        choices:
+          - { t: "Leave it, and rename it in a later change if it matters", to: win, fx: { trust: 10, progress: 30 }, say: "A new push would make both reviews out of date. It is merged on Thursday." }
+          - { t: "Push the rename now, with no message", to: partial, fx: { trust: -10, progress: 5 }, say: "The commit hash changes, so both ACKs no longer apply. The reviewers must start again next week." }
+      win: { text: "Merged. You brought evidence, found a missing test and respected the reviewers' time. Next month they ask **you** for a review.", end: win }
+      partial: { text: "It will be merged, some weeks later. An ACK belongs to one exact commit.", end: partial }
+      closed: { text: "Closed. The idea was good. Review time is the scarce resource, and you spent it badly.", end: fail }
+    why: "Maintainers judge whether your changes save them more work than they cost. Evidence, a small scope and an honest answer to a NACK do that."

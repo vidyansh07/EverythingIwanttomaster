@@ -1,0 +1,315 @@
+id: bc-rollups
+track: blockchain
+title: "Rollups, data availability and scaling"
+minutes: 35
+hook: |
+  A payments company moves its wallet to a layer 2 chain. Fees fall from dollars to less than a cent. Six months later the
+  chain's single sequencer stops for two hours. The finance director asks: **"Is our money still there, and can anyone stop us
+  from taking it out?"** The answer depends on one thing: where the transaction data was published.
+predict:
+  q: |
+    A rollup posts a new state root to Ethereum with a valid zero-knowledge proof, but keeps the transaction data private and then
+    disappears. The proof shows that the state is correct. Why can users still not withdraw?
+  a: |
+    To withdraw, you must prove that *your* balance is in the state behind that root. You need the data to build that proof. The
+    root is only a fingerprint. **Validity says the answer is right. Availability says that you can use it.** You need both.
+layers:
+  child: |
+    A busy class cannot fit everyone at one whiteboard. So a small group works at its own table and pins a short summary, and
+    all its working, on the main board. If the group cheats, anyone can use the working to prove it.
+  client: |
+    A rollup handles your payments away from Ethereum and posts compressed records back to it. You get low fees and most of
+    Ethereum's protection. Ask three questions before you rely on one. Who can change the rules? What happens if the operator
+    stops? How long does it take to leave?
+  engineer: |
+    A rollup executes off chain and publishes ordered data plus state commitments to L1. Correctness comes from fraud proofs with a
+    challenge window or from validity proofs. Liveness comes from data availability and forced inclusion. Its real trust level is
+    set by the upgrade keys.
+diagram:
+  caption: What a rollup sends to Ethereum, and why
+  nodes:
+    - { id: user, label: User, x: 0, y: 1, kind: actor }
+    - { id: seq, label: Sequencer, sub: orders in milliseconds, x: 1, y: 1, kind: service }
+    - { id: batch, label: Batcher, sub: compresses and posts, x: 2, y: 0, kind: compute }
+    - { id: prop, label: Proposer, sub: posts state roots, x: 2, y: 2, kind: compute }
+    - { id: blob, label: Blobs on Ethereum, sub: kept for about 18 days, x: 4, y: 0, kind: store }
+    - { id: bridge, label: Bridge contract, sub: holds the deposits, x: 4, y: 2, kind: store }
+    - { id: verify, label: Anyone, sub: re-runs and challenges, x: 3, y: 4, kind: actor }
+  edges:
+    - { from: user, to: seq, label: transaction }
+    - { from: seq, to: batch }
+    - { from: seq, to: prop }
+    - { from: batch, to: blob, label: all the data }
+    - { from: prop, to: bridge, label: root + proof }
+    - { from: verify, to: bridge, label: fraud proof, dashed: true }
+  steps:
+    - { focus: [user, seq], say: "The **sequencer** replies almost at once. That is a promise by one operator, not settlement." }
+    - { focus: [seq, batch, blob], say: "The batcher compresses thousands of transactions and posts them in **blobs**. Now Ethereum fixes their order." }
+    - { focus: [prop, bridge], say: "The proposer posts the new **state root**. The bridge will release deposits based on it." }
+    - { focus: [verify, bridge], say: "Because the data is public, anyone can run it again. On an optimistic rollup, one honest party can defeat a false root." }
+    - { focus: [user, bridge], say: "If the sequencer ignores you, you can send your transaction to a contract on Ethereum. The rollup must include it after a delay." }
+sections:
+  - h: Two ways to prove the result
+    md: |
+      | | Optimistic rollup | ZK rollup |
+      |---|---|---|
+      | Claim | "This root is right unless someone proves otherwise" | "This root is right, and here is a proof" |
+      | Security needs | One honest challenger who can act in time | Sound proof system and correct circuit |
+      | Native withdrawal | About 7 days | When the proof is verified: minutes to hours |
+      | Main cost | Capital waits | Proving hardware and complexity |
+      | Examples | Arbitrum One, OP Mainnet | ZKsync, Starknet, Scroll |
+
+      A dispute does not run the whole block on Ethereum. The two sides **bisect**: they compare a midpoint, find which half they
+      disagree about, and repeat until one instruction is left. Ethereum runs that single step.
+
+      Users rarely wait 7 days. A liquidity provider pays them at once on L1 and takes the slow exit itself, for a fee. Note what
+      that service sells: time and risk, not speed.
+  - h: Data availability is the product
+    md: |
+      Before March 2024 rollups paid for permanent calldata. EIP-4844 added **blobs**: 128 KiB pieces that nodes keep for about 18
+      days. Contracts cannot read them, only a commitment to them. That is enough, because challengers need the data only until
+      disputes end. Blobs have their own fee market, so a busy token launch on L1 does not directly raise their price.
+
+      Blob capacity grew in steps. The target per block went from 3 to 6 (May 2025), then to 14 with a maximum of 21 (7 January 2026).
+
+      The step to 14 needed **PeerDAS**, added by the Fusaka upgrade in December 2025. Each blob is extended with an erasure code and
+      split into 128 columns. Any 64 of them rebuild everything. An ordinary node downloads a small random sample instead of all data.
+    reveal:
+      q: "A node checks 8 random columns out of 128. An attacker publishes 63, one short of what is needed. How likely is it that the node is fooled?"
+      a: |
+        All 8 samples must fall in the 63 published columns. The chance is about 0.27 percent, or 1 in 370. A few nodes may be fooled.
+        Thousands of nodes sampling different columns are not. The network as a whole notices. That is how nodes check **more** data
+        while each downloads **less**.
+  - h: Rollup, validium, sidechain
+    md: |
+      These words get mixed in sales decks. Sort them by one question: *what can the operator do to you?*
+
+      - **Rollup.** Data and proofs are on Ethereum. The operator can delay you, not steal or trap funds, if the upgrade keys are safe.
+      - **Validium.** Proofs are on Ethereum, data is kept elsewhere. The operator cannot invent a false balance, but can withhold data
+        and freeze you. Cheaper, and fine for a game or a loyalty scheme.
+      - **Sidechain.** It has its own validators and a bridge. If enough of them collude, they can take the bridge deposits.
+  - h: Read the training wheels
+    md: |
+      Most rollups can still be changed by a small group. L2BEAT rates this in stages.
+
+      - **Stage 0:** the operators are in control.
+      - **Stage 1:** proofs work and users can exit on their own. A security council can override with a high threshold.
+      - **Stage 2:** the council can act only on bugs that are proven on chain. Users get at least 30 days to leave before any other upgrade.
+
+      Reports through 2026 place Arbitrum One, Base and OP Mainnet at Stage 1. We found no report of a large general-purpose
+      rollup at Stage 2 as of December 2026. Check l2beat.com before an interview.
+
+      The mature answer is: "The weakest part is rarely the cryptography. It is who can upgrade the bridge, and how fast."
+real:
+  name: "Base leaves the shared stack: the Azul upgrade, May 2026"
+  md: |
+    Base, the rollup started by Coinbase, announced in February 2026 that it would leave the shared OP Stack upgrade path. Azul was
+    its first independent upgrade. It introduced a **multiproof** system: one proof from a trusted hardware enclave and one
+    zero-knowledge proof made with SP1. Two different systems check the same state, so a bug in one shows up as a conflict that can
+    be detected on chain. Its own documentation says that central guard rails still reduce the risk today. Base was still described
+    as Stage 1. This is the direction of the field: replace trust in a council, step by step, with independent proofs.
+numbers:
+  - { n: 128 KiB, what: "size of one blob" }
+  - { n: "14 / 21", what: "blob target and maximum per block since 7 January 2026" }
+  - { n: "64 of 128", what: "columns needed to rebuild the data under PeerDAS" }
+  - { n: about 7 days, what: "usual native withdrawal time from an optimistic rollup" }
+  - { n: 30 days, what: "minimum time to exit before an unwanted upgrade at Stage 2" }
+say: |
+  "A rollup moves execution off Ethereum but keeps data and settlement on it. The sequencer gives a fast promise, the batch in blobs
+  fixes the order, and a proof or a challenge window makes the state root safe. I separate three guarantees. Validity means that the
+  state is correct. Availability means that anyone can rebuild it. Forced inclusion means that the operator cannot block me. If the
+  data is elsewhere, it is a validium, and the operator can freeze funds. Then I ask who holds the upgrade keys, because a
+  perfect proof does not help if a few people can replace the bridge contract tomorrow."
+traps:
+  - "Treating the sequencer's instant reply as settlement. It is a promise by one operator until the batch is final on L1."
+  - "Saying ZK rollups are private. They use the proof for correctness. The data is public unless the design adds privacy."
+  - "Thinking the 7-day delay is computation time. It is time for a challenger to act, even if someone tries to censor them."
+  - "Ignoring upgrade keys while comparing proof systems."
+cards:
+  - { q: "Validity versus availability: what does each one guarantee?", a: "Validity: the state is correct. Availability: anyone can get the data to rebuild it and exit." }
+  - { q: "Why can blobs be deleted after about 18 days?", a: "Challengers and syncing nodes need them only until disputes end. Others can archive them." }
+  - { q: "How does a fraud proof avoid re-running a whole block on L1?", a: "The parties bisect the execution until one instruction is disputed. L1 runs only that one." }
+  - { q: "Rollup or validium?", a: "Both post validity to L1. A validium keeps its data elsewhere, so the operator can freeze funds." }
+  - { q: "What is forced inclusion?", a: "A user submits through an L1 contract and the rollup must include it after a delay. It limits censorship by the sequencer." }
+  - { q: "What does Stage 2 require beyond Stage 1?", a: "The council may act only on bugs proven on chain, and users get at least 30 days to exit before other upgrades." }
+links:
+  - { t: "EIP-4844: Shard Blob Transactions", u: "https://eips.ethereum.org/EIPS/eip-4844" }
+  - { t: "EIP-7594: PeerDAS", u: "https://eips.ethereum.org/EIPS/eip-7594" }
+  - { t: "Base Azul proof system", u: "https://docs.base.org/base-chain/specs/upgrades/azul/proofs" }
+games:
+  - id: blob-throughput
+    type: estimate
+    title: How many payments fit in the blobs?
+    level: 4
+    prompt: |
+      Ethereum targets **14 blobs** per 12-second block. One blob holds **131,072 bytes**. After compression, one simple transfer takes
+      about **100 bytes**. If all rollups together use exactly the target, how many transfers per second can they publish?
+    calc: "14*131072/12/100"
+    answer: 1529
+    unit: transfers per second
+    within: 1.3
+    steps:
+      - "Data per block: `14 × 131,072 ≈ 1.84 million bytes`."
+      - "Per second: `1.84 million ÷ 12 ≈ 153,000 bytes`."
+      - "Transfers: `153,000 ÷ 100 ≈ 1,530` per second, for all rollups together."
+    why: "This is a shared ceiling. Claims far above it from one chain need better compression, state differences instead of full transactions, or data kept somewhere else. The last option changes the security. Ask which one."
+  - id: operator-vanishes
+    type: sort
+    title: The operator turns hostile
+    level: 4
+    prompt: "Each line reports what a hostile operator managed to do. Which design is it? Assume that the contracts are correct and nobody can upgrade them."
+    buckets: [Rollup, Validium, Sidechain]
+    items:
+      - { t: "It ignored a user for a day, but the user's exit through the L1 contract still went through", b: 0, why: "Forced inclusion and public data limit the operator to delay." }
+      - { t: "It could not post a false balance, yet nobody can prove their real one", b: 1, why: "Validity held. The data needed for withdrawal proofs was withheld." }
+      - { t: "Five of eight validators signed a withdrawal of every bridge deposit", b: 2, why: "The bridge trusts signatures of a separate validator set." }
+      - { t: "It switched all its servers off. A new team rebuilt every balance using only Ethereum data and archived blobs", b: 0, why: "Anyone can replay the published data." }
+      - { t: "A committee that stored the data off chain lost it, and exits stopped although every proof was valid", b: 1, why: "A data committee replaces Ethereum as the place where data lives." }
+      - { t: "Its own nodes accepted a block that mints a million unbacked tokens, and Ethereum had no means to object", b: 2, why: "Ethereum checks neither its data nor its execution." }
+    why: "Delay only: rollup. Freeze, but no false state: validium. Theft by its own validators: sidechain."
+    hint: "Ask what Ethereum can check itself: the data, the proof, both or neither?"
+  - id: bisection-game
+    type: trace
+    title: Win a fraud proof
+    level: 4
+    prompt: "Play the honest challenger."
+    setup: |
+      A false proposer and you agree on the state before step **0** and disagree on the state after step **1,024**. Each round, both
+      reveal the state at the **midpoint** of the disputed range. If you agree at the midpoint, the error is in the later half.
+      If you disagree, it is in the earlier half.
+    steps:
+      - q: "Round 1: both reveal the state after step 512, and you **agree**. What range is disputed now?"
+        a: ["512 to 1,024"]
+        options: ["0 to 512", "512 to 1,024", "0 to 1,024"]
+        why: "An agreed point is a trusted start. The error happens after it."
+      - q: "Round 2: which step do you both reveal next?"
+        a: ["768"]
+        why: "The midpoint of 512 and 1,024 is 768."
+      - q: "You **disagree** at that point. What range is disputed now?"
+        a: ["512 to 768"]
+        options: ["512 to 768", "768 to 1,024", "512 to 1,024"]
+        why: "Agree at 512, disagree at 768: the false step lies between them."
+      - q: "How many rounds in total reduce 1,024 steps to a single one?"
+        a: ["10"]
+        why: "`2^10 = 1,024`. A billion steps needs only about 30 rounds."
+      - q: "What does Ethereum itself execute at the end?"
+        a: ["One disputed step"]
+        options: ["One disputed step", "All 1,024 steps", "The last half of the steps", "Nothing, the two sides vote"]
+        why: "The contract runs one step on the agreed start state and compares the result. The false party cannot pass."
+      - q: "What must be public for you to play at all?"
+        a: ["The transaction data"]
+        options: ["The transaction data", "The sequencer's private key", "The proposer's source code comments", "A zero-knowledge proof"]
+        why: "Without the data you cannot compute the right states. Fraud proofs depend on data availability."
+    why: "The dispute costs L1 a logarithmic number of messages and one step of work. That is what makes one honest challenger enough."
+  - id: blob-fee
+    type: code
+    title: Price a blob with integers only
+    level: 5
+    prompt: |
+      Ethereum raises the blob price **exponentially** while usage stays above target. Consensus code cannot use floats, so EIP-4844
+      defines an integer approximation of `factor × e^(numerator ÷ denominator)` with a Taylor series.
+
+      Write `fakeExponential(factor, numerator, denominator)`:
+      1. Start with `i = 1`, `output = 0` and `accum = factor × denominator`.
+      2. While `accum > 0`: add `accum` to `output`, set `accum = accum × numerator ÷ (denominator × i)`, rounded down, and add 1 to `i`.
+      3. Return `output ÷ denominator`, rounded down.
+
+      Results fit in a normal number. Values **in between may not**.
+    fn: fakeExponential
+    starter: |
+      function fakeExponential(factor, numerator, denominator) {
+        return Math.floor(factor * Math.exp(numerator / denominator))
+      }
+    tests:
+      - { in: [1, 0, 1], out: 1 }
+      - { in: [38493, 0, 1000], out: 38493 }
+      - { in: [0, 1234, 2345], out: 0 }
+      - { in: [1, 2, 1], out: 6 }
+      - { in: [1, 4, 2], out: 6 }
+      - { in: [1, 3, 1], out: 16 }
+      - { in: [1, 6, 2], out: 18 }
+      - { in: [1, 8, 2], out: 50 }
+      - { in: [10, 8, 2], out: 542 }
+      - { in: [11, 8, 2], out: 596 }
+      - { in: [1, 5, 2], out: 11 }
+      - { in: [1, 50000000, 2225652], out: 5709098764 }
+    solution: |
+      function fakeExponential(factor, numerator, denominator) {
+        const n = BigInt(numerator), d = BigInt(denominator)
+        let i = 1n, output = 0n, accum = BigInt(factor) * d
+        while (accum > 0n) {
+          output += accum
+          accum = (accum * n) / (d * i)
+          i += 1n
+        }
+        return Number(output / d)
+      }
+    python: |
+      def fakeExponential(factor, numerator, denominator):
+          i, output, accum = 1, 0, factor * denominator
+          while accum > 0:
+              output += accum
+              accum = accum * numerator // (denominator * i)
+              i += 1
+          return output // denominator
+    hints:
+      - "Each term of the series is the last term times `x ÷ i`. That is why `accum` is updated and not computed again."
+      - "Large cases pass 2^53 in the middle. Use `BigInt` in JavaScript."
+      - "Do not \"improve\" the rounding. Every client must return exactly the same integer."
+    complexity: O(numerator ÷ denominator) iterations, plus a small constant
+    say: |
+      "This is a Taylor series kept in integers and scaled by the denominator. The result differs from the true value, and that is fine.
+      What matters is that every client gets the same number, because a difference of one would split the chain. I use BigInt since
+      the middle values pass 2 to the 53."
+    why: "`e^2 = 7.39`, yet the specified answer for (1, 2, 1) is 6. In consensus code, **identical beats accurate**."
+  - id: payments-on-l2
+    type: sim
+    title: "Client call: the sequencer is down"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "You built a payout product on an optimistic rollup. The sequencer stopped 40 minutes ago. The client's finance director is on the line."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: clarity, label: Shared understanding, start: 30 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"We have 2 million dollars on that chain. Is it gone?\""
+        choices:
+          - { t: "\"No. Balances up to the last posted batch can be rebuilt from Ethereum. Let me check which of your payouts are after it.\"", to: s2, fx: { trust: 15, clarity: 25 }, say: "She goes quiet and writes it down. You named what is safe, and what you do not know yet." }
+          - { t: "\"No. It is secured by Ethereum, so nothing can happen to it.\"", to: s1b, fx: { trust: -10, clarity: -5 }, say: "\"Then why can't I see my payouts?\" You promised more than the design gives." }
+          - { t: "\"The sequencer is run by a third party, so we have to wait for them.\"", to: s1b, fx: { trust: -20 }, say: "\"I pay you, not them. What do you know?\"" }
+      s1b:
+        text: "She asks again, slower: \"What exactly is safe, and what is not?\""
+        choices:
+          - { t: "\"Anything in a batch on Ethereum is safe. Payouts after the last batch were only promised. I will list those now.\"", to: s2, fx: { trust: 15, clarity: 25 }, say: "That is the line she needed. You pull the list." }
+          - { t: "\"Everything that shows as confirmed in our app is safe.\"", to: wrong, fx: { trust: -35, clarity: -20 }, say: "Your app shows a green tick on the sequencer's reply. Eleven of those payouts are not on Ethereum." }
+      s2:
+        text: "Of 340 payouts today, 329 are in batches on Ethereum. 11 have only the sequencer's reply. Suppliers are asking. What do you do with the 11?"
+        choices:
+          - { t: "Mark them as pending, and prepare to check them against the first new batch before anyone sends again", to: s3, fx: { trust: 10, clarity: 10 }, say: "No double payments. Suppliers get an honest status." }
+          - { t: "Pay the 11 again now on Ethereum itself, so that suppliers are happy", to: dup, fx: { trust: -30 }, say: "Two hours later the sequencer returns and includes the first 11 as well." }
+      s3:
+        text: "The chain is back. All 11 were included. She asks: \"If it had stayed down, could we have got our money out?\""
+        choices:
+          - { t: "\"Yes, through a contract on Ethereum. It has a delay for inclusion and then about 7 days. I will rehearse it with a small sum and write the steps.\"", to: win, fx: { trust: 20, clarity: 20 }, say: "\"Do that by Friday.\" She now has an exit plan with a cost and a time." }
+          - { t: "\"Yes, instantly, through any bridge.\"", to: partial, fx: { trust: -10, clarity: -15 }, say: "A colleague notes that fast bridges depend on liquidity and on the rollup producing blocks." }
+      win: { text: "You separated promised from settled, avoided a double payment and turned a scare into a tested exit.", end: win }
+      partial: { text: "The incident ended well, but the client believes in an exit that will not work when it is needed.", end: partial }
+      dup: { text: "Eleven suppliers were paid twice. An unknown result is not a failed result.", end: fail }
+      wrong: { text: "The client reported 340 settled payments to its auditor. Eleven were not. The green tick was the bug.", end: fail }
+    why: "Three states matter to a client: promised by the sequencer, published on L1, and final on L1. Show them as three states in the product."
+  - id: conflicting-proofs
+    type: choice
+    title: When two proofs disagree
+    level: 5
+    prompt: |
+      A rollup accepts a state root when a hardware-enclave proof **and** a ZK proof both support it. One day each system proves a
+      **different** root for the same block. A security council of 12 can pause the bridge at any time and upgrade it at once with 9 votes.
+      Which statement is correct?
+    options:
+      - { t: "At least one proof system has a bug, and the council's power still keeps this below Stage 2", ok: true, why: "The same block has one correct result, so a conflict is evidence of a bug. Stage 2 lets a council act on such evidence, but not upgrade at will with no exit window." }
+      - { t: "The ZK proof is mathematical, so its root is right and the bridge should accept that one", why: "Circuits, verifiers and keys can have bugs. The maths holds only if the implementation matches the EVM." }
+      - { t: "The rollup is Stage 2, because it has two independent proof systems", why: "Independent proofs help to reach Stage 2. The deciding condition is the limit on the council's power." }
+      - { t: "This is a normal reorg, and the root with more signatures wins", why: "A state root is the result of a deterministic run on fixed data. It is not a vote." }
+    why: "Requiring both proofs means an attacker must break both. The price is liveness: a failure of either one stops withdrawals. The council is there to resolve that, and its limits decide how much you must trust it."

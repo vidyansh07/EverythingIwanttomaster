@@ -1,0 +1,393 @@
+id: rag-advanced
+track: rag-evals
+title: Hybrid search, GraphRAG and agentic retrieval
+minutes: 45
+hook: |
+  An insurer's assistant gets three questions in one minute. "Show me claim WD-20931." "Did the plumber on that claim work on any
+  other claim we rejected?" "What are the main causes of our water claims?" The team has one tool: embedding search, top 20.
+  The first question fails because the number means nothing to an embedding. The second fails because the answer needs two searches.
+  The third fails because no 20 passages can describe 200,000 claims. **One method, three different failures.**
+predict:
+  q: |
+    Two search methods each return a ranked list. Document A is first in one list and absent from the other. Document B is tenth in both.
+    You combine the lists with `1 / (60 + rank)`, added up. Which document wins, and is that good?
+  a: |
+    B wins. A gets `1/61 = 0.016`. B gets `1/70 + 1/70 = 0.029`. Agreement between methods beats one strong vote. That is
+    usually good, because both methods rarely make the same mistake. It is bad for a question such as "claim WD-20931", where only
+    keyword search *can* find the right document. So keep a wide candidate list and let a reranker decide the final order.
+layers:
+  child: |
+    You lost a toy. One friend remembers names of things. Another friend remembers what things are like. Ask both. Sometimes the first
+    clue only tells you where the next clue is, so you must look twice. And if someone asks "what toys do children lose most?",
+    looking for one toy will never answer it. You need a list of all the lost toys.
+  client: |
+    People ask your documents three kinds of questions: find this, connect these, and summarise everything. Each kind needs a different
+    search method, with a different price. We first count which kinds your staff really ask. Then we build the cheap method for the common kind and
+    pay for the expensive one only where it earns its cost.
+  engineer: |
+    Hybrid retrieval fuses lexical and dense candidates, usually by rank because the scores are not comparable. Multi-hop questions need
+    iterative retrieval, since query two depends on result one. Global questions need precomputed or map-reduced summaries, since top-k is a
+    sample and not a scan. Route by question shape, and bound every loop.
+diagram:
+  caption: Route by the shape of the question
+  nodes:
+    - { id: user, label: Question, x: 0, y: 2, kind: actor }
+    - { id: router, label: Router, sub: "which shape?", x: 1, y: 2, kind: service }
+    - { id: bm25, label: Keyword search, sub: exact words and codes, x: 2, y: 0, kind: store }
+    - { id: dense, label: Embedding search, sub: similar meaning, x: 2, y: 1, kind: store }
+    - { id: agent, label: Search loop, sub: max 6 searches, x: 2, y: 2, kind: compute }
+    - { id: graph, label: Theme summaries, sub: from an entity graph, x: 2, y: 3, kind: store }
+    - { id: sql, label: Claims database, sub: counts and totals, x: 2, y: 4, kind: store }
+    - { id: fuse, label: Fuse and rerank, x: 3, y: 1, kind: compute }
+    - { id: model, label: Answer, sub: with sources, x: 4, y: 2, kind: compute }
+  edges:
+    - { from: user, to: router }
+    - { from: router, to: bm25 }
+    - { from: router, to: dense }
+    - { from: router, to: agent }
+    - { from: router, to: graph }
+    - { from: router, to: sql }
+    - { from: bm25, to: fuse }
+    - { from: dense, to: fuse }
+    - { from: agent, to: dense, label: search again, dashed: true }
+    - { from: fuse, to: model }
+    - { from: agent, to: model }
+    - { from: graph, to: model }
+    - { from: sql, to: model }
+  steps:
+    - { focus: [user, router], say: "The router decides on the **shape** of the question, not its topic. When it is unsure, it chooses hybrid search, the cheap default." }
+    - { focus: [bm25, dense, fuse], say: "**Find this.** Keyword search catches `WD-20931`. Embeddings catch \"pipe burst in the kitchen\". Their lists are fused by rank, then reranked." }
+    - { focus: [agent, dense], say: "**Connect these.** The first search finds the plumber's name. Only then can the second search ask about that plumber. The loop has a limit." }
+    - { focus: [graph], say: "**Summarise everything.** Themes come from summaries that cover the whole collection, not from 20 passages." }
+    - { focus: [sql], say: "**Count this.** \"How many in May?\" is a query on a database. Text search can only guess." }
+    - { focus: [model], say: "Every route ends in the same contract: numbered evidence, citations, and permission to say \"I do not know\"." }
+sections:
+  - h: Two kinds of search that fail differently
+    md: |
+      **Keyword search** scores the words that question and passage share. Its standard formula, **BM25**, gives more weight to rare words,
+      reduces the value of repetition, and corrects for long documents. **Embedding search** compares meaning.
+
+      | Query | Keyword | Embedding |
+      |---|---|---|
+      | `ERR_CONN_4471` | Strong | Weak: the code was cut into meaningless pieces |
+      | "my kitchen is flooded" (text says "escape of water") | Misses | Strong |
+      | A product name invented last month | Strong | Weak: not in its training data |
+      | "policies that do **not** cover theft" | Weak | Often weak too |
+
+      In the 2021 BEIR benchmark, which tests search on many kinds of data, BM25 was a hard baseline to beat: embedding models that had not
+      been trained on the subject often did worse. Models have improved since, but your client's vocabulary is still a subject
+      the model has not seen. The value of **hybrid** search is not that each method is good. It is that their errors are different.
+  - h: Fuse ranks, not scores
+    md: |
+      A BM25 score has no upper limit and changes with the query. A cosine similarity often sits in a narrow band, such as 0.62 to 0.81. If you add
+      them, the larger scale wins silently.
+
+      **Reciprocal rank fusion (RRF)** ignores scores and uses positions:
+
+      `score(d) = sum over lists of weight / (k + rank of d in that list)`
+
+      The constant `k` sets how flat the vote is. With `k = 60`, rank 1 is worth 0.0164 and rank 10 is worth 0.0143, so appearing in
+      both lists matters most. With `k = 1`, first place dominates. Elasticsearch uses 60 by default.
+
+      RRF needs no training and no labels, which is why it is the right first choice. It has a price: it throws away *how much* better first place was.
+      If you have labelled questions, a weighted sum of normalised scores can beat it. In both cases, treat fusion as a way to build
+      the candidate set, and let a reranker set the final order.
+    reveal:
+      q: "Your hybrid search is worse than keyword search alone on part-number questions. Why, and what do you do?"
+      a: |
+        Embeddings contribute 150 plausible but wrong parts, and some of them take places in the short final list. Detect the code pattern in the
+        query and use the code as a required filter or give the keyword list more weight. Then check recall per question type. An average would have hidden this.
+  - h: "Agentic retrieval: search, read, decide, search again"
+    md: |
+      Some questions cannot be written as one query. "Did the plumber on claim WD-20931 work on other rejected claims?" needs the plumber's name first.
+      This is a **multi-hop** question. In **agentic retrieval** the model gets search as a tool and decides what to look for next.
+
+      The 2022 IRCoT paper mixed reasoning steps with searches, and reported retrieval up to 21 points better on four multi-step
+      question sets, using GPT-3. Coding agents work in a similar way: they often search files by name and pattern when needed, with no vector index at all.
+
+      The costs are real: each hop adds a model call, latency grows, and one wrong hop sends the rest in the wrong direction. So give the loop:
+
+      1. a **budget** in searches, tokens and seconds,
+      2. a **record** of queries already tried, so that it does not repeat them,
+      3. a **stop rule**: every part of the question has evidence, or the last two searches found nothing new,
+      4. **permission to fail**: report what was found and what is missing.
+  - h: "GraphRAG: for questions about the whole collection"
+    md: |
+      "What are the main themes here?" has no matching passage. Top-k returns 20 passages that *talk about* themes.
+
+      Microsoft's GraphRAG (2024) prepares the answer in advance. A model extracts **entities** and **relations** from every chunk. An algorithm
+      groups them into **communities**, closely linked clusters. A model writes a summary for each community. At question time, each summary gives
+      a partial answer, and a final step merges them. This is map-reduce.
+
+      Where it breaks:
+
+      - **Cost.** A model reads the entire collection at least once before the first question.
+      - **Change.** New documents alter entities, clusters and summaries.
+      - **Identity.** If "J. Smith", "John Smith" and "Smith, J." stay separate, every relation is split in three.
+      - **Detail.** Summaries drop exact numbers. A 2025 systematic comparison found plain RAG better for single-fact questions and GraphRAG
+        better for multi-hop ones.
+
+      You may also not need extraction. If the relations already exist in the client's database (claim, contractor, customer), use a join.
+  - h: Choose by counting questions
+    md: |
+      Collect 50 real questions and label their shape before you design anything.
+
+      | Shape | Test | Method |
+      |---|---|---|
+      | Find | One passage answers it | Hybrid search and a reranker |
+      | Connect | Query two depends on result one | Search loop with a budget |
+      | Summarise | Every document matters a little | Community summaries, or map-reduce at query time |
+      | Count or filter | The answer is a number or a full list | SQL on structured fields |
+
+      Then add methods in order of cost. A strong candidate says *which measured failure* paid for each extra part.
+real:
+  name: "Microsoft: GraphRAG, then LazyGraphRAG"
+  md: |
+    Microsoft tested GraphRAG on collections of around a million tokens, with broad questions about podcast transcripts and news articles. A model
+    compared pairs of answers. GraphRAG won about 70 to 80 percent of comparisons with plain RAG on *comprehensiveness* and *diversity*.
+    Note what was measured: broad coverage, judged by a model, not whether single facts were correct.
+
+    The same group then attacked the cost. In November 2024 it described **LazyGraphRAG**, which finds noun phrases with ordinary language processing
+    and delays all model use until a question arrives. Microsoft reported indexing cost equal to vector RAG, or **0.1 percent** of full GraphRAG, in tests on
+    5,590 news articles. One setting, the relevance test budget, trades quality for cost. The lesson: precompute only if the same work will be used many times.
+numbers:
+  - { n: "1 / (60 + rank)", what: "one list's vote in reciprocal rank fusion, with the common default" }
+  - { n: "up to 21 points", what: "better retrieval on multi-step questions when search and reasoning alternate (IRCoT paper, GPT-3)" }
+  - { n: "0.1%", what: "LazyGraphRAG indexing cost compared with full GraphRAG, reported by Microsoft in November 2024" }
+  - { n: "70-80%", what: "share of comparisons that GraphRAG won against plain RAG on coverage and diversity, in Microsoft's test" }
+say: |
+  "I start from the shape of the questions. If one passage holds the answer, I use hybrid search: keywords for codes and names, embeddings for meaning.
+  I fuse them by rank, because their scores are on different scales, and then I rerank. If the second query depends on the first result, I give
+  the model search as a tool, with a budget and a stop rule. If the question is about the whole collection, top-k cannot work, because it is a sample,
+  so I use community summaries like GraphRAG, or map-reduce at query time. Counting goes to SQL. I would label fifty real questions first. The
+  exciting method often serves the rarest question, so each extra part must be paid for by a failure I measured."
+traps:
+  - "Adding BM25 and cosine scores directly. The scales differ, so one method silently decides."
+  - "Offering GraphRAG because the client says \"our data is connected\". Ask whether the relation already exists as a column."
+  - "Raising top-k from 20 to 200 for \"what are the main themes?\". It is a larger sample, chosen by similarity, and still not the whole."
+  - "Giving an agent a search tool without a limit. On an unanswerable question it searches until the money or the patience ends."
+cards:
+  - { q: "Why fuse ranks instead of scores in hybrid search?", a: "BM25 scores are unbounded and depend on the query. Cosine scores sit in a narrow band. Ranks are comparable without training." }
+  - { q: "What does a large k do in reciprocal rank fusion?", a: "It flattens the votes, so appearing in several lists matters more than being first in one." }
+  - { q: "What makes a question multi-hop?", a: "The second search depends on what the first one found, so no single query can retrieve all the evidence." }
+  - { q: "Why does top-k fail on \"what are the main themes?\"", a: "It returns passages similar to the question. The answer depends on all documents, not on a few similar ones." }
+  - { q: "What are the main steps of GraphRAG indexing?", a: "Extract entities and relations with a model, group them into communities, and write a summary for each community." }
+  - { q: "What does LazyGraphRAG delay, and why?", a: "All model use, until query time. Indexing then costs about the same as vector RAG." }
+  - { q: "Which four controls does a retrieval agent need?", a: "A budget, a record of tried queries, a stop rule, and permission to report missing evidence." }
+links:
+  - { t: "Edge et al. (2024): From Local to Global, the GraphRAG paper", u: "https://arxiv.org/abs/2404.16130" }
+  - { t: "Microsoft Research: LazyGraphRAG", u: "https://www.microsoft.com/en-us/research/blog/lazygraphrag-setting-a-new-standard-for-quality-and-cost/" }
+  - { t: "Trivedi et al. (2022): IRCoT, interleaving retrieval with reasoning", u: "https://arxiv.org/abs/2212.10509" }
+  - { t: "Han et al. (2025): RAG vs. GraphRAG, a systematic evaluation", u: "https://arxiv.org/abs/2502.11371" }
+games:
+  - id: route-the-question
+    type: sort
+    title: Route ten questions
+    level: 4
+    prompt: |
+      An insurer has claim notes as text, and a claims database with number, date, type, status and amount. The notes name contractors and
+      causes, but the database does not. Send each question to the **cheapest** method that can answer it correctly.
+    buckets: ["Hybrid search, once", "Search loop", "Summaries of everything", "SQL"]
+    items:
+      - { t: "What does the note on claim WD-20931 say about the ceiling?", b: 0, why: "One passage holds the answer, and keyword search finds the number." }
+      - { t: "Which other claims mention the plumber who worked on WD-20931?", b: 1, why: "The plumber's name must be found first. The second query depends on it." }
+      - { t: "How many water claims did we reject in May?", b: 3, why: "Type, status and date are columns. Top-k search would count only what it retrieved." }
+      - { t: "What recurring complaints appear across all the notes this year?", b: 2, why: "Every note contributes a little. No small set of passages can represent the whole." }
+      - { t: "Our guide: what do we do when a customer's kitchen floods?", b: 0, why: "One section of the guide answers it. Embeddings connect \"floods\" to \"escape of water\"." }
+      - { t: "What is the average amount paid for theft claims in 2026?", b: 3, why: "An average is a calculation over structured rows." }
+      - { t: "Does the exclusion quoted in WD-20931's rejection letter still exist in the current policy text?", b: 1, why: "First find which exclusion was quoted, then look it up in the policy." }
+      - { t: "How do adjusters in the north and the south differ in how they explain rejections?", b: 2, why: "A comparison of general patterns across two large sets of text." }
+      - { t: "List every open claim above 50,000 euros", b: 3, why: "\"Every\" needs a complete list. Search returns the top few and gives no sign that others are missing." }
+      - { t: "Find the note where the customer mentions a \"Vaillant ecoTEC\" boiler", b: 0, why: "An exact product name in one note. Keyword search is strong here." }
+    why: "The topic is the same in all ten. The shape decides: find, connect, summarise or count. \"How many\", \"average\" and \"every\" are signs that search is the wrong tool."
+  - id: vote-by-hand
+    type: trace
+    title: How much is a second vote worth?
+    level: 5
+    prompt: "Work out reciprocal rank fusion by hand. A document's score is the sum of `1 / (k + rank)` over the lists that contain it."
+    setup: |
+      ```text
+      Keyword list                Embedding list
+      1  WD-20931 note            1  Water guide
+      ...                         ...
+      8  Leak checklist           30 Leak checklist
+      ```
+      No other document appears in both lists. The user asked: "status of WD-20931".
+    steps:
+      - { q: "With k = 60, which document has the highest score?", a: ["Leak checklist"], options: ["WD-20931 note", "Water guide", "Leak checklist"], why: "`1/68 + 1/90 = 0.0258` against `1/61 = 0.0164` for each first place." }
+      - { q: "Now the checklist is at rank 500 in the embedding list, and still at rank 8 in the keyword list. With k = 60, who wins?", a: ["Leak checklist"], options: ["WD-20931 note", "Leak checklist", "They tie"], why: "`1/68 + 1/560 = 0.01649` just beats `1/61 = 0.01639`. A nearly meaningless vote at rank 500 beat an exact match." }
+      - { q: "Which setting prevents such a vote directly?", a: ["Cut each list at about 100 before fusion"], options: ["Cut each list at about 100 before fusion", "Raise k to 600", "Return more documents after fusion", "Add up the original scores as well"], why: "Rank 500 should not vote at all. A larger k makes it worse, because all ranks then count almost the same." }
+      - { q: "Back to ranks 8 and 30, but with k = 1. Who wins?", a: ["The note and the guide tie"], options: ["The note wins alone", "The checklist wins", "The note and the guide tie"], why: "Both first places score `1/2`, and the checklist gets `1/9 + 1/31 = 0.14`. RRF cannot see that the keyword match was exact and the embedding match was vague. That information was in the scores." }
+      - { q: "You want this question right without harming vague questions. Which change is best?", a: ["Detect the claim number and make it a required match"], options: ["Detect the claim number and make it a required match", "Set k = 1 for every question", "Remove the embedding list", "Give the keyword list double weight for every question"], why: "The question contains a hard fact, so treat it as a filter. Each of the global changes moves the error to other questions." }
+    why: "`k` sets the balance between \"first in one list\" and \"present in both\", and list depth decides who may vote. Neither replaces recognising an exact identifier."
+  - id: fuse-lists
+    type: code
+    title: Write weighted rank fusion
+    level: 4
+    prompt: |
+      Write `fuse(lists, k, n)`. Each list is `{ w, ids }`: a weight and document ids from best to worst. An id can appear several times in one
+      list, because several chunks of the same document matched.
+
+      - A document's score is the sum of `w / (k + rank)` over the lists. Rank starts at 1 and is the position in the list as given.
+      - In each list, count a document **once**, at its best rank.
+      - Return the `n` best ids, highest score first. If scores are equal, order the ids alphabetically.
+    fn: fuse
+    starter: |
+      function fuse(lists, k, n) {
+        const score = new Map()
+        // one vote per document per list
+        return []
+      }
+    tests:
+      - in: [[{ w: 1, ids: [a, b, c] }, { w: 1, ids: [c, a, d] }], 60, 3]
+        out: [a, c, b]
+      - in: [[{ w: 1, ids: [x, x, x, z2] }, { w: 1, ids: [z2, z1] }], 60, 3]
+        out: [z2, x, z1]
+      - in: [[{ w: 1, ids: [b] }, { w: 1, ids: [a] }], 60, 5]
+        out: [a, b]
+      - in: [[{ w: 1, ids: [p, q] }, { w: 3, ids: [q, p] }], 60, 1]
+        out: [q]
+      - in: [[{ w: 1, ids: [] }, { w: 1, ids: [] }], 60, 3]
+        out: []
+      - in: [[{ w: 1, ids: [s, a1, a2, a3, a4, a5, a6, a7, a8, both] }, { w: 1, ids: [t, c1, c2, c3, c4, c5, c6, c7, c8, both] }], 60, 1]
+        out: [both]
+      - in: [[{ w: 1, ids: [s, a1, a2, a3, a4, a5, a6, a7, a8, both] }, { w: 1, ids: [t, c1, c2, c3, c4, c5, c6, c7, c8, both] }], 1, 2]
+        out: [s, t]
+    solution: |
+      function fuse(lists, k, n) {
+        const score = new Map()
+        for (const { w, ids } of lists) {
+          const seen = new Set()
+          ids.forEach((id, i) => {
+            if (seen.has(id)) return
+            seen.add(id)
+            score.set(id, (score.get(id) ?? 0) + w / (k + i + 1))
+          })
+        }
+        return [...score].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, n).map(e => e[0])
+      }
+    python: |
+      def fuse(lists, k, n):
+          score = {}
+          for lst in lists:
+              seen = set()
+              for rank, doc in enumerate(lst["ids"], start=1):
+                  if doc in seen:
+                      continue
+                  seen.add(doc)
+                  score[doc] = score.get(doc, 0) + lst["w"] / (k + rank)
+          return sorted(score, key=lambda d: (-score[d], d))[:n]
+    hints:
+      - "Keep one map of scores for all lists, and a fresh set of seen ids for each list."
+      - "The first time you meet an id in a list is its best rank, because the list is already sorted."
+      - "Do not renumber ranks after skipping a repeat. The position in the list stays the rank."
+    complexity: "O(T + D log D) for T entries in all lists and D different documents"
+    say: "I use ranks because BM25 and cosine scores are on different scales. Each list gives a document one vote, at its best position. Without that rule, a long manual with ten average chunks would beat a one-page notice with the exact answer. It is a few lines, needs no training data, and gives me a candidate set for the reranker."
+    why: "The formula is easy. The decision about repeated documents is what separates a formula from a working system: ten weak chunks are not ten independent votes."
+  - id: vanishing-manual
+    type: bug
+    title: The best manual keeps losing
+    level: 5
+    lang: python
+    prompt: |
+      After grouping chunk hits by document, short notices often beat the long manual, even when a chunk of the manual is ranked first in both lists.
+      Which line causes it?
+    code: |
+      def fuse_documents(lists, k=60, top=20):
+          scores = defaultdict(float)
+          for hits in lists:
+              ranks = {}
+              for rank, hit in enumerate(hits, start=1):
+                  ranks[hit.doc_id] = rank
+              for doc_id, rank in ranks.items():
+                  scores[doc_id] += 1 / (k + rank)
+          ordered = sorted(scores.items(), key=lambda p: p[1], reverse=True)
+          return [doc_id for doc_id, _ in ordered[:top]]
+    bug: "            ranks[hit.doc_id] = rank"
+    fix: |
+      Keep the first rank that you see, which is the best one:
+      ```python
+      ranks.setdefault(hit.doc_id, rank)
+      ```
+    why: |
+      Each later chunk of the same document overwrites the rank. A manual with chunks at positions 1, 40 and 140 is scored as **140**, and a notice
+      with one chunk at 60 beats it. The more chunks of a document match, the worse it does. `1/200` replaces `1/61`, so the penalty is a factor
+      of three. Small test documents have one matching chunk each, so tests pass.
+    hint: "What does `ranks` contain for a document whose chunks are at positions 1, 40 and 140?"
+  - id: graph-first-year
+    type: estimate
+    title: The first year of a graph
+    level: 5
+    prompt: |
+      A client wants full GraphRAG on 200,000 documents of 2,000 tokens. Assume, for this exercise, $1 per million input tokens and $5 per million output tokens.
+
+      - **Build:** every corpus token is read 3 times in total (extraction, a second pass, summaries). The model writes 0.5 output tokens for each corpus token.
+      - **Change:** each month 10 percent of the documents change, and costs the same share of the build.
+      - **Use:** 300 broad questions a month. Each reads 500,000 tokens of summaries and writes 10,000 tokens.
+
+      What does the first year cost in dollars, with one build and 12 months of change and use?
+    calc: "(200000*2000/1e6)*(3*1+0.5*5) + 12*(0.1*(200000*2000/1e6)*(3*1+0.5*5) + 300*(0.5*1+0.01*5))"
+    answer: 6820
+    unit: dollars
+    within: 1.15
+    steps:
+      - "Corpus: `200,000 × 2,000 = 400 million` tokens."
+      - "Build: `400 × (3 × $1 + 0.5 × $5) = 400 × $5.50 = $2,200`."
+      - "Change: 10 percent of that is `$220` a month."
+      - "Use: `300 × ($0.50 + $0.05) = $165` a month."
+      - "Year: `2,200 + 12 × (220 + 165) = $6,820`."
+    why: "The build is less than a third of the bill. Keeping the graph fresh costs $2,640, more than building it. Also compare the unit price: 3,600 questions at $6,820 is about $1.90 a question. For a yearly strategy report that is cheap. For daily lookups it is absurd."
+  - id: board-wants-a-graph
+    type: sim
+    title: "Client call: \"We want a knowledge graph\""
+    level: 5
+    role: Forward deployed engineer at an insurer
+    prompt: "You have six weeks for a pilot. Keep the client's trust, and spend the time on what the adjusters need."
+    meters:
+      - { id: trust, label: Client trust, start: 60 }
+      - { id: time, label: Pilot time left, start: 100 }
+    start: s1
+    nodes:
+      s1:
+        text: "The head of data opens: \"A competitor has a knowledge graph. Our board wants GraphRAG on all two million claim notes. When do you start?\""
+        choices:
+          - { t: "\"This week. May I first have 50 questions that your adjusters could not answer last month?\"", to: s2, fx: { trust: 10, time: -5 }, say: "He likes the start date and forwards the list the same afternoon." }
+          - { t: "\"Now. We begin with entity extraction so that you see a graph early.\"", to: s1b, fx: { trust: 10, time: -45 }, say: "Everyone is happy for two weeks. The graph picture looks impressive." }
+          - { t: "\"Graphs are mostly hype. Embedding search will do.\"", to: s1c, fx: { trust: -25 }, say: "You may be partly right, but you have judged his board before hearing the need." }
+      s1b:
+        text: "Week three. Extraction has covered 10 percent. One contractor exists as 41 separate nodes. Adjusters still cannot find a claim by its number."
+        choices:
+          - { t: "Stop, show these numbers, and ask for the 50 questions that failed", to: s2, fx: { trust: 5, time: -5 }, say: "It is an uncomfortable meeting, and the last one about nodes." }
+          - { t: "Continue, because the value appears when the graph is complete", to: lost, fx: { trust: -30, time: -45 }, say: "Week six arrives with a larger picture and the same missing claim numbers." }
+      s1c:
+        text: "He goes quiet. \"Our board has seen it work.\""
+        choices:
+          - { t: "\"That was too quick of me. Which question did they see it answer?\"", to: s2, fx: { trust: 20, time: -5 }, say: "\"Why water claims keep rising.\" He then offers a list of what adjusters ask each day." }
+          - { t: "Send a paper in which plain RAG beats GraphRAG", to: lost, fx: { trust: -35 }, say: "He does not reply. The pilot goes to a vendor who listened." }
+      s2:
+        text: "You label the 50 questions. 31 look up a claim number or policy code. 11 connect two or three documents. 5 are counts. 3 ask for themes across all notes. What do you build first?"
+        choices:
+          - { t: "Hybrid search with reranking, then a search loop, and send counts to the claims database", to: s3, fx: { trust: 15, time: -35 }, say: "The lookups work in week two, and adjusters start using it every day." }
+          - { t: "GraphRAG, because the three theme questions are what the board asked about", to: s2b, fx: { trust: 5, time: -35 }, say: "The board demo is good. The adjusters open the tool once." }
+          - { t: "One agent with a search tool that handles all 50 questions", to: s2c, fx: { time: -25 }, say: "One design for everything. It is simple to explain." }
+      s2b:
+        text: "The theme answers please the board. An adjuster writes: \"I typed a claim number and got a paragraph about trends.\""
+        choices:
+          - { t: "Put hybrid search in front and send only broad questions to the graph", to: s3, fx: { trust: 5, time: -20 }, say: "The right parts, in an expensive order." }
+          - { t: "Extend the graph with claim numbers as entities", to: narrow, fx: { trust: -10, time: -30 }, say: "You are rebuilding a keyword index at a hundred times the price." }
+      s2c:
+        text: "It answers 40 of 50. But a simple claim lookup now takes 9 searches and 25 seconds."
+        choices:
+          - { t: "Send lookups to a single hybrid search and counts to the database. Keep the loop for the 11 linked questions", to: s3, fx: { trust: 10, time: -10 }, say: "Lookups take under a second again." }
+          - { t: "Explain that good answers need time", to: narrow, fx: { trust: -20 }, say: "Adjusters handle 60 claims a day. They return to the old screen." }
+      s3:
+        text: "46 of 50 pass, and adjusters use it daily. The three theme questions are still open. He asks: \"So, no graph?\""
+        choices:
+          - { t: "\"One week, on water claims only, with a low-cost graph. Let us agree now what a pass looks like.\"", to: win, fx: { trust: 20, time: -10 }, say: "He writes the three pass conditions with you on the call." }
+          - { t: "\"No. The data shows you never needed one.\"", to: narrow, fx: { trust: -20 }, say: "The board's question is still unanswered, and he must explain why." }
+          - { t: "\"Yes. We will use the remaining time to extract all two million notes.\"", to: drift, fx: { time: -40 }, say: "The time ends at 30 percent of the notes." }
+      win: { text: "The common need was solved first, and the board's question got a small, honest test. **You did not refuse the graph. You gave it a price and a pass mark.**", end: win }
+      narrow: { text: "Something works, but one group is still waiting: either the adjusters or the board. Match each method to the questions that need it.", end: partial }
+      drift: { text: "The daily tool is good, but the pilot ends with a half-built graph that nobody can judge.", end: partial }
+      lost: { text: "The project ends as an argument about technology. Nobody asked early enough what the users wanted to know.", end: fail }
+    why: "Accept the goal, ask for the questions, then let the counts choose the method. A request for a technology is usually a request for an answer that somebody saw it give."

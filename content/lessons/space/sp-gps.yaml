@@ -1,0 +1,266 @@
+id: sp-gps
+track: space
+title: "GPS: clocks, relativity and position"
+minutes: 35
+hook: |
+  Shortly before midnight UTC on 25 January 2016, 15 GPS satellites began to broadcast a wrong number. Nobody's map moved. But many thousands of clocks on Earth, in telecom networks and radio
+  systems, were suddenly off by 13 millionths of a second, and alarms went off for hours. **GPS is not a map service. It is a set of very good clocks,
+  and position is something you calculate from them.**
+predict:
+  q: |
+    A satellite sends "it is now exactly 12:00:00". Your phone receives this and knows where the satellite was. Why is that not enough to know your distance from it? How many satellites solve the problem?
+  a: |
+    Distance is travel time × the speed of light, and you need an accurate clock to measure travel time. A phone's clock can be wrong by milliseconds, and one millisecond is
+    300 km. So the phone's clock error is a **fourth unknown** next to x, y and z. Four satellites give four equations.
+layers:
+  child: |
+    Three friends in different places shout at the same moment. By how late each shout reaches you, you can work out where you are standing. If your own watch is wrong,
+    all the shouts seem late by the same amount, so you ask a fourth friend to help you correct your watch.
+  client: |
+    Each satellite sends the exact time. Your receiver compares four or more of them and works out both where it is and what time it is. The signals are extremely weak, so
+    they are easy to block or fake. If your business depends on position or time, you need a check and a fallback.
+  engineer: |
+    A receiver measures pseudoranges: apparent travel time × c, all shifted by the same receiver clock error. Solving four or more non-linear equations gives position and time.
+    Errors come from orbits, satellite clocks, the ionosphere, multipath and satellite geometry. Satellites have to be modelled at transmit time, with relativistic clock corrections.
+diagram:
+  caption: Four pseudoranges, four unknowns, one ground loop that keeps it honest
+  nodes:
+    - { id: s1, label: Satellite 1, x: 0, y: 0, kind: service }
+    - { id: s2, label: Satellite 2, x: 1, y: 0, kind: service }
+    - { id: s3, label: Satellite 3, x: 2, y: 0, kind: service }
+    - { id: s4, label: Satellite 4, x: 3, y: 0, kind: service }
+    - { id: rx, label: Receiver, sub: "solves x, y, z, clock", x: 1, y: 3, kind: actor }
+    - { id: mon, label: Monitor stations, x: 4, y: 2, kind: external }
+    - { id: mcs, label: Master control, sub: fits orbits and clocks, x: 4, y: 4, kind: compute }
+  edges:
+    - { from: s1, to: rx, label: time + orbit }
+    - { from: s2, to: rx }
+    - { from: s3, to: rx }
+    - { from: s4, to: rx }
+    - { from: s4, to: mon, label: measured signal }
+    - { from: mon, to: mcs }
+  steps:
+    - { focus: [s1, s2, s3, s4, rx], say: "Each satellite sends its time and its orbit. The receiver measures how late each one appears to arrive." }
+    - { focus: [rx], say: "All four measurements are wrong by the *same* amount: the receiver's own clock error. That common shift can be solved for." }
+    - { focus: [s4, mon], say: "Meanwhile monitor stations at known places watch the same signals, and see how far the satellites are off." }
+    - { focus: [mon, mcs], say: "Master control fits new orbit and clock corrections. They are uploaded to the satellites, which broadcast them. This loop is as important as the satellites." }
+sections:
+  - h: Position is a side effect of time
+    md: |
+      For each satellite `i` the receiver measures a **pseudorange**, a distance that still contains its clock error:
+
+      `P_i = distance(satellite_i, me) + c × my_clock_error − c × satellite_clock_error_i + delays + noise`
+
+      The satellite sends its own clock error and orbit. Unknown are x, y, z and *my* clock error, so four satellites are the minimum. Receivers solve it by guessing a position,
+      making the equations linear around it, and repeating a least-squares step. With more satellites, the remaining misfits show whether one of them is wrong. This check is called **RAIM**.
+
+      Remember one conversion: light travels **30 cm in a nanosecond**. A satellite clock wrong by 10 ns puts 3 m of error into its range.
+  - h: Finding a signal below the noise
+    md: |
+      The satellite is over 20,000 km away and sends with about the power of a light bulb. The signal at your phone is *weaker than the background noise*. The receiver finds it because it knows what to look for.
+
+      Each satellite repeats its own public pattern of 1,023 bits ("chips") every millisecond. The receiver slides a local copy along the input and multiplies. When the two line up, a thousand chips add up while the noise cancels.
+      The position of that peak is the arrival time. All satellites share one frequency, because their patterns barely match each other. This is **CDMA**.
+
+      The search has two dimensions: code delay and **Doppler shift**, up to about ±5 kHz from satellite motion. Your phone gets orbits and an approximate position over the mobile network (**assisted GPS**), because the satellite sends orbit data at only 50 bits a second. Reading one full set takes about 30 seconds.
+  - h: Relativity, told correctly
+    md: |
+      Satellite clocks run differently from clocks on the ground, for two reasons:
+
+      | Effect | Cause | Per day |
+      |---|---|---|
+      | General relativity | Weaker gravity at 20,180 km | **+45.7 µs** (faster) |
+      | Special relativity | Speed of 3.9 km/s | **−7.2 µs** (slower) |
+      | Total | | **+38.5 µs** |
+
+      The fix is built in: before launch the clock frequency is set slightly low, to 10.22999999543 MHz instead of 10.23. The receiver corrects a small remaining part that
+      changes as the slightly oval orbit rises and falls.
+
+      The popular claim says that without this, positions would drift by 11 km a day (`38.5 µs × c`). Be careful. That is the error in each *range*. If all satellites drift
+      equally, the shift lands in your clock unknown and mostly cancels in position. What fails first is **time**. Position suffers through whatever is *not* common to all satellites.
+    reveal:
+      q: If a common drift mostly cancels, why does GPS need atomic clocks in orbit at all?
+      a: |
+        Only a *common* error cancels. Ordinary clocks would each drift by a different, random amount between uploads from the ground. 10 ns of independent error on one satellite is 3 m that no equation can remove.
+  - h: Where the metres go
+    md: |
+      - **Ionosphere.** Charged air delays the signal by a few metres up to tens of metres. The delay depends on frequency, so a receiver that uses two frequencies can measure and remove it.
+      - **Multipath.** Reflections from buildings arrive late. The error is local to your antenna, so nobody else can correct it for you.
+      - **Geometry.** If all visible satellites are in one part of the sky, small range errors become large position errors. This multiplier is called **DOP**.
+
+      A nearby base station at a known point sees almost the same orbit, clock and atmosphere errors as you. Subtracting them gives sub-metre positions. **RTK** goes further. It counts cycles of the 19 cm carrier wave and reaches centimetres.
+  - h: Time for everyone, and an easy target
+    md: |
+      Mobile networks, power grids and data centres use GPS as a **clock**. GPS time does not include leap seconds, so it runs 18 seconds ahead of UTC, and the satellites broadcast the offset between the two.
+
+      A weak signal is easy to **jam** (drown) and possible to **spoof** (imitate). The civil GPS signal has no signature. Europe's Galileo declared its authentication service, OSNMA, operational on 24 July 2025. It signs the navigation message, so a receiver can reject a forged one. It does not stop jamming.
+
+      As of April 2026 the Space Force counted 32 active GPS satellites, after launching the last of the GPS III series. In the same month it cancelled OCX, the new ground control system, after about 6.27 billion dollars, and
+      continues to upgrade the old one. The newer L5 signal was still marked "unhealthy" that month: a reminder that satellites in orbit are only half of a system.
+real:
+  name: The 13 microsecond day
+  md: |
+    From 23:26 UTC on 25 January 2016 until 13:11 the next day, satellites broadcast bad values for the offset between GPS time and UTC. According to NIST, 15 satellites were involved. The US Air Force said a ground software problem
+    appeared when the oldest satellite, SVN 23, was removed from service.
+
+    Ranges and orbits were correct, so **positions were fine**. Receivers that calculated UTC with the bad values were wrong by about 13 µs. Receivers that worked in GPS time, or that rejected data
+    with an impossible reference date, saw nothing. The satellites broadcast *valid signals with wrong content*, and a system that only asks "do I have a signal?" cannot notice that.
+numbers:
+  - { n: 30 cm, what: distance light travels in one nanosecond }
+  - { n: 38.5 µs, what: "gained per day by a GPS satellite clock without correction (+45.7 − 7.2)" }
+  - { n: "4", what: "satellites needed for x, y, z and time" }
+  - { n: 18 s, what: "how far GPS time is ahead of UTC (since 2017)" }
+  - { n: "20,180 km", what: "GPS altitude, with two orbits per sidereal day" }
+say: |
+  "GPS is a time system. Each satellite broadcasts its time and orbit, and my receiver measures how late each signal seems to be. My own clock is poor, so its error is a fourth unknown, which is why
+  I need four satellites. One nanosecond is 30 centimetres, so satellite clocks must be excellent, and they are corrected for relativity: about 38 microseconds a day in total. The remaining errors are the ionosphere, reflections
+  and geometry. A nearby base station can remove the shared ones, but not the reflections. If I depend on GPS for time, I check it against another source, because in 2016 the satellites
+  themselves sent a wrong offset for hours."
+traps:
+  - "Saying three satellites are enough because space has three dimensions. The receiver clock is the fourth unknown."
+  - "Repeating \"11 km per day without relativity\" as a position error. It is a range error that is common to all satellites."
+  - "Saying your phone sends a signal to the satellites. It only listens."
+  - "Treating a valid signal as a true signal. Bad uploads and spoofing both look healthy."
+cards:
+  - { q: "Why is it called a *pseudo*range?", a: "It still contains the receiver's own clock error, which is the same for all satellites." }
+  - { q: "Why can a receiver decode a signal that is weaker than the noise?", a: "It correlates against a known 1,023-chip code. The signal adds up and the noise averages out." }
+  - { q: "Which GPS error can a nearby base station not remove?", a: "Multipath and receiver noise, because they are local to each antenna." }
+  - { q: "What does OSNMA protect against, and what not?", a: "It lets a receiver reject forged Galileo navigation messages. It does not stop jamming." }
+  - { q: "What does a second frequency buy you?", a: "The ionospheric delay depends on frequency, so two frequencies let you measure and remove it." }
+  - { q: "Why were positions correct on 26 January 2016?", a: "Only the GPS-to-UTC offset was wrong. Ranges and orbits were not affected." }
+links:
+  - { t: "GPS.gov: report on the 2016 UTC offset anomaly", u: "https://www.gps.gov/systems/gps/performance/2016-UTC-offset-anomaly-impact.pdf" }
+  - { t: "Space Force: OCX program terminated (April 2026)", u: "https://www.spaceforce.mil/News/Article-Display/Article/4465024/ussf-terminates-program-for-the-global-positioning-system-next-generation-opera/" }
+  - { t: "EUSPA: Galileo OSNMA service now available", u: "https://www.euspa.europa.eu/newsroom-events/news/testing-operations-galileo-osnma-service-now-available-users" }
+games:
+  - id: line-world
+    type: trace
+    title: GPS in one dimension
+    level: 4
+    prompt: "Solve the smallest possible GPS by hand. It shows why one extra satellite fixes a bad clock."
+    setup: |
+      You stand on a straight road between two beacons, at 0 m and at 1,000 m. Both send the correct time. Your clock has an unknown error, so both ranges are wrong by the same amount `b`:
+      `P1 = x + b = 340 m` and `P2 = (1000 − x) + b = 760 m`. Use 0.3 m per nanosecond.
+    steps:
+      - { q: "Add the two equations. How large is `b`, in metres?", a: ["50", "50 m"], why: "`340 + 760 = 1,100 = 1,000 + 2b`, so `b = 50`." }
+      - { q: "Where are you, in metres from the first beacon?", a: ["290", "290 m"], why: "`x = 340 − 50 = 290`. If you trusted either range alone, you would be 50 m off." }
+      - { q: "Is your clock ahead or behind the beacons, and by how much?", a: ["Ahead by about 167 ns"], options: ["Ahead by about 167 ns", "Behind by about 167 ns", "Ahead by about 15 ns", "Behind by about 15 ns"], why: "The ranges are too long, so arrival seemed too late, so your clock is ahead. `50 / 0.3 ≈ 167 ns`." }
+      - { q: "Now **both** beacon clocks run 100 ns ahead, and nobody knows. Their signals carry later timestamps, so both ranges shrink by 30 m. What position do you compute?", a: ["290", "290 m"], why: "`310 + 730 = 1,040`, so `b = 20` and `x = 290`. The common error went into your clock." }
+      - { q: "Instead, **only the first** beacon runs 100 ns ahead: P1 = 310, P2 = 760. What position do you compute?", a: ["275", "275 m"], why: "`b = (1,070 − 1,000) / 2 = 35`, so `x = 275`. An error on one beacon moves you by 15 m." }
+    why: "A common clock error disappears into your own clock. An individual one moves you. That single difference explains the relativity trap, and why satellites need atomic clocks."
+  - id: relativity-trap
+    type: choice
+    title: The famous eleven kilometres
+    level: 5
+    prompt: |
+      Imagine that nobody corrected relativity, and every GPS satellite clock ran fast by the *same* 38.5 µs a day. The ground stations do nothing for one day. A standalone receiver computes a position
+      from five satellites. What is the main effect?
+    options:
+      - { t: "Its time is about 38.5 µs wrong, while position moves by well under a metre", ok: true, why: "The shared shift goes into the receiver clock term. The satellites are then placed at a time 38.5 µs wrong, and at 3.9 km/s that is only about 15 cm." }
+      - { t: "Its position is wrong by about 11.5 km, because every range is wrong by that much", why: "Every range is wrong by 11.5 km, but by the *same* 11.5 km. That is precisely what the fourth unknown absorbs." }
+      - { t: "It gets no position, because the five ranges contradict each other", why: "They still agree with each other: one common offset explains all of them." }
+      - { t: "Nothing changes at all, because the receiver only uses differences between satellites", why: "Position is almost unchanged, but the receiver's time output is wrong by 38.5 µs. That is a serious failure for a mobile network." }
+    why: "Ask which errors are common and which are individual. In reality the drift also differs a little between satellites, and predicted orbits and clocks would get worse, so the correction is needed. The simple 11 km story is still wrong."
+  - id: satellite-has-moved
+    type: bug
+    title: Always a few hundred metres out
+    level: 5
+    lang: python
+    prompt: |
+      This function predicts the pseudorange for a satellite. Fixes come out hundreds of metres wrong, although the inputs are good. `t_rx` is the receiver's clock reading at reception.
+      `pos` gives Earth-fixed coordinates, and `rotate_z` corrects for the Earth's rotation during the signal's flight. Which line is wrong?
+    code: |
+      C = 299_792_458.0
+      OMEGA_EARTH = 7.2921151467e-5
+
+      def predict(sat, rx_pos, rx_bias_s, t_rx, pseudorange):
+          t_tx_sat_clock = t_rx - pseudorange / C
+          sat_clock_error = sat.clock_error(t_tx_sat_clock)
+          t_tx = t_tx_sat_clock - sat_clock_error
+          travel = (t_rx - rx_bias_s) - t_tx
+          sat_pos = sat.pos(t_rx - rx_bias_s)
+          sat_pos = rotate_z(sat_pos, OMEGA_EARTH * travel)
+          geometric = distance(sat_pos, rx_pos)
+          return geometric + C * rx_bias_s - C * sat_clock_error
+    bug: "    sat_pos = sat.pos(t_rx - rx_bias_s)"
+    fix: |
+      Use the position at **transmission**:
+      ```python
+      sat_pos = sat.pos(t_tx)
+      ```
+    why: "The signal travels for about 70 ms. At roughly 3.9 km/s the satellite moves some 270 m in that time. The distance that counts starts where the satellite *was* when it sent the signal. The bias correction makes the line look careful, but it gives the correct *reception* time, which is the wrong moment."
+    hint: "How far does a satellite move in 70 ms?"
+  - id: holdover
+    type: estimate
+    title: The jammer is outside. How long do you have?
+    level: 5
+    prompt: |
+      A 5G base station takes its time from GPS and must stay within 1.5 µs of the network. A jammer starts. At that moment its time error is 0.1 µs, and its oscillator runs fast by 1 part in 10¹¹. The oscillator also **ages**: its frequency error grows by
+      1 part in 10¹⁰ per day. All errors have the same sign. How many hours until it must stop transmitting?
+    calc: "(Math.sqrt(Math.pow(1e-11,2) + 2*(1e-10/86400)*1.4e-6) - 1e-11) / (1e-10/86400) / 3600"
+    answer: 11.47
+    unit: hours
+    within: 1.2
+    hint: "Time error is the sum of frequency error over time. If the frequency error grows steadily, it behaves like distance under constant acceleration."
+    steps:
+      - "Error left to spend: `1.5 − 0.1 = 1.4 µs`."
+      - "Ageing per second: `a = 1e-10 / 86,400 = 1.157e-15`."
+      - "Time error after t seconds: `1e-11 × t + ½ × a × t² = 1.4e-6`."
+      - "Solve the quadratic: `t ≈ 41,300 s`, or about 11.5 hours."
+    why: "This is called holdover. If you ignore ageing, you get 39 hours and promise more than three times what you have. The number turns \"GPS might fail\" into a plan: can a team find the jammer, or can time arrive over fibre, within a working shift? Temperature changes make the real figure worse."
+  - id: which-error
+    type: sort
+    title: Who can fix this error?
+    level: 4
+    prompt: "A survey team has a base station at a known point 5 km away. Classify each problem."
+    buckets: [The base station removes it, Local to the receiver, Bad geometry, Hostile signal]
+    items:
+      - { t: "The broadcast orbit of one satellite is 1.5 m out", b: 0, why: "Both receivers see almost the same error, so subtraction removes it." }
+      - { t: "The ionosphere adds 8 m after a solar storm. Conditions are the same within 20 km", b: 0, why: "Over 5 km both signals cross nearly the same air." }
+      - { t: "A signal reaches the antenna after bouncing off a glass tower", b: 1, why: "The reflection exists only at that antenna." }
+      - { t: "The receiver sees seven clean satellites, all in a narrow strip of sky above one street", b: 2, why: "The ranges are good. The directions are too similar, so errors across the street are magnified." }
+      - { t: "Forty ships in one harbour all report a position at the same inland airport", b: 3, why: "The same false place for many receivers is the classic sign of spoofing." }
+      - { t: "Signal-to-noise falls to nothing on all satellites when a certain van drives past", b: 3, why: "A sudden loss on all satellites that follows a vehicle suggests a jammer." }
+      - { t: "Random noise in the receiver's own amplifier adds 30 cm", b: 1, why: "It is independent in each device, so subtraction even adds the base station's noise." }
+    why: "Differential correction removes what two receivers *share*. Ask whether the other receiver would see the same error."
+  - id: thirteen-microseconds
+    type: sim
+    title: "Incident: every clock agrees, and every clock is wrong"
+    level: 5
+    role: On-call engineer at a national radio broadcaster
+    prompt: "It is 02:10. Transmitters that must send in step are reporting time faults across the country. Your timing comes from GPS receivers at each site."
+    meters:
+      - { id: air, label: Transmitters in step, start: 40 }
+      - { id: trust, label: Management trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "31 of 60 sites raise \"time step\" alarms. Every receiver shows a strong signal and a correct position. The sites are hundreds of kilometres apart. What do you check first?"
+        choices:
+          - { t: "Compare GPS time with a source that does not use GPS, such as your atomic clock at headquarters", to: s2, fx: { trust: 5 }, say: "The sites with alarms are 13 µs away from it. The sites without alarms agree with it." }
+          - { t: "Restart the receivers at the faulty sites", to: s1b, fx: { air: -15, trust: -10 }, say: "They come back, collect fresh data from the satellites, and are still 13 µs off. Two more sites have joined them." }
+          - { t: "Send technicians to look for jammers", to: s1b, fx: { trust: -10 }, say: "Signal strength is perfect everywhere. A jammer cannot cover a country and leave the signal clean." }
+      s1b:
+        text: "Half an hour lost. 33 sites are off by the same 13 µs, with strong signals. What does \"the same everywhere\" suggest?"
+        choices:
+          - { t: "The broadcast itself is wrong, so compare it with a clock that is independent of GPS", to: s2, fx: { trust: 5 }, say: "Confirmed: a 13 µs step against the headquarters clock." }
+          - { t: "The healthy sites are the wrong ones, because they are the minority", to: spread, fx: { air: -30, trust: -30 }, say: "You move 27 good sites to match 33 bad ones. The majority shared one bad source." }
+      s2:
+        text: "Position is fine, but UTC is off by 13 µs at receivers that use the broadcast UTC offset. Every network that uses such receivers must be affected. How do you get the transmitters back in step?"
+        choices:
+          - { t: "Put the affected sites into holdover, using their internal oscillators, and set them from the headquarters clock over the network", to: s3, fx: { air: 45, trust: 10 }, say: "Sites come back one by one. Their oscillators can hold for many hours." }
+          - { t: "Subtract 13 µs in the configuration of the affected receivers", to: s2b, fx: { air: 15, trust: -5 }, say: "It works tonight. What happens when the satellites are corrected?" }
+      s2b:
+        text: "At 13:11 UTC the bad broadcasts stop. Every receiver with your manual correction is now wrong by 13 µs in the other direction."
+        choices:
+          - { t: "Remove the correction, and hold time on the oscillators until all sites match the headquarters clock", to: s3, fx: { air: 20 }, say: "Stable, after a second round of alarms that you caused yourself." }
+          - { t: "Leave it for the day team", to: spread, fx: { air: -25, trust: -25 }, say: "Listeners report echoes in twelve cities during the morning programme." }
+      s3:
+        text: "All sites are in step. Management asks: \"How do we stop this from happening again? We already have two GPS receivers per site.\""
+        choices:
+          - { t: "Add a time source that does not come from GPS, and reject any step that the local oscillator says is impossible", to: win, fx: { air: 10, trust: 15 }, say: "\"So a clock that suddenly jumps is not believed.\" That is the rule." }
+          - { t: "Add a third GPS receiver at each site and take a majority vote", to: partial, fx: { trust: -10 }, say: "All three would have received the same wrong number from the same satellites." }
+      win: { text: "You used an independent reference, let the oscillator carry you, and made the system doubt impossible steps.", end: win }
+      partial: { text: "Tonight is fixed. The next bad broadcast will be confirmed three to zero.", end: partial }
+      spread: { text: "The fault moved from the satellites into your own network. That is harder to explain than the original outage.", end: fail }
+    why: "Strong signal does not mean correct content. Check with something that fails for different reasons, ride on the local oscillator, and reject steps that physics does not allow."

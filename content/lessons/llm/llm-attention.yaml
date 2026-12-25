@@ -1,0 +1,358 @@
+id: llm-attention
+track: llm
+title: Attention and the transformer block
+minutes: 45
+hook: |
+  The interviewer hands you a pen. "Draw one transformer block. Now tell me why we divide by the square root of d."
+  You ship with these models every day, and the pen does not move. Then comes the practical one: "Our client wants
+  to go from 8,000 to 32,000 tokens of context. **What gets four times bigger, and what gets sixteen times bigger?**"
+  Both questions have the same answer sheet: one small formula and five boxes.
+predict:
+  q: |
+    Take one attention layer with no position information and no mask. The input is *dog bites man*. You swap the first and last
+    words to get *man bites dog*. What happens to the output vector for *bites*?
+  a: |
+    **Nothing.** The output for *bites* is a weighted sum over the other words, and a sum does not care about order.
+    Attention alone sees a bag of words. Position has to be added on purpose.
+layers:
+  child: |
+    Every word in a sentence can ask the words before it a question, such as "who does *it* mean?". The words that fit the question best
+    answer the loudest. Then each word thinks by itself for a moment, and they do it all again, many times.
+  client: |
+    When the system reads your contract, each word is compared with the words before it to find what matters. That is how it
+    connects "the Supplier" on page 40 to a definition on page 2. It is also why very long documents cost more
+    to read, and why we send the relevant parts and not everything you own.
+  engineer: |
+    Each block does two residual updates. Attention moves information between positions:
+    `softmax(QKᵀ / sqrt(d_k) + mask) V`. The feed-forward network then transforms each position alone. Attention compute grows with
+    the square of the length, the KV cache grows linearly, and most of the weights sit in the feed-forward layers.
+diagram:
+  caption: "One block: two updates added to a running vector"
+  nodes:
+    - { id: in, label: Token vectors, sub: 4096 numbers each, x: 0, y: 1, kind: store }
+    - { id: attn, label: Norm + attention, sub: mixes positions, x: 1, y: 3, kind: compute }
+    - { id: past, label: Earlier tokens, sub: keys and values, x: 0, y: 5, kind: store }
+    - { id: add1, label: Add, sub: residual stream, x: 2, y: 1, kind: service }
+    - { id: ffn, label: Norm + feed-forward, sub: each position alone, x: 3, y: 3, kind: compute }
+    - { id: add2, label: Add, sub: to the next block, x: 4, y: 1, kind: service }
+    - { id: head, label: Output head, sub: after the last block, x: 4, y: 4, kind: compute }
+  edges:
+    - { from: in, to: add1, label: skip path }
+    - { from: in, to: attn }
+    - { from: past, to: attn, label: K and V }
+    - { from: attn, to: add1, label: update 1 }
+    - { from: add1, to: add2, label: skip path }
+    - { from: add1, to: ffn }
+    - { from: ffn, to: add2, label: update 2 }
+    - { from: add2, to: head, dashed: true }
+  steps:
+    - { focus: [in], say: "Each token is a vector. In Llama 3 8B it has 4,096 numbers. This vector is the token's running notes." }
+    - { focus: [in, attn, past], say: "Attention is the **only** place where a token reads other tokens. It sends a query and matches it against the keys of itself and earlier tokens." }
+    - { focus: [attn, add1], say: "The result is **added** to the notes. Nothing is overwritten. The skip path also gives gradients a direct route back." }
+    - { focus: [add1, ffn], say: "The feed-forward network works on each position alone. It holds about 70 percent of this model's weights." }
+    - { focus: [ffn, add2], say: "Its result is added too. That is one block. Llama 3 8B stacks 32 of them." }
+    - { focus: [add2, head], say: "After the last block, the output head turns the final vector into one logit per vocabulary entry." }
+sections:
+  - h: Attention is a soft lookup
+    md: |
+      Each token's vector is multiplied by three learned matrices, which give three smaller vectors:
+
+      - **Query:** what am I looking for?
+      - **Key:** what do I offer to those who look?
+      - **Value:** what do I hand over if I am chosen?
+
+      Compare a query with every key by dot product. Softmax turns the scores into weights that add up to 1. The output is the
+      weighted sum of the values. A dictionary returns one exact match. Attention returns a *blend* of all matches.
+
+      ```python
+      def attention(Q, K, V):                       # each is (T, d)
+          scores = Q @ K.T / math.sqrt(K.shape[-1])
+          future = torch.ones_like(scores, dtype=torch.bool).triu(diagonal=1)
+          scores = scores.masked_fill(future, float("-inf"))
+          return softmax(scores, dim=-1) @ V
+      ```
+
+      The **causal mask** stops a position from reading later ones. In training this lets one text of T tokens give T
+      predictions in a single pass. Without it, the model would read the answer it is supposed to predict.
+  - h: "Why the square root?"
+    md: |
+      Suppose the entries of a query and a key are independent, with mean 0 and variance 1. Their dot product is a sum of
+      `d` terms, so its variance is `d` and its typical size is `sqrt(d)`. For `d = 128` that is about 11.
+
+      Feed scores that large into softmax and one weight goes to nearly 1 while the rest go to nearly 0. In that
+      flat region the **gradients almost vanish**, so the layer cannot learn. Dividing by `sqrt(d)` brings the scores back to a
+      typical size of 1.
+
+      Say "variance" in the interview. "To keep numbers small" is half an answer. The follow-up is "why not divide by
+      `d`?" Because the scores would then be tiny and every weight would start out almost equal.
+  - h: Many heads, and why keys are now shared
+    md: |
+      One softmax makes one blend. **Multi-head attention** runs several smaller lookups in parallel, so one head can follow grammar
+      while another matches names. Their outputs are joined and mixed by a final matrix. With the total width fixed, 32 heads
+      cost about the same compute as one wide head.
+
+      During generation, the server stores the keys and values of all earlier tokens. That **KV cache** often limits how many users
+      fit on a GPU. So modern models share it:
+
+      | Variant | Query heads | KV heads | KV cache |
+      |---|---|---|---|
+      | Multi-head | 32 | 32 | 1× |
+      | **Grouped-query** (Llama 3 8B) | 32 | 8 | ¼ |
+      | Multi-query | 32 | 1 | 1/32 |
+
+      Queries are not shared, because they are used once and thrown away. Only keys and values are stored.
+  - h: The rest of the block
+    md: |
+      The **feed-forward network** expands each vector, applies a non-linear function, and shrinks it back. Remove it and
+      stacked layers can only blend values. The weights in Llama 3 8B show where the capacity is:
+
+      | Part | Weights | Share |
+      |---|---|---|
+      | Feed-forward, 32 layers | 5.64 B | 70% |
+      | Attention, 32 layers | 1.34 B | 17% |
+      | Embedding and output head | 1.05 B | 13% |
+
+      **Residual connections** add each result to the input, which keeps gradients alive through 32 or more blocks.
+      **Normalisation** goes before each sub-layer in most current models ("pre-norm"), because that leaves the skip path
+      untouched and training is more stable.
+
+      **Position** enters through rotary embeddings (**RoPE**). RoPE rotates each query and key by an angle that depends on its position. The dot
+      product of two rotated vectors then depends on *how far apart* they are. Values are not rotated.
+    reveal:
+      q: If RoPE only encodes relative distance, why can you not simply run a model trained on 8K tokens at 100K?
+      a: |
+        The slowest rotations have never been seen at those distances, so the scores are outside what training covered. Extending the
+        context usually needs rescaled frequencies and some further training on long texts.
+  - h: What grows when context grows
+    md: |
+      Go from 8,000 to 32,000 tokens, four times longer:
+
+      - **Attention compute to read the prompt: about 16×.** Every token is compared with every earlier token.
+      - **Feed-forward compute: 4×.** Each token is processed once.
+      - **KV cache: 4×.** One entry per token per layer.
+      - **Weights: unchanged.**
+
+      A naive implementation also *stores* the score matrix, which grows 16×. **FlashAttention** computes the same result in small
+      tiles that fit in fast on-chip memory and never stores the matrix. Memory becomes linear. The arithmetic
+      is still quadratic, and the result is exact, not an approximation.
+
+      Cost is not the only limit. A model that *accepts* 200,000 tokens may still use facts in the middle poorly. Test recall at
+      your real length and position before you promise it.
+real:
+  name: "GQA: a quarter of the memory without starting again"
+  md: |
+    In 2023 a Google team (Ainslie and others) published grouped-query attention. Sharing a single key and value head between all query heads was fast,
+    but it could hurt quality. Groups gave quality close to full multi-head attention at almost the
+    speed of the single-head version. They also showed that you need not train from zero: average the existing key and value heads
+    within each group, then continue training with about 5 percent of the original compute. Llama 3 8B uses 32 query heads
+    and 8 key-value heads, so each token's cache is four times smaller than it would be with full multi-head attention.
+numbers:
+  - { n: "16×", what: attention compute when the prompt gets 4 times longer }
+  - { n: "4×", what: KV cache growth for the same change }
+  - { n: "70%", what: share of Llama 3 8B weights in the feed-forward layers }
+  - { n: "sqrt(128) ≈ 11", what: typical size of an unscaled score in a 128-wide head }
+say: |
+  "A block does two things to each token's vector and adds both results back. First, attention: each token makes a query, compares it
+  with the keys of itself and earlier tokens, and takes a softmax-weighted sum of their values. We divide by the square root of
+  the key width because the dot product's variance grows with that width, and large scores saturate the softmax and kill the gradient. Second,
+  a feed-forward network works on each position alone, and that is where most weights live. Residuals and pre-norm
+  make deep stacks trainable. RoPE adds position, because attention by itself ignores order. In serving, prompt compute grows with the
+  square of the length, while the KV cache grows linearly, which is why models share key-value heads."
+traps:
+  - "Saying FlashAttention makes attention linear. It makes the *memory* linear. The compute is still quadratic, and the result is exact."
+  - "Reading attention weights as the model's explanation. They show one mixing step in one head, not why the answer came out."
+  - "Saying attention holds most of the parameters. In a typical dense model, the feed-forward layers do."
+  - "Forgetting to say that queries are never cached. It is the reason why grouping keys and values saves memory."
+cards:
+  - { q: "Why divide the scores by sqrt(d_k)?", a: "The dot product's variance grows with d_k. Large scores saturate softmax, and the gradients vanish." }
+  - { q: "Which part of the block moves information between tokens?", a: "Only attention. The feed-forward network treats each position alone." }
+  - { q: "Prompt length goes up 4×. What happens to attention compute and to the KV cache?", a: "Compute goes up about 16×. The cache goes up 4×." }
+  - { q: "What does grouped-query attention share, and why not the queries?", a: "It shares keys and values, because those are stored for every token. Queries are used once and discarded." }
+  - { q: "What does the causal mask make possible in training?", a: "One pass over T tokens gives T next-token predictions without leaking the answers." }
+  - { q: "What does RoPE rotate?", a: "Queries and keys, by an angle that depends on position. Their dot product then depends on relative distance." }
+  - { q: "Is FlashAttention an approximation?", a: "No. It gives the same result with tiles that fit in fast memory, and it avoids storing the full score matrix." }
+links:
+  - { t: "Attention Is All You Need", u: "https://arxiv.org/abs/1706.03762" }
+  - { t: "GQA: Training Generalized Multi-Query Transformer Models", u: "https://arxiv.org/abs/2305.13245" }
+  - { t: "FlashAttention", u: "https://arxiv.org/abs/2205.14135" }
+games:
+  - id: one-head-by-hand
+    type: trace
+    title: Compute one head by hand
+    level: 4
+    prompt: "Work out the new vector for the third token. Values are single numbers here, to keep the arithmetic short."
+    setup: |
+      A causal head with `d_k = 4`. The **third** token's query has been compared with four keys:
+
+      | Position | 1 | 2 | 3 | 4 |
+      |---|---|---|---|---|
+      | Raw dot product | 4.4 | 2.2 | 0 | 8.0 |
+      | Value | 2 | 1 | 5 | 100 |
+
+      Use `e^2.2 ≈ 9`, `e^1.1 ≈ 3`, `e^0 = 1`, `e^4.4 ≈ 81`.
+    steps:
+      - q: "What score does position 4 have after the mask?"
+        a: ["-inf"]
+        options: ["-inf", "0", "8.0", "4.0"]
+        why: "Position 4 is in the future. A score of 0 would be wrong: `e^0 = 1`, so it would still receive weight."
+      - q: "What is the scaled score for position 1?"
+        a: ["2.2"]
+        why: "`4.4 / sqrt(4) = 2.2`."
+      - q: "What is the softmax denominator, using the rounded values?"
+        a: ["13"]
+        why: "`e^2.2 + e^1.1 + e^0 ≈ 9 + 3 + 1 = 13`. The masked position adds 0."
+      - q: "What is the output for the third token?"
+        a: ["2", "2.0"]
+        why: "`(9×2 + 3×1 + 1×5) / 13 = 26 / 13 = 2`."
+      - q: "If you forget to scale, position 1's weight rises from 0.69 to what (two decimals)?"
+        a: ["0.89", ".89"]
+        why: "`81 / (81 + 9 + 1) = 0.89`. Already sharper with a width of only 4. At 128 it would be extreme."
+      - q: "The model now generates token 5 with a KV cache. How many **new** key vectors does this head compute?"
+        a: ["1", "one"]
+        why: "Only the new token's key and value. The first four are read from the cache."
+    why: "Mask, scale, softmax, weighted sum. If you can do this on a whiteboard, the formula question is finished."
+  - id: write-attention
+    type: code
+    title: Write causal attention without a library
+    level: 5
+    prompt: |
+      Given `Q`, `K` and `V` as lists of `T` rows, return the output of one causal head. Row `t` may use positions `0` to `t` only.
+      Scale by the square root of the key width.
+
+      Round every output number to 3 decimals. Scores can be very large, and your answer must not contain NaN.
+    fn: causalAttention
+    starter: |
+      function causalAttention(Q, K, V) {
+        // return one output row per token
+        return V.map(row => row.map(() => 0))
+      }
+    tests:
+      - { in: [[[1, 0]], [[1, 0]], [[3, 4]]], out: [[3, 4]] }
+      - { in: [[[0, 0], [0, 0]], [[1, 2], [3, 4]], [[2], [4]]], out: [[2], [3]] }
+      - { in: [[[1], [1]], [[0], [1.0986122886681098]], [[0], [1]]], out: [[0], [0.75]] }
+      - { in: [[[1, 1, 1, 1], [1, 1, 1, 1]], [[0, 0, 0, 0], [0.5, 0.5, 0.5, 0.5]], [[0], [1]]], out: [[0], [0.731]] }
+      - { in: [[[1000], [1000]], [[1], [2]], [[5, 1], [7, 2]]], out: [[5, 1], [7, 2]] }
+      - { in: [[[-1000], [-1000]], [[1], [2]], [[5], [7]]], out: [[5], [5]] }
+      - { in: [[[0, 0], [0, 0], [0, 0], [0, 0]], [[1, 1], [1, 1], [1, 1], [1, 1]], [[4, 0], [8, 0], [0, 6], [0, 2]]], out: [[4, 0], [6, 0], [4, 2], [3, 2]] }
+    solution: |
+      function causalAttention(Q, K, V) {
+        const scale = Math.sqrt(K[0].length)
+        return Q.map((q, t) => {
+          const scores = []
+          for (let j = 0; j <= t; j++) scores.push(q.reduce((s, x, i) => s + x * K[j][i], 0) / scale)
+          const top = Math.max(...scores)
+          const w = scores.map(s => Math.exp(s - top))
+          const total = w.reduce((a, b) => a + b, 0)
+          return V[0].map((_, c) => {
+            const x = w.reduce((s, wj, j) => s + wj * V[j][c], 0) / total
+            return Math.round(x * 1000) / 1000
+          })
+        })
+      }
+    python: |
+      import math
+
+      def causalAttention(Q, K, V):
+          scale = math.sqrt(len(K[0]))
+          out = []
+          for t, q in enumerate(Q):
+              scores = [sum(a * b for a, b in zip(q, K[j])) / scale for j in range(t + 1)]
+              top = max(scores)
+              w = [math.exp(s - top) for s in scores]
+              total = sum(w)
+              out.append([round(sum(w[j] * V[j][c] for j in range(t + 1)) / total, 3)
+                          for c in range(len(V[0]))])
+          return out
+    hints:
+      - "You do not need a mask matrix. Looping `j` from 0 to `t` is the mask."
+      - "`Math.exp(1000)` is Infinity, and Infinity / Infinity is NaN."
+      - "Softmax does not change if you subtract the same number from every score. Subtract the largest."
+    complexity: "O(T² · d) time. O(T) extra memory per row, because no full score matrix is stored."
+    say: "For each token I score its query against its own and earlier keys, scale, and subtract the maximum before exponentiating so that softmax cannot overflow. I handle one row at a time, so the memory stays linear although the time is quadratic. That is also the idea behind tiled attention."
+    why: "The loop bound is the causal mask. Subtracting the maximum is the detail that separates code that runs in a demo from code that survives real scores."
+  - id: too-good-loss
+    type: bug
+    title: The loss that is too good
+    level: 5
+    lang: python
+    prompt: |
+      You train a small causal language model from scratch. The loss falls to 0.02 within an hour. Generated text is one token repeated for ever.
+      The model class is a tested library with a correct causal mask. It returns raw logits and shifts nothing. Which line is wrong?
+    code: |
+      def train_step(model, ids, optimizer):
+          # ids: (batch, time)
+          logits = model(ids)
+          vocab = logits.size(-1)
+          loss = F.cross_entropy(logits.reshape(-1, vocab), ids.reshape(-1))
+          optimizer.zero_grad()
+          loss.backward()
+          torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+          optimizer.step()
+          return loss.item()
+    bug: "    loss = F.cross_entropy(logits.reshape(-1, vocab), ids.reshape(-1))"
+    fix: |
+      The output at position `t` must predict the token at `t + 1`:
+      ```python
+      loss = F.cross_entropy(logits[:, :-1].reshape(-1, vocab), ids[:, 1:].reshape(-1))
+      ```
+    why: |
+      The causal mask lets a token see **itself**. Without the shift, the target at position `t` is the input at position `t`, so
+      the model only learns to copy. At generation time, copying the last token gives the same token for ever. Note that some
+      libraries shift inside the model when you pass labels. Shifting twice is the opposite mistake.
+    hint: "What does each position have to predict, and can it already see that token?"
+  - id: remove-a-part
+    type: match
+    title: Remove one part. What breaks?
+    level: 4
+    prompt: "Each change is made alone, and the model is then trained from scratch. Match it to the result."
+    pairs:
+      - { l: Remove all position information (no mask either), r: "Reordering the other words leaves a word's output unchanged" }
+      - { l: Remove the causal mask, r: "Training loss is excellent, because the answer is visible, but generation is poor" }
+      - { l: "Remove the division by sqrt(d_k)", r: "Softmax starts out saturated, and attention layers barely receive gradients" }
+      - { l: Remove the residual connections, r: "Early blocks of a deep stack stop learning, as the signal must pass through every layer" }
+      - { l: Remove the feed-forward networks, r: "Layers can only re-blend values, and most of the weights disappear" }
+      - { l: Share one key-value head among all query heads, r: "The KV cache shrinks the most, with some risk to quality" }
+    decoys: ["Attention compute grows linearly with prompt length", "Training loss gets worse, because each token sees less context"]
+    why: "Each part exists because something specific fails without it. Explaining a part by its failure is stronger than listing definitions. Neither extra result happens here: nothing in the list removes the pairwise comparison, and removing the mask shows each token *more* context."
+  - id: score-matrix
+    type: estimate
+    title: The matrix that does not fit
+    level: 4
+    prompt: |
+      A naive attention implementation stores the full score matrix. The prompt has 32,000 tokens, and the layer has 32 query heads.
+      Each score takes 2 bytes. Batch size is 1, and the full square is stored, including the masked half. How much memory does **one layer** need?
+    calc: "32000*32000*32*2/1e9"
+    answer: 65.5
+    unit: GB
+    within: 1.3
+    steps:
+      - "Scores per head: `32,000² = 1.02 billion`."
+      - "All heads: `1.02 billion × 32 = 32.8 billion` scores."
+      - "At 2 bytes each: `65.5 GB`."
+    why: "That is most of an 80 GB GPU for one layer's temporary data. FlashAttention computes the same values in tiles and never stores the square, so long prompts fit. Grouped-query attention does not help here: there are still 32 query heads."
+  - id: whiteboard-answer
+    type: explain
+    title: "At the whiteboard: explain a transformer block"
+    level: 4
+    audience: A senior engineer who will interrupt to test depth
+    seconds: 120
+    prompt: |
+      Say it aloud while you draw: "Walk me through one transformer block, then tell me what happens to cost when the client's
+      documents become four times longer."
+    rubric:
+      - Says that attention moves information between tokens and the feed-forward part works on each token alone
+      - Explains query, key and value by the job each one does
+      - Justifies the square root with variance and softmax saturation
+      - Mentions residual connections and says what they are for
+      - Separates compute (about 16 times) from KV cache (4 times)
+      - Ends with a recommendation for the client, not only the maths
+    model: |
+      "A block keeps one running vector per token and adds two updates to it. The first is attention. Each token sends out a query, matches
+      it against the keys of itself and the tokens before it, and collects a weighted sum of their values. We scale by the
+      square root of the key width, because the variance of a dot product grows with the width, and a saturated softmax gives no
+      gradient. The second update is a feed-forward network that works on each token alone. It holds most of the weights. Both are
+      added, not substituted, so gradients can flow through a deep stack. Now the documents. Four times longer means about sixteen
+      times the attention work to read the prompt, four times the feed-forward work, and four times the KV cache, so roughly a
+      quarter of the users per GPU. So before we buy hardware, I would test whether retrieving the ten most relevant pages answers as well as sending
+      all of them."
+    why: "The interviewer is listening for the link from mechanism to cost to decision. Many candidates stop after the mechanism."

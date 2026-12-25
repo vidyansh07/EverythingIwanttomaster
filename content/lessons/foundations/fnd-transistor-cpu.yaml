@@ -1,0 +1,333 @@
+id: fnd-transistor-cpu
+track: foundations
+title: From transistors to a CPU that runs your code
+minutes: 35
+hook: |
+  A pricing job adds up every value above 128 in an array of one million random numbers. An engineer sorts the array
+  first, and changes nothing else. The same loop, with the same additions and the same answer, now runs **more than
+  seven times faster** (we measured 374 ms and 49 ms for 100 passes on a cloud Xeon). The code did not change. What the
+  processor could *guess* did.
+predict:
+  q: |
+    A CPU spends 1 cycle per element when everything goes well. A wrongly guessed `if` costs 15 extra cycles.
+    With random data the guess is wrong half the time. How much slower is the random array than the sorted one?
+  a: |
+    About **8.5 times**. Random: `1 + 0.5 × 15 = 8.5` cycles per element. Sorted: almost 1, because the answer to the `if`
+    changes only once in the whole array. The slow part is not the work. It is the work thrown away after a wrong guess.
+layers:
+  child: |
+    A computer is made of billions of tiny light switches. Each switch can turn other switches on or off. Put a few
+    together and they can add two numbers. Add a bell that rings billions of times a second, and on each ring the
+    switches do the next small step of your game.
+  client: |
+    A processor is an assembly line that starts new jobs before it finishes old ones. To stay busy it guesses which job
+    comes next. When the guess is right, everything is quick. When it is wrong, the line is cleared and restarted. Some of
+    our speed work is simply arranging your data so that the machine guesses well. That can cost less than new hardware.
+  engineer: |
+    CMOS gates form combinational logic between clocked registers, and the slowest path sets the clock. A modern core
+    fetches and decodes several instructions a cycle, renames registers, executes out of order as operands arrive, and
+    retires in order. Throughput is limited by branch mispredictions, dependency chains, cache misses or execution width.
+diagram:
+  caption: One instruction's journey through a modern core
+  nodes:
+    - { id: icache, label: L1 instruction cache, x: 0, y: 1, kind: store }
+    - { id: pred, label: Branch predictor, sub: guesses the next address, x: 1, y: 0, kind: compute }
+    - { id: fetch, label: Fetch, sub: several per cycle, x: 1, y: 1, kind: service }
+    - { id: decode, label: Decode and rename, sub: removes false conflicts, x: 2, y: 1, kind: service }
+    - { id: sched, label: Scheduler, sub: waits for inputs, x: 3, y: 1, kind: queue }
+    - { id: exec, label: Execution units, sub: "add, load, vector, branch", x: 4, y: 0, kind: compute }
+    - { id: retire, label: Retire, sub: in program order, x: 4, y: 1, kind: store }
+  edges:
+    - { from: pred, to: fetch, label: next address }
+    - { from: icache, to: fetch, label: bytes }
+    - { from: fetch, to: decode }
+    - { from: decode, to: sched, label: micro-ops }
+    - { from: sched, to: exec, label: when ready }
+    - { from: exec, to: retire, label: results }
+    - { from: exec, to: pred, label: "wrong guess: flush", dashed: true }
+  steps:
+    - { focus: [pred, fetch], say: "The core cannot wait to learn where an `if` goes. The predictor guesses the next address and fetch follows it." }
+    - { focus: [icache, fetch], say: "Fetch reads several instructions at once from a small, fast cache." }
+    - { focus: [decode], say: "Decode splits them into micro-ops. Renaming gives each result its own physical register, so reusing the name `rax` does not create a fake dependency." }
+    - { focus: [sched, exec], say: "A micro-op leaves the scheduler as soon as its inputs exist, even if an older one is still waiting for memory. This is **out-of-order execution**." }
+    - { focus: [exec, retire], say: "Results become official in program order. If an older instruction faults, younger ones simply never happened." }
+    - { focus: [exec, pred], say: "When a branch turns out to be mispredicted, all younger work is discarded and fetch restarts. That costs roughly 15 to 20 cycles." }
+sections:
+  - h: From a switch to an adder
+    md: |
+      A **transistor** is a switch controlled by a voltage. Modern chips pair two kinds, one that conducts when its input is
+      high and one when it is low. This pairing is **CMOS**. Four transistors make a NAND gate, and every other logic
+      function can be built from NAND.
+
+      A **full adder** takes bits `a`, `b` and a carry-in, and gives a sum bit and a carry-out. Chain 64 of them and you can
+      add 64-bit numbers. Subtraction needs no new circuit: `a − b` is `a + (NOT b) + 1`.
+
+      Logic alone forgets. A **register** is a group of bits that captures its input on each clock tick. A processor is
+      registers with logic between them. The clock period must be longer than the slowest logic path, called the
+      **critical path**. That is why real adders compute carries in parallel instead of letting them ripple through 64 stages.
+  - h: From an adder to your code
+    md: |
+      The **instruction set** (x86-64, Arm, RISC-V) is the contract between software and hardware. The compiler turns
+      `total += price[i]` into something like this:
+
+      ```text
+      load  r3, [r1 + r2*8]   ; read price[i] from memory
+      add   r4, r4, r3        ; total += r3
+      add   r2, r2, 1         ; i += 1
+      blt   r2, r5, loop      ; if i < n, jump back
+      ```
+
+      Each instruction is fetched, decoded, executed, and has its result written back. A **pipeline** overlaps those stages,
+      as in a laundry where the washer starts load two while load one is in the dryer. One instruction still takes
+      many cycles (**latency**). But one or more can finish on every cycle (**throughput**).
+  - h: Three things that stall the line
+    md: |
+      | Hazard | Example | What the hardware does |
+      |---|---|---|
+      | **Data** | An `add` needs the value of the `load` just before it | Forward the result early, or wait |
+      | **Control** | The address after an `if` is unknown | Predict, run ahead, flush if wrong |
+      | **Structural** | Two operations need the one divider | One of them waits |
+
+      Predictors learn from history. A loop that runs 1,000 times is mispredicted about once. A branch that depends on
+      random data cannot be learned.
+
+      You can remove a branch by computing both sides and selecting with a mask or a conditional move. This helps when the
+      branch is unpredictable. It *hurts* when the branch is predictable, because you now always do both sides and always
+      wait for the condition.
+    reveal:
+      q: Your micro-benchmark repeats one random 1,000-element array a million times and shows no misprediction cost. Why?
+      a: |
+        The predictor has memorised the sequence. Modern predictors can learn patterns thousands of branches long. Use
+        fresh or much larger data, or the benchmark tells you the opposite of what production will do.
+  - h: Waiting for each other
+    md: |
+      A wide core can start several additions per cycle, but only if they do not depend on each other. In
+      `sum = sum + x[i]`, each addition needs the last one. If a floating-point add takes 4 cycles, the loop takes 4 cycles
+      per element, however wide the core is. Splitting the work into several independent sums removes the wait.
+
+      The compiler will usually not do this for floats, because `(a + b) + c` and `a + (b + c)` can round
+      differently. You must allow it, with a flag such as `-ffast-math`, or write it yourself. For integers it may
+      reorder freely.
+
+      The window of work in flight is limited too. AMD's Zen 5 tracks up to 448 operations. A load that goes to main memory takes
+      hundreds of cycles, so the window can fill and the core stops.
+  - h: Why clocks stopped getting faster
+    md: |
+      Switching power is roughly `capacitance × voltage² × frequency`. For decades, smaller transistors also ran at lower
+      voltage, so more of them at a higher clock used the same power per area. This is **Dennard scaling**. It broke down
+      around 2005, because voltage could not fall much further without leakage. The transistor count kept growing, and designers
+      spent it on more cores, wider **vector** units (one instruction, many values), caches and special units such as those
+      for AI.
+
+      So free speed-ups ended. A program gets faster only if it can use parallelism, and the serial part sets the limit:
+      with 10 percent serial work, no number of cores gives more than 10 times. This is **Amdahl's law**.
+
+      **Where this lesson stops helping:** in pure Python, each `+` costs dozens of machine instructions for type checks and
+      object handling. Move the loop into NumPy or a compiled language first, then worry about branches.
+real:
+  name: Spectre, when guessing became a leak
+  md: |
+    In January 2018, researchers published *Spectre*. Work done after a wrong guess is discarded, but it leaves a trace: the
+    data it touched is still in the cache. An attacker trains the branch predictor so that a bounds check is guessed as
+    "in range", the CPU reads secret memory speculatively, and the secret selects which cache line is loaded. The attacker then
+    times memory reads to learn which line it was. The paper reports the flaw in Intel, AMD and Arm processors. It broke an
+    assumption held for decades: that rolled-back work has no effects anyone can see.
+numbers:
+  - { n: 0.25 ns, what: one clock cycle at 4 GHz }
+  - { n: 15-20 cycles, what: typical cost of one branch misprediction }
+  - { n: "2,300 → 184 billion", what: "transistors in Intel's 4004 (1971) and Apple's M3 Ultra (March 2025, two dies joined)" }
+  - { n: "448", what: operations in flight in one AMD Zen 5 core }
+say: |
+  "Transistors make gates, gates make adders, and registers plus a clock let us do one small step after another. The
+  instruction set is the contract that the compiler targets. A modern core overlaps instructions in a pipeline, starts several per
+  cycle, and runs them out of order, but retires them in order so the program still looks sequential. To keep the pipeline full
+  it predicts branches. So when CPU-bound code is slow, I ask which of four things limits it: wrong guesses, long dependency
+  chains, cache misses, or plain work. I would measure with hardware counters, using perf, before I rewrite anything."
+traps:
+  - "Saying that branchless code is always faster. It wins only when the branch is hard to predict."
+  - "Confusing latency with throughput. An operation can take 4 cycles while two new ones start every cycle."
+  - "Quoting instructions per cycle as a goal. A spin loop has excellent IPC and does nothing useful."
+  - "Assuming that Python code is limited by the branch predictor before checking the interpreter's own overhead."
+cards:
+  - { q: "What decides the maximum clock speed of a circuit?", a: "The critical path: the slowest logic between two registers must settle within one clock period." }
+  - { q: "How does an adder subtract?", a: "It computes a + NOT b + 1, which is two's complement." }
+  - { q: "What are the three pipeline hazards?", a: "Data (a value is not ready), control (the next address is unknown) and structural (a unit is busy)." }
+  - { q: "What does register renaming remove?", a: "False dependencies, where two unrelated results happen to use the same register name. True dependencies remain." }
+  - { q: "Why does a CPU retire instructions in order?", a: "So that faults and mispredictions leave a clean state, as if the program had run one step at a time." }
+  - { q: "Why does a compiler not split a float sum into four sums by default?", a: "Floating-point addition is not associative, so a different grouping can round to a different answer." }
+  - { q: "Which side effect of discarded speculative work does Spectre read?", a: "Changes in the cache, which it detects by timing memory accesses." }
+links:
+  - { t: "Spectre Attacks: Exploiting Speculative Execution (2018)", u: "https://arxiv.org/abs/1801.01203" }
+  - { t: "Agner Fog: The microarchitecture of Intel, AMD and VIA CPUs", u: "https://www.agner.org/optimize/microarchitecture.pdf" }
+games:
+  - id: read-the-counters
+    type: sort
+    title: Name the bottleneck from the counters
+    level: 4
+    prompt: "You run `perf` on several slow programs. Each core can finish about 6 instructions per cycle (IPC). What limits each program?"
+    buckets: [Wrong guesses, Dependency chain, Waiting for memory, Not on the CPU]
+    items:
+      - { t: "18% of branches are mispredicted, and few loads miss the cache", b: 0, why: "At 15 to 20 cycles each, this swamps everything else." }
+      - { t: "A filter gets 7 times faster when its input is sorted by the filtered column", b: 0, why: "Same data and same work, but now the branch is predictable." }
+      - { t: "A float sum over a small array already in L1 is stuck at one add every 4 cycles. No branch misses", b: 1, why: "Each add waits for the one before. The adders are mostly idle." }
+      - { t: "A hash loop takes 5 cycles per step on any data, all of it in registers. Each step multiplies the previous hash", b: 1, why: "Nothing misses and nothing is guessed. The chain of multiplies is the limit." }
+      - { t: "IPC is 0.2, and most cycles are stalled on last-level cache misses", b: 2, why: "The window fills while a load takes hundreds of cycles." }
+      - { t: "Each step of a graph walk becomes 20 times slower when the graph grows from 1 MB to 10 GB. The branch-miss rate is unchanged", b: 2, why: "Only the data size changed, so it no longer fits in cache." }
+      - { t: "The request takes 900 ms but uses 12 ms of CPU time", b: 3, why: "It is waiting for a network, disk, lock or scheduler. No CPU tuning can help." }
+      - { t: "Moving to a core with a 30% faster clock leaves the response time unchanged, with the cores 4% busy", b: 3, why: "The time is spent elsewhere. Trace what the thread waits for." }
+    why: "First ask whether the thread was on a CPU at all. Then separate wrong guesses, waiting for data in memory, and waiting for its own earlier results. Each has a different fix."
+  - id: two-bit-predictor
+    type: trace
+    title: Be the branch predictor
+    level: 4
+    prompt: "Walk through a 2-bit predictor, the classic design behind modern ones."
+    setup: |
+      The predictor keeps a counter from 0 to 3 for a branch. It predicts **taken** when the counter is 2 or 3.
+      After each branch the counter goes up by 1 if the branch was taken and down by 1 if not, staying within 0 to 3.
+
+      A loop branch behaves as **T T T N** each time the loop runs (three times back to the top, then exit). The counter starts at **0**.
+    steps:
+      - { q: "In the first run of the loop (T T T N), how many of the 4 predictions are wrong?", a: ["3"], why: "Counter 0: says N, wrong, goes to 1. Says N, wrong, goes to 2. Says T, right, goes to 3. Says T but the loop exits: wrong." }
+      - { q: "What is the counter after that first run?", a: ["2"], why: "It reached 3, and the final N took it down to 2." }
+      - { q: "In the second run, how many predictions are wrong?", a: ["1"], why: "From 2 it predicts T correctly three times and misses only the exit." }
+      - { q: "A 1-bit predictor just repeats the last outcome. Once warmed up, how many does it get wrong per run of T T T N?", a: ["2"], why: "It misses the exit, and then also the first T of the next run, because the last outcome was N. The second bit exists to avoid that extra miss." }
+      - { q: "Now the 2-bit counter is at 1 and a different branch goes T N T N T N. How many of these 6 are predicted wrongly?", a: ["6"], why: "At 1 it says N but gets T, going to 2. At 2 it says T but gets N, going back to 1. It is wrong every time." }
+      - { q: "Now add history: keep **two** counters, one used when the last outcome was T and one when it was N. Both start at 1, and the last outcome was N. The branch goes T N T N T N T N. How many of these 8 are predicted wrongly?", a: ["1"], why: "The after-N counter says N, gets T, and moves to 2: one error. The after-T counter says N and is right, moving to 0. From then on, each counter sees only one outcome, so every guess is right." }
+    why: "The second bit gives tolerance to one odd outcome. History, which every modern predictor uses, gives pattern recognition. Neither helps when the outcome depends on random data."
+  - id: sort-first
+    type: estimate
+    title: Is it worth sorting first?
+    level: 5
+    prompt: |
+      You scan 1 million integers in random order and add those that pass a filter. **Only 10 percent pass.** The compiler
+      produced a real branch. A misprediction costs 16 cycles, and everything else in the loop costs the same either way.
+      Assume the array is too long for the predictor to memorise.
+
+      Sorting costs 60 cycles per element, once. After it, mispredictions are close to zero. How many scans do you need before sorting pays for itself?
+    calc: "60 / (0.10 * 16)"
+    answer: 37.5
+    unit: scans
+    within: 1.3
+    steps:
+      - "With 90 percent failing, the predictor learns to always say \"fails\". It is wrong only on the 10 percent that pass."
+      - "Cost per element per scan: `0.10 × 16 = 1.6` cycles. It is not `0.5 × 16 = 8`."
+      - "Break-even: `60 / 1.6 = 37.5` scans."
+      - "Someone who assumes 50 percent mispredictions gets 7.5 and sorts too early."
+    why: "Random order does not mean 50 percent wrong. The miss rate of an unpredictable branch is about the share of its *rarer* side. A filter that passes 50 percent is the worst case; a 1 percent filter is almost free."
+    hint: "If 90 of 100 values fail the test at random, what is the best constant guess, and how often is it wrong?"
+  - id: signed-compare
+    type: bug
+    title: The ALU that thinks 100 is less than -100
+    level: 5
+    lang: python
+    prompt: |
+      This models how an 8-bit CPU compares signed numbers: subtract, then read the flags. It passes for small values, but
+      `signed_less_than(100, -100)` returns `True`. Which line is wrong?
+    code: |
+      def subtract(a, b, bits=8):
+          mask = (1 << bits) - 1
+          a, b = a & mask, b & mask
+          result = (a + (~b & mask) + 1) & mask
+          negative = result >> (bits - 1)
+          sign_a, sign_b = a >> (bits - 1), b >> (bits - 1)
+          overflow = int(sign_a != sign_b and negative != sign_a)
+          return {"zero": result == 0, "negative": negative, "overflow": overflow}
+
+      def signed_less_than(a, b):
+          flags = subtract(a, b)
+          return flags["negative"] == 1
+    bug: "    return flags[\"negative\"] == 1"
+    fix: |
+      ```python
+      return flags["negative"] != flags["overflow"]
+      ```
+      This is exactly what the x86 `jl` instruction tests (SF ≠ OF), and what `blt` tests on Arm (N ≠ V).
+    why: |
+      `100 − (−100)` is 200, which does not fit in a signed byte (−128 to 127). It wraps to −56, so the sign bit says
+      "negative". The overflow flag records that the sign is a lie. When it is set, the true sign is the opposite.
+      The same mistake appears in sort comparators written as `return a - b` on fixed-width integers.
+    hint: "What is 100 − (−100), and does it fit in a signed byte?"
+  - id: pipeline-cycles
+    type: code
+    title: Count the cycles in a pipeline
+    level: 4
+    prompt: |
+      Write `pipelineCycles(trace)` for a classic five-stage, in-order pipeline that starts one instruction per cycle.
+      `trace` lists the instructions **in the order they actually ran**. Each is `{ op, dst, src, taken }`, where `src` is a list of registers.
+
+      - With no stalls, `n` instructions take `n + 4` cycles. An empty trace takes 0.
+      - Results are forwarded, so an `add` can feed the next instruction with no wait.
+      - A `load` whose `dst` is read by the **very next** instruction costs 1 stall. Register `r0` is always zero and never causes one.
+      - A `branch` with `taken: true` throws away 2 cycles of fetched work. If nothing runs after it, nothing is delayed.
+    fn: pipelineCycles
+    starter: |
+      function pipelineCycles(trace) {
+        // your code
+        return trace.length + 4
+      }
+    tests:
+      - { in: [[]], out: 0 }
+      - { in: [[{ op: add, dst: r1, src: [r2, r3] }]], out: 5 }
+      - { in: [[{ op: add, dst: r1, src: [r2, r3] }, { op: add, dst: r4, src: [r1, r1] }]], out: 6 }
+      - { in: [[{ op: load, dst: r1, src: [r2] }, { op: add, dst: r4, src: [r1, r3] }]], out: 7 }
+      - { in: [[{ op: load, dst: r1, src: [r2] }, { op: add, dst: r5, src: [r6, r6] }, { op: add, dst: r4, src: [r1, r3] }]], out: 7 }
+      - { in: [[{ op: load, dst: r0, src: [r2] }, { op: add, dst: r4, src: [r0, r3] }]], out: 6 }
+      - { in: [[{ op: branch, src: [r1], taken: true }]], out: 5 }
+      - { in: [[{ op: branch, src: [r1], taken: false }, { op: add, dst: r1, src: [r1, r2] }]], out: 6 }
+      - { in: [[{ op: load, dst: r3, src: [r1] }, { op: add, dst: r4, src: [r4, r3] }, { op: add, dst: r1, src: [r1, r2] }, { op: branch, src: [r1, r5], taken: true }, { op: load, dst: r3, src: [r1] }, { op: add, dst: r4, src: [r4, r3] }, { op: add, dst: r1, src: [r1, r2] }, { op: branch, src: [r1, r5], taken: false }]], out: 16 }
+      - { in: [[{ op: load, dst: r1, src: [r1] }, { op: load, dst: r1, src: [r1] }, { op: load, dst: r1, src: [r1] }, { op: branch, src: [r1], taken: true }, { op: add, dst: r2, src: [r1, r1] }]], out: 14 }
+    solution: |
+      function pipelineCycles(trace) {
+        if (!trace.length) return 0
+        let stalls = 0
+        for (let i = 0; i + 1 < trace.length; i++) {
+          const now = trace[i], next = trace[i + 1]
+          if (now.op === 'load' && now.dst !== 'r0' && next.src.includes(now.dst)) stalls += 1
+          if (now.op === 'branch' && now.taken) stalls += 2
+        }
+        return trace.length + 4 + stalls
+      }
+    python: |
+      def pipelineCycles(trace):
+          if not trace:
+              return 0
+          stalls = 0
+          for now, nxt in zip(trace, trace[1:]):
+              if now["op"] == "load" and now["dst"] != "r0" and now["dst"] in nxt["src"]:
+                  stalls += 1
+              if now["op"] == "branch" and now["taken"]:
+                  stalls += 2
+          return len(trace) + 4 + stalls
+    hints:
+      - "Start from `n + 4` and add penalties. Only neighbouring pairs matter."
+      - "Loop to the second-last instruction. This also handles a taken branch at the end."
+      - "Check the `r0` case and the empty trace last."
+    complexity: "O(n) time, O(1) extra space, because each instruction reads at most a few registers"
+    say: |
+      "Forwarding removes most data hazards, so only a load followed directly by its user stalls. Taken branches cost two fetch
+      slots. Both are local, so I make one pass over neighbouring pairs. This also shows why a compiler moves an
+      unrelated instruction between a load and its use."
+    why: "In the two-turn loop, 8 instructions take 16 cycles. The 4 lost cycles are two load-use stalls and one taken branch. Moving the pointer increment between the load and the add removes both stalls for free."
+  - id: float-sum
+    type: choice
+    title: The sum that will not go faster
+    level: 5
+    lang: c
+    prompt: |
+      This loop runs at exactly 4 cycles per element. A floating-point add on this core takes 4 cycles, and two adds can
+      start every cycle. The array is already in the L1 cache. You build with `-O3` and no other flags. Which single change
+      gives the biggest speed-up?
+    code: |
+      double total = 0;
+      for (int i = 0; i < 1024; i++)
+          total += x[i];
+    options:
+      - { t: "Keep 8 separate running totals and add them together at the end", ok: true, why: "Eight independent chains keep two adders busy through a 4-cycle latency (2 × 4 = 8). The limit moves from 4 cycles per element towards 0.5." }
+      - { t: "Unroll the loop 8 times, still adding each element to `total`", why: "The loop overhead shrinks, but it was never the limit. Every add still waits for the one before it." }
+      - { t: "Prefetch `x[i + 64]` so that the data arrives before it is needed", why: "The data is already in L1. The core is waiting for its own results, not for memory." }
+      - { t: "Remove the loop branch by jumping through a computed address", why: "A 1,024-turn loop branch is predicted almost perfectly, so there is nothing to save. An indirect jump is harder to predict." }
+      - { t: "Move the program to a core that can start four adds per cycle", why: "Only one add is ever ready. Extra adders would sit idle next to the two that already do." }
+    why: |
+      Exactly one add latency per element is the fingerprint of a dependency chain. The compiler left it alone because regrouping
+      float additions can change the rounding. `-ffast-math` would permit the change, but it also relaxes other rules, such as the handling of NaN.
+    hint: "Why would the cost per element be *exactly* the latency of one add?"

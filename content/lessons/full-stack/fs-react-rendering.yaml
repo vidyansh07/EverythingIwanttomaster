@@ -1,0 +1,334 @@
+id: fs-react-rendering
+track: full-stack
+title: React rendering, state and server components
+minutes: 40
+hook: |
+  A support agent types a private note about customer A, then clicks customer B in the list. The page shows B's name.
+  The note box still holds the words about A. The agent presses Save.
+  **No line of code moved that text. React kept it, because the code told React it was the same box.**
+predict:
+  q: |
+    A counter shows 0. One click runs `setN(n + 1); setN(n + 1); setN(n + 1)`. What does the counter show, and why not 3?
+  a: |
+    It shows **1**. During that click, `n` is a constant with the value 0. All three lines say "set it to 1".
+    State does not change under your feet. The next render gets a new `n`. To count up from the latest value, pass a function: `setN(c => c + 1)`.
+layers:
+  child: |
+    You describe the picture you want, and a helper compares it with the picture on the wall. The helper repaints only the
+    parts that differ. If you give two things the same name tag, the helper thinks they are the same thing.
+  client: |
+    The screen is described as a set of building blocks. When data changes, only the affected blocks are updated. Some blocks
+    are prepared on our servers, so your customers download less code and see content sooner. We decide per block which side it runs on.
+  engineer: |
+    A state update schedules a render. Render calls components, which are pure functions of props and state, and builds a new
+    element tree. React reconciles it with the current tree by type, position and key, then commits the differences to the DOM.
+    Server Components render ahead of the client, never ship their code, and send a serialised tree.
+diagram:
+  caption: One update from setState to pixels, and where server components join
+  nodes:
+    - { id: set, label: setState, sub: queues an update, x: 0, y: 1, kind: actor }
+    - { id: render, label: Render, sub: calls your components, x: 1, y: 1, kind: compute }
+    - { id: diff, label: Reconcile, sub: "type, position, key", x: 2, y: 1, kind: compute }
+    - { id: commit, label: Commit, sub: cannot be interrupted, x: 3, y: 1, kind: compute }
+    - { id: dom, label: DOM, x: 4, y: 1, kind: store }
+    - { id: effects, label: Effects, x: 3, y: 2, kind: compute }
+    - { id: db, label: Database, x: 0, y: 3, kind: store }
+    - { id: server, label: Server Component, sub: runs on the server, x: 1, y: 3, kind: service }
+    - { id: payload, label: RSC payload, sub: "tree and props, no code", x: 2, y: 3, kind: queue }
+  edges:
+    - { from: set, to: render, label: schedules }
+    - { from: render, to: diff }
+    - { from: diff, to: commit }
+    - { from: commit, to: dom }
+    - { from: commit, to: effects }
+    - { from: effects, to: set, label: may set state, dashed: true }
+    - { from: db, to: server }
+    - { from: server, to: payload }
+    - { from: payload, to: diff, label: merged into tree }
+  steps:
+    - { focus: [set, render], say: "`setState` does not change a variable. It puts an update in a queue and asks for a render. Several updates in one event are handled together." }
+    - { focus: [render], say: "React calls your component. This must be **pure**: with concurrent rendering, React may start it, pause it, or throw the result away." }
+    - { focus: [render, diff], say: "React compares the new tree with the current one. Same type at the same place, with the same key, means *keep the state*." }
+    - { focus: [commit, dom], say: "Only the differences are written to the DOM, in one go." }
+    - { focus: [effects, set], say: "Effects run after the commit, to talk to systems outside React. An effect that sets state starts another round." }
+    - { focus: [db, server, payload], say: "A Server Component reads data where the data lives. Its output is sent as a description of the tree. Its code stays on the server." }
+    - { focus: [payload, diff], say: "The browser merges that description into the current tree, so client state such as an open menu survives a server refresh." }
+sections:
+  - h: Render is a question, commit is an action
+    md: |
+      "Re-render" does not mean "the DOM changed". A **render** is React calling your function to ask what the screen should look like.
+      A **commit** is React writing the differences to the DOM.
+
+      A component renders again when its own state changes, when a context it reads changes, or when its parent renders. The last one
+      surprises people: a parent render reaches its children **even if their props are the same**, unless the child is memoised.
+
+      This gives a cheap order of fixes for a slow screen:
+
+      1. **Move state down.** If only the search box needs the text, keep the text in the search box.
+      2. **Pass children through.** A component with state that receives `children` does not make those children render again.
+      3. **Memoise.** The React Compiler, stable since October 2025, inserts this at build time in projects that turn it on.
+      4. **Do less.** Virtualise the list, so that 40 rows exist instead of 5,000.
+
+      Measure with the React profiler first. Most renders are cheap, and the slow one is usually one component.
+  - h: State belongs to a place, not to a variable
+    md: |
+      React stores state by position in the tree. When it compares trees, it asks: *is there the same component type, with the same
+      key, at this place?* If yes, state stays. If no, the old one is destroyed and a new one starts empty.
+
+      ```tsx
+      <NoteEditor customer={selected} />                      // state survives a change of customer
+      <NoteEditor key={selected.id} customer={selected} />    // new customer, new editor, empty state
+      ```
+
+      That one `key` fixes the story in the hook. The same rule explains why `key={index}` corrupts a list. Delete the first row, and
+      the second row moves to index 0 and inherits the first row's state. Use an id that belongs to the *data*.
+    reveal:
+      q: "Someone writes `key={Math.random()}` to stop a warning. What will users notice?"
+      a: |
+        Every render gives every row a new identity. React destroys and rebuilds all rows, so inputs lose focus and text,
+        effects run again, and scrolling a long list becomes slow.
+  - h: Snapshots, closures and effects
+    md: |
+      Each render has its own props, state and functions. A timer created in one render sees **that** render's values forever.
+      This is the "stale closure", and it is ordinary JavaScript, not a React fault.
+
+      - Use the function form `setN(c => c + 1)` when the next state depends on the previous one.
+      - List every reactive value an effect reads. Removing one to stop a loop hides the bug.
+      - Return a cleanup. For data fetching, the cleanup must **ignore or abort** the old request, because answers can arrive in the wrong order.
+
+      Then ask whether you need the effect. Values you can compute from props and state should be computed during render. Work caused
+      by a click belongs in the click handler. Effects are for keeping an outside system in step, such as a socket or a map widget.
+
+      `useTransition` marks an update as not urgent. React can pause that render to handle a key press. It does not make the render
+      cheaper, and it cannot interrupt one slow component in the middle of its function.
+  - h: Server Components, and what they are not
+    md: |
+      | | Server Component | Client Component |
+      |---|---|---|
+      | Runs | On the server, or at build time | In the browser, and **also** on the server for the first HTML |
+      | Code sent to the browser | None | Yes |
+      | Can use | Database, secrets, `await` | State, effects, event handlers, browser APIs |
+
+      Server Components are not the same as server-side rendering. SSR turns components into HTML for a fast first paint, and then their code is
+      downloaded to hydrate the page. A Server Component's code is never downloaded.
+
+      `'use client'` marks a **boundary**, not one component. Everything that file imports joins the browser bundle. So put it on small leaves
+      such as a button, and pass server-rendered content in as `children`.
+
+      Two security rules follow. Props that cross the boundary are **sent to the browser**, even if nothing displays them. And a `'use server'` function
+      is a **public HTTP endpoint**: check identity, permission and input inside it, every time.
+real:
+  name: React2Shell, December 2025
+  md: |
+    On 3 December 2025 the React team disclosed CVE-2025-55182, with the maximum CVSS score of 10.0. React's server packages
+    unsafely deserialised data sent to Server Function endpoints, so a crafted HTTP request could run code on the server **without logging in**.
+    Apps that defined no Server Functions could still be vulnerable if they supported Server Components. The first fixes were 19.0.1, 19.1.2 and
+    19.2.1. Rapid7 reported exploitation attempts within days. The lesson is not "avoid Server Components". It is that a
+    framework which receives function calls from browsers is a network service, and must be patched like one.
+numbers:
+  - { n: "1 render", what: "for many state updates in one event, because React 18 and later batch them" }
+  - { n: "19.3", what: "latest React minor release, 9 September 2026 (checked December 2026)" }
+  - { n: "10.0", what: "CVSS score of CVE-2025-55182 in React Server Components" }
+  - { n: "2×", what: "times that Strict Mode calls your component per render in development, to expose impure code" }
+say: |
+  "React has two phases. Render calls my components to get a new tree, and it must be pure because React may pause or discard it. Commit writes the
+  differences to the DOM. State is tied to the component type, position and key, so changing a key is how I reset state on purpose, and
+  index keys are how you corrupt a list by accident. For a slow screen I profile, move state down, and only then memoise. Server Components
+  add one more choice: which side runs this? If it only reads data, it stays on the server and ships no code. If it needs state or events, it is a
+  small client leaf. I treat props that cross the boundary as public, and every server function as a public endpoint."
+traps:
+  - "Saying \"the virtual DOM makes React fast\". Comparing trees is extra work. Its benefit is that you describe the result and React finds the changes."
+  - "Believing that Client Components run only in the browser. They also run on the server for the first HTML, so `window` fails there."
+  - "Copying props into state with an effect. You get one wrong frame and an extra render. Compute the value, or reset with a key."
+  - "Hiding a button and calling it authorisation. The server function behind it can still be called."
+cards:
+  - { q: "When does React keep a component's state between renders?", a: "When the same component type, with the same key, is at the same place in the tree." }
+  - { q: "Why must render be pure?", a: "React may call it more than once, pause it, or discard its result before anything is committed." }
+  - { q: "Server Components or SSR: what is the difference?", a: "SSR produces HTML from components whose code is later downloaded to hydrate. Server Component code is never sent to the browser." }
+  - { q: "What does `'use client'` mark?", a: "A module boundary. That file and everything it imports go into the browser bundle." }
+  - { q: "How do you reset a form when the selected record changes?", a: "Give the form component `key={record.id}`." }
+  - { q: "What does `useTransition` not do?", a: "It does not make work cheaper. It lets React pause a non-urgent render between components." }
+  - { q: "Which cleanup does a fetch in an effect need?", a: "One that aborts the old request or ignores its answer, because responses can arrive out of order." }
+links:
+  - { t: "React docs: preserving and resetting state", u: "https://react.dev/learn/preserving-and-resetting-state" }
+  - { t: "React docs: Server Components", u: "https://react.dev/reference/rsc/server-components" }
+  - { t: "React advisory for CVE-2025-55182", u: "https://react.dev/blog/2025/12/03/critical-security-vulnerability-in-react-server-components" }
+games:
+  - id: who-keeps-state
+    type: code
+    title: Write React's identity rule
+    level: 4
+    fn: carryState
+    prompt: |
+      Write `carryState(oldKids, newKids)`. It decides which state each new child receives, using React's rule for a list of siblings.
+
+      - An old child is `{ type, key, state }`. A new child is `{ type, key }`. `key` is a string or `null`.
+      - A new child with a key matches the old child with the **same key**, wherever it was.
+      - A new child without a key matches the old child at the **same index**, but only if that old child also has no key.
+      - A match keeps the state only if `type` is the same. Otherwise the child starts with `null`.
+
+      Return the list of states for the new children. Keys are unique among siblings.
+    starter: |
+      function carryState(oldKids, newKids) {
+        // return one state (or null) per new child
+        return newKids.map((kid, i) => oldKids[i]?.state ?? null)
+      }
+    tests:
+      - { in: [[{ type: "Row", key: null, state: "a" }, { type: "Row", key: null, state: "b" }], [{ type: "Row", key: null }]], out: ["a"] }
+      - { in: [[{ type: "Row", key: "1", state: "a" }, { type: "Row", key: "2", state: "b" }], [{ type: "Row", key: "2" }]], out: ["b"] }
+      - { in: [[{ type: "Row", key: "1", state: "a" }, { type: "Row", key: "2", state: "b" }, { type: "Row", key: "3", state: "c" }], [{ type: "Row", key: "3" }, { type: "Row", key: "1" }, { type: "Row", key: "9" }]], out: ["c", "a", null] }
+      - { in: [[{ type: "Input", key: null, state: "draft" }], [{ type: "TextArea", key: null }]], out: [null] }
+      - { in: [[{ type: "Editor", key: "ann", state: "private note" }], [{ type: "Editor", key: "bob" }]], out: [null] }
+      - { in: [[{ type: "Row", key: "0", state: "keyed" }], [{ type: "Row", key: null }]], out: [null] }
+      - { in: [[{ type: "Row", key: null, state: "plain" }, { type: "Row", key: "0", state: "keyed" }], [{ type: "Row", key: "0" }, { type: "Row", key: null }]], out: ["keyed", null] }
+      - { in: [[], [{ type: "Row", key: null }, { type: "Row", key: "x" }]], out: [null, null] }
+      - { in: [[{ type: "Row", key: "1", state: 0 }, { type: "Row", key: "2", state: false }], [{ type: "Row", key: "2" }, { type: "Row", key: "1" }]], out: [false, 0] }
+    solution: |
+      function carryState(oldKids, newKids) {
+        const slot = (kid, i) => (kid.key === null ? `index:${i}` : `key:${kid.key}`)
+        const before = new Map(oldKids.map((kid, i) => [slot(kid, i), kid]))
+        return newKids.map((kid, i) => {
+          const match = before.get(slot(kid, i))
+          return match && match.type === kid.type ? match.state : null
+        })
+      }
+    python: |
+      def carryState(old_kids, new_kids):
+          def slot(kid, i):
+              return ("index", i) if kid["key"] is None else ("key", kid["key"])
+          before = {slot(kid, i): kid for i, kid in enumerate(old_kids)}
+          out = []
+          for i, kid in enumerate(new_kids):
+              match = before.get(slot(kid, i))
+              out.append(match["state"] if match and match["type"] == kid["type"] else None)
+          return out
+    hints:
+      - "Give each child one identity: its key if it has one, otherwise its index."
+      - "The key `\"0\"` and the index `0` must not collide. Use a prefix or a tuple."
+      - "Falsy state such as `0` or `false` is still state. Test whether a match exists, not whether its state is truthy."
+    complexity: "O(n + m) time and O(n) space, for n old children and m new ones"
+    say: |
+      "I turn the old children into a map from identity to child, where identity is the key, or the index if there is no key. Then one pass over the new
+      children looks up each identity and checks the type. React avoids a general tree comparison, which is about cubic, by using
+      these two assumptions: different types give different trees, and keys say which child is which."
+    why: "Once you have written this rule, index keys, lost focus and the leaked note in the hook are all one bug."
+  - id: snapshot-trace
+    type: trace
+    title: Trace the snapshots
+    level: 5
+    prompt: "Follow the values. There is no Strict Mode, and the component stays mounted."
+    hint: "Each render creates a new `n` and a new `onClick`. A timer keeps the `n` of the render that created it."
+    setup: |
+      ```tsx
+      const [n, setN] = useState(0)
+      function onClick() {
+        setN(n + 5)
+        setN(c => c + 1)
+        console.log('A', n)
+        setTimeout(() => { console.log('B', n); setN(n + 1) }, 1000)
+      }
+      ```
+    steps:
+      - { q: "The user clicks once. What number does `A` print?", a: ["0"], why: "`n` is a constant in this render. Queued updates do not change it." }
+      - { q: "What is `n` in the next render, before the timer fires?", a: ["6"], why: "The queue runs in order: replace with 5, then add 1 to the latest value." }
+      - { q: "How many times did the component render again because of the two `setN` calls?", a: ["1", "one", "once"], why: "Updates in one event are batched into one render." }
+      - { q: "The timer fires. What number does `B` print?", a: ["0"], why: "The timer's function was created in the first render, where `n` is 0." }
+      - { q: "What is `n` after the timer's `setN`?", a: ["1"], why: "It sets `0 + 1`. The 6 is overwritten. This is a lost update." }
+      - { q: "Start again from 0. The user clicks, sees 6, and clicks again **before** the first timer fires. What is `n` after both timers have fired?", a: ["7"], why: "The second click saw `n = 6`: it sets 11, then 12. The first timer sets 1. The second timer remembers 6 and sets 7." }
+    why: "Reading `n` in a callback gives the past. `setN(c => c + 1)` asks React for the present. A lost update in the UI is the same bug as a read-modify-write race in a database."
+  - id: wrong-customer
+    type: bug
+    title: The wrong customer appears
+    level: 4
+    lang: typescript
+    prompt: "An agent clicks customer A, then quickly customer B. Sometimes the page for B shows A's data and stays that way. Which line causes it?"
+    code: |
+      function useCustomer(id: string) {
+        const [customer, setCustomer] = useState<Customer | null>(null)
+        useEffect(() => {
+          let current = true
+          setCustomer(null)
+          fetch(`/api/customers/${id}`)
+            .then((res) => res.json())
+            .then((data) => setCustomer(data))
+          return () => { current = false }
+        }, [id])
+        return customer
+      }
+    bug: "      .then((data) => setCustomer(data))"
+    fix: |
+      Use the flag that the cleanup already sets:
+      ```ts
+      .then((data) => { if (current) setCustomer(data) })
+      ```
+      Aborting with an `AbortController` also saves the server's work. A data library or a framework loader handles this for you.
+    why: "Both requests are in flight. If A's answer arrives after B's, it overwrites B. The cleanup sets `current` to false for the old effect, but nothing ever reads it. The dependency list is correct, which is why the linter is silent."
+    hint: "What if the first request is slower than the second?"
+  - id: which-side
+    type: sort
+    title: Which side should run it?
+    level: 4
+    prompt: "A dashboard uses React Server Components. Where does each piece run, given how it is described?"
+    buckets: ["Server Component", "Client Component", "Neither: a plain HTTP endpoint"]
+    items:
+      - { t: "A table of last month's invoices, read from PostgreSQL, with no interaction", b: 0, why: "It reads data and draws it. No code needs to reach the browser." }
+      - { t: "A long help article turned from Markdown to HTML by a 200 KB library", b: 0, why: "The library stays on the server, and only its output is sent." }
+      - { t: "An AI summary of the account, made with your secret model API key", b: 0, why: "The key must never reach the browser. The result can stream in under Suspense." }
+      - { t: "An accordion that remembers if it is open, around server-rendered text", b: 1, why: "Open or closed is state. The text can still be passed in as `children` from the server." }
+      - { t: "\"Your local time\", updated every second", b: 1, why: "It needs a timer and the browser's own time zone." }
+      - { t: "A price label with no state and no events, imported by a file that starts with `'use client'`", b: 1, why: "The boundary is the module graph. Everything that a client file imports joins the browser bundle, even if it could have stayed on the server." }
+      - { t: "The address where a payment provider sends signed event notifications", b: 2, why: "The caller is another server. It needs a stable URL, the raw body and a signature check." }
+      - { t: "The invoice list for your partner's iPhone app, as JSON", b: 2, why: "The caller is not React. It needs a documented contract, not a component tree." }
+    why: "Ask who calls it and what it needs. Data and secrets: server. State, events or browser APIs: client. A caller outside React: an API. Then check who *imports* it, because a client file pulls its imports to the client side."
+  - id: leaking-prop
+    type: choice
+    title: What did you just send?
+    level: 5
+    prompt: "This page passes review, and the screen shows only a name and a photo. A security tester still reports a serious data leak to every visitor of the page. What is it?"
+    lang: typescript
+    code: |
+      // page.tsx (Server Component, public profile page)
+      export default async function Page({ params }) {
+        const { id } = await params
+        const user = await db.user.findUnique({ where: { id } })
+        if (!user) notFound()
+        return <ProfileCard user={user} />
+      }
+
+      // profile-card.tsx
+      'use client'
+      export function ProfileCard({ user }) {
+        const [open, setOpen] = useState(false)
+        return <button onClick={() => setOpen(!open)}><img src={user.photo} /> {user.name}</button>
+      }
+    options:
+      - { t: "All columns of the user row are serialised into the response, because the whole object is a prop of a client component", ok: true, why: "Props that cross the boundary travel to the browser. The email and password hash can be read in the page's payload." }
+      - { t: "The database credentials are included in the browser bundle, because the page imports the `db` module for its query", why: "`page.tsx` is a Server Component. Its imports are not part of the browser bundle." }
+      - { t: "The `id` in the URL allows SQL injection, because the parameter goes from the visitor into the database query", why: "An ORM call with a value in `where` is sent as a parameter, not joined into SQL text." }
+      - { t: "The user name allows script injection, because React writes it into the page without any cleaning step", why: "React escapes text in JSX. You would need something like `dangerouslySetInnerHTML` to be exposed here." }
+    why: "Rendering a field and sending a field are different things. Select only the needed columns in the query, or map to a small object such as `{ name, photo }` before the boundary."
+  - id: guarded-action
+    type: fill
+    title: Treat the action as an endpoint
+    level: 4
+    prompt: "Users of many companies share this app. Complete the server function so that a stranger who calls it by hand cannot harm anyone."
+    lang: typescript
+    text: |
+      '___1___'
+
+      export async function deleteInvoice(input: unknown) {
+        const session = await getSession()
+        if (!session?.can('invoice:delete')) throw new Error('Forbidden')
+
+        const { id } = InvoiceId.___2___(input)
+        const { count } = await db.invoice.deleteMany({
+          where: { id, companyId: ___3___ },
+        })
+        if (count === 0) throw new Error('Not found')
+
+        await audit.log('invoice.deleted', { id, by: session.userId })
+        ___4___('/invoices')
+      }
+    blanks: [["use server"], [parse], [session.companyId], [revalidatePath]]
+    bank: ["use client", stringify, input.companyId, useEffect]
+    why: "TypeScript types do not exist at run time, so the input must be parsed. The company id must come from the session, never from the caller, or anyone could name another company. The last line tells Next.js that the cached list is out of date."

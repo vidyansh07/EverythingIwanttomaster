@@ -1,0 +1,343 @@
+id: fnd-virtual-memory
+track: foundations
+title: Virtual memory, page faults and containers
+minutes: 35
+hook: |
+  A container with a 2 GB limit dies every night at about 02:10. The heap graph never goes above 1 GB. There is no exception and no last log line,
+  only `exit code 137`. The developers say that the platform is wrong. The platform team says that the code leaks. **Both are reading a true number, and neither
+  number is the one the kernel counts.**
+predict:
+  q: |
+    A Linux laptop has 16 GB of RAM, and 10 GB are already in use. A program asks for 12 GB with `mmap`, and the kernel says yes. The program then writes to 100 MB of it. How much RAM does it use?
+  a: |
+    About **100 MB**. The request only reserves addresses. The kernel finds a real page of memory when the program first *touches* each address. The 12 GB is a
+    promise, and a promise can be broken: if too many programs collect at once, the kernel has to kill one.
+layers:
+  child: |
+    Every program gets its own huge notebook with numbered pages. But most pages are only numbers. When a program writes on a page
+    for the first time, a helper quickly slips in a real sheet of paper. Each program thinks that it has the whole notebook. The helper keeps the list of who has which sheet.
+  client: |
+    Your servers promise programs more memory than they have, like an airline that sells more tickets than seats, because most programs never use all they ask for.
+    A container has a hard limit. If it goes over, the system stops it at once to protect its neighbours. So we track the number that the system enforces,
+    not only the number that the application reports.
+  engineer: |
+    Each process has a page table that maps virtual pages to physical frames, cached in the TLB. Missing or restricted entries raise page faults, which the
+    kernel uses for lazy allocation, file mapping and copy-on-write. A container is ordinary processes with namespaces (what they see) and cgroups (what they may use).
+diagram:
+  caption: Where an address goes, and what happens when nothing is there
+  nodes:
+    - { id: cpu, label: CPU, sub: loads address 0x7f3a..., x: 0, y: 1, kind: compute }
+    - { id: tlb, label: TLB, sub: recent translations, x: 1, y: 1, kind: store }
+    - { id: table, label: Page table, sub: four levels in memory, x: 2, y: 1, kind: store }
+    - { id: ram, label: Physical frame, x: 3, y: 0, kind: store }
+    - { id: kernel, label: Kernel fault handler, x: 3, y: 2, kind: service }
+    - { id: disk, label: File on disk, x: 4, y: 1, kind: external }
+    - { id: cgroup, label: Container limit, sub: memory.max, x: 3, y: 3, kind: queue }
+    - { id: oom, label: OOM killer, sub: SIGKILL, x: 1, y: 3, kind: external }
+  edges:
+    - { from: cpu, to: tlb }
+    - { from: tlb, to: table, label: miss }
+    - { from: table, to: ram, label: present }
+    - { from: table, to: kernel, label: page fault }
+    - { from: kernel, to: disk, label: "major: read it" }
+    - { from: kernel, to: ram, label: map a frame }
+    - { from: kernel, to: cgroup, label: charge the page }
+    - { from: cgroup, to: oom, label: cannot reclaim, dashed: true }
+  steps:
+    - { focus: [cpu, tlb], say: "Every load and store uses a virtual address. The TLB, a small cache of translations, usually answers at once." }
+    - { focus: [tlb, table], say: "On a TLB miss, the hardware walks the page table: four levels of 9 bits each on x86-64. This is *not* a page fault, and the kernel is not involved." }
+    - { focus: [table, ram], say: "The entry is present and allows the access. The address becomes a frame number plus the offset in the page." }
+    - { focus: [table, kernel], say: "The entry is missing or forbids the access. The CPU raises a page fault, and the kernel decides what it means." }
+    - { focus: [kernel, disk, ram], say: "If the page belongs to a file that is not in memory, the kernel reads it from disk (a major fault). Otherwise it maps a frame and returns (a minor fault). Then the instruction runs again." }
+    - { focus: [kernel, cgroup, oom], say: "The new page is charged to the container. At the limit, the kernel first tries to free pages of that container. If it cannot free enough, it kills." }
+sections:
+  - h: Translating an address
+    md: |
+      Memory is managed in **pages**, 4 KB on x86-64 (16 KB on Apple silicon). A virtual address is a page number plus an offset. The page
+      table maps the page number to a physical **frame**, and the offset never changes.
+
+      With 48-bit addresses, one flat table would need `2³⁶` entries of 8 bytes: 512 GB for each process. So the table is a tree of four levels. Regions that are not used have
+      no branches. The cost is up to four extra memory reads for one translation, which is why the **TLB** exists.
+
+      **TLB reach** is the number of entries times the page size. About 2,000 entries cover only 8 MB with 4 KB pages, but 4 GB with 2 MB **huge pages**.
+      A database with a large random working set can spend much of its time on page walks, and huge pages reduce that.
+  - h: A page fault is usually not an error
+    md: |
+      | Kind | Example | Cost |
+      |---|---|---|
+      | **Minor** | First touch of new memory; copy-on-write; file page already in RAM | About a microsecond |
+      | **Major** | File page must be read from disk, or the page was swapped out | About 100 µs on an SSD |
+      | **Invalid** | Address in no region, or a forbidden write | The process gets SIGSEGV |
+
+      The kernel uses faults to be lazy. `malloc` of 1 GB returns quickly because nothing has been allocated yet. This also moves the failure. You are killed when you *touch* a page,
+      in some innocent line of code, and not at the `malloc` that asked for too much.
+    reveal:
+      q: Your service is quick on average, but the first request after each deploy takes 2 seconds. How can page faults explain it?
+      a: |
+        A 1.5 GB model file is opened with `mmap`. Start-up looks instant, because nothing is read. The first request touches every page and waits for the disk
+        through thousands of major faults. Read the file, or pre-fault it, before you report the pod as ready.
+  - h: Copy-on-write, and the bill that comes later
+    md: |
+      `fork` does not copy memory. It copies the *page table* and marks the writable private pages read-only in both processes. The first write to a
+      shared page causes a fault, the kernel copies that one page, and the writer continues. This is **copy-on-write**.
+
+      So a fork has two costs. The page table is copied now, while the process stands still. A 24 GB process has 6 million pages at 8 bytes per entry, about 48 MB of table.
+      The data is copied later, page by page, as either side writes.
+
+      The page size decides the second cost. With 2 MB pages, a write of one byte copies 2 MB, up to 512 times more than needed.
+  - h: "A container is a process with a smaller view"
+    md: |
+      There is no container object in the Linux kernel. There are ordinary processes with:
+
+      - **Namespaces**, which limit what they *see*: process ids, network interfaces, mounts.
+      - **Cgroups**, which limit what they may *use*: CPU, memory, I/O.
+      - A root file system, and usually fewer privileges.
+
+      All containers on a machine share one kernel. That is why they start in milliseconds, and why a kernel bug can cross the wall between them.
+
+      `memory.max` counts much more than your heap: thread stacks, memory-mapped files, page cache, some kernel memory, and files in **tmpfs** such as
+      `/dev/shm`. At the limit, the kernel first drops clean page cache. It cannot drop heap or tmpfs pages, because without swap there is nowhere to put them.
+      Then the OOM killer sends SIGKILL. A program cannot catch that signal, so there is no log line. `137 = 128 + 9`, and 9 is SIGKILL.
+  - h: Which number should you believe?
+    md: |
+      | Number | Meaning | Use it for |
+      |---|---|---|
+      | **VSZ** | All reserved addresses | Almost nothing |
+      | **RSS** | Pages in RAM, with shared pages counted in full in every process | One process alone |
+      | **PSS** | Like RSS, but each shared page is divided among its users | Adding up processes that share |
+      | **cgroup `memory.current`** | Everything charged, cache included | The value that is compared with the limit |
+      | **Working set** (Kubernetes) | `memory.current` minus inactive file cache | Alerts |
+
+      **Where the rule breaks:** `memory.current` close to the limit is not a danger sign by itself. A healthy service that reads files fills its limit with
+      cache, and the kernel takes it back when needed. Look at what cannot be reclaimed.
+real:
+  name: Redis, fork and huge pages
+  md: |
+    Redis saves a snapshot by calling `fork`. The child writes a frozen view of memory to disk while the parent continues to serve. Redis's own documentation works
+    through an example: a 24 GB instance has a page table of about 48 MB, which must be allocated and copied at each background save, while clients wait. It also tells users
+    to disable **transparent huge pages**. With them, a busy parent touches thousands of 2 MB pages soon after the fork, and each write copies a whole one. Latency jumps, and memory use can grow
+    towards double. Huge pages help many databases. Here they meet copy-on-write, and the same feature does harm.
+numbers:
+  - { n: 4 KB / 2 MB, what: normal and huge page on x86-64 }
+  - { n: "9+9+9+9+12", what: bits of a 48-bit address used by the four table levels and the offset }
+  - { n: 48 MB, what: page table that must be copied to fork a 24 GB process with 4 KB pages }
+  - { n: "137", what: "exit code for SIGKILL (128 + 9), the usual sign of an OOM kill" }
+say: |
+  "Every process sees its own address space, and the page table maps it to physical memory. Pages are filled in lazily: the first touch causes a page fault,
+  and the kernel maps a frame, reads a file, or makes a copy-on-write copy. That is why fork is cheap at first and why memory failures come at first use, not at malloc. A
+  container adds a limit through cgroups. The limit counts everything charged to the group, including tmpfs files and thread stacks, not just the heap. So for exit code
+  137, I read the group's memory.stat, find which part cannot be reclaimed, and compare that with the application's own graph."
+traps:
+  - "Saying that a TLB miss is a page fault. The hardware usually handles the miss alone, in nanoseconds."
+  - "Setting the JVM or Node heap limit equal to the container limit. Stacks, native buffers and code need room too."
+  - "Adding up RSS over forked workers. Shared pages are counted once per worker, so the total looks far too big."
+  - "Calling a container a light virtual machine. It shares the host kernel, so the security boundary is weaker."
+cards:
+  - { q: "What is the difference between a minor and a major page fault?", a: "A minor fault only needs a mapping or a memory copy. A major fault must read from disk or swap." }
+  - { q: "Why are page tables trees and not flat arrays?", a: "Address spaces are huge and mostly empty. A tree needs no branches for unused regions." }
+  - { q: "What does fork copy at once, and what later?", a: "At once: the page table. Later: each data page, when one side first writes to it." }
+  - { q: "What do namespaces and cgroups each limit?", a: "Namespaces limit what a process can see. Cgroups limit what it can use." }
+  - { q: "Why is there no log line after an OOM kill?", a: "The kernel sends SIGKILL, which a program cannot catch or handle." }
+  - { q: "What is TLB reach?", a: "TLB entries × page size: the memory you can touch without page walks." }
+  - { q: "Why does tmpfs matter for a container's memory limit?", a: "Its files live in RAM, are charged to the container, and cannot be dropped like normal page cache." }
+links:
+  - { t: "Linux kernel documentation: Control Group v2", u: "https://docs.kernel.org/admin-guide/cgroup-v2.html" }
+  - { t: "Redis documentation: Diagnosing latency issues", u: "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/" }
+  - { t: "Linux manual: fork(2)", u: "https://man7.org/linux/man-pages/man2/fork.2.html" }
+games:
+  - id: translate-by-hand
+    type: trace
+    title: Be the memory hardware
+    level: 4
+    prompt: "Translate addresses on a toy machine, and decide when the kernel must step in."
+    setup: |
+      Addresses have 16 bits and pages are 4 KB, so the **first hex digit is the page** and the last three are the offset. The TLB holds **2 entries**
+      and evicts the least recently used. It starts empty. The process has just called `fork`, and its child is still alive.
+
+      | Page | Entry |
+      |---|---|
+      | 1 | frame 7, read-only, copy-on-write, shared with the child |
+      | 2 | frame 3, readable and writable |
+      | 5 | not present; belongs to a file that is only on disk |
+      | anything else | no region |
+
+      The next free frames are C, then D.
+    steps:
+      - { q: "Read 0x2A10. Which physical address is it?", a: ["0x3A10"], options: ["0x3A10", "0x2A10", "0x7A10", "0x3010"], why: "Page 2 maps to frame 3. The offset A10 is unchanged." }
+      - { q: "Read 0x2FF8. What does the TLB do?", a: ["Hit"], options: ["Hit", "Miss, then a page-table walk", "Miss, then a page fault"], why: "It is the same page as before. One entry covers all 4,096 bytes." }
+      - { q: "Read 0x1004. What happens?", a: ["TLB miss, a page-table walk, then the read works"], options: ["TLB miss, a page-table walk, then the read works", "Page fault, because the page is copy-on-write", "Page fault, because the page is shared", "The process is killed"], why: "Copy-on-write restricts only writes. The page is present and readable, so the hardware handles it alone." }
+      - { q: "Write 0x1008. What happens?", a: ["Minor fault: the kernel copies the page to frame C"], options: ["Minor fault: the kernel copies the page to frame C", "Major fault: the kernel reads the page from disk", "The write goes directly to frame 7", "SIGSEGV, because the entry is read-only"], why: "The entry forbids writes, but the kernel knows that the region is writable and shared by copy-on-write. It copies and then retries. The child keeps frame 7." }
+      - { q: "To which physical address does that write finally go?", a: ["0xC008"], options: ["0xC008", "0x7008", "0x1008", "0xD008"], why: "New frame C, same offset." }
+      - { q: "Read 0x5000. Which kind of fault is it?", a: ["Major"], options: ["Major", "Minor", "Invalid", "None"], why: "The page is legal, but its data is only on disk. The thread sleeps until the read completes, and then page 5 is mapped to frame D." }
+      - { q: "The TLB now holds pages 1 and 5. Read 0x2A10 again. What happens?", a: ["TLB miss but no page fault"], options: ["TLB hit", "TLB miss but no page fault", "Minor page fault", "Major page fault"], why: "Page 2 was evicted from the TLB, but its page-table entry is still present. A walk is enough." }
+      - { q: "Read 0x9000. What does the process get?", a: ["SIGSEGV"], options: ["SIGSEGV", "SIGKILL", "A page full of zeros", "A page read from disk"], why: "No region covers page 9, so the access is illegal. SIGKILL comes from the OOM killer, which is a different failure." }
+    why: "Ask two questions in order. Is there a present entry that allows this access? If not, does the kernel know a legal reason to fix it? Only when both answers are no is it an error."
+  - id: break-the-share
+    type: order
+    title: Copy a shared page without a race
+    level: 5
+    prompt: |
+      A process with threads on several cores has just forked. One thread writes to a page that is shared copy-on-write. The other threads may be
+      reading that page, and they must be able to continue for as long as is safe. Put the events in order.
+    items:
+      - "The store meets a read-only page-table entry, and the CPU raises a page fault"
+      - "The kernel checks that the region allows writes and that the frame has more than one owner"
+      - "The kernel takes a free frame and copies the 4 KB into it"
+      - "The kernel clears the old entry and makes the other cores drop their TLB copies of it"
+      - "The kernel installs an entry that points to the new frame and allows writes"
+      - "The kernel returns, and the CPU runs the same store again"
+    why: |
+      The surprising step is the fourth. TLBs are not kept in sync by hardware the way data caches are. If the new entry were installed first, a thread on another core could
+      still read the *old* frame through its TLB and miss writes made to the new one. Making other cores drop entries is called a **TLB shootdown**. It needs an
+      interrupt to each core on many x86 machines, so heavy `fork`, `mmap` and `munmap` use can hurt programs with many threads.
+    hint: "Which cached copy of the old translation could give another thread stale data?"
+  - id: snapshot-memory
+    type: estimate
+    title: The snapshot that doubled the memory
+    level: 5
+    prompt: |
+      An in-memory database holds 40 GB and forks to write a snapshot that takes 60 seconds. During that time the parent makes 20,000 small writes per second to random places.
+      Each write touches one page. Use 1 GB = 1,024 MB.
+
+      Compare 4 KB pages with 2 MB pages. How many **more GB** are copied by copy-on-write when 2 MB pages are used?
+    calc: "40*(1-Math.exp(-1.2e6/20480)) - 40*(1-Math.exp(-1.2e6/10485760))"
+    answer: 35.7
+    unit: GB
+    within: 1.12
+    steps:
+      - "Writes in 60 seconds: `20,000 × 60 = 1.2 million`."
+      - "With 4 KB pages there are about 10.5 million pages. Few writes hit the same page twice, so the copies take a little under `1.2M × 4 KB = 4.6 GB` (4.3 GB if you count repeats)."
+      - "With 2 MB pages there are only `40 × 1,024 / 2 = 20,480` pages, and 1.2 million writes hit every one of them. All 40 GB are copied."
+      - "Difference: `40 − 4.3 ≈ 35.7 GB`. A machine with 64 GB survives the first case and runs out of memory in the second."
+    why: "The number of writes is the same. The unit of copying changed. If you multiply 1.2 million by 2 MB, you get more than 2,000 GB, which is impossible: a page is copied once at most, so the total cannot pass the 40 GB that exist."
+    hint: "How many 2 MB pages exist in total, and can any of them escape 1.2 million random writes?"
+  - id: dead-at-two
+    type: choice
+    title: Exit code 137, and a heap that looks fine
+    level: 5
+    lang: text
+    prompt: |
+      A Python image pipeline runs in a container with a limit of 2,048 MB and no swap. It was killed with exit code 137. The heap graph shows 900 MB. This is the group's
+      `memory.stat`, converted to MB, just before the kill. What is the best next step?
+    code: |
+      anon            930    # heap, stacks
+      file           1060    # page cache, includes shmem
+      shmem          1015    # tmpfs and shared memory
+      inactive_file    20
+      active_file      25
+      slab             35
+    options:
+      - { t: "Find what writes to `/dev/shm` or another tmpfs, and move it to disk or clean it up", ok: true, why: "1,015 of the 1,060 MB of \"file\" memory is shmem. It looks like cache but cannot be dropped, and without swap it has nowhere to go. Worker processes that pass images through shared memory often leave such files behind." }
+      - { t: "Tell the kernel to drop its page cache, because `file` uses half of the limit", why: "Only about 45 MB is real page cache. The kernel already tries to reclaim it before it kills. The rest is tmpfs, which is not reclaimable here." }
+      - { t: "Search for a leak in the Python heap, because heap memory cannot be reclaimed", why: "The heap is steady at 900 MB and well below the limit. A heap profiler would show you a healthy program." }
+      - { t: "Limit the number of threads, because each one reserves an 8 MB stack", why: "Stacks are counted in `anon` only for the pages that were touched, and `anon` is already explained by the heap." }
+      - { t: "Report a platform fault, because 930 MB of program memory is under the limit", why: "The limit applies to everything charged to the group: 930 + 1,060 + 35 is about 2,025 MB. The next allocation crossed it." }
+    why: "Add up the group's numbers first, then ask what cannot be reclaimed: `anon` plus `shmem` is 1,945 MB. The heap graph was correct, but it answered a different question."
+    hint: "Compare `file` with `shmem`. How much of the \"page cache\" is really a cache?"
+  - id: cow-peak
+    type: code
+    title: Count frames under copy-on-write
+    level: 5
+    prompt: |
+      Write `peakFrames(ops)`. It returns the largest number of physical frames in use at any moment. Process 1 exists at the start and owns no pages.
+
+      - `["write", pid, page]`: if the process has no such page, it gets a new frame. If it shares the frame with another process, it gets its own copy. If it is the only owner, nothing is allocated.
+      - `["fork", parent, child]`: the child shares every page of the parent.
+      - `["exit", pid]`: the process drops its pages. A frame with no owner is freed.
+    fn: peakFrames
+    starter: |
+      function peakFrames(ops) {
+        // your code
+        return ops.length
+      }
+    tests:
+      - { in: [[]], out: 0 }
+      - { in: [[[write, 1, 0], [write, 1, 1], [write, 1, 0]]], out: 2 }
+      - { in: [[[write, 1, 0], [write, 1, 1], [fork, 1, 2], [write, 1, 0]]], out: 3 }
+      - { in: [[[write, 1, 0], [fork, 1, 2], [write, 1, 0], [write, 2, 0]]], out: 2 }
+      - { in: [[[write, 1, 0], [write, 1, 1], [fork, 1, 2], [exit, 2], [write, 1, 0], [write, 1, 1]]], out: 2 }
+      - { in: [[[write, 1, 0], [fork, 1, 2], [fork, 2, 3], [exit, 1], [write, 2, 0], [write, 3, 0]]], out: 2 }
+      - { in: [[[write, 1, 0], [fork, 1, 2], [write, 2, 9], [write, 1, 9]]], out: 3 }
+      - { in: [[[write, 1, 0], [write, 1, 1], [write, 1, 2], [write, 1, 3], [fork, 1, 2], [write, 1, 0], [write, 1, 1], [write, 1, 2], [exit, 2], [fork, 1, 3], [write, 1, 0], [write, 3, 0], [write, 3, 1], [exit, 1], [write, 3, 2]]], out: 7 }
+    solution: |
+      function peakFrames(ops) {
+        const tables = new Map([[1, new Map()]]), owners = []
+        let live = 0, peak = 0
+        for (const [op, pid, arg] of ops) {
+          const table = tables.get(pid)
+          if (op === 'write') {
+            const frame = table.get(arg)
+            if (frame === undefined || owners[frame] > 1) {
+              if (frame !== undefined) owners[frame]--
+              table.set(arg, owners.push(1) - 1)
+              peak = Math.max(peak, ++live)
+            }
+          } else if (op === 'fork') {
+            tables.set(arg, new Map(table))
+            for (const frame of table.values()) owners[frame]++
+          } else {
+            for (const frame of table.values()) if (--owners[frame] === 0) live--
+            tables.delete(pid)
+          }
+        }
+        return peak
+      }
+    python: |
+      def peakFrames(ops):
+          tables, owners = {1: {}}, []
+          live = peak = 0
+          for op, pid, *rest in ops:
+              table = tables[pid]
+              if op == "write":
+                  page = rest[0]
+                  frame = table.get(page)
+                  if frame is None or owners[frame] > 1:
+                      if frame is not None:
+                          owners[frame] -= 1
+                      table[page] = len(owners)
+                      owners.append(1)
+                      live += 1
+                      peak = max(peak, live)
+              elif op == "fork":
+                  tables[rest[0]] = dict(table)
+                  for frame in table.values():
+                      owners[frame] += 1
+              else:
+                  for frame in tables.pop(pid).values():
+                      owners[frame] -= 1
+                      if owners[frame] == 0:
+                          live -= 1
+          return peak
+    hints:
+      - "Keep one page table per process, and one owner count per frame."
+      - "A write copies only when the owner count is above 1. After the copy, the old frame loses one owner."
+      - "Frame 0 is a valid frame, so test for a missing entry, not for a falsy value."
+    complexity: "O(1) for a write, O(pages of the process) for fork and exit; O(total mapped pages) space"
+    say: |
+      "I model what the kernel does: a page table per process and a reference count per frame. Fork copies the table and raises counts. A write to a frame with
+      several owners splits it. The last owner writes in place, so the second writer pays nothing. Exit lowers counts and frees frames that reach zero."
+    why: "The peak depends on what is written while two processes are alive, not on the size of the program. That is why a snapshot during quiet hours costs almost nothing, and the same snapshot at peak time can run the machine out of memory."
+  - id: explain-oom
+    type: explain
+    title: "\"Our heap was at half. Why did you kill it?\""
+    level: 4
+    audience: The client's engineering manager, who has the heap graph on the screen
+    seconds: 90
+    prompt: |
+      Their service (limit 2 GB, heap 900 MB) was killed at 02:10 because worker processes left 1 GB of image files in `/dev/shm`. They think that your platform
+      is broken. Explain it so that they agree with the next step.
+    rubric:
+      - Confirms that their graph is correct before adding to it
+      - Says that the limit covers everything the container holds in memory, not only the heap
+      - Names the missing part, about 1 GB of files kept in shared memory
+      - Explains why there was no error message, without blaming anyone
+      - Gives a fix for now and a check that would show it earlier
+      - Uses at most one technical term without explaining it
+    model: |
+      "Your graph is right: the heap was at 900 megabytes. The limit covers more than the heap, though. It covers everything that the container keeps in memory. Your workers pass images to each other
+      through a folder called shared memory. It looks like a disk, but it is stored in RAM. When a worker crashes, its files stay there. By two in the morning there was about a gigabyte of them. Together
+      with the heap, that reached the two-gigabyte limit, and the system stopped the container at once. It gives no warning to the program, which is why your logs just end.
+
+      Today we clean that folder whenever a worker starts. This week I will add a graph with both numbers next to each other and an alert at 80 percent, so you will see this hours before it matters.
+      Shall we look at last night's numbers together?"
+    why: "Start with what they have right. People defend a graph that you attack, and extend one that you accept. Then show the missing gigabyte, the fix and the alarm."

@@ -1,0 +1,339 @@
+id: hft-market-data
+track: trading
+title: Market data feeds, multicast and gap recovery
+minutes: 35
+hook: |
+  At 09:30:00.4 one packet out of two million disappears inside a switch. It held a single message: "order 8812 was
+  deleted". Your book still shows that order, 20,000 shares to buy at the best price. Your strategy sees strong demand and
+  buys. **There is no demand. You are trading against a ghost, and no error has appeared anywhere.**
+predict:
+  q: |
+    An exchange must send every price change to 500 firms, as fast and as fairly as it can. TCP gives reliable delivery.
+    Why do most exchanges choose UDP multicast, which can lose packets?
+  a: |
+    With TCP the exchange would keep 500 connections and send 500 copies, so someone is always served last. A slow receiver would also
+    fill buffers on the sender. With multicast the exchange sends **one** packet and the switches copy it. Everyone gets
+    it at almost the same time, and a slow firm hurts only itself. The price is that each receiver must detect and repair loss.
+layers:
+  child: |
+    A teacher reads numbered sentences aloud, and everybody writes them down. If you wrote 41 and then hear 43, you know you
+    missed 42. You ask a friend who sits at another place in the room. If the friend missed it too, you ask the teacher.
+  client: |
+    The exchange broadcasts every change once, with a number on it, over two separate networks. We listen to both. If both
+    lose the same message, we stop trusting our picture, stop trading on it, and fetch a fresh copy. That takes moments, and it is far
+    cheaper than trading on a wrong price.
+  engineer: |
+    The feed is a sequenced log of deltas over lossy multicast. Consumers merge redundant A and B lines by sequence number,
+    declare a gap when neither can fill it, then replay or load a snapshot and splice it into the buffered live stream. Until that
+    is done, the book is invalid.
+diagram:
+  caption: Two lines, one sequence, and two ways to repair a hole
+  nodes:
+    - { id: exch, label: Exchange feed, sub: numbered messages, x: 0, y: 1, kind: external }
+    - { id: a, label: Line A, sub: multicast, x: 1, y: 0, kind: queue }
+    - { id: b, label: Line B, sub: "same data, other path", x: 1, y: 2, kind: queue }
+    - { id: arb, label: Arbiter, sub: first copy wins, x: 2, y: 1, kind: compute }
+    - { id: book, label: Book builder, x: 3, y: 1, kind: compute }
+    - { id: strat, label: Strategy, x: 4, y: 1, kind: service }
+    - { id: snap, label: Snapshot and replay, sub: "slower, on request", x: 3, y: 3, kind: store }
+  edges:
+    - { from: exch, to: a }
+    - { from: exch, to: b }
+    - { from: a, to: arb }
+    - { from: b, to: arb }
+    - { from: arb, to: book, label: in order }
+    - { from: book, to: strat, label: valid book }
+    - { from: snap, to: book, label: repair, dashed: true }
+  steps:
+    - { focus: [exch], say: "Each message gets the next number. One packet can carry several messages and states the first number and the count." }
+    - { focus: [a, b], say: "The same stream goes out twice, over different switches and fibres. Loss usually hits one of them." }
+    - { focus: [arb], say: "The arbiter forwards the first copy of each number and drops the second. It also gives you the faster line each time." }
+    - { focus: [book], say: "The builder applies changes to its own order book. One missing change can leave it wrong for the rest of the day." }
+    - { focus: [snap, book], say: "If both lines lost the number, ask for a replay, or load a snapshot and continue from its sequence number." }
+    - { focus: [strat], say: "The strategy also receives a flag that says whether the book can be trusted. When it is off, quotes are pulled." }
+sections:
+  - h: A feed is a log of changes
+    md: |
+      An exchange does not send "the book" again and again. It sends **deltas**, and you rebuild the book. Nasdaq's
+      TotalView-ITCH is a well-known order-by-order feed. The main messages that change the book:
+
+      | Type | Meaning | Your action |
+      |---|---|---|
+      | `A`, `F` | Add order | Put a new order at the back of its price level |
+      | `E`, `C` | Order executed (`C` states another price) | Reduce the order |
+      | `X` | Part of an order cancelled | Reduce it and keep its place |
+      | `D` | Order deleted | Remove it |
+      | `U` | Order replaced | Delete the old id and add a new one, at the back |
+
+      Later messages refer to an order by id. An execute message says "order 8812, 100 shares" and does not repeat the side or the
+      price. So you need every open order in a map. This saves bytes, and it means a lost add makes later messages
+      meaningless.
+
+      Other feeds are **by price level**: "5,400 shares at 10.01 now". They are smaller and repair themselves faster, but you cannot
+      see your place in the queue.
+  - h: Finding the hole
+    md: |
+      Nasdaq wraps ITCH in **MoldUDP64**. Its 20-byte header holds a session id, the sequence number of the first message and
+      a message count. The check is one line: if `packet.seq > expected`, something is missing.
+
+      Two details separate people who have built one from people who have read about one:
+
+      - **Silence is ambiguous.** If the last packet before a quiet period is lost, no later packet reveals it. So the feed
+        sends **heartbeats** with a count of zero and the next expected number.
+      - **Do not raise a gap too soon.** Line A may be a few microseconds ahead. A number missing on A is only *suspected* lost
+        until B has also passed it, or a short timer has run out.
+    reveal:
+      q: Line A shows 100, 101, 104. Line B has so far shown 100. Is there a gap?
+      a: |
+        Not yet. B is behind and may still bring 102 and 103. Hold 104 back and wait for B to pass or for the timer.
+        Asking for a replay at once would flood the replay server each time the lines differ by a moment.
+  - h: Closing the hole
+    md: |
+      **Replay** asks for the exact numbers that are missing. It suits small, recent gaps.
+
+      **Snapshot** gives the whole state "as of number N". It suits large gaps and late starts. Nasdaq's service for this is
+      called GLIMPSE. The splice must be exact:
+
+      1. Start **buffering live messages first**.
+      2. Then request the snapshot, which says "correct up to and including N".
+      3. Load it. Discard buffered messages with number `≤ N`.
+      4. Check that the next one is `N + 1`. If the buffer starts later, the snapshot is too old, so ask again.
+      5. Apply the rest in order and mark the book valid.
+
+      In the other order, first the snapshot and then the live feed, you lose whatever happened in between. Databases do the same
+      thing when a new replica copies a base backup and then follows the write-ahead log.
+  - h: Bursts decide the design
+    md: |
+      Averages are useless here. Messages cluster in **microbursts** of well under a millisecond, when many symbols move
+      together. The US options feed, OPRA, is an extreme case: it spreads traffic over **96 multicast lines** and publishes capacity
+      forecasts for 100 ms and 10 ms windows, because a per-second figure hides the peak.
+
+      Where packets are lost, in the order you should check: the switch port buffer, the network card's ring, the socket buffer,
+      then your own queue. A handler that falls behind causes loss that looks like a network fault.
+
+      Not every consumer needs every message. **Conflation** keeps only the latest value per symbol. It is right for a screen or
+      a risk display. It is wrong for a book built from deltas, for volume counts and for audit records.
+  - h: The public feed and the direct feeds
+    md: |
+      The **SIP** merges top-of-book quotes from all US exchanges. It is simple and official, but messages must
+      travel to the SIP's data centre, be merged, and travel on. A **direct feed** comes straight from one exchange, with full
+      depth and less delay, and you must merge the venues yourself.
+
+      Say which one a product needs. A portfolio page is fine with the SIP. A market maker is not.
+real:
+  name: OPRA, the feed that outgrows everyone
+  md: |
+    OPRA carries quotes and trades from all US options exchanges. One stock can have thousands of options, so one price change triggers
+    a storm of new quotes. In 2025 OPRA's forecast for October of that year was about **12.3 billion messages a day**, on one of two
+    identical streams. It moved from 48 to 96 multicast lines, with symbols assigned to lines. Consumers
+    then split the work: one core or one FPGA pipeline per group of lines. The lesson is that partitioning belongs in the
+    protocol. If all symbols came in one ordered stream, no consumer could divide it before reading all of it.
+numbers:
+  - { n: 20 bytes, what: "MoldUDP64 header: 10 for the session, 8 for the sequence number, 2 for the count" }
+  - { n: "96", what: multicast lines used by the US options feed }
+  - { n: 12.3B, what: "OPRA messages a day, forecast in 2025 for that October" }
+say: |
+  "Exchanges publish a numbered stream of changes over UDP multicast, so everyone gets the same packet at the same time and one slow
+  firm cannot hold up the rest. That moves reliability to the receiver. I listen to two redundant lines, take the first
+  copy of each number, and call it a gap only when both lines have passed it. Then I mark the book invalid and stop quoting,
+  because one lost delete leaves a ghost order. For repair I buffer live messages first, load a snapshot as of number N,
+  drop everything up to N and apply the rest. It is the same pattern as bootstrapping a database replica."
+traps:
+  - "Saying \"UDP because it is faster\" and stopping. The reasons are one send for all, fairness, and isolation from slow receivers."
+  - "Fetching the snapshot before you start buffering. The messages in between are lost without any error."
+  - "Continuing to trade on the symbol you think is affected. You do not know what was in the lost packet."
+  - "Conflating a stream of deltas. You can only conflate complete values."
+cards:
+  - { q: "Give three reasons for multicast in market data.", a: "One send reaches everyone, delivery is close to simultaneous, and a slow receiver cannot slow the sender." }
+  - { q: "Why does a feed send heartbeats during silence?", a: "They carry the next expected number, so a lost final packet is noticed even when nothing follows." }
+  - { q: "When is a sequence number really lost?", a: "When both the A and B lines have passed it, or a short timer has run out." }
+  - { q: "Which comes first in recovery: buffer or snapshot?", a: "Buffer live messages first, then take the snapshot, so there is overlap and no hole." }
+  - { q: "Which messages do you drop after loading a snapshot as of N?", a: "All with number N or lower. The first one to apply is N + 1." }
+  - { q: "When is conflation safe?", a: "When each message is a full current value and the consumer needs only the latest, like a screen." }
+links:
+  - { t: "Nasdaq TotalView-ITCH 5.0 specification", u: "https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHspecification.pdf" }
+  - { t: "Nasdaq GLIMPSE specification", u: "https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQGlimpseSpecification.pdf" }
+games:
+  - id: both-lines-lost
+    type: code
+    title: Find what both lines lost
+    level: 5
+    prompt: |
+      `a` and `b` are the packets seen on two redundant lines. Each packet is `[seq, count]` and holds messages `seq` to
+      `seq + count − 1`. The first number is 1. Within one line, packets arrive in order, but some are missing. Old duplicates may
+      appear. A packet with **count 0 is a heartbeat**, and `seq` is the next number the exchange will send.
+
+      Return the ranges to request again, as sorted `[from, to]` pairs: numbers **proven missing on both lines**. If only one
+      line has passed a number, it is not proven yet.
+    fn: provenGaps
+    starter: |
+      function provenGaps(a, b) {
+        return []
+      }
+    tests:
+      - { in: [[[1, 3], [4, 2]], [[1, 5]]], out: [] }
+      - { in: [[[1, 3], [7, 1]], [[1, 2], [5, 3]]], out: [[4, 4]] }
+      - { in: [[[1, 2], [9, 1]], [[1, 2]]], out: [] }
+      - { in: [[[1, 2], [6, 0]], [[1, 2], [6, 1]]], out: [[3, 5]] }
+      - { in: [[[5, 5]], [[3, 1], [8, 4]]], out: [[1, 2], [4, 4]] }
+      - { in: [[[1, 1], [4, 0], [6, 1]], [[1, 1], [8, 0]]], out: [[2, 5]] }
+      - { in: [[[1, 10], [3, 2], [20, 5], [40, 1]], [[1, 5], [15, 2], [30, 1], [45, 0]]], out: [[11, 14], [17, 19], [25, 29], [31, 39]] }
+      - { in: [[], []], out: [] }
+    solution: |
+      function provenGaps(a, b) {
+        const gaps = packets => {
+          const out = []
+          let next = 1
+          for (const [seq, count] of packets) {
+            if (seq > next) {
+              const last = out[out.length - 1]
+              if (last && last[1] + 1 === next) last[1] = seq - 1
+              else out.push([next, seq - 1])
+            }
+            next = Math.max(next, seq + count)
+          }
+          return out
+        }
+        const x = gaps(a), y = gaps(b), both = []
+        let i = 0, j = 0
+        while (i < x.length && j < y.length) {
+          const from = Math.max(x[i][0], y[j][0])
+          const to = Math.min(x[i][1], y[j][1])
+          if (from <= to) both.push([from, to])
+          if (x[i][1] < y[j][1]) i++
+          else j++
+        }
+        return both
+      }
+    python: |
+      def provenGaps(a, b):
+          def gaps(packets):
+              out, nxt = [], 1
+              for seq, count in packets:
+                  if seq > nxt:
+                      if out and out[-1][1] + 1 == nxt:
+                          out[-1][1] = seq - 1
+                      else:
+                          out.append([nxt, seq - 1])
+                  nxt = max(nxt, seq + count)
+              return out
+
+          x, y, both = gaps(a), gaps(b), []
+          i = j = 0
+          while i < len(x) and j < len(y):
+              lo, hi = max(x[i][0], y[j][0]), min(x[i][1], y[j][1])
+              if lo <= hi:
+                  both.append([lo, hi])
+              if x[i][1] < y[j][1]:
+                  i += 1
+              else:
+                  j += 1
+          return both
+    hints:
+      - "Solve one line first: keep `next`, the number you expect, and record a gap when a packet starts beyond it."
+      - "A heartbeat proves a gap but delivers nothing. `next = max(next, seq + count)` handles heartbeats, duplicates and data."
+      - "Two gaps may touch when a heartbeat splits them. Merge them."
+      - "The answer is the intersection of two sorted lists of ranges. Use two pointers and advance the one that ends first."
+    complexity: "O(a + b) time. Extra space is the number of gaps. No set of sequence numbers is needed."
+    say: |
+      "I turn each line into a sorted list of proven gaps with one counter, the next expected number. A number is truly lost only
+      if it is in both lists, so I intersect the two lists with two pointers. A number past the end of one line is not a
+      gap, because that line may still deliver it."
+    why: "The third test matters most: line A is far ahead and line B is silent, so nothing is proven. Real handlers add a timer for exactly this case, since line B may be dead."
+    hint: "Intersect two lists of ranges."
+  - id: build-from-deltas
+    type: trace
+    title: Build the book, then lose a message
+    level: 4
+    prompt: "Apply an order-by-order feed by hand. Then see what one lost message does."
+    setup: |
+      ```
+      1  A  #11  BUY   300 @ 50.00
+      2  A  #12  SELL  200 @ 50.02
+      3  A  #13  BUY   100 @ 50.01
+      4  E  #13  40 executed
+      5  U  #11 -> #14  300 @ 50.01
+      6  X  #14  50 cancelled
+      7  D  #13
+      ```
+    steps:
+      - { q: "After message 4, how many shares are bid at 50.01?", a: ["60"], why: "Order 13 had 100 and 40 were executed." }
+      - { q: "After message 5, who is first in the queue at 50.01?", a: ["#13"], options: ["#11", "#13", "#14"], why: "A replaced order gets a new id and joins the back. Order 13 was already there." }
+      - { q: "After message 6, how many shares are bid at 50.01?", a: ["310"], why: "Order 13 has 60 and order 14 has 300 − 50 = 250." }
+      - { q: "Suppose message 4 was lost and you carried on. After message 7, how many shares does your book show at 50.01?", a: ["250"], why: "Order 13 is removed whole, so the error disappears with it. The book is right again by luck." }
+      - { q: "Suppose message 5 was lost instead. After message 7, what is the best bid in your book?", a: ["50.00", "50"], why: "Order 14 never appears, and order 11 stays at 50.00 as a ghost. The true best bid is 50.01." }
+    why: "Some losses heal and some last all day, and you cannot tell which from the outside. That is why any gap makes the book invalid."
+  - id: splice-bug
+    type: bug
+    title: The recovery that breaks the book
+    level: 4
+    lang: python
+    prompt: "After some recoveries, one order in the book is smaller than at the exchange. The snapshot states `last_seq`, the last message already included. Which line is wrong?"
+    code: |
+      def recover(live, fetch_snapshot):
+          buffer = live.start_buffering()
+          while True:
+              snap = fetch_snapshot()
+              if not buffer or buffer[0].seq <= snap.last_seq + 1:
+                  break
+          book = Book(snap.orders)
+          for msg in buffer:
+              if msg.seq >= snap.last_seq:
+                  book.apply(msg)
+          live.switch_to(book, next_seq=max(snap.last_seq, buffer[-1].seq if buffer else 0) + 1)
+          return book
+    bug: "            if msg.seq >= snap.last_seq:"
+    fix: |
+      The snapshot already contains `last_seq`, so start after it:
+      ```python
+      if msg.seq > snap.last_seq:
+      ```
+    why: |
+      Message `last_seq` is applied twice. If it was a partial fill, the order shrinks twice. If it was a delete, the second one
+      does nothing, so the fault shows only after *some* recoveries. The `+ 1` in the loop is right: a buffer that starts at
+      `last_seq + 1` joins the snapshot exactly, with no overlap needed.
+    hint: "Take a snapshot at 500 and a buffer of 499, 500, 501. Which messages should be applied?"
+  - id: burst-buffer
+    type: estimate
+    title: How much buffer does the burst need?
+    level: 4
+    prompt: |
+      Several feeds meet at one switch port. For **200 µs** they arrive at a combined **40 Gb/s**, and the port to your server
+      sends at **10 Gb/s**. The buffer starts empty. How many **kilobytes** must it hold so that nothing is lost? Use 1 KB = 1,000 bytes.
+    calc: "(40e9-10e9)*200e-6/8/1000"
+    answer: 750
+    unit: KB
+    within: 1.15
+    steps:
+      - "The buffer fills at the difference: `40 − 10 = 30 Gb/s`."
+      - "In 200 µs: `30 × 10⁹ × 200 × 10⁻⁶ = 6,000,000 bits`."
+      - "Divide by 8: `750,000 bytes`, or 750 KB. The last byte then waits `750 KB ÷ 1.25 GB/s = 600 µs`."
+    why: "The average load over a second may be under 1 percent and packets still drop. A larger buffer avoids the loss but turns it into 600 µs of delay. A faster port or fewer feeds per port fixes both."
+  - id: conflate-or-not
+    type: sort
+    title: Keep the latest, or keep them all?
+    level: 3
+    prompt: "A consumer falls behind. For each one, may you skip to the latest value per symbol?"
+    buckets: [Safe to conflate, Needs every message]
+    items:
+      - { t: "A web page that shows the last price of 50 stocks", b: 0, why: "Nobody reads 3,000 updates a second." }
+      - { t: "An order-by-order feed used to build a book", b: 1, why: "Each message is a change. Skip one and the state is wrong." }
+      - { t: "A price-level feed where each message states the full size at one price, conflated per symbol and price", b: 0, why: "Each message replaces the previous one completely." }
+      - { t: "A counter of shares traded today, summed from trade messages", b: 1, why: "Skipped trades are missing from the sum." }
+      - { t: "A risk screen that values positions at the current mid price each second", b: 0, why: "Only the current price enters the result." }
+      - { t: "An archive used to answer regulators", b: 1, why: "The question will be about the message you skipped." }
+      - { t: "A feature that counts how often the best bid changed in the last second", b: 1, why: "The count is the information, and conflation removes it." }
+    why: "Test: does a message carry a full value or a change, and does the consumer need the present or the history?"
+  - id: gap-policy
+    type: choice
+    title: Two packets are gone
+    level: 5
+    prompt: |
+      You quote in 300 symbols that share one feed channel. Both lines have lost messages 7,001 to 7,040. The replay server
+      usually answers in 2 ms. Prices are moving fast. What does the system do **during** those 2 ms?
+    options:
+      - { t: "Pull quotes in all 300 symbols, buffer live messages, and resume when the hole is filled", ok: true, why: "You cannot know which symbols were in the lost messages, so all 300 books are suspect. Two milliseconds out of the market is cheap." }
+      - { t: "Pull quotes only in symbols whose later messages refer to an unknown order", why: "Tempting, and it catches lost adds. A lost delete or fill leaves no trace, so ghost orders stay in books you call healthy." }
+      - { t: "Keep quoting with wider spreads, and apply the live messages that arrive meanwhile", why: "Wider is not safe when the direction is unknown. Applying later changes on top of a hole can also hit missing orders." }
+      - { t: "Keep all quotes, because 40 messages among 300 symbols are unlikely to matter", why: "Loss happens in bursts, and bursts happen when prices move. The missing messages are more important than average." }
+    why: "The unit of failure is the sequence, not the symbol. Say the business cost as well: missing 2 ms of trading costs little, while quoting on a wrong book invites the fastest firms to take your worst prices."

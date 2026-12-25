@@ -1,0 +1,339 @@
+id: sd-load-balancing
+track: system-design
+title: Load balancers, gateways and the path of a request
+minutes: 35
+hook: |
+  At 14:02 a database becomes slow. Not down, slow. Every API server checks the database in its health check, so within 20 seconds the load balancer
+  removes 30 of 40 servers. The last ten receive four times their normal traffic and fall over. **A slow query became a total outage, and the part that did it was
+  the one meant to protect you.**
+predict:
+  q: |
+    You run 10 gRPC servers behind a load balancer that balances TCP connections. You have 4 busy client services with one long-lived connection each. How
+    many of your 10 servers do any work? What happens when you add 10 more?
+  a: |
+    At most **4**. The balancer chooses a server once, when the connection opens. Every later call on that connection goes to the same server.
+    Adding servers changes nothing, because no new connections are opened. You need something that balances *requests*, not connections.
+layers:
+  child: |
+    At a big shop, one person stands at the front and says "till three is free, please go there". If a cashier goes for lunch, that person stops
+    sending people to them, but lets the customer who is already paying finish.
+  client: |
+    Your visitors never talk to one particular machine. A traffic director sends each request to a healthy server, so machines can fail or be updated during the working
+    day without anyone noticing. How it decides "healthy" matters a great deal. If that rule is too strict, it can switch off everything at once.
+  engineer: |
+    DNS or anycast chooses a location, a layer 4 balancer spreads connections, and a layer 7 proxy ends TLS and routes each request. The hard parts are
+    the health signal, load information that is already out of date, connection draining, and limiting how much a retry can multiply load.
+diagram:
+  caption: Who decides what on the way in
+  nodes:
+    - { id: user, label: Browser, x: 0, y: 1, kind: actor }
+    - { id: dns, label: DNS, sub: picks a region, x: 0, y: 0, kind: external }
+    - { id: l4, label: L4 balancer, sub: per connection, x: 1, y: 1, kind: service }
+    - { id: l7, label: L7 proxy, sub: "TLS, routes, retries", x: 2, y: 1, kind: service }
+    - { id: gw, label: API gateway, sub: "identity, quotas", x: 3, y: 1, kind: service }
+    - { id: a, label: Server A, x: 4, y: 0, kind: compute }
+    - { id: b, label: Server B, sub: draining, x: 4, y: 1, kind: compute }
+    - { id: c, label: Server C, x: 4, y: 2, kind: compute }
+    - { id: disc, label: Service registry, sub: list of live servers, x: 3, y: 2, kind: store }
+  edges:
+    - { from: user, to: dns, label: name to IP }
+    - { from: user, to: l4, label: TCP connect }
+    - { from: l4, to: l7 }
+    - { from: l7, to: gw }
+    - { from: gw, to: a }
+    - { from: gw, to: b, dashed: true }
+    - { from: gw, to: c }
+    - { from: disc, to: gw, label: live list }
+  steps:
+    - { focus: [user, dns], say: "DNS turns the name into an address, often one near the user. Answers are cached, so DNS is a **slow** way to move traffic away from a broken site." }
+    - { focus: [l4], say: "The layer 4 balancer sees addresses and ports only. It picks a machine per **connection** and passes packets. Cheap, and blind to URLs." }
+    - { focus: [l7], say: "The layer 7 proxy ends TLS and reads HTTP. Now it can route by path, retry a failed call and balance each **request**." }
+    - { focus: [gw], say: "The gateway applies the product rules: who is calling, what they may call, how often. It is often the same software as the proxy, doing a different job." }
+    - { focus: [gw, a, c], say: "It picks between two random servers and takes the one with fewer requests in flight." }
+    - { focus: [b], say: "Server B is being replaced. It gets nothing new, but finishes what it has. This is **draining**." }
+    - { focus: [disc], say: "All of this trusts one list. If the list is stale, a perfect algorithm sends traffic to machines that no longer exist." }
+sections:
+  - h: Layer 4 against layer 7
+    md: |
+      | | Layer 4 | Layer 7 |
+      |---|---|---|
+      | Sees | IP addresses, ports, TCP or UDP | Method, path, headers, sometimes the body |
+      | Chooses a server | Once per connection | Once per request |
+      | Can retry a failed request | No | Yes, if repeating it is safe |
+      | TLS | Usually passes it through | Usually ends it, so it holds the certificate |
+      | Cost | Very low | More CPU and memory |
+
+      Large sites use both: a thin layer 4 tier spreads connections over many layer 7 proxies. HTTP/2 and gRPC put many requests
+      on one connection, so **they need layer 7 balancing or balancing inside the client**. This is the most common reason that "we added pods and nothing
+      changed".
+
+      An API gateway is a layer 7 proxy with product rules: authentication, quotas, versioning. Keep business logic out of it, or each feature will
+      need a change to the one component that everybody shares.
+  - h: Choosing a server with old information
+    md: |
+      **Round robin** is fine when requests cost about the same. When some take 5 ms and some take 5 seconds, a server can collect several
+      slow ones. **Least requests** sends work to the server with the fewest in flight, so it adapts to slow servers and slow requests.
+
+      But "least" has a trap. With 50 proxies, each one sees only its own traffic, or a shared number that is a second old. They all see the same quiet server and
+      all send to it. This is **herding**. The well-known fix is **the power of two choices**: pick two servers at random and use the less busy one. Randomness breaks the herd,
+      and comparing two avoids most bad picks. NGINX (`random two least_conn`) and Envoy (its least-request policy) both offer it.
+
+      A fast-failing server is another trap. If it returns errors in 2 ms, it always has the fewest requests in flight, so it attracts traffic. Track
+      the error rate as well, and eject servers that fail far more than the rest. This is called **outlier detection**.
+    reveal:
+      q: A new server joins with an empty cache and cold code. Least requests sends it a burst at once, because it has zero in flight. What do you change?
+      a: |
+        Use **slow start**: raise the new server's weight from a small value to full over 30 to 60 seconds. If cold requests are very slow, also
+        warm the caches before the server reports that it is ready.
+  - h: Health checks are a control system
+    md: |
+      Ask three separate questions, because each needs a different action.
+
+      1. **Is the process alive?** If not, restart it. Never check a dependency here.
+      2. **Is this server ready for traffic?** If not, stop sending to it. Check things that are *its own* problem: still starting up, shutting down, no memory left.
+      3. **Is a shared dependency healthy?** Put this on a dashboard and an alert. If all servers fail it together, removing servers cannot help.
+
+      As a safety net, use a **panic threshold**. When too many servers look unhealthy, the balancer ignores health and spreads traffic over all of them. Envoy does
+      this below 50 percent healthy by default. The reasoning: if half the fleet fails at once, the check is more likely to be wrong than the fleet.
+  - h: Leaving without dropping anyone
+    md: |
+      A deploy replaces servers all day long, so draining matters more than failover. The server must *report not ready first*, keep serving while the news spreads,
+      and only then close. In Kubernetes, the endpoint update and the stop signal travel at the same time, so a process that exits immediately can
+      still receive new connections for a moment. A short pause before shutdown covers that gap.
+
+      Long-lived connections need extra care. If one proxy with 200,000 WebSockets restarts, 200,000 clients reconnect. Tell clients to reconnect after a **random** delay, and close
+      connections in small groups.
+  - h: Retries multiply
+    md: |
+      If the client, the gateway and the service each try three times, one user click can become `3 × 3 × 3 = 27` database calls, exactly when the database is struggling. Rules
+      that hold up:
+
+      - Retry at **one** layer, usually the one closest to the failure that can still choose another server.
+      - Retry only when repeating is safe. A timed-out POST may already have worked.
+      - Set a **retry budget**, for example at most 10 percent extra requests, so that retries stop when everything is failing.
+      - Make timeouts shrink as you go inward. If the gateway gives up after 2 seconds, a service that waits 10 seconds is working for nobody.
+real:
+  name: "Slack, 12 May 2020"
+  md: |
+    Slack ran HAProxy in front of its web servers. HAProxy held a fixed number of server **slots**, and a helper program kept the slots in step with the list of live
+    machines. That day the web tier scaled up beyond the number of slots. The helper could not find an empty slot for new machines and exited early, before it
+    released slots of machines that had gone. The list grew stale for hours and nobody noticed, because the older machines were still working. When traffic fell in the
+    afternoon and those older machines were switched off, HAProxy was left pointing mostly at servers that no longer existed. Users could not connect for 48 minutes.
+    A rolling restart of HAProxy fixed it. **The fault was hours old. The routine scale-down only revealed it.**
+numbers:
+  - { n: 3 × 3 × 3 = 27, what: calls caused by one click when three layers each try three times }
+  - { n: "2 random choices", what: enough to avoid most badly loaded servers without herding }
+  - { n: "50%", what: "Envoy's default panic threshold: below this share of healthy hosts, it ignores health" }
+say: |
+  "A request passes DNS, a layer 4 balancer that spreads connections, and a layer 7 proxy that ends TLS and picks a server per request. I would use least requests with two random
+  choices, because request costs vary and the load information is always a little old. The part I am most careful about is health checks. The readiness check covers only that server's own state. If it checks
+  the shared database, one slow database removes the whole fleet, so I also want a panic threshold. For deploys, a server reports not ready, waits for the balancer to
+  notice, finishes its requests and then exits. And I allow retries at one layer with a budget, because three layers with three tries each can turn one click into 27 database calls."
+traps:
+  - "Putting a database check into the liveness probe. A slow database then restarts every healthy server."
+  - "Balancing gRPC with a TCP load balancer and wondering why new pods stay idle."
+  - "Trusting the first address in `X-Forwarded-For`. The caller can write anything there."
+  - "Using sticky sessions to hide state kept in server memory. The state disappears with the server."
+cards:
+  - { q: "Why does gRPC need layer 7 or client-side balancing?", a: "It keeps one long-lived connection for many requests. A layer 4 balancer picks a server only once per connection." }
+  - { q: "What is the power of two choices, and why not always pick the least busy?", a: "Pick two servers at random, use the less busy one. With old load data, everybody picks the same \"least busy\" server and overloads it." }
+  - { q: "What should a readiness check not include?", a: "Shared dependencies. If they fail, every server fails the check together." }
+  - { q: "What is a panic threshold?", a: "When too few servers look healthy, the balancer ignores health and uses them all." }
+  - { q: "What is the first step of a graceful shutdown?", a: "Report not ready, and keep serving until the balancer has noticed." }
+  - { q: "How do you stop retry storms?", a: "Retry at one layer, only when safe, and within a budget such as 10% extra requests." }
+links:
+  - { t: "Slack: A Terrible, Horrible, No-Good, Very Bad Day", u: "https://slack.engineering/a-terrible-horrible-no-good-very-bad-day-at-slack/" }
+  - { t: "NGINX upstream module", u: "https://nginx.org/en/docs/http/ngx_http_upstream_module.html" }
+games:
+  - id: health-cascade
+    type: sim
+    title: "Incident: the balancer removes everyone"
+    level: 5
+    role: On-call engineer
+    prompt: "14:03. The API returns errors to most users. Each step takes real minutes."
+    meters:
+      - { id: cap, label: Serving capacity, start: 25 }
+      - { id: trust, label: Customer trust, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "30 of 40 API servers are marked unhealthy. The other 10 are at 100% CPU. No deploy today. What do you do first?"
+        choices:
+          - { t: "Read what the health check does and why it fails", to: s2, fx: { trust: -4 }, say: "`/health` runs a database query with a 1-second timeout. The removed servers sit at 5% CPU and look fine." }
+          - { t: "Restart the 30 unhealthy servers", to: s1b, fx: { trust: -15 }, say: "They start, run the same health check, and are removed again." }
+          - { t: "Add 40 servers so the survivors get help", to: s1b, fx: { trust: -15 }, say: "They boot in four minutes. None passes its first health check." }
+      s1b:
+        text: "Capacity has not moved. New and restarted servers fail in the same way. What does that tell you?"
+        choices:
+          - { t: "The servers are not the problem. Look at what the check depends on", to: s2, fx: { trust: 2 }, say: "`/health` queries the database with a 1-second timeout. Database p99 is 1.4 seconds." }
+          - { t: "The new image must be bad. Roll back to last week's version", to: s1c, fx: { trust: -20 }, say: "Eleven minutes later, last week's version fails the same check." }
+      s1c:
+        text: "Old code, new servers and restarted servers all fail. The team lead asks what they have in common."
+        choices:
+          - { t: "\"The health check, and the database behind it\"", to: s2, fx: { trust: 2 }, say: "The check has a 1-second timeout and the database answers in 1.4 seconds." }
+          - { t: "\"Probably the network. I will open a ticket with the cloud provider\"", to: dead, fx: { trust: -35 }, say: "They reply in 40 minutes that the network is healthy. So were your servers." }
+      s2:
+        text: "The servers are healthy, but the database is slow, and 30 machines are idle because of a rule. How do you get capacity back now?"
+        choices:
+          - { t: "Point the balancer at a check that tests only the process itself", to: s3, fx: { cap: 60, trust: 5 }, say: "All 40 servers are back in 30 seconds. Most requests succeed, slowly." }
+          - { t: "Fail over the database to its replica", to: s2b, fx: { cap: -10, trust: -15 }, say: "Writes stop for 60 seconds. The replica gets the same queries, and is just as slow." }
+      s2b:
+        text: "The new primary has a cold cache and p99 is 1.9 seconds. Servers are still being removed."
+        choices:
+          - { t: "Change the balancer to the process-only check", to: s3, fx: { cap: 55 }, say: "The fleet returns. You lost five minutes and one good database cache." }
+          - { t: "Raise the health check timeout to 10 seconds and leave the rest", to: s3, fx: { cap: 40, trust: -5 }, say: "It works today. The same trap is still set, only with a longer fuse." }
+      s3:
+        text: "40 servers serve traffic, but the database gets three times its normal query rate. The gateway tries every timed-out call three times. What next?"
+        choices:
+          - { t: "Turn gateway retries off and pause the heaviest report endpoint", to: s4, fx: { cap: 15, trust: 5 }, say: "Query rate falls to a third. Someone finds the start of it all: one unindexed report from a new customer." }
+          - { t: "Raise the gateway timeout from 2 to 30 seconds so that calls can finish", to: slow, fx: { cap: -40, trust: -20 }, say: "Every worker now waits up to 30 seconds. Requests queue behind them, and even cheap endpoints time out." }
+      s4:
+        text: "It is stable. In the review, what do you propose so that this cannot repeat?"
+        choices:
+          - { t: "Separate alive, ready and dependency checks, set a panic threshold, and test by slowing the database on purpose", to: win, fx: { cap: 5, trust: 10 }, say: "In the test, the database is slow, an alert fires, and no server is removed." }
+          - { t: "Remove health checks from the balancer, since they caused the outage", to: half, fx: { trust: -10 }, say: "Two weeks later one server hangs, and 1 in 40 requests fails for three hours." }
+      win: { text: "You restored capacity, removed the multiplier, and then proved the fix under the original condition.", end: win }
+      half: { text: "The outage ended, but the lesson was wrong. The check asked the wrong question. Having no check asks nothing.", end: partial }
+      slow: { text: "Longer waits hold more work in flight (rate × time). You turned a slow database into a frozen fleet.", end: fail }
+      dead: { text: "Three different kinds of server failed the same check. The common factor was visible from the start.", end: fail }
+    why: "When everything fails a check together, suspect the check or something shared. Restore capacity first, then cut the retries that multiply load, then find the slow query."
+  - id: grpc-hot-pod
+    type: choice
+    title: Twenty pods, three of them on fire
+    level: 4
+    prompt: |
+      An internal gRPC service runs on 20 pods behind a layer 4 load balancer. Three client services call it. Three pods are at 95 percent CPU, and the other 17 are almost idle.
+      The team doubled the pods to 40 and nothing changed. What is the best fix?
+    options:
+      - { t: "Balance per request: use a layer 7 proxy, or let the gRPC client spread calls over a list of pods", ok: true, why: "Each client holds one connection, so three pods get everything. Choosing a pod for each call spreads the load at once." }
+      - { t: "Switch the layer 4 balancer from round robin to least connections, so that idle pods get chosen", why: "It only chooses when a connection opens. The three connections already exist and stay where they are." }
+      - { t: "Turn on sticky sessions, so that each client keeps a warm cache on the pod that it already uses", why: "Traffic is already as sticky as it can be. That is the fault." }
+      - { t: "Scale on CPU with a lower target, so that new pods arrive before the busy ones reach their limit", why: "New pods receive no connections, whatever triggers them. The team has already shown this by doubling." }
+    why: "Ask what the balancer is counting. With HTTP/2 and gRPC, one connection can carry thousands of requests a second. Closing connections after a maximum age helps a little, but it spreads three connections over three *other* pods."
+  - id: spoofed-ip
+    type: bug
+    title: The rate limiter that never triggers
+    level: 5
+    lang: typescript
+    prompt: |
+      Requests pass a CDN, then your own proxy, then this service. Each of the two **appends** the address it received the connection from to `X-Forwarded-For`. Nobody can reach the service directly. An
+      attacker sends 5,000 login attempts a minute from one machine and is never limited. Which line lets them?
+    code: |
+      const TRUSTED_HOPS = 2
+      const LIMIT = 20
+
+      export async function loginGuard(req: Request, redis: Redis) {
+        const chain = (req.headers.get('x-forwarded-for') ?? '').split(',').map(s => s.trim())
+        if (chain.length < TRUSTED_HOPS) return deny(400)
+        const clientIp = chain[0]
+        const key = `login:${clientIp}:${Math.floor(Date.now() / 60_000)}`
+        const count = await redis.incr(key)
+        if (count === 1) await redis.expire(key, 120)
+        return count > LIMIT ? deny(429) : allow()
+      }
+    bug: "  const clientIp = chain[0]"
+    fix: |
+      Count from the right, because only the entries added by your own hops can be trusted:
+      ```typescript
+      const clientIp = chain[chain.length - TRUSTED_HOPS]
+      ```
+    why: |
+      The attacker sends `X-Forwarded-For: 1.2.3.4` with a new random value each time. The CDN appends the attacker's real address, and your proxy appends the CDN's. The header
+      arrives as `random, attacker, cdn`. Position 0 is whatever the attacker typed, so every attempt gets a fresh counter. The second entry from the right was written by the CDN, which saw the
+      real connection. Better still, have the edge overwrite the header instead of appending to it.
+    hint: Write down the header that arrives when the client has already sent one.
+  - id: drain-order
+    type: order
+    title: Replace a server without one dropped request
+    level: 4
+    prompt: "A server gets a stop signal during a rolling deploy. It must keep serving through steps in which the balancer may still send to it. Order the steps."
+    items:
+      - "The server receives the stop signal and starts to answer its readiness check with \"not ready\""
+      - "The balancer sees the failed check and removes the server from its list"
+      - "The server waits a few more seconds, in case one proxy still has the old list"
+      - "The server closes its listening socket, so that no new connection can arrive"
+      - "It finishes the requests that are still in progress, up to a deadline"
+      - "It closes its database pool and flushes its logs"
+      - "The process exits"
+    why: "The tempting mistake is to close the socket first. Until the balancer has acted, new connections still arrive and are refused. The database pool must stay open until the last request has finished, because those requests use it."
+  - id: smooth-wrr
+    type: code
+    title: Smooth weighted round robin
+    level: 4
+    prompt: |
+      NGINX spreads weighted servers *smoothly*. With weights 5, 1, 1 it does not send five requests in a row to the first server. For each request:
+
+      1. Add every server's weight to its running score (scores start at 0).
+      2. Pick the server with the highest score. On a tie, the lowest index wins.
+      3. Subtract the **total** weight from the picked server's score.
+
+      Write `pickSequence(weights, n)` that returns the chosen index for each of `n` requests. A server with weight 0 is draining and gets nothing. If all weights are 0, return `[]`.
+    fn: pickSequence
+    starter: |
+      function pickSequence(weights, n) {
+        // return an array of n server indexes
+        return []
+      }
+    tests:
+      - { in: [[5, 1, 1], 7], out: [0, 0, 1, 0, 2, 0, 0] }
+      - { in: [[1, 1], 4], out: [0, 1, 0, 1] }
+      - { in: [[3, 1], 4], out: [0, 0, 1, 0] }
+      - { in: [[2, 0, 1], 6], out: [0, 2, 0, 0, 2, 0] }
+      - { in: [[0, 0], 3], out: [] }
+      - { in: [[7], 3], out: [0, 0, 0] }
+      - { in: [[4, 3, 2, 1], 10], out: [0, 1, 2, 0, 1, 3, 0, 2, 1, 0] }
+      - { in: [[1, 2], 0], out: [] }
+    solution: |
+      function pickSequence(weights, n) {
+        const total = weights.reduce((a, b) => a + b, 0)
+        if (total === 0) return []
+        const score = weights.map(() => 0)
+        const out = []
+        for (let r = 0; r < n; r++) {
+          let best = 0
+          for (let i = 0; i < weights.length; i++) {
+            score[i] += weights[i]
+            if (score[i] > score[best]) best = i
+          }
+          score[best] -= total
+          out.push(best)
+        }
+        return out
+      }
+    python: |
+      def pickSequence(weights, n):
+          total = sum(weights)
+          if total == 0:
+              return []
+          score = [0] * len(weights)
+          out = []
+          for _ in range(n):
+              for i, w in enumerate(weights):
+                  score[i] += w
+              best = max(range(len(weights)), key=lambda i: score[i])
+              score[best] -= total
+              out.append(best)
+          return out
+    hints:
+      - "Keep one running score per server between requests. Do not reset it."
+      - "After you add all the weights, the scores sum to the total weight. After you subtract, they sum to zero."
+      - "Use a strict `>` when you compare, so that the lower index wins a tie."
+    complexity: "O(n × servers) time, O(servers) space besides the output"
+    say: "Each server earns credit equal to its weight every round, and the winner pays the total. So over one full cycle each server is picked exactly weight times, but the picks are spread out. A drained server has weight zero, never earns credit, and so is never the highest."
+    why: "Simple weighted round robin sends bursts: five in a row to the big server. Smoothing keeps the same proportions without the bursts. Draining becomes a weight change, not a special case."
+  - id: reconnect-storm
+    type: estimate
+    title: Survive the reconnect storm
+    level: 4
+    prompt: |
+      Ten proxies hold **2 million** WebSocket connections, spread evenly. One proxy dies. Its clients all reconnect, spread evenly over **5 seconds**. A full TLS handshake costs **1.5 ms** of CPU
+      time. How many CPU cores are fully busy with handshakes during those 5 seconds?
+    calc: "2000000/10/5*0.0015"
+    answer: 60
+    unit: cores
+    within: 1.3
+    steps:
+      - "Clients on the dead proxy: `2,000,000 / 10 = 200,000`."
+      - "Reconnect rate: `200,000 / 5 = 40,000` a second."
+      - "CPU: `40,000 × 0.0015 s = 60` seconds of CPU work per second, which is 60 cores."
+    why: "The nine survivors need about 7 spare cores each, or their existing users suffer as well. If the clients wait a random time of up to 60 seconds, the need falls to 5 cores in total. The cheapest fix is a line of client code, but it must ship before the incident."

@@ -1,0 +1,481 @@
+id: dsa-heaps-intervals
+track: dsa
+title: Heaps, intervals and top-k
+minutes: 40
+hook: |
+  An interviewer gives you 200,000 training jobs and 500 GPUs. "Assign each job to the lowest-numbered free GPU. If none is free, it waits."
+  You sort the jobs and scan all 500 GPUs for each one. That is 100 million steps, and it probably passes.
+  Then she asks: "Now there are 50,000 GPUs. What is the *one question* your loop keeps asking?" You keep asking for a minimum, and you throw the answer away each time.
+predict:
+  q: |
+    You must keep the 100 largest numbers from a stream of one billion. You use a heap that never holds more than 100 numbers. Should it be a
+    min-heap or a max-heap, and why?
+  a: |
+    A **min-heap**. When a new number arrives, only one question matters: *does it beat the weakest of my current 100?* A min-heap keeps
+    that weakest number at the root, so most arrivals cost one comparison. A max-heap would show you the strongest, which you never need to remove.
+layers:
+  child: |
+    Ten children stand on a stage because they jumped highest. A new child jumps. You do not compare the new child with all ten. You only
+    look at the lowest jumper on the stage. If the new child jumped higher, they swap. So you always keep that one child at the front.
+  client: |
+    Many of your systems need "the next most urgent thing": the next job, the next payment to retry, the ten slowest pages. Sorting
+    everything again after each change is slow. We keep the work half-sorted, so the most urgent item is always ready and a new item costs almost nothing.
+  engineer: |
+    A binary heap gives O(1) access to the minimum and O(log n) push and pop, but no order beyond that. Interval problems become easy when you
+    sort by one end and use a heap to track the other. Top-k uses a bounded heap of the opposite kind, in O(n log k) time and O(k) memory.
+diagram:
+  caption: "Scheduling with two heaps: one answers \"which GPU?\", the other \"when?\""
+  nodes:
+    - { id: jobs, label: Jobs by submit time, x: 0, y: 1, kind: queue }
+    - { id: loop, label: Scheduler loop, x: 2, y: 1, kind: compute }
+    - { id: free, label: Free heap, sub: ordered by GPU id, x: 4, y: 0, kind: store }
+    - { id: busy, label: Busy heap, sub: "ordered by (finish, id)", x: 4, y: 2, kind: store }
+    - { id: out, label: Assignments, x: 2, y: 3, kind: external }
+  edges:
+    - { from: jobs, to: loop, label: next job }
+    - { from: busy, to: free, label: finished, dashed: true }
+    - { from: free, to: loop, label: lowest id }
+    - { from: loop, to: busy, label: push finish time }
+    - { from: loop, to: out, label: "GPU, start" }
+  steps:
+    - { focus: [jobs, loop], say: "Take the next job. Jobs are sorted by submit time, so time only moves forward." }
+    - { focus: [busy, free], say: "Pop every GPU whose finish time is at or before now, and push its id into the free heap. Each finish is moved once." }
+    - { focus: [free, loop], say: "If the free heap has something, its root is the lowest free id. The job starts now." }
+    - { focus: [busy, loop], say: "If nothing is free, jump the clock to the root of the busy heap. No loop over empty minutes." }
+    - { focus: [loop, busy, out], say: "Record the start, then push `(start + duration, id)`. Every job costs O(log GPUs)." }
+sections:
+  - h: What a heap promises, and what it does not
+    md: |
+      A binary heap is an array. The parent of index `i` is `(i − 1) // 2`. The only promise is that **no child is smaller than its parent**.
+      So the root is the minimum. The rest is only partly ordered, and reading the array from left to right is not sorted order.
+
+      | Operation | Cost | Why |
+      |---|---|---|
+      | Read the minimum | O(1) | It is the root |
+      | Push, pop | O(log n) | One path between root and leaf |
+      | Build from n items | O(n) | Most nodes are near the bottom and hardly move |
+      | Find or delete any other item | O(n) | There is no order to search with |
+
+      The last row causes trouble in real systems: a job is cancelled, or a price changes. You have two choices. Keep a map from item to
+      array index and repair the heap, or use **lazy deletion**: push the new version, leave the old one, and drop stale entries when they reach the root.
+      The heap can grow with the number of updates, so rebuild it when stale entries dominate.
+    reveal:
+      q: "Building a heap by calling push n times costs O(n log n). Why does heapify cost only O(n)?"
+      a: |
+        Heapify sifts items *down*, starting from the last parent. Half of the nodes are leaves and move 0 levels, a quarter move at most 1, an eighth at most 2.
+        The sum `n/4 × 1 + n/8 × 2 + n/16 × 3 + ...` is at most `n`. Repeated push sifts *up*, where the many nodes near the bottom have the longest path.
+  - h: "Top-k: choose the tool from the constraint"
+    md: |
+      | Situation | Tool | Cost |
+      |---|---|---|
+      | Stream, or data larger than memory | Heap of size k, opposite kind | O(n log k), memory k |
+      | All in memory, order inside the top k does not matter | Quickselect | O(n) expected, worst case O(n²) |
+      | You need everything ranked anyway | Sort | O(n log n) |
+      | Top k across 50 machines | Local top k on each, then merge | sends 50 × k items |
+
+      The last row has a condition. It is exact only if each item lives **completely on one machine**, or if you rank single events. If the *count* of a search term is split over
+      machines, a term can be 11th everywhere and first in total. Partition by key first.
+
+      For random arrival order, item number `i` enters the top k with probability `k / i`. So the heap changes only about `k × (1 + ln(n / k))` times.
+      In sorted ascending order it changes on **every** item. Say which case you assume.
+  - h: "Intervals: which end do you sort by?"
+    md: |
+      Two half-open intervals `[a, b)` and `[c, d)` overlap when `a < d and c < b`. After you agree on that, the goal decides the sort:
+
+      - **Merge overlapping ranges**: sort by *start*. Keep one current range and extend its end with `max`, because a range can sit inside another.
+      - **Keep the largest number of non-overlapping ranges**: sort by *end*. Take each range that starts at or after the last end you kept.
+      - **How many are active at once**: sort by start with a heap of ends, or sweep over separate `+1` and `−1` events.
+
+      In a sweep, ties decide correctness. For half-open ranges, process ends **before** starts at the same time, otherwise a meeting that
+      ends at 10:00 clashes with one that starts at 10:00. For closed ranges, do the reverse. Ask the interviewer which one applies.
+    reveal:
+      q: "Why does sorting by end give the most non-overlapping ranges?"
+      a: |
+        Use an exchange argument. Take any best answer and look at its first range. Replace it with the range that ends earliest overall. It ends no later, so
+        it cannot clash with the rest. The answer is just as large and now agrees with the greedy choice. Repeat for the remaining ranges.
+        Sorting by start fails on one long range that begins first and blocks ten short ones.
+  - h: The two-heap simulation
+    md: |
+      ```python
+      free, busy = list(range(n)), []                # range is already a valid heap
+      for submit, duration in jobs:                  # sorted by submit
+          while busy and busy[0][0] <= submit:
+              heappush(free, heappop(busy)[1])
+          if free:
+              start, gpu = submit, heappop(free)
+          else:
+              start, gpu = heappop(busy)             # jump to the next finish
+          heappush(busy, (start + duration, gpu))
+      ```
+
+      **Invariant**: after the `while` loop, `free` holds exactly the GPUs that are idle at `submit`. Each job pushes and pops a constant number of times,
+      so the total is O(n log g). The time jump matters: if durations reach a billion, a loop over each time unit never ends.
+
+      Watch the tuple in Python. `(finish, job)` compares `job` when finish times are equal, and raises an error if jobs are dictionaries. Put a unique number in the middle.
+  - h: Merging k sorted sources
+    md: |
+      Put the head of each source in a heap. Pop the smallest, then push the next item **from the same source**. The heap holds k items, so N items cost
+      O(N log k). Databases use this to merge sorted runs that do not fit in memory. The same loop solves harder questions, because the heap always
+      shows one current item per source: its root is the smallest, and you can track the largest in one variable.
+real:
+  name: Timers in the Go runtime
+  md: |
+    Every `time.Sleep`, ticker and network deadline in a Go program is an entry in a heap ordered by the time it should fire. Up to Go 1.13 the runtime had
+    64 shared timer buckets. From Go 1.14 each scheduler processor owns its heap, which removes most lock contention. Two details in `runtime/time.go`
+    (read in December 2026) are good interview material. The heap is **4-ary**, not binary: the tree is half as deep, so a push does fewer steps. And stopping a timer
+    inside the heap does not dig it out. The timer is marked as a "zombie", and marked timers are cleaned up later. That is lazy deletion in production.
+numbers:
+  - { n: "O(n)", what: "to build a heap from an unordered array" }
+  - { n: "k(1 + ln(n/k))", what: "expected heap insertions for top-k in random order" }
+  - { n: "about 1,700", what: "insertions for the top 100 of one billion random items" }
+say: |
+  "The loop keeps asking for the earliest finish time, so that is a heap. I sort jobs by submit time and keep two heaps: free GPUs by id, and busy
+  GPUs by finish time and id. For each job I first release every GPU that finished by now. If one is free, I take the lowest id. If not, I
+  jump the clock to the earliest finish. Each job does a constant number of heap operations, so it is n log g. The cases I would check are a job that arrives
+  exactly when a GPU finishes, two GPUs that finish together, and very long durations."
+traps:
+  - "Using a max-heap of all n items for the top k. It works, but it needs O(n) memory and fails on a stream."
+  - "Merging intervals with `end = next.end`. A short range inside a long one then shrinks the result. Use `max`."
+  - "Removing a cancelled item from the middle of a heap with `list.remove`. That is O(n), and it breaks the heap order as well."
+  - "Not asking whether an interval that ends at 10 overlaps one that starts at 10."
+cards:
+  - { q: "Which heap keeps the k largest items of a stream, and what is at its root?", a: "A min-heap of size k. The root is the weakest item kept, so it is the one to beat." }
+  - { q: "You want the most non-overlapping intervals. Which end do you sort by?", a: "By end. The range that finishes earliest leaves the most room for the rest." }
+  - { q: "How do you delete an item from the middle of a heap without an index?", a: "Lazy deletion: mark it stale, and pop stale items in a loop when they reach the root." }
+  - { q: "Half-open ranges in a sweep: at the same time, which event goes first?", a: "Ends before starts, so that touching ranges do not count as overlapping." }
+  - { q: "What is the cost of merging N items from k sorted sources?", a: "O(N log k) time and O(k) memory for the heap." }
+  - { q: "When is merging the local top k of each machine wrong?", a: "When one key's count is split across machines. Partition by key first." }
+links:
+  - { t: "Python heapq: priority queue notes and lazy deletion", u: "https://docs.python.org/3/library/heapq.html" }
+  - { t: "Go runtime timers, source", u: "https://go.dev/src/runtime/time.go" }
+games:
+  - id: sort-key-and-structure
+    type: match
+    title: "Which sort, and which heap?"
+    level: 5
+    prompt: "All intervals are half-open. Match each goal to the leanest method that is always correct."
+    pairs:
+      - { l: "Smallest number of rooms so that no two meetings in a room overlap", r: "Sort by start, min-heap of end times, report its largest size" }
+      - { l: "Fewest meetings to cancel so that one room is enough", r: "Sort by end, keep a meeting if it starts at or after the last kept end" }
+      - { l: "Merge overlapping maintenance windows into disjoint ones", r: "Sort by start, extend the current end with max" }
+      - { l: "For each time t in a sorted list, the active alert with the highest severity", r: "Sort by start, max-heap of (severity, end), drop expired roots lazily" }
+      - { l: "Median of all latencies seen so far, after each new value", r: "Max-heap of the lower half and min-heap of the upper half" }
+      - { l: "The 100 slowest requests today, from a stream", r: "Min-heap that never holds more than 100 items" }
+    decoys: ["Sort by start, keep a meeting if it starts at or after the last kept end", "Max-heap that never holds more than 100 items"]
+    why: |
+      Ask which question the loop repeats. Rooms: "which meeting ends first?" Severity: "who is the worst that is still active?" An expired alert deep in that heap is harmless until it reaches the root.
+      The decoys fail in easy cases: one long early meeting blocks many short ones, and a max-heap shows the item that you want to keep.
+    hint: "For the severity task, what must be at the root: the end time or the severity?"
+  - id: heap-insertions
+    type: estimate
+    title: How often does the top 100 change?
+    level: 4
+    prompt: |
+      One billion numbers arrive in **random order**. You keep the 100 largest in a min-heap of size 100. How many numbers are ever inserted into the heap,
+      including the first 100? (`ln(10^7) ≈ 16.1`)
+    calc: "100*(1 + Math.log(1e9/100))"
+    answer: 1712
+    unit: insertions
+    within: 1.3
+    steps:
+      - "The first 100 items always enter: `100`."
+      - "Item number `i` enters if it is among the 100 largest of the first `i`. In random order that has probability `100 / i`."
+      - "Sum `100 / i` from 101 to one billion: about `100 × ln(10^9 / 100) = 100 × 16.1 = 1,612`."
+      - "Total: about `1,712`."
+    why: "The other numbers, almost a billion, cost one comparison with the root. So in practice top-k costs about n comparisons, and `log k` hardly matters. The bad case is ascending data, where every item enters."
+    hint: "What is the chance that the millionth number is among the 100 largest so far?"
+  - id: stale-price
+    type: bug
+    title: The price that came back
+    level: 4
+    lang: python
+    prompt: |
+      This class returns the cheapest item while prices change. It passes tests in which each price changes once. In production it sometimes returns a price
+      that was replaced hours ago. Which line is at fault?
+    code: |
+      class Cheapest:
+          def __init__(self):
+              self.price = {}
+              self.heap = []
+
+          def update(self, item, price):
+              self.price[item] = price
+              heappush(self.heap, (price, item))
+
+          def get(self):
+              if self.heap and self.price[self.heap[0][1]] != self.heap[0][0]:
+                  heappop(self.heap)
+              return self.heap[0] if self.heap else None
+    bug: "        if self.heap and self.price[self.heap[0][1]] != self.heap[0][0]:"
+    fix: |
+      ```python
+      while self.heap and self.price[self.heap[0][1]] != self.heap[0][0]:
+      ```
+    why: |
+      Set A to 1, then 2, then 9, and B to 4. The heap holds `(1, A)`, `(2, A)`, `(4, B)`, `(9, A)`. The `if` removes only `(1, A)` and returns `(2, A)`, which is stale.
+      Lazy deletion needs a loop. It is still O(log n) amortised, because each pushed entry is popped at most once.
+    hint: "How many stale entries can sit on top of each other?"
+  - id: two-gpus-trace
+    type: trace
+    title: Two GPUs and five jobs
+    level: 4
+    prompt: "Follow the two-heap scheduler by hand. The lowest free GPU id wins, and waiting jobs are served in order."
+    setup: |
+      There are two GPUs, 0 and 1. Jobs are `(submit, duration)`, in this order:
+
+      `A (0, 10)`, `B (1, 5)`, `C (2, 7)`, `D (3, 4)`, `E (13, 2)`
+    steps:
+      - { q: "A and B have been assigned. Write the busy heap's root as finish,gpu.", a: ["6,1", "(6,1)", "6, 1", "(6, 1)"], why: "A runs on GPU 0 until 10. B runs on GPU 1 from 1 to 6. The smallest finish is `(6, 1)`." }
+      - { q: "C is submitted at 2. When does it start?", a: ["6"], why: "Nothing is free at 2, so the clock jumps to the earliest finish, which is 6." }
+      - { q: "When does C finish?", a: ["13"], why: "It starts at 6 and runs for 7. The heap now holds `(10, 0)` and `(13, 1)`." }
+      - { q: "D is submitted at 3. Which GPU does it get?", a: ["0", "gpu 0"], why: "At time 3 nothing is free. The earliest finish is now GPU 0 at 10, not GPU 1, because C already took that slot." }
+      - { q: "When does D finish?", a: ["14"], why: "It runs from 10 to 14." }
+      - { q: "E is submitted at 13. Which GPU does it get?", a: ["1", "gpu 1"], why: "GPU 1 finishes C at 13, so it is free at 13. GPU 0 is busy until 14. If you release only GPUs with a finish *before* 13, E waits for no reason." }
+      - q: "A candidate checks only 'is the earliest GPU free now?' and moves time forward by one unit when it is not. What is the main problem?"
+        a: ["The running time depends on the durations"]
+        options: ["The running time depends on the durations", "Jobs start one unit too late", "GPU ids are assigned in the wrong order", "The heap can grow beyond the number of GPUs"]
+        why: "The answers are the same, but a wait of a billion units needs a billion steps. Jump directly to the next event."
+    why: "The busy heap includes the future: C's slot is booked before it starts. That is why each job can be decided at once, in submit order."
+  - id: assign-gpus
+    type: code
+    title: Assign jobs to the lowest free GPU
+    level: 4
+    prompt: |
+      There are `n` GPUs, numbered from 0. `jobs[i] = [submit, duration]`, sorted by `submit`, with `duration ≥ 1`. Handle the jobs in the given order:
+
+      - If GPUs are free at `submit`, use the one with the **lowest id** and start at once. A GPU that finishes at time `t` is free at `t`.
+      - Otherwise wait for the GPU that finishes first. If several finish together, use the lowest id.
+
+      Return `[gpu, start]` for every job. There may be 200,000 jobs, 50,000 GPUs, and durations up to a billion. A `MinHeap` is provided.
+    fn: assignGpus
+    starter: |
+      class MinHeap {
+        constructor(less) { this.a = []; this.less = less }
+        get size() { return this.a.length }
+        peek() { return this.a[0] }
+        push(x) {
+          const a = this.a; let i = a.push(x) - 1
+          while (i > 0) {
+            const p = (i - 1) >> 1
+            if (!this.less(a[i], a[p])) break
+            ;[a[i], a[p]] = [a[p], a[i]]; i = p
+          }
+        }
+        pop() {
+          const a = this.a, top = a[0], last = a.pop()
+          if (a.length) {
+            a[0] = last
+            for (let i = 0; ;) {
+              let m = i
+              for (const c of [2 * i + 1, 2 * i + 2]) if (c < a.length && this.less(a[c], a[m])) m = c
+              if (m === i) break
+              ;[a[i], a[m]] = [a[m], a[i]]; i = m
+            }
+          }
+          return top
+        }
+      }
+
+      // n: number, jobs: [submit, duration][]
+      function assignGpus(n, jobs) {
+        return []
+      }
+    tests:
+      - {"in": [2, [[0, 10], [1, 5], [2, 7], [3, 4]]], "out": [[0, 0], [1, 1], [1, 6], [0, 10]]}
+      - {"in": [3, [[1, 20], [2, 10], [3, 5], [4, 9], [6, 8]]], "out": [[0, 1], [1, 2], [2, 3], [2, 8], [1, 12]]}
+      - {"in": [1, [[0, 3], [1, 3], [20, 1]]], "out": [[0, 0], [0, 3], [0, 20]]}
+      - {"in": [2, [[0, 5], [0, 5], [1, 2], [1, 2]]], "out": [[0, 0], [1, 0], [0, 5], [1, 5]]}
+      - {"in": [2, [[0, 5], [5, 1], [5, 1]]], "out": [[0, 0], [0, 5], [1, 5]]}
+      - {"in": [4, [[0, 1]]], "out": [[0, 0]]}
+      - {"in": [3, []], "out": []}
+      - {"in": [3, [[0, 1000000000], [0, 4], [0, 4], [1, 1], [4, 1]]], "out": [[0, 0], [1, 0], [2, 0], [1, 4], [2, 4]]}
+      - {"in": [4, [[1, 3], [3, 1], [3, 9], [3, 6], [3, 9], [3, 1], [3, 7], [5, 2], [5, 2], [7, 1], [7, 4], [7, 7], [7, 4], [7, 9], [7, 5], [9, 3], [9, 5], [9, 2], [9, 6], [9, 9], [9, 1], [9, 8], [11, 6], [13, 8]]], "out": [[0, 1], [1, 3], [2, 3], [3, 3], [0, 4], [1, 4], [1, 5], [3, 9], [3, 11], [1, 12], [2, 12], [0, 13], [1, 13], [3, 13], [2, 16], [1, 17], [0, 20], [1, 20], [2, 21], [1, 22], [3, 22], [3, 23], [0, 25], [2, 27]]}
+    solution: |
+      class MinHeap {
+        constructor(less) { this.a = []; this.less = less }
+        get size() { return this.a.length }
+        peek() { return this.a[0] }
+        push(x) {
+          const a = this.a; let i = a.push(x) - 1
+          while (i > 0) {
+            const p = (i - 1) >> 1
+            if (!this.less(a[i], a[p])) break
+            ;[a[i], a[p]] = [a[p], a[i]]; i = p
+          }
+        }
+        pop() {
+          const a = this.a, top = a[0], last = a.pop()
+          if (a.length) {
+            a[0] = last
+            for (let i = 0; ;) {
+              let m = i
+              for (const c of [2 * i + 1, 2 * i + 2]) if (c < a.length && this.less(a[c], a[m])) m = c
+              if (m === i) break
+              ;[a[i], a[m]] = [a[m], a[i]]; i = m
+            }
+          }
+          return top
+        }
+      }
+
+      function assignGpus(n, jobs) {
+        const free = new MinHeap((x, y) => x < y)
+        const busy = new MinHeap((x, y) => x[0] !== y[0] ? x[0] < y[0] : x[1] < y[1])   // [finish, gpu]
+        for (let g = 0; g < n; g++) free.push(g)
+        const out = []
+        for (const [submit, duration] of jobs) {
+          while (busy.size && busy.peek()[0] <= submit) free.push(busy.pop()[1])
+          let start = submit, gpu
+          if (free.size) gpu = free.pop()
+          else [start, gpu] = busy.pop()
+          busy.push([start + duration, gpu])
+          out.push([gpu, start])
+        }
+        return out
+      }
+    python: |
+      from heapq import heappush, heappop
+
+      def assignGpus(n, jobs):
+          free, busy, out = list(range(n)), [], []
+          for submit, duration in jobs:
+              while busy and busy[0][0] <= submit:
+                  heappush(free, heappop(busy)[1])
+              if free:
+                  start, gpu = submit, heappop(free)
+              else:
+                  start, gpu = heappop(busy)
+              heappush(busy, (start + duration, gpu))
+              out.append([gpu, start])
+          return out
+    hints:
+      - "You ask two different questions: which free GPU has the lowest id, and which busy GPU finishes first. Can one heap answer both?"
+      - "Before you place a job, move every GPU that has finished by `submit` from the busy heap to the free heap."
+      - "If nothing is free, the job's start time is the finish time at the root of the busy heap."
+    complexity: "O((n + j) log n) time for j jobs, O(n) extra memory"
+    say: |
+      "I use two heaps because there are two orders: idle GPUs by id, busy GPUs by finish time and then id. For each job I first release everything that has finished.
+      After that, the free heap is exactly the set of idle GPUs. If it is empty, I pop the earliest finish and start then. I never step through time, so durations do not matter."
+    why: "The common mistake is a single heap ordered by finish time. At time 100, a GPU that finished at 3 beats a lower-numbered GPU that finished at 90, although both are free."
+  - id: correlation-window
+    type: code
+    title: Smallest window that touches every service
+    level: 5
+    prompt: |
+      During an incident, each of `k` services gives you a sorted, non-empty list of error timestamps. Return the shortest window `[lo, hi]` (both ends included) that contains
+      **at least one timestamp from every service**. If several windows have the same length, return the one with the smallest `lo`.
+
+      There may be 5,000 services and 2 million timestamps in total. The lists do not all fit in fast memory, so read each list only from left to right.
+    fn: smallestWindow
+    starter: |
+      class MinHeap {
+        constructor(less) { this.a = []; this.less = less }
+        get size() { return this.a.length }
+        peek() { return this.a[0] }
+        push(x) {
+          const a = this.a; let i = a.push(x) - 1
+          while (i > 0) {
+            const p = (i - 1) >> 1
+            if (!this.less(a[i], a[p])) break
+            ;[a[i], a[p]] = [a[p], a[i]]; i = p
+          }
+        }
+        pop() {
+          const a = this.a, top = a[0], last = a.pop()
+          if (a.length) {
+            a[0] = last
+            for (let i = 0; ;) {
+              let m = i
+              for (const c of [2 * i + 1, 2 * i + 2]) if (c < a.length && this.less(a[c], a[m])) m = c
+              if (m === i) break
+              ;[a[i], a[m]] = [a[m], a[i]]; i = m
+            }
+          }
+          return top
+        }
+      }
+
+      // lists: number[][]
+      function smallestWindow(lists) {
+        return [0, 0]
+      }
+    tests:
+      - {"in": [[[4, 10, 15, 24, 26], [0, 9, 12, 20], [5, 18, 22, 30]]], "out": [20, 24]}
+      - {"in": [[[1, 2, 3], [1, 2, 3]]], "out": [1, 1]}
+      - {"in": [[[7]]], "out": [7, 7]}
+      - {"in": [[[1, 5], [3, 9]]], "out": [1, 3]}
+      - {"in": [[[-10, -3, 0], [-8, 2], [-1, 40]]], "out": [-1, 2]}
+      - {"in": [[[1, 1, 1], [9], [4, 20]]], "out": [1, 9]}
+      - {"in": [[[1, 100], [2, 101], [3, 102], [50]]], "out": [1, 50]}
+      - {"in": [[[41, 92, 124, 127, 153, 185, 253, 268, 294, 357, 399, 406], [37, 60, 84, 147, 175, 214, 229, 262, 311, 373, 387, 448], [20, 39, 77, 175, 215, 250, 285, 293, 342, 391, 477, 492], [160, 174, 179, 233, 254, 296, 304, 355, 404, 408, 418, 448], [31, 33, 35, 47, 138, 242, 340, 356, 359, 374, 430, 483]]], "out": [242, 262]}
+    solution: |
+      class MinHeap {
+        constructor(less) { this.a = []; this.less = less }
+        get size() { return this.a.length }
+        peek() { return this.a[0] }
+        push(x) {
+          const a = this.a; let i = a.push(x) - 1
+          while (i > 0) {
+            const p = (i - 1) >> 1
+            if (!this.less(a[i], a[p])) break
+            ;[a[i], a[p]] = [a[p], a[i]]; i = p
+          }
+        }
+        pop() {
+          const a = this.a, top = a[0], last = a.pop()
+          if (a.length) {
+            a[0] = last
+            for (let i = 0; ;) {
+              let m = i
+              for (const c of [2 * i + 1, 2 * i + 2]) if (c < a.length && this.less(a[c], a[m])) m = c
+              if (m === i) break
+              ;[a[i], a[m]] = [a[m], a[i]]; i = m
+            }
+          }
+          return top
+        }
+      }
+
+      function smallestWindow(lists) {
+        const heap = new MinHeap((x, y) => x[0] < y[0])      // [timestamp, list, index]
+        let hi = -Infinity
+        lists.forEach((list, s) => { heap.push([list[0], s, 0]); hi = Math.max(hi, list[0]) })
+        let best = [-Infinity, Infinity]
+        while (true) {
+          const [lo, s, i] = heap.pop()
+          if (hi - lo < best[1] - best[0]) best = [lo, hi]
+          if (i + 1 === lists[s].length) return best         // this service has nothing later
+          const next = lists[s][i + 1]
+          hi = Math.max(hi, next)
+          heap.push([next, s, i + 1])
+        }
+      }
+    python: |
+      from heapq import heapify, heapreplace
+
+      def smallestWindow(lists):
+          heap = [(events[0], s, 0) for s, events in enumerate(lists)]
+          heapify(heap)
+          hi = max(events[0] for events in lists)
+          best = None
+          while True:
+              lo, s, i = heap[0]
+              if best is None or hi - lo < best[1] - best[0]:
+                  best = [lo, hi]
+              if i + 1 == len(lists[s]):
+                  return best
+              nxt = lists[s][i + 1]
+              hi = max(hi, nxt)
+              heapreplace(heap, (nxt, s, i + 1))
+    hints:
+      - "Keep one current timestamp per service. The window from the smallest to the largest of them touches every service."
+      - "Only one move can make that window shorter. Which service must advance?"
+      - "The maximum never goes down, so one variable is enough for it. The minimum needs a heap."
+      - "What does it mean when the service with the smallest timestamp has no more events?"
+    complexity: "O(N log k) time for N timestamps in k lists, O(k) memory"
+    say: |
+      "This is a k-way merge with one extra variable. The heap holds one current event per service, so the root is the left edge and a running maximum is the right edge.
+      Moving any list except the smallest cannot shrink the window, so I always advance the root. When that list ends, no later window can contain that service, so I stop.
+      I update only on a strictly shorter window. Left edges never decrease, so ties keep the smallest one."
+    why: "Stating why only the minimum may advance is the proof. Without it, the solution looks like a guess that happened to pass."
+    hint: "It is a merge of k sorted lists that never needs to write the merged list."

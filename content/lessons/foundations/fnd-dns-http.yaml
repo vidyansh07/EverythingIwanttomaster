@@ -1,0 +1,367 @@
+id: fnd-dns-http
+track: foundations
+title: DNS and HTTP from 1.1 to 3
+minutes: 35
+hook: |
+  At 14:00 you point `api.example.com` at a new cluster. The record's time to live, its TTL, is 60 seconds. At 14:10 the old cluster still
+  gets 9 percent of the requests. Someone says "DNS is slow to propagate" and turns the old cluster off.
+  A partner's order system stops. It had not asked DNS anything **since Tuesday**.
+predict:
+  q: |
+    A record has a TTL of 86,400 seconds, one day. On Thursday at 14:00 you change the address **and** set the TTL to 60 in the same edit.
+    When can you be sure that every correct DNS cache has the new address?
+  a: |
+    Friday at 14:00. A resolver that cached the old record at 13:59 keeps it for a day, because it never saw your new TTL.
+    The TTL that matters is the **old** one. So lower it at least one old TTL *before* the move.
+layers:
+  child: |
+    DNS is a phone book that everybody copies onto a small note. When a friend moves house, the book changes at once, but people keep using
+    their old notes until the date on the note runs out. HTTP is the way you ask for things after you know the address.
+  client: |
+    Changing where a name points is quick for us, but copies of the old address live in many places for a time. So we shorten that time days before the move,
+    keep the old system running and passing requests on, and switch it off only when nobody uses it.
+  engineer: |
+    DNS is a delegated tree with TTL-bounded caches at the resolver, the OS and the library. Connection pools ignore it completely. HTTP semantics are
+    constant across versions. What changes is the transport: 1.1 has one exchange at a time per connection, 2 multiplexes on one TCP connection and inherits its blocking, and 3 multiplexes over QUIC.
+diagram:
+  caption: From a name to a byte, on a first visit
+  nodes:
+    - { id: client, label: Client, sub: OS cache + pool, x: 0, y: 1, kind: actor }
+    - { id: rec, label: Recursive resolver, sub: caches by TTL, x: 2, y: 1, kind: service }
+    - { id: root, label: Root servers, sub: "who runs .com?", x: 4, y: 0, kind: external }
+    - { id: tld, label: .com servers, sub: "who runs example.com?", x: 4, y: 1, kind: external }
+    - { id: auth, label: Authoritative, sub: the real answer, x: 4, y: 2, kind: store }
+    - { id: web, label: Web server, sub: TCP or QUIC on 443, x: 0, y: 3, kind: service }
+  edges:
+    - { from: client, to: rec, label: "A? AAAA? HTTPS?" }
+    - { from: rec, to: root }
+    - { from: rec, to: tld }
+    - { from: rec, to: auth }
+    - { from: client, to: web, label: connect + request }
+  steps:
+    - { focus: [client, rec], say: "The client asks its recursive resolver for the addresses. If any cache on the way has a fresh answer, the search stops here." }
+    - { focus: [rec, root], say: "With an empty cache, the resolver starts at the root. The root does not know the address. It answers: ask the `.com` servers." }
+    - { focus: [rec, tld], say: "The `.com` servers also only **delegate**. They name the servers that are responsible for `example.com`." }
+    - { focus: [rec, auth], say: "The authoritative server gives the real answer with a TTL. The resolver keeps it for that long and serves thousands of clients." }
+    - { focus: [client, web], say: "The client connects and keeps the connection open. From now on **DNS is not asked again** until it needs a new connection." }
+sections:
+  - h: Answers, non-answers, and the search list
+    md: |
+      A resolver caches three kinds of result, and mixing them up causes outages.
+
+      | Result | Meaning | Caching |
+      |---|---|---|
+      | Address, with TTL | It exists | For the TTL |
+      | `NXDOMAIN` | The name **does not exist** | Negative caching. The zone's SOA record sets the time |
+      | `SERVFAIL` or timeout | **I could not find out** | For seconds, never as "does not exist" |
+
+      Negative caching has a classic trap: you test a new name *before* you create it. Your resolver now remembers "does not exist" for minutes, perhaps an hour.
+
+      In Kubernetes, pods usually have the option `ndots:5` and a list of search suffixes. A name with fewer than five dots is tried with **every suffix first**.
+      So `api.example.com` costs several failed lookups before the real one. A dot at the end, `api.example.com.`, skips the list.
+  - h: Moving a name without losing a request
+    md: |
+      1. Lower the TTL, and wait for at least the **old** TTL.
+      2. Run both systems. Change the record.
+      3. Let the old system forward requests to the new one.
+      4. Watch who still arrives at the old address, and close those connections cleanly.
+      5. Turn it off when the traffic is zero, not when a timer says so.
+
+      Step 4 exists because a TTL limits *caches*, not *connections*. A connection pool resolves the name once and can keep its sockets for days. Set a maximum
+      connection age in clients. On the server, answer with `Connection: close` in HTTP/1.1, or send a `GOAWAY` frame in HTTP/2 and 3.
+  - h: Same meaning, three ways to carry it
+    md: |
+      Methods, status codes and headers mean the same in all versions (RFC 9110). The versions differ in how they share a connection.
+
+      | | HTTP/1.1 | HTTP/2 | HTTP/3 |
+      |---|---|---|---|
+      | Runs on | TCP | TCP | QUIC over UDP |
+      | Parallel requests | About 6 connections per host in browsers | Many streams on one connection | Many streams on one connection |
+      | Headers | Text, repeated | HPACK compression | QPACK compression |
+      | A lost packet blocks | That connection | **Every stream** | Streams with data in that packet |
+      | New encrypted connection | 2 round trips | 2 round trips | 1 round trip |
+
+      HTTP/2 removed blocking in the HTTP layer and uncovered blocking in TCP below it. On a clean office network, HTTP/2 is excellent. On a train, six
+      HTTP/1.1 connections can beat it: one loss stops one of six pipes, not the only pipe.
+    reveal:
+      q: "Why did HTTP/3 need a new header compression, QPACK, and not reuse HPACK?"
+      a: |
+        HPACK's table changes with each header block, so blocks must be decoded in the exact order they were sent. TCP guarantees that. QUIC streams can arrive in
+        any order, so HPACK would have brought back head-of-line blocking. QPACK moves table updates to their own stream, and lets the sender decide how much blocking to risk.
+  - h: How a client finds HTTP/3, and when it cannot
+    md: |
+      A URL does not say which version to use. Over TCP, **ALPN** in the TLS handshake picks `h2` or `http/1.1`. For HTTP/3 the client must learn that UDP is worth
+      trying. There are two ways: an `Alt-Svc: h3=":443"` header on an earlier answer, or an **HTTPS record** in DNS (RFC 9460), which tells it before the first connection.
+
+      Some networks block UDP port 443, so clients race or fall back to TCP. Never plan for HTTP/3 alone.
+
+      **0-RTT** lets a returning client send a request in its very first packet. An attacker can record that packet and send it again, so accept only requests that are safe
+      to repeat. A server can refuse the rest with `425 Too Early` (RFC 8470).
+  - h: Many streams, new attacks
+    md: |
+      An HTTP/2 server limits how many streams may be open at once, often 100. In 2023, attackers opened a stream and cancelled it at once, again and again. A cancelled stream no longer counts as
+      open, but the server had already started the work. Google reported a peak of 398 million requests a second for this **Rapid Reset** attack (CVE-2023-44487).
+      The lesson is general: limit the *rate of work started*, not only the work in progress.
+real:
+  name: "AWS us-east-1, 19 and 20 October 2025"
+  md: |
+    Several independent workers, called DNS Enactors in AWS's report, were applying plans for the address of DynamoDB. One was unusually slow and wrote an **old** plan over a newer one. Then the clean-up job of
+    another worker deleted that old plan. The name `dynamodb.us-east-1.amazonaws.com` had no addresses left. New connections could no longer find the service. Errors began at 23:48 PDT.
+    AWS restored the records at 02:25, and customers recovered until about 02:40, as cached answers expired. Launches of new EC2 servers had problems for many hours more. The missing guard is a familiar
+    one: a slow writer must not overwrite newer state, so check the version at the moment of writing.
+numbers:
+  - { n: old TTL, what: the time to wait after you lower a TTL and before you move }
+  - { n: "2 → 1", what: "round trips to set up a new encrypted connection, HTTP/2 against HTTP/3" }
+  - { n: "≈40%", what: "of websites offered HTTP/3 in July 2026, according to W3Techs" }
+  - { n: 398 M/s, what: "peak of the 2023 Rapid Reset attack that Google reported" }
+say: |
+  "The client asks a recursive resolver, which follows the tree from root to `.com` to the authoritative server, and every layer caches for the TTL. Then the client connects and
+  keeps the connection, and that matters in a migration: DNS caches expire, but pools do not. So I lower the TTL a day early, run both sides, and drain. On HTTP, the
+  meaning is the same in every version. HTTP/1.1 handles one exchange at a time on each connection. HTTP/2 shares one TCP connection, so one lost packet stalls every stream. HTTP/3 uses QUIC, so a loss stalls only its own stream,
+  and setup is one round trip shorter. I keep TCP as a fallback, because some networks block UDP."
+traps:
+  - "Saying \"wait for DNS propagation\". Nothing is pushed out. Old copies expire, each at its own time."
+  - "Believing that a 60 second TTL moves all clients in 60 seconds. Connection pools and some runtimes do not ask again."
+  - "Saying that HTTP/2 has no head-of-line blocking. It has none in HTTP, but TCP below it still blocks."
+  - "Allowing 0-RTT for a request that changes state, such as a payment."
+cards:
+  - { q: "You change an address and its TTL in the same edit. Which TTL sets the waiting time?", a: "The old one. Caches still hold the old record." }
+  - { q: "What is the difference between NXDOMAIN and SERVFAIL?", a: "NXDOMAIN: the name does not exist. SERVFAIL: the resolver could not find out." }
+  - { q: "Why can traffic reach an old address long after the TTL?", a: "Open connections in pools do not use DNS until they reconnect." }
+  - { q: "What still blocks in HTTP/2 when a packet is lost?", a: "Every stream, because TCP delivers one ordered stream of bytes." }
+  - { q: "Name two ways a client learns that a site has HTTP/3.", a: "The `Alt-Svc` header, or an HTTPS record in DNS." }
+  - { q: "Why is 0-RTT dangerous for a POST?", a: "The first packet can be recorded and replayed, so the action could happen twice." }
+  - { q: "What does `ndots:5` do to `api.example.com` in a pod?", a: "It has fewer than five dots, so every search suffix is tried first." }
+links:
+  - { t: "RFC 9114: HTTP/3", u: "https://www.rfc-editor.org/rfc/rfc9114" }
+  - { t: "RFC 9460: SVCB and HTTPS records", u: "https://www.rfc-editor.org/rfc/rfc9460" }
+  - { t: "AWS: summary of the October 2025 DynamoDB disruption", u: "https://aws.amazon.com/message/101925/" }
+  - { t: "Cloudflare: HTTP/2 Rapid Reset, technical breakdown", u: "https://blog.cloudflare.com/technical-breakdown-http2-rapid-reset-ddos-attack/" }
+games:
+  - id: ndots-trace
+    type: trace
+    title: One address, too many questions
+    level: 4
+    prompt: "A pod in the namespace `shop` calls `https://api.example.com` with a new connection every time. The cluster's DNS servers are overloaded. Work out why."
+    setup: |
+      The pod's `/etc/resolv.conf`:
+      ```
+      search shop.svc.cluster.local svc.cluster.local cluster.local corp.internal
+      options ndots:5
+      ```
+      The library is glibc. It asks for `A` and `AAAA` for each name that it tries. If a name has fewer dots than `ndots`, all search suffixes are tried first, in order. Otherwise the name is tried as written first.
+      The search stops at the first name that exists. Nothing is cached in the pod, and none of the suffixed versions of `api.example.com` exist.
+    steps:
+      - { q: "Which full name does the pod ask for first?", a: ["api.example.com.shop.svc.cluster.local"], options: ["api.example.com", "api.example.com.shop.svc.cluster.local", "api.example.com.cluster.local", "shop.svc.cluster.local"], why: "The name has 2 dots, fewer than 5, so the first search suffix is added." }
+      - { q: "How many DNS queries does one lookup send in total?", a: ["10"], why: "Four suffixed names fail, and the fifth, as written, works. Five names × 2 record types = 10." }
+      - { q: "You write the host as `api.example.com.` with a dot at the end. How many queries now?", a: ["2"], why: "The final dot marks a complete name, so the search list is skipped. Some HTTP servers and TLS checks handle the dot badly, so test it." }
+      - { q: "Instead, you set `ndots:2` for this pod. How many queries does `api.example.com` need?", a: ["2"], why: "It has 2 dots, which is not fewer than 2. It is tried as written first, and that works." }
+      - { q: "With `ndots:2`, the pod also calls the service `payments` in the namespace `billing`, by the short name `payments.billing`. Does it still work?", a: ["Yes, on the second name tried"], options: ["Yes, on the first name tried", "Yes, on the second name tried", "No, the search list is skipped", "No, short names need ndots:5"], why: "One dot is fewer than 2, so the suffixes are tried. `payments.billing.shop.svc.cluster.local` fails, then `payments.billing.svc.cluster.local` exists." }
+    why: "80 percent of the DNS load came from names that could never exist. Lower `ndots` for pods that mostly call outside names, reuse connections so that there are fewer lookups, and run a DNS cache on each node."
+  - id: slower-on-the-train
+    type: choice
+    title: The upgrade that made phones slower
+    level: 5
+    prompt: |
+      A news site moves from HTTP/1.1 to HTTP/2 on the same servers. Each page has 60 images from one host. In the office, pages load faster. For readers on
+      mobile networks with about 3 percent packet loss, pages load **slower** than before. What explains both results?
+    options:
+      - { t: "All images now share one TCP connection, so each loss stalls all of them and shrinks the only congestion window", ok: true, why: "Before, six connections shared the damage: a loss stalled one sixth of the images and cut one of six windows. In the office there is almost no loss, so sharing one connection only helps." }
+      - { t: "HPACK header compression needs more CPU than phones have, and office laptops are faster", why: "Header compression is cheap, and phones play video. It also would not depend on packet loss." }
+      - { t: "The server allows only 100 streams at once, so the images wait in a queue on mobile", why: "60 images fit under 100. The limit is also the same in the office." }
+      - { t: "HTTP/2 needs an extra round trip to agree on the version, and mobile round trips are long", why: "The version is chosen by ALPN inside the TLS handshake, with no extra round trip." }
+      - { t: "HTTP/2 turned off compression of the images, so slow links carry more bytes", why: "HTTP/2 does not change the body. Image formats are already compressed, and the office would transfer the same bytes." }
+    why: "A good explanation must account for **both** results. The difference between the two places is loss. HTTP/3 fixes this case, since each image has its own stream order, and a loss stalls only the images in that packet. Fewer bytes on the page help in every case."
+    hint: What is different between the two groups of readers, and which protocol layer reacts to it?
+  - id: negative-cache
+    type: bug
+    title: Two seconds of trouble, one minute of outage
+    level: 5
+    lang: python
+    prompt: |
+      This small DNS cache runs inside every worker. The company's resolver was unreachable for two seconds. The services stayed healthy, but workers reported "no such host" for a
+      **full minute**. Which line is at fault?
+    code: |
+      def lookup(name):
+          entry = cache.get(name)
+          if entry and entry.expires > time.monotonic():
+              return entry.addrs
+          try:
+              answer = resolver.resolve(name, "A", lifetime=2.0)
+              addrs = [r.address for r in answer]
+              ttl = max(answer.rrset.ttl, 5)
+          except (dns.resolver.NXDOMAIN, dns.resolver.LifetimeTimeout):
+              addrs = []
+              ttl = 60
+          cache[name] = Entry(addrs, time.monotonic() + ttl)
+          return addrs
+    bug: "    except (dns.resolver.NXDOMAIN, dns.resolver.LifetimeTimeout):"
+    fix: |
+      Treat "does not exist" and "could not find out" differently:
+      ```python
+      except dns.resolver.NXDOMAIN:
+          addrs, ttl = [], 60
+      except dns.resolver.LifetimeTimeout:
+          if entry:
+              return entry.addrs      # stale, but probably still right
+          raise
+      ```
+      Serving expired data when the source is unreachable is a known technique for resolvers, described in RFC 8767.
+    why: |
+      A timeout carries no information about the name. The code stored it as a fact, "this name has no addresses", over a good entry that had just expired, and trusted it for 60 seconds.
+      Caching a real `NXDOMAIN` for a minute is fine. The fault is putting both events in one branch.
+    hint: What do we truly know about the name after each of the two exceptions?
+  - id: zone-resolver
+    type: code
+    title: Resolve names with CNAMEs and wildcards
+    level: 5
+    prompt: |
+      Write `resolve(zone, name)`. `zone` maps a name to one record: `{"type": "A", "ttl": 60, "value": ["1.1.1.1"]}` or `{"type": "CNAME", "ttl": 60, "value": "other.name"}`.
+
+      - An exact name wins.
+      - Otherwise go up one parent at a time. If `*.parent` exists, use that record. If it does not, but `parent` itself exists in the zone, stop: the name does not exist. If neither exists, go up again.
+      - A `CNAME` means: continue with the other name, under the same rules.
+      - Return `["NOERROR", addresses, ttl]`. The `ttl` is the **smallest** TTL in the chain, since the whole answer is only as fresh as its shortest part.
+      - Return `["NXDOMAIN", [], 0]` if a name is not found, and `["SERVFAIL", [], 0]` if the CNAMEs form a loop.
+    fn: resolve
+    starter: |
+      function resolve(zone, name) {
+        const rec = zone[name]
+        if (!rec) return ["NXDOMAIN", [], 0]
+        return ["NOERROR", rec.value, rec.ttl]
+      }
+    tests:
+      - { in: [{ "example.com": { type: A, ttl: 300, value: ["1.1.1.1"] } }, "example.com"], out: ["NOERROR", ["1.1.1.1"], 300] }
+      - { in: [{ "www.example.com": { type: CNAME, ttl: 3600, value: "lb.example.net" }, "lb.example.net": { type: A, ttl: 20, value: ["9.9.9.1", "9.9.9.2"] } }, "www.example.com"], out: ["NOERROR", ["9.9.9.1", "9.9.9.2"], 20] }
+      - { in: [{ "a.com": { type: CNAME, ttl: 60, value: "b.com" }, "b.com": { type: CNAME, ttl: 60, value: "a.com" } }, "a.com"], out: ["SERVFAIL", [], 0] }
+      - { in: [{ "*.example.com": { type: A, ttl: 30, value: ["2.2.2.2"] } }, "x.y.example.com"], out: ["NOERROR", ["2.2.2.2"], 30] }
+      - { in: [{ "*.example.com": { type: A, ttl: 30, value: ["2.2.2.2"] }, "shop.example.com": { type: A, ttl: 60, value: ["3.3.3.3"] } }, "api.shop.example.com"], out: ["NXDOMAIN", [], 0] }
+      - { in: [{ "*.example.com": { type: CNAME, ttl: 60, value: "edge.cdn.net" }, "*.cdn.net": { type: A, ttl: 90, value: ["5.5.5.5"] } }, "eu.example.com"], out: ["NOERROR", ["5.5.5.5"], 60] }
+      - { in: [{ "app.com": { type: CNAME, ttl: 60, value: "gone.cloud.net" } }, "app.com"], out: ["NXDOMAIN", [], 0] }
+      - { in: [{ "*.example.com": { type: CNAME, ttl: 60, value: "x.example.com" } }, "a.example.com"], out: ["SERVFAIL", [], 0] }
+      - { in: [{ "*.example.com": { type: A, ttl: 30, value: ["2.2.2.2"] } }, "example.com"], out: ["NXDOMAIN", [], 0] }
+    solution: |
+      function resolve(zone, name) {
+        const find = n => {
+          if (zone[n]) return zone[n]
+          let parent = n
+          while (parent.includes('.')) {
+            parent = parent.slice(parent.indexOf('.') + 1)
+            if (zone['*.' + parent]) return zone['*.' + parent]
+            if (zone[parent]) return null
+          }
+          return null
+        }
+        const seen = new Set()
+        let ttl = Infinity
+        while (true) {
+          if (seen.has(name)) return ["SERVFAIL", [], 0]
+          seen.add(name)
+          const rec = find(name)
+          if (!rec) return ["NXDOMAIN", [], 0]
+          ttl = Math.min(ttl, rec.ttl)
+          if (rec.type === "A") return ["NOERROR", rec.value, ttl]
+          name = rec.value
+        }
+      }
+    python: |
+      def resolve(zone, name):
+          def find(n):
+              if n in zone:
+                  return zone[n]
+              parent = n
+              while "." in parent:
+                  parent = parent.split(".", 1)[1]
+                  if "*." + parent in zone:
+                      return zone["*." + parent]
+                  if parent in zone:
+                      return None
+              return None
+
+          seen, ttl = set(), float("inf")
+          while True:
+              if name in seen:
+                  return ["SERVFAIL", [], 0]
+              seen.add(name)
+              rec = find(name)
+              if rec is None:
+                  return ["NXDOMAIN", [], 0]
+              ttl = min(ttl, rec["ttl"])
+              if rec["type"] == "A":
+                  return ["NOERROR", rec["value"], ttl]
+              name = rec["value"]
+    hints:
+      - "Split the work: one function finds the record for a single name, and a loop follows CNAMEs."
+      - "For the wildcard search, remove the first label again and again. At each parent, check the wildcard before the parent itself."
+      - "Remember every name that you have asked for. Seeing one again means a loop."
+    complexity: "O(c × d) lookups for c CNAMEs and names with d labels"
+    say: "I separate finding one record from following the chain. To find a record, I try the exact name, then climb one parent at a time. A wildcard wins, but an existing parent stops the climb. For the chain, I keep the smallest TTL and a set of visited names, so a loop returns SERVFAIL and never runs forever."
+    why: "The stopping rule surprises people in production. You have `*.example.com`, someone adds one record for `shop.example.com`, and `api.shop.example.com` stops working. RFC 4592 describes this. The real rule also counts names that exist only because something exists below them, which this version ignores."
+  - id: is-h3-worth-it
+    type: estimate
+    title: Is HTTP/3 worth a sprint?
+    level: 4
+    prompt: |
+      Your API's users are far away: one round trip takes 160 ms. Today every visit opens a new HTTP/2 connection with TLS 1.3. DNS is already cached, and the server needs 40 ms to answer.
+      With HTTP/3, you expect:
+
+      - 30 percent of visits: a returning client sends a safe `GET` in 0-RTT.
+      - 50 percent: a new QUIC connection.
+      - 20 percent: UDP is blocked, and the client uses HTTP/2 as today. It tries both at once, so it loses no time.
+
+      How many milliseconds does the **average** visit save until the first byte of the answer?
+    calc: "(3*160+40) - ((0.3*1 + 0.5*2 + 0.2*3)*160 + 40)"
+    answer: 176
+    unit: ms
+    within: 1.1
+    steps:
+      - "HTTP/2: 1 round trip for TCP, 1 for TLS 1.3, 1 for the request: `3 × 160 + 40 = 520 ms`."
+      - "HTTP/3: a new connection needs 2 round trips, 0-RTT needs 1, and the blocked group still needs 3."
+      - "Average: `0.3 × 1 + 0.5 × 2 + 0.2 × 3 = 1.9` round trips, so `1.9 × 160 + 40 = 344 ms`."
+      - "Saved: `520 − 344 = 176 ms`."
+    why: "A saving of 176 ms per *connection* is large here. But if clients kept their connections open, almost every request would already need only one round trip, and the gain would nearly disappear. So first ask how often clients connect. Reusing connections is cheaper than a new protocol, and it helps the 20 percent with blocked UDP too."
+    hint: "Count round trips to the first byte for each group. The request itself also takes one."
+  - id: cutover-day
+    type: sim
+    title: "Move the API to a new address"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A logistics customer's API must move to a new cluster on Thursday at 14:00. The old contract ends on Friday evening. Today is Tuesday."
+    meters:
+      - { id: orders, label: Orders delivered, start: 100 }
+      - { id: trust, label: Customer trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "The record for `api` has a TTL of 86,400 seconds. The new cluster is ready and tested. What do you do today?"
+        choices:
+          - { t: "Lower the TTL to 60 seconds now, and change nothing else", to: s2, fx: { trust: 5 }, say: "By Wednesday afternoon, every correct cache holds the 60 second version of the old address." }
+          - { t: "Leave the record alone until Thursday, then change the address and the TTL together", to: s1b, fx: { trust: -10 }, say: "One edit looks tidier. But the caches still hold yesterday's record, with yesterday's TTL." }
+      s1b:
+        text: "Thursday, 14:20. About 60 percent of the requests still go to the old cluster. It was planned to stop at 15:00."
+        choices:
+          - { t: "Keep the old cluster running, and make it forward every request to the new one", to: s3, fx: { trust: 5 }, say: "Now it does not matter which address a client uses. You have until Friday evening." }
+          - { t: "Stop the old cluster at 15:00 as planned, so that clients are forced to look again", to: dead, fx: { orders: -60, trust: -40 }, say: "Resolvers do not look again because a server is dead. They look again when the TTL ends, tomorrow." }
+          - { t: "Change the record back, and plan again for next week", to: back, fx: { trust: -15 }, say: "The new record had a TTL of 60, so clients return within a minute. Nothing is lost except the date." }
+      s2:
+        text: "Thursday, 14:10. You changed the address at 14:00. The old cluster still receives 9 percent of the requests, and the number is not falling."
+        choices:
+          - { t: "Group the old cluster's traffic by client and by age of connection", to: s3, fx: { trust: 5 }, say: "It is one client: a partner's Java order service. Its 40 connections were opened on Tuesday." }
+          - { t: "Stop the old cluster. The TTL ended nine minutes ago, so these clients are broken", to: dead, fx: { orders: -40, trust: -40 }, say: "The partner's order service loses 40 connections in the middle of its requests, and its retries create duplicates." }
+          - { t: "Wait another hour for DNS to propagate", to: s2b, fx: { trust: -5 }, say: "15:10. Still 9 percent, to the decimal." }
+      s2b:
+        text: "A flat line is a clue. Expiring caches would make the number fall."
+        choices:
+          - { t: "Look at who the clients are, and how old their connections are", to: s3, say: "One partner, 40 connections, all opened on Tuesday." }
+          - { t: "Lower the TTL again, to 5 seconds", to: dead, fx: { orders: -20, trust: -30 }, say: "Nothing changes. On Friday evening the old cluster disappears with the traffic still on it." }
+      s3:
+        text: "The rest of the traffic comes from a connection pool that resolved the name long ago and has never reconnected. Your old cluster can forward requests. How do you finish?"
+        choices:
+          - { t: "Forward requests, and answer them with `Connection: close`, so that the pool reconnects", to: win, fx: { trust: 20 }, say: "Each connection ends after a complete answer. The pool opens a new one, asks DNS, and arrives at the new cluster. In four minutes the old one is silent." }
+          - { t: "Ask the partner to shorten the DNS cache time in Java", to: slow, fx: { trust: -5 }, say: "They change it and deploy on Friday. The *restart* fixes it. The setting had nothing to do with it." }
+          - { t: "Block the partner's address at the firewall to force a reconnect", to: dead, fx: { orders: -30, trust: -35 }, say: "The pool waits for timeouts on 40 half-dead connections. Orders queue up for 15 minutes." }
+      win: { text: "No lost order. Short TTL first, both systems running, then connections closed politely. You turned the old cluster off because its traffic was zero.", end: win }
+      slow: { text: "It worked by luck, hours before the contract ended. You still cannot say why, and it will return at the next migration.", end: partial }
+      back: { text: "A safe retreat. The customer pays for the old contract a little longer. Lower the TTL first next time.", end: partial }
+      dead: { text: "The old address was still in use when it disappeared. A TTL is a promise about caches, not about clients.", end: fail }
+    why: "Two different things keep old addresses alive. Caches respect the **old** TTL. Pools respect nothing until they reconnect. A falling line means caches. A flat line means connections."

@@ -1,0 +1,300 @@
+id: agent-files-skills
+track: agents
+title: "AGENTS.md, CLAUDE.md, skills and hooks"
+minutes: 35
+hook: |
+  A team writes "NEVER push to main" in capital letters in their agent's instruction file. It works for three weeks. On a Friday, in a long session,
+  the agent pushes to main. Someone adds more capital letters. A senior engineer deletes the line, writes six lines of shell,
+  and the problem never returns. **She knew the difference between telling a model and stopping it.**
+predict:
+  q: |
+    You have a rule the agent must *always* follow, a 60-line release procedure used twice a month, and a fact that every task needs.
+    Should they all go into the same instruction file? What decides?
+  a: |
+    No. Two questions decide. **How often is it needed?** Text that is always loaded costs tokens and attention on every request.
+    **What happens if it is ignored once?** A file is advice. If one miss is unacceptable, code must enforce it.
+    So: a hook or a permission for the rule, a skill for the procedure, the instruction file for the fact.
+layers:
+  child: |
+    A new helper comes to your house. A note on the fridge says the things to know every day. A recipe book is opened only when you cook.
+    And the medicine cupboard has a lock, because a note is not enough there.
+  client: |
+    We teach the assistant how your team works in three ways. A short page it reads every time. Step-by-step guides it opens only when
+    needed. And automatic checks that block an unsafe action, whatever the assistant decides. The first two make it helpful.
+    The third makes it safe.
+  engineer: |
+    These are four ways to put text or control around a model. Always-loaded context (AGENTS.md, CLAUDE.md), path-scoped rules, on-demand context (skills),
+    and deterministic code on lifecycle events (hooks). Choose by load frequency and by the cost of a miss. Only the last one
+    is enforcement.
+diagram:
+  caption: When each piece reaches the model
+  nodes:
+    - { id: file, label: CLAUDE.md, sub: or AGENTS.md, x: 0, y: 0, kind: store }
+    - { id: desc, label: Skill descriptions, sub: one or two lines each, x: 0, y: 1, kind: store }
+    - { id: rule, label: Path-scoped rule, x: 0, y: 2, kind: store }
+    - { id: body, label: Skill body, x: 0, y: 3, kind: store }
+    - { id: ctx, label: Context window, x: 2, y: 1, kind: compute }
+    - { id: model, label: Model, x: 3, y: 1, kind: external }
+    - { id: hook, label: PreToolUse hook, sub: your code, x: 3, y: 3, kind: service }
+    - { id: tool, label: Tool runs, x: 4, y: 3, kind: compute }
+  edges:
+    - { from: file, to: ctx, label: at start }
+    - { from: desc, to: ctx, label: at start }
+    - { from: rule, to: ctx, label: on file match, dashed: true }
+    - { from: body, to: ctx, label: when invoked, dashed: true }
+    - { from: ctx, to: model }
+    - { from: model, to: hook, label: wants a tool }
+    - { from: hook, to: tool, label: exit 0 }
+    - { from: hook, to: ctx, label: "exit 2 + reason", dashed: true }
+  steps:
+    - { focus: [file, ctx], say: "The project file is loaded at the start of every session. Every line is paid for on every request." }
+    - { focus: [desc, ctx], say: "For skills, only the **description** is loaded at the start. It is an advert, and the model decides from it." }
+    - { focus: [rule, ctx], say: "A rule with a path pattern arrives only when the agent works with a matching file." }
+    - { focus: [body, ctx], say: "The skill's full text arrives when the skill is used, and it stays for the rest of the session." }
+    - { focus: [model, hook, tool], say: "The hook is different. It is not context. It runs outside the model, on every matching call." }
+    - { focus: [hook, ctx], say: "On exit code 2 the tool does not run, and the reason goes back to the model so that it can choose another way." }
+sections:
+  - h: "The project file: AGENTS.md and CLAUDE.md"
+    md: |
+      **AGENTS.md** is an open, plain Markdown convention read by many coding agents, such as Codex, Cursor and Gemini CLI. In December 2025 OpenAI
+      gave it to the Agentic AI Foundation, part of the Linux Foundation. **CLAUDE.md** is Claude Code's own file. As of December 2026, Claude Code reads
+      AGENTS.md by itself, but *only when there is no CLAUDE.md* in the working directory or above it. If you keep both, put
+      `@AGENTS.md` inside CLAUDE.md to import it.
+
+      Write what the agent **cannot find out from the code**:
+
+      ```markdown
+      ## Commands
+      - Test one package: `pnpm --filter <name> test`. Never run the full suite locally (40 min).
+      ## Traps
+      - `legacy/billing` is still live. Do not delete "unused" code there.
+      - Money is integer cents everywhere. The API layer converts.
+      ```
+
+      Leave out the folder tour and "write clean code". Anthropic's docs suggest under 200 lines. Imports tidy a long file but do not make it cheaper,
+      because imported text is loaded too.
+    reveal:
+      q: Is CLAUDE.md part of the system prompt?
+      a: |
+        No. Claude Code delivers it as a user message after the system prompt. The model reads it and tries to follow it. That is why the docs call it
+        context and not enforced configuration, and why two contradicting files give unpredictable behaviour.
+  - h: "Skills: load the manual only when needed"
+    md: |
+      A **skill** is a folder with a `SKILL.md`: a short header, then instructions, with optional scripts and reference files beside it. It uses
+      **progressive disclosure** in three steps: the description at the start, the body on use, the extra files only when the body points to them.
+
+      ```yaml
+      ---
+      name: release-notes
+      description: Draft release notes from merged PRs. Use when the user asks for a changelog or a release.
+      ---
+      1. Run `scripts/merged_prs.py <last-tag>`. Do not read git log yourself.
+      2. Group by user impact. Load [style.md](style.md) for wording.
+      ```
+
+      The description does the work. "Helps with releases" will not be chosen at the right time. Say **what it does and when to use it**, in
+      the user's words. Put exact steps in a script: running code costs only its output, and gives the same result every time.
+
+      For actions with side effects, set `disable-model-invocation: true`. Then only a person can start it.
+  - h: "Hooks: code that runs whether the model agrees or not"
+    md: |
+      A **hook** is your command, run by the harness at a fixed moment. For a tool call it receives the details as JSON on standard input.
+
+      | Event | Good use |
+      |---|---|
+      | `PreToolUse` | Block a dangerous command before it runs |
+      | `PostToolUse` | Format or lint the file that was just edited |
+      | `Stop` | Refuse to finish while tests fail |
+      | `SessionStart` | Add fresh facts, such as the open ticket |
+
+      In Claude Code the **exit code** decides. `0` means carry on. `2` means block, and the error text goes to the model. Any other code is a
+      hook failure, and by default *the action goes ahead*. Many "security" hooks fail exactly here.
+
+      A `Stop` hook that always blocks makes an endless loop. Check `stop_hook_active` in the input. Claude Code also gives up after
+      eight blocks in a row by default.
+    reveal:
+      q: Your hook blocks any Bash command that contains "git push". Is main now safe?
+      a: |
+        No. The agent can push from a script, a Makefile or an alias that the text match never sees. The hook gives quick feedback. The guarantee is branch
+        protection on the server, and credentials that cannot push to main.
+  - h: Choosing in ten seconds
+    md: |
+      1. Would one miss be a serious problem? **Permission rule, hook or server-side control.**
+      2. Is it a procedure, or needed only sometimes? **Skill.**
+      3. Does it matter for one part of the code only? **Path-scoped rule, or a file in that folder.**
+      4. Does every task need it, and can the agent not discover it? **Project file.**
+      5. None of these? **Leave it out.** Every extra line weakens the others.
+
+      Treat all of it as code: review it, keep it in the repository, and test it by running the same tasks with and without the change.
+  - h: When the agent ignores a rule
+    md: |
+      Do not start with capital letters. Work through the causes in this order:
+
+      1. **Was it loaded?** A file in another folder, a path rule that did not match, or an AGENTS.md hidden by a new CLAUDE.md. Ask the harness to list what is in the context.
+      2. **Does something contradict it?** Two files, or a file and the user's message.
+      3. **Can it be checked?** "Keep functions small" cannot. "No function over 40 lines, see `lint:size`" can.
+      4. **Was it lost?** Something said only in the chat may disappear when a long session is compacted.
+      5. **Is it too important for text?** Then move it to a hook or a permission.
+
+      These files are also an attack surface. A repository you clone can bring its own instructions, skills and hooks, and hooks are commands on your machine. Read them before you trust the folder.
+real:
+  name: The study that tested AGENTS.md files
+  md: |
+    In February 2026, Gloaguen and colleagues posted *Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?*
+    They ran coding agents on real repository tasks with and without these files. Context files gave **no general improvement in success**, while the
+    cost of running the agents rose by more than 20 percent. The agents did follow the instructions: they explored more and ran more tests. That extra work
+    simply did not solve more tasks. Files written by developers did slightly better than files generated by a model. The authors advise keeping only
+    minimal requirements. So the common habit of generating a long overview and never reading it is a cost with no proven gain.
+numbers:
+  - { n: "< 200 lines", what: "suggested size of one CLAUDE.md (Claude Code docs, 2026)" }
+  - { n: "< 500 lines", what: "suggested size of a SKILL.md, with details moved to other files" }
+  - { n: "exit 2", what: "the exit code that blocks. Exit 1 lets the action go ahead by default" }
+  - { n: "> 20%", what: "extra inference cost with context files, in the 2026 AGENTS.md study" }
+say: |
+  "I choose by two questions: how often is it needed, and what happens if it is ignored once. Facts that every task needs and the agent cannot discover go
+  in AGENTS.md or CLAUDE.md, and I keep that short, because it is loaded on every request. Procedures become skills, so only a description is loaded until they are used.
+  Rules that must hold become hooks or permissions, because an instruction file is advice to a model and a hook is code. For something like pushing to main, I also
+  protect it on the server, since a hook on text can be bypassed. And I test the files like code: same tasks, with and without."
+traps:
+  - "Calling CLAUDE.md a system prompt or a guarantee. It is context that the model usually follows."
+  - "Generating a 900-line file with a folder tour. The agent can list folders by itself."
+  - "A vague skill description. The skill is perfect, and it is never used."
+  - "Thinking `allowed-tools` in a skill is a fence. In Claude Code it skips the approval prompt for those tools. It does not forbid the others."
+cards:
+  - { q: "Which two questions decide where an instruction belongs?", a: "How often is it needed, and what does one miss cost?" }
+  - { q: "What part of a skill is in context before it is used?", a: "Normally only its name and description. The body loads when the skill is invoked." }
+  - { q: "Which hook exit code blocks a tool call in Claude Code?", a: "2. Other non-zero codes are treated as hook failures, and the action continues by default." }
+  - { q: "A repository has both CLAUDE.md and AGENTS.md. What does Claude Code read by default (December 2026)?", a: "CLAUDE.md only, unless it imports the other with `@AGENTS.md`." }
+  - { q: "Does splitting a long CLAUDE.md with `@` imports save tokens?", a: "No. Imported files load together with it. Use path-scoped rules or skills to load less." }
+  - { q: "Why check `stop_hook_active` in a Stop hook?", a: "It shows that the agent is already continuing because of a Stop hook. Without the check, a condition that cannot be met causes a loop." }
+links:
+  - { t: "Claude Code docs: memory, CLAUDE.md and AGENTS.md", u: "https://code.claude.com/docs/en/memory" }
+  - { t: "Claude Code docs: hooks reference", u: "https://code.claude.com/docs/en/hooks" }
+  - { t: "Evaluating AGENTS.md (arXiv 2602.11988)", u: "https://arxiv.org/abs/2602.11988" }
+games:
+  - id: where-does-it-go
+    type: sort
+    title: Put each instruction where it belongs
+    level: 4
+    prompt: "A payments team is setting up Claude Code. Choose the **one best** home for each item."
+    buckets: [Project file, Path-scoped rule, Skill, Hook or permission]
+    items:
+      - { t: "Integration tests need `make db-up` first, or they fail with a misleading error", b: 0, why: "Needed in most tasks, impossible to guess, one line long." }
+      - { t: "The 60-line checklist for adding a new payment provider, done about once a quarter", b: 2, why: "A procedure that is rarely needed. Load it on use." }
+      - { t: "No command may ever read `.env.production`", b: 3, why: "One miss leaks secrets, so it must be enforced and not only requested." }
+      - { t: "Every file in `migrations/` must work both before and after the deploy", b: 1, why: "It matters only when someone touches those files." }
+      - { t: "Run the formatter after every edit, without exception", b: 3, why: "It must happen every time and needs no judgement. A PostToolUse hook does it for free." }
+      - { t: "How to turn a customer complaint into a refund report, with a script and a template", b: 2, why: "Steps plus files, used on request. That is the shape of a skill." }
+      - { t: "All amounts are integer cents, in every service", b: 0, why: "A fact for the whole codebase that every task can get wrong." }
+      - { t: "React components under `web/` use the in-house form library", b: 1, why: "Backend work should not pay for this line." }
+    why: "Frequency and cost of a miss. If your project file holds a checklist or a \"never\", something is in the wrong place."
+  - id: hook-that-warns
+    type: bug
+    title: The guard that only complains
+    level: 5
+    lang: bash
+    prompt: |
+      This is a `PreToolUse` hook for Bash in Claude Code, with default settings. The log proves that it recognised `terraform destroy`. The command ran anyway.
+      Which line is at fault?
+    code: |
+      #!/usr/bin/env bash
+      set -uo pipefail
+      cmd=$(jq -r '.tool_input.command // ""')
+      if grep -Eq 'terraform[[:space:]]+(.*[[:space:]])?destroy' <<<"$cmd"; then
+        echo "$(date -u +%FT%TZ) blocked: $cmd" >> "$HOME/.agent-guard.log"
+        echo "terraform destroy is not allowed here. Propose a plan and ask a person." >&2
+        exit 1
+      fi
+      exit 0
+    bug: "  exit 1"
+    fix: |
+      Use the exit code that means "block":
+      ```bash
+        exit 2
+      ```
+      Then test the hook by feeding it a forbidden command, and check the code: `echo '{"tool_input":{"command":"terraform destroy"}}' | ./guard.sh; echo $?`
+    why: |
+      In most Unix tools, any non-zero code means failure, so `exit 1` looks right. In Claude Code only `2` blocks. Another code means "the hook itself broke",
+      and by default the tool call continues. The log says "blocked", which made the team believe in a guard that never worked.
+      Test a control by attacking it, not by reading its log.
+    hint: "Everything before the last step works. How does the harness learn about the decision?"
+  - id: what-is-loaded
+    type: trace
+    title: What is in the context right now?
+    level: 5
+    prompt: "Think as the harness. Use Claude Code's default behaviour, as documented in December 2026."
+    setup: |
+      ```text
+      shop/
+        CLAUDE.md                    first line: @AGENTS.md
+        AGENTS.md                    commands and conventions
+        api/CLAUDE.md                API rules
+        .claude/rules/sql.md         paths: "**/*.sql"
+        .claude/skills/deploy/       disable-model-invocation: true
+        .claude/skills/postmortem/   normal skill, 300-line body
+      ```
+      You start a session in `shop/`.
+    steps:
+      - { q: "At the start, is the text of `AGENTS.md` in the context?", a: ["Yes, through the import"], options: ["Yes, through the import", "No, because CLAUDE.md exists", "Only after the agent opens it"], why: "The import pulls it in together with CLAUDE.md." }
+      - { q: "At the start, is `api/CLAUDE.md` loaded?", a: ["No"], options: ["Yes", "No"], why: "Files above the working directory load at the start. Files in subdirectories load when the agent works there." }
+      - { q: "The agent is asked to write a postmortem. What did it see that made it choose the skill?", a: ["Only its description"], options: ["Only its description", "The full 300 lines", "The folder name and nothing else"], why: "The body loads only when the skill is invoked. A vague description means no match." }
+      - { q: "You type \"please ship it to production\". Can the agent start the `deploy` skill by itself?", a: ["No"], options: ["Yes", "No"], why: "That setting keeps even its description out of the context. A person must type `/deploy`." }
+      - { q: "The agent worked in `api/` earlier. Then the session is compacted. Which file is loaded again from disk immediately?", a: ["The root CLAUDE.md"], options: ["The root CLAUDE.md", "api/CLAUDE.md", "sql.md"], why: "The root file is read and added again. Nested files and path rules come back when a matching file is touched again." }
+      - { q: "A colleague deletes the line `@AGENTS.md` but keeps the rest of CLAUDE.md. What does a new session read at the start?", a: ["Only CLAUDE.md"], options: ["Only CLAUDE.md", "Only AGENTS.md", "Both files"], why: "By default AGENTS.md is read directly only if there is no CLAUDE.md in the directory or above. Its conventions silently disappear." }
+    why: "When an agent \"ignores\" a rule, first ask whether the rule was in the context at all. The last step is a real way to lose half your conventions in one small commit."
+  - id: disclosure-saving
+    type: estimate
+    title: What progressive disclosure saves
+    level: 4
+    prompt: |
+      A team has **30** procedures of 4,500 tokens each, all in CLAUDE.md. As skills, each costs 120 tokens for its description from the start.
+      A body is added only when its skill is used, and then it stays in the context.
+
+      A typical session makes **50** model requests. One skill body is present in the last 40 of them, and a second in the last 20.
+      Without caching, how many input tokens per session does the move save?
+    calc: "30*4500*50 - (30*120*50 + 4500*(40+20))"
+    answer: 6300000
+    unit: tokens
+    within: 1.1
+    steps:
+      - "Today: `30 × 4,500 = 135,000` tokens on every request, so `135,000 × 50 = 6,750,000`."
+      - "Descriptions: `30 × 120 × 50 = 180,000`."
+      - "Bodies: `4,500 × (40 + 20) = 270,000`."
+      - "Saved: `6,750,000 − 450,000 = 6,300,000`, about 93 percent."
+    why: "Caching would cut the price of those tokens, so in an interview give the second reason too: 28 unrelated procedures compete for the model's attention, and caching does nothing about that. Also notice that a used skill is not free. It is paid for until the session ends."
+  - id: skill-header
+    type: fill
+    title: Write a safe release skill
+    level: 4
+    lang: yaml
+    prompt: |
+      Complete this Claude Code skill. Only a person may start it. It should not ask for approval for read-only git commands. The text that the person types
+      after `/release` must reach the steps.
+    text: |
+      ---
+      name: release
+      ___1___: Cut a release from main. Use when a person asks to publish a version.
+      ___2___: true
+      ___3___: Bash(git log *) Bash(git tag --list *)
+      ---
+      Release version ___4___.
+      1. Run `scripts/check_ready.sh`. If it fails, ___5___ and report the output.
+      2. Show the changelog and wait for a yes before you tag.
+    blanks: [[description], [disable-model-invocation], [allowed-tools], ["$ARGUMENTS"], [stop]]
+    bank: [summary, user-invocable, permission-deny, "$VERSION", retry]
+    why: |
+      `disable-model-invocation` fits anything with side effects. `user-invocable: false` would do the reverse and hide it from people.
+      `allowed-tools` skips the prompt for the listed commands. It does **not** block others, so the wait before tagging still matters.
+  - id: giant-file
+    type: choice
+    title: The 1,400-line file
+    level: 4
+    prompt: |
+      A client generated a 1,400-line AGENTS.md with a model and never edited it. Since then, their agent costs about 25 percent more, and the share of tasks it solves
+      has not moved. They ask what to do first.
+    options:
+      - { t: "Run the same 20 tasks with no file, and with a one-page file of facts that the agent cannot discover. Keep whichever wins.", ok: true, why: "It tests the real question on their own repository, and it matches the published advice to keep only minimal requirements." }
+      - { t: "Split it into ten files and import each one with `@`, so that every topic is short and easier to follow.", why: "Imports load at the start too. The agent reads the same 1,400 lines, so cost and noise stay the same." }
+      - { t: "Generate it again with a stronger model, because better text will be followed more closely by the agent.", why: "The agent already follows it. That is why it explores and tests more, and costs more. The content is the problem." }
+      - { t: "Keep the file and mark the twenty most important rules as IMPORTANT, so that they stand out from the rest.", why: "Emphasis can help one rule. The other 1,380 lines still cost tokens, and nobody has checked that they are true." }
+    why: "An instruction file is a change to a system. Measure it like one: with, without, and with less."

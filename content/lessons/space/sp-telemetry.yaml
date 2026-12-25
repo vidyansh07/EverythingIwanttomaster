@@ -1,0 +1,310 @@
+id: sp-telemetry
+track: space
+title: Telemetry, ground stations and link budgets
+minutes: 35
+hook: |
+  In November 2023 Voyager 1 began to send nonsense. One memory chip on a computer from the 1970s had failed. A command took 22.5 hours to arrive, and the answer took another
+  22.5 hours. There was no spare computer to log in to, and the damaged code did not fit in any single free space. Engineers cut it into pieces, hid the pieces in different corners of the memory, and joined them
+  with new addresses. **It worked on a machine 24 billion kilometres away. They could test it live only once every two days.**
+predict:
+  q: |
+    A satellite passes directly over your ground station at 500 km. At the edge of the pass, 5° above the horizon, it is about 2,080 km away. How much stronger is the
+    signal overhead, and what could you do with the difference?
+  a: |
+    Power falls with the **square** of distance: `(2,080 / 500)² ≈ 17` times stronger, or about 12 dB. If the radio can adapt, it can send about 17 times faster overhead.
+    A radio with one fixed speed has to be set for the worst moment, and wastes most of the pass.
+layers:
+  child: |
+    A friend rides past your window on a very fast train. You have a few minutes to shout questions and hear answers. When the train is far away you must speak slowly and
+    clearly. When it is close you can talk fast. Everything you forgot has to wait for the next train.
+  client: |
+    A satellite is out of contact most of the day. It records data and sends it down in short windows, some minutes long, when it flies over an antenna. So "live" data is
+    often an hour old, and more ground stations make it fresher. We plan every window, check that nothing is missing, and never send a command twice by accident.
+  engineer: |
+    A link budget adds gains and losses in dB to find signal over noise, and therefore the data rate. Contacts are scarce, scheduled resources. Telemetry is a mix of live and replayed packets, so event time, sequence
+    counters and gap detection matter. Commands need authentication, ordering and a plan for the case that no answer comes.
+diagram:
+  caption: One contact, from recorder to users, with a separate path up
+  nodes:
+    - { id: sat, label: Satellite recorder, x: 0, y: 1, kind: store }
+    - { id: ant, label: Ground antenna, sub: 5 to 10 min per pass, x: 1, y: 1, kind: external }
+    - { id: dem, label: Demodulate + decode, sub: sync and error repair, x: 2, y: 1, kind: compute }
+    - { id: q, label: Durable log, x: 3, y: 1, kind: queue }
+    - { id: arc, label: Archive, sub: by onboard time, x: 4, y: 0, kind: store }
+    - { id: ops, label: Operators, sub: limits and alarms, x: 4, y: 2, kind: actor }
+    - { id: cmd, label: Command service, sub: sign and count, x: 2, y: 4, kind: service }
+  edges:
+    - { from: sat, to: ant, label: live + playback }
+    - { from: ant, to: dem }
+    - { from: dem, to: q, label: packets }
+    - { from: q, to: arc }
+    - { from: q, to: ops }
+    - { from: ops, to: cmd, label: approved plan }
+    - { from: cmd, to: ant, label: uplink, dashed: true }
+  steps:
+    - { focus: [sat, ant], say: "The satellite rises. The antenna follows it. Live health data and a **playback** of the last hours come down together." }
+    - { focus: [ant, dem], say: "The receiver corrects Doppler, finds the sync marker at the start of each frame, and repairs bit errors." }
+    - { focus: [dem, q], say: "Write the packets to a durable log first. The pass will not be repeated, so storing comes before understanding." }
+    - { focus: [q, arc, ops], say: "The archive sorts by **onboard** time and marks gaps. Operators see the newest values, and the age of each one." }
+    - { focus: [ops, cmd, ant], say: "Commands go up signed and numbered. The next telemetry shows whether they worked. No news is not success." }
+sections:
+  - h: A link budget is an addition
+    md: |
+      In decibels, multiplication becomes addition. `10 dB` is ten times, `3 dB` is about double. A link budget walks from transmitter to receiver:
+
+      | Step | Example: small satellite, X-band 8.2 GHz, 2,077 km | |
+      |---|---|---|
+      | Transmit power + antenna gain (EIRP) | 2 W and a small antenna | +8 dBW |
+      | Free-space loss | `92.45 + 20·log₁₀(km) + 20·log₁₀(GHz)` | −177 dB |
+      | Air, rain, pointing | | −2 dB |
+      | Ground antenna gain over its noise (G/T) | about a 5 m dish | +30 dB/K |
+      | Boltzmann's constant | | +228.6 |
+      | **Signal over noise density, C/N₀** | | **87.6 dB-Hz** |
+      | Data rate of 50 Mbit/s | `10·log₁₀(50,000,000)` | −77 dB |
+      | **Energy per bit over noise, Eb/N₀** | | **10.6 dB** |
+
+      If the modulation and code need 4.5 dB, the **margin** is about 6 dB. The equipment values here are typical ones, chosen for the example. Three levers matter most: get closer, use a bigger antenna on
+      the ground, or send fewer bits per second. Doubling the distance costs 6 dB, a quarter of the data rate.
+    reveal:
+      q: Why spend money on the ground antenna before the satellite's transmitter?
+      a: |
+        A decibel is worth the same at either end, but on the ground, mass and power are cheap, repairs are possible, and one dish serves every satellite you launch.
+  - h: The contact is the scarce resource
+    md: |
+      A satellite at 500 km is above 5° elevation for at most about 9 minutes per pass. A station at middle latitudes sees a few usable passes a day. A station near a pole, such as Svalbard, sees a polar orbit on almost every lap.
+      This is why so many antennas stand in the cold.
+
+      So operators build a schedule: which satellite, which antenna, which minutes, with time to turn the dish between contacts. You can rent antennas by the minute, for example from AWS Ground Station, which can deliver the data to
+      cloud storage. Adding a *second station* lowers the age of the data. Raising the *data rate* does not, if the satellite has to wait for the next contact anyway.
+
+      **Relay links** break this limit. A geostationary relay or a laser mesh keeps a satellite in touch while no station is in view.
+  - h: Telemetry is a stream that arrives in the wrong order
+    md: |
+      During a pass, live packets from *now* and recorded packets from *two hours ago* arrive interleaved. All the lessons of stream processing apply:
+
+      - **Two timestamps.** Onboard time says when it happened. Receipt time says when you learned it. Charts and alarms use the first, and data age uses both.
+      - **Sequence counters** per packet stream reveal gaps. Missing pieces are requested in the *next* pass, not by a quick retry.
+      - **Overlap is normal.** Two stations hear the same frames. Remove duplicates by stream, time and counter.
+      - **Onboard clocks drift, and counters wrap round.** Keep the raw values as well as your corrected ones.
+
+      Most missions share packet formats from the CCSDS standards. Forward error correction adds redundancy, so the receiver repairs errors without asking again. When a round trip takes hours, a protocol cannot depend on "please repeat".
+  - h: Commands can end the mission
+    md: |
+      A wrong read is a bad chart. A wrong write can point the antenna away from Earth for ever. Good practice looks like a careful deployment:
+
+      1. Run the command file on a simulator, and have a second person review it.
+      2. Authenticate it, with a counter, so that a recorded command cannot be replayed.
+      3. Load it, read it back and compare. Only then **enable** it.
+      4. Do risky steps early in a pass, while there is still time to undo them.
+      5. Give the satellite a way back. A **command-loss timer** makes it act alone, for example by switching to its backup receiver, when it has heard nothing for some days.
+
+      **Safe mode** is the default for deep trouble: face the Sun, stop the payload, transmit slowly on a wide antenna. It trades data for survival and time to think.
+  - h: Light instead of radio
+    md: |
+      A laser beam spreads far less than a radio beam, so more of the power arrives. On Artemis II in April 2026, NASA's O2O terminal sent up to 260 Mbit/s from around the Moon, and nearly half a terabyte in total. Pre-flight material had listed 80 Mbit/s.
+
+      The price is **pointing and clouds**. The beam must be aimed with great precision, and a cloud over the ground telescope ends the contact. So optical networks use several sites with independent weather, and keep a radio link for commands. Artemis II kept radio as its primary system.
+real:
+  name: Repairing Voyager 1 from 22.5 light-hours
+  md: |
+    In spring 2024 engineers sent a command that made the flight data computer return its memory. Among the nonsense they found the area belonging to one failed chip. The code there
+    could not stay, and no single free area was large enough. They split it, moved the parts, corrected every address that pointed to it, and sent the first part on 18 April 2024. The answer came on 20 April: readable health data, for the first time in five months.
+
+    What to take from it: they made a *diagnostic read* first, changed the smallest useful part first (engineering data before science data), and waited for proof between steps. On 18 November 2026, according to NASA, Voyager 1
+    became the first human-made object one light-day from Earth. Each test now takes two days.
+numbers:
+  - { n: 6 dB, what: "lost each time the distance doubles. A quarter of the power, so a quarter of the data rate" }
+  - { n: "~9 min", what: "longest pass above 5° for a satellite at 500 km" }
+  - { n: −228.6, what: "Boltzmann's constant in dBW/K/Hz, subtracted in every link budget" }
+  - { n: 260 Mbit/s, what: "peak laser downlink from Artemis II, April 2026" }
+say: |
+  "I start with the link budget: transmit power and antenna gains, minus distance loss, over receiver noise. That gives a signal-to-noise density, and dividing by the bit rate shows whether we can decode with margin. Then I look at contact time, because a low
+  satellite is in view for under ten minutes. Data age usually depends on the wait for the next station, not on the link speed. On the ground I store raw frames first, order by onboard time, and detect gaps by
+  sequence counter, because live and replayed data arrive mixed. For commands I am much stricter: simulate, sign, load, read back, then enable, and make sure the satellite can recover if it never hears from us again."
+traps:
+  - "Adding watts and decibels in one sum. Convert everything to dB first: 2 W is 3 dBW."
+  - "Promising fresher data from a faster radio. If the satellite waits 90 minutes for a station, the wait is the latency."
+  - "Showing the last *received* value as the current state. During playback it may be hours old."
+  - "Retrying a command because no confirmation came. The command may have worked while the reply was lost."
+cards:
+  - { q: "Double the distance: what happens to the received power?", a: "It falls to a quarter, which is minus 6 dB." }
+  - { q: "What does G/T describe?", a: "A receiving station's antenna gain relative to its noise temperature: how well it hears weak signals." }
+  - { q: "Why are so many ground stations near the poles?", a: "Polar orbits pass near the poles on every lap, so those stations get a contact on almost every orbit." }
+  - { q: "Which timestamp should an alarm rule on satellite temperature use?", a: "Onboard time. Receipt time mixes live and replayed data." }
+  - { q: "What is a command-loss timer?", a: "An onboard timer. If no valid command arrives for a set time, the spacecraft acts alone to restore contact." }
+  - { q: "Why use forward error correction instead of retransmission for deep space?", a: "A round trip takes hours or days, so the receiver has to be able to repair errors alone." }
+links:
+  - { t: "NASA: engineers pinpoint cause of Voyager 1 issue (April 2024)", u: "https://science.nasa.gov/blogs/voyager/2024/04/04/engineers-pinpoint-cause-of-voyager-1-issue-are-working-on-solution/" }
+  - { t: "MIT News: how Artemis II livestreamed from the Moon (June 2026)", u: "https://news.mit.edu/2026/how-artemis-ii-livestreamed-hi-def-videos-images-from-moon-to-earth-0605" }
+  - { t: "How AWS Ground Station works", u: "https://docs.aws.amazon.com/ground-station/latest/ug/how-it-works.html" }
+games:
+  - id: budget-code
+    type: fill
+    title: Turn the link budget around
+    level: 4
+    lang: python
+    prompt: "Usually you check a bit rate. Here you calculate the **highest bit rate** that still leaves the wanted margin. All values are in decibels, except distance (km), frequency (GHz) and the result (bit/s)."
+    text: |
+      from math import log10
+
+      def max_bit_rate(eirp, km, ghz, other_losses, g_over_t, required, margin):
+          path_loss = 92.45 + ___1___ * log10(km) + 20 * log10(ghz)
+          cn0 = eirp - path_loss - other_losses + g_over_t ___2___ 228.6
+          rate_db = cn0 - required ___3___ margin
+          return ___4___ ** (rate_db / ___5___)
+    blanks: [["20", "20.0"], ["+"], ["-"], ["10", "10.0"], ["10", "10.0"]]
+    bank: ["2", "30", "*", "228"]
+    why: "Path loss uses 20, because power falls with distance *squared*. Boltzmann's constant is −228.6 and is subtracted, so it appears as plus. The margin is something you keep back, so it lowers the rate. Going from decibels back to a plain number is `10 ** (dB / 10)`."
+  - id: adaptive-rate
+    type: estimate
+    title: What is the fixed bit rate wasting?
+    level: 4
+    prompt: |
+      At 5° elevation a satellite is 2,077 km away, and the link just works at **50 Mbit/s** with the margin you want. Overhead it is 500 km away. Air and pointing losses stay the same, and bandwidth and hardware allow any speed.
+      What bit rate gives the *same margin* overhead?
+    calc: "50*Math.pow(2077/500,2)"
+    answer: 862.8
+    unit: Mbit/s
+    within: 1.15
+    steps:
+      - "Distance ratio: `2,077 / 500 = 4.15`."
+      - "Received power ratio: `4.15² ≈ 17.3`, which is 12.4 dB."
+      - "Same energy per bit, so the rate may rise 17.3 times: `50 × 17.3 ≈ 863 Mbit/s`."
+    why: "This is why modern satellites change modulation and coding during a pass. In practice bandwidth and the modem limit the top speed. The satellite is also overhead only briefly, so the average gain is well below 17 times."
+  - id: stale-screen
+    type: bug
+    title: The battery that recovered by itself
+    level: 4
+    lang: python
+    prompt: |
+      During a pass, live packets and packets replayed from the recorder arrive mixed. The operator's screen shows battery voltage jumping between 24.1 V (now) and 28.3 V (an hour ago). Which line causes it?
+    code: |
+      def ingest(archive, latest, pkt):
+          key = (pkt.stream, pkt.onboard_time, pkt.sequence)
+          if key in archive:
+              return
+          archive[key] = pkt
+          shown = latest.get(pkt.stream)
+          if shown is None or pkt.received_at > shown.received_at:
+              latest[pkt.stream] = pkt
+    bug: "    if shown is None or pkt.received_at > shown.received_at:"
+    fix: |
+      Decide by when it happened, not by when it arrived:
+      ```python
+      if shown is None or pkt.onboard_time > shown.onboard_time:
+      ```
+      Also show the age of the value next to it.
+    why: "A replayed packet always has a newer receipt time than the live packet before it, so old readings replace new ones. The dangerous case is the quiet one: the screen shows a healthy 28.3 V while the real battery is running down."
+    hint: "Which clock tells you the state of the battery?"
+  - id: antenna-plan
+    type: code
+    title: Plan one antenna for the night
+    level: 5
+    fn: bestDownlink
+    prompt: |
+      One antenna, many satellites. Each possible contact is `[start, end, mbPerSec]`, with times in seconds. A contact is used completely or not at all, and is worth `(end - start) * mbPerSec` megabytes.
+      After a contact the dish needs `turn` seconds before the next one starts, so `next.start >= previous.end + turn`.
+
+      Return the largest total number of megabytes. There can be thousands of contacts.
+    starter: |
+      function bestDownlink(contacts, turn) {
+        // contacts: [[start, end, mbPerSec], ...] in any order
+        return 0;
+      }
+    tests:
+      - { in: [[[0, 100, 10], [130, 200, 10]], 30], out: 1700 }
+      - { in: [[[0, 100, 10], [129, 200, 10]], 30], out: 1000 }
+      - { in: [[[0, 100, 5], [90, 200, 20], [210, 300, 5]], 10], out: 2650 }
+      - { in: [[[0, 600, 1], [50, 150, 4], [200, 300, 4], [350, 450, 4]], 30], out: 1200 }
+      - { in: [[], 30], out: 0 }
+      - { in: [[[10, 20, 7]], 1000], out: 70 }
+      - { in: [[[500, 700, 3], [0, 200, 3], [250, 480, 2], [190, 520, 4], [600, 900, 5], [930, 1000, 9]], 25], out: 3450 }
+      - { in: [[[0, 10, 1], [0, 10, 2], [0, 10, 3], [10, 20, 1]], 0], out: 40 }
+    solution: |
+      function bestDownlink(contacts, turn) {
+        const c = [...contacts].sort((a, b) => a[1] - b[1]);
+        const best = [0];
+        for (let i = 0; i < c.length; i++) {
+          const [s, e, r] = c[i];
+          let lo = 0, hi = i;                     // how many earlier contacts end by s - turn
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (c[mid][1] <= s - turn) lo = mid + 1; else hi = mid;
+          }
+          best.push(Math.max(best[i], best[lo] + (e - s) * r));
+        }
+        return best[c.length];
+      }
+    python: |
+      from bisect import bisect_right
+
+      def bestDownlink(contacts, turn):
+          c = sorted(contacts, key=lambda x: x[1])
+          ends = [x[1] for x in c]
+          best = [0]
+          for i, (s, e, r) in enumerate(c):
+              j = bisect_right(ends, s - turn, 0, i)
+              best.append(max(best[i], best[j] + (e - s) * r))
+          return best[-1]
+    hints:
+      - "Taking the most valuable contact first can block two good ones. Think of a decision per contact: skip it or take it."
+      - "Sort by end time. Let `best[i]` be the best total that uses only the first i contacts."
+      - "If you take contact i, which earlier contacts are still allowed? Because ends are sorted, binary search finds how many."
+    complexity: "O(n log n) time for the sort and n binary searches. O(n) space."
+    say: "This is weighted interval scheduling. I sort by end time, and for each contact I either skip it and keep the previous best, or take it and add the best of everything that ends early enough, including the time to turn the dish. Binary search finds that point. Greedy fails here because contacts have different values. With several antennas it becomes a flow or integer programming problem."
+    why: "The turn time only moves the cut-off. Real planners add priorities and more antennas, but this is the core."
+  - id: silent-satellite
+    type: sim
+    title: "Incident: the satellite did not answer"
+    level: 5
+    role: Lead operator on shift
+    prompt: "You run one small satellite for weather data. The 03:12 pass begins, and the antenna hears nothing. The pass lasts 8 minutes. The next one is in 94 minutes."
+    meters:
+      - { id: craft, label: Satellite safety, start: 60 }
+      - { id: info, label: What you know, start: 20 }
+    start: s1
+    nodes:
+      s1:
+        text: "Minute 1. No signal at all. The last pass was normal. What do you do with the next seven minutes?"
+        choices:
+          - { t: "Check your own side first: is the antenna on the right satellite, with today's orbit data and the correct frequency?", to: s2, fx: { info: 25 }, say: "The orbit file is from today. The dish tracks correctly. The same station heard another satellite 20 minutes ago." }
+          - { t: "Send the reboot command several times, in case it can hear you", to: s1b, fx: { craft: -20, info: -5 }, say: "No answer. You do not know if zero, one or five reboots were executed." }
+          - { t: "Record the pass and wait for the next one", to: s1b, fx: { info: -5 }, say: "The recording holds noise. You have lost one of the few windows of the night." }
+      s1b:
+        text: "The pass is over. 94 minutes until the next one. The mission manager calls: \"Is it dead?\""
+        choices:
+          - { t: "Say what you know and do not know, and use the time to check the ground station and list the causes that fit", to: s2, fx: { info: 25 }, say: "The station is healthy: it heard another satellite before and after your pass. The problem is in space." }
+          - { t: "Prepare a new flight software version to upload, in case it crashed", to: lost, fx: { craft: -40 }, say: "At the next pass you upload 4 MB to a satellite that is short of power. The transmitter drains what was left." }
+      s2:
+        text: "The ground is fine. The satellite may be in safe mode. Then it transmits slowly, on its wide antenna, for 10 seconds every 2 minutes, on a **different** setting. What do you try?"
+        choices:
+          - { t: "Set the receiver for the safe-mode beacon and only listen", to: s3, fx: { info: 35, craft: 5 }, say: "There it is, weak but clear: safe mode. Battery 61 percent. Reason code: attitude error." }
+          - { t: "Command it back to normal mode without waiting to hear anything", to: s2b, fx: { craft: -25 }, say: "It obeys. It turns towards the Earth, still with the same attitude fault, and loses the Sun." }
+      s2b:
+        text: "The beacon at the next pass reads: battery 34 percent, safe mode again. Your command worked, and the cause is still there."
+        choices:
+          - { t: "Stop commanding, listen to the beacon, and request the event log", to: s3, fx: { info: 30, craft: 5 }, say: "The log shows that one star tracker was blinded, and then an attitude error." }
+          - { t: "Try normal mode once more, because it nearly worked", to: lost, fx: { craft: -45 }, say: "The battery reaches the limit where the receiver turns off." }
+      s3:
+        text: "Safe mode is stable: facing the Sun, battery charging. The log shows that a star tracker has given bad values since 02:40. The manager wants weather data back this morning. What is your plan?"
+        choices:
+          - { t: "Turn off the bad tracker, check attitude for one full orbit in safe mode, then return in steps with a check at each pass", to: win, fx: { craft: 25, info: 10 }, say: "Four passes later, data flows. The second tracker was enough." }
+          - { t: "Return directly to normal mode, now that you know the cause", to: partial, fx: { craft: -15 }, say: "The bad tracker is still trusted. Forty minutes later the satellite is back in safe mode." }
+      win: { text: "You ruled out the ground, listened before talking, and treated safe mode as time to think.", end: win }
+      partial: { text: "The satellite is alive, but you spent another day, because you knew the cause and did not remove it.", end: partial }
+      lost: { text: "Every command was a guess, and each one used power. The satellite no longer hears you.", end: fail }
+    why: "Check your own side, listen before you command, and trust safe mode. Actions without knowledge are expensive on a machine that you cannot touch."
+  - id: pass-diagnosis
+    type: match
+    title: Read the pass
+    level: 4
+    prompt: "Match each symptom to the single best cause. The satellite is in low orbit and uses X-band unless the text says otherwise."
+    pairs:
+      - { l: "The carrier is strong and centred, but no frame ever locks. A configuration change was made yesterday", r: "The receiver expects the wrong symbol rate or code" }
+      - { l: "The signal starts about 190 kHz high and slides to 190 kHz low during the pass, and lock is lost", r: "Doppler shift is not being corrected" }
+      - { l: "Frames decode well overhead, and fail below 10° in every direction", r: "The link has too little margin at long range" }
+      - { l: "The signal vanishes on every pass at the same compass direction, up to 14° elevation", r: "A building or hill blocks that part of the horizon" }
+      - { l: "Telemetry is perfect, but every command is rejected since you changed to the backup control centre", r: "The command counter is out of step with the satellite" }
+      - { l: "During a thunderstorm the Ka-band link drops, while the S-band link stays up", r: "Rain absorbs high frequencies far more" }
+    decoys: ["The onboard recorder is full"]
+    why: "Ask what the problem follows: frequency over time (Doppler), elevation (range), direction (obstacle), weather (rain) or your last change (configuration)."

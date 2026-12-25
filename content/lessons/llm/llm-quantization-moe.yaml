@@ -1,0 +1,354 @@
+id: llm-quantization-moe
+track: llm
+title: Quantisation, distillation and mixture of experts
+minutes: 40
+hook: |
+  A bank gives you one GPU with 80 GB of memory. Your team tests two open models on it. The first has 70 billion parameters and streams slowly. The second has
+  **117 billion** parameters, fits on the same card, and streams several times faster. The bank's architect asks: "How can the bigger model be the faster one?"
+  If you can answer that with arithmetic, you understand this lesson.
+predict:
+  q: |
+    The GPU can read 3,350 GB of memory each second. Model A is *dense*: every token uses all 70 billion parameters, stored in 4 bits each.
+    Model B is a *mixture of experts*: it stores 117 billion parameters, but each token uses about 5 billion, also in about 4 bits. Memory reads are the limit.
+    What is the highest number of tokens a second for one user, for each model?
+  a: |
+    Model A reads `70B × 0.5 byte = 35 GB` per token, so at most `3,350 ÷ 35 ≈ 96` tokens a second. Model B reads about `2.5 GB`, so its ceiling is over **1,300**.
+    Real systems are far below these ceilings, but the ranking holds. **Total** parameters decide whether a model fits. **Active** parameters decide how much is read per token.
+layers:
+  child: |
+    You want to carry a big encyclopaedia. You can print it in smaller letters. You can have a teacher write a short book with the parts you need. Or you can keep all the volumes
+    on the shelf and open only the two you need for each question.
+  client: |
+    There are three ways to run a strong model for less money. We can store its numbers with less precision, train a smaller model to copy the larger one on your tasks, or use a model that
+    wakes up only a small part of itself for each word. Each one can lose quality in a different place, so we test on your own documents before we switch.
+  engineer: |
+    Quantisation cuts bytes per parameter. Distillation cuts the number of parameters by training a student on a teacher's outputs. A mixture of experts cuts the parameters *used* per token, while
+    all of them stay in memory. The three can be combined, and each fails differently: outliers, narrow coverage, and unbalanced routing.
+diagram:
+  caption: One token passes through a mixture-of-experts layer
+  nodes:
+    - { id: tok, label: Token vector, x: 0, y: 2, kind: actor }
+    - { id: router, label: Router, sub: scores every expert, x: 1, y: 2, kind: service }
+    - { id: e1, label: Expert 1, sub: idle for this token, x: 2, y: 0, kind: store }
+    - { id: e2, label: Expert 2, sub: weight 0.6, x: 2, y: 1, kind: compute }
+    - { id: e3, label: Expert 3, sub: weight 0.4, x: 2, y: 3, kind: compute }
+    - { id: e4, label: Expert 4, sub: idle for this token, x: 2, y: 4, kind: store }
+    - { id: sum, label: Weighted sum, x: 3, y: 2, kind: service }
+    - { id: next, label: Next layer, x: 4, y: 2, kind: external }
+  edges:
+    - { from: tok, to: router }
+    - { from: router, to: e1, dashed: true }
+    - { from: router, to: e2, label: top 2 }
+    - { from: router, to: e3, label: top 2 }
+    - { from: router, to: e4, dashed: true }
+    - { from: e2, to: sum }
+    - { from: e3, to: sum }
+    - { from: sum, to: next }
+  steps:
+    - { focus: [tok, router], say: "Attention has finished. The token's vector reaches a small **router**, which gives every expert a score." }
+    - { focus: [router, e2, e3], say: "Only the best two experts run. Each expert is an ordinary feed-forward network." }
+    - { focus: [e1, e4], say: "The others do no work for this token. They still occupy GPU memory, because the next token may choose them." }
+    - { focus: [e2, e3, sum], say: "The two outputs are mixed, using weights that come from the router's scores." }
+    - { focus: [sum, next], say: "The next layer has its own router and its own experts. The choice is made again for each token and each layer." }
+sections:
+  - h: "Quantisation: fewer bytes for each number"
+    md: |
+      Training usually stores a weight in 16 bits. **Quantisation** stores it in fewer, commonly 8 or 4. The simplest form picks one `scale` for a group of weights:
+
+      ```python
+      scale = max(abs(w) for w in group) / 127     # 8-bit signed: -127..127
+      code  = round(w / scale)                     # stored
+      value = code * scale                         # used later; error is at most scale / 2
+      ```
+
+      The enemy is the **outlier**. One large weight makes `scale` large, so many small weights round to zero. The cure is *small groups*, for example 32 or 128 weights, each with its own scale.
+      The scales also take space. That is why a "4-bit" file is often a little over 4 bits per weight.
+
+      | Format | What is smaller | Where it helps |
+      |---|---|---|
+      | 4-bit weights, 16-bit activations | Weights only | Memory and decode, when reads are the limit |
+      | 8-bit weights and activations | Also the arithmetic | Prefill and large batches, when compute is the limit |
+      | 8-bit floating point (FP8) | Weights and arithmetic, with more range | A safe first choice on GPUs that support it |
+      | Quantised KV cache | Live conversations | More users at once |
+
+      *Activations* are the numbers flowing through the model. Weight-only formats turn the weights back into 16 bits before multiplying, so they save reads but not multiplications.
+
+      **GPTQ** and **AWQ** are methods for choosing good 4-bit weights after training. Both use a small *calibration set* of sample text. If that text looks nothing like production, the choice is poor.
+      *Quantisation-aware training* goes further: it simulates the rounding during training, so that the model learns to tolerate it.
+  - h: Prove the quality before you switch
+    md: |
+      A study called *"Give Me BF16 or Give Me Death"?* (ACL 2025) ran over 500,000 evaluations on the Llama 3.1 family. It found FP8 to be lossless. Well-tuned 8-bit integers
+      lost 1 to 3 percent on average, and 4-bit weights with 16-bit activations were competitive with that.
+
+      An average can hide the task you care about. Damage tends to appear first in long chains of reasoning, exact copying of codes, less common languages and strict formats. So:
+
+      1. Compare the quantised and original models on **your** evaluation set, one example at a time.
+      2. Look at the examples that changed from right to wrong. Do they share a pattern?
+      3. Use the same serving engine, chat template and sampling settings on both sides. Otherwise you measure the wrong difference.
+  - h: "Distillation: a small model learns from a large one"
+    md: |
+      The **teacher** is a strong model. The **student** is a smaller one that learns to imitate it. There are two common forms:
+
+      - **Logit distillation.** The student matches the teacher's full probability for every possible next token. "Paris 0.90, Lyon 0.06" teaches more than "Paris". It needs access to the teacher's logits and,
+        in the simple form, the same tokenizer.
+      - **Output distillation.** The teacher writes answers and the student is fine-tuned on them. This works across model families and through an API. Filter the answers first: if a test or a rule can reject a wrong one, use it.
+
+      DeepSeek published both sides of this trade in January 2025. The team fine-tuned Qwen and Llama models from 1.5B to 70B on output from its large R1 model. The report says that distilling into a 32B model
+      worked better than running reinforcement learning on that model directly.
+
+      A student is strong only where the training data covered. Outside that area it can be confidently wrong, so you need a way to notice unfamiliar requests and send them elsewhere.
+      Check the teacher's terms too. Many commercial providers forbid using their output to train a competing model.
+  - h: "Mixture of experts: big on the shelf, small in use"
+    md: |
+      In a **mixture of experts (MoE)**, many layers replace one large feed-forward network with several, called experts. A router picks a few for each token. DeepSeek-V3 has 256 routed experts in
+      each such layer and picks 8, plus one shared expert that always runs. It stores 671 billion parameters and uses 37 billion per token.
+
+      Three facts that candidates get wrong:
+
+      - **An expert is not a topic.** There is no "law expert" to switch off. The router works token by token, on patterns that rarely match human subjects.
+      - **All experts must be in memory.** An MoE saves compute and reads. It does not save space.
+      - **Balance is hard.** Without a correction, a few experts get most tokens, learn more, and get even more. The rest are wasted, and the busy ones make everyone wait. Older designs add a balancing term to the loss.
+        DeepSeek-V3 mainly adds a small **bias** per expert. It raises the bias of quiet experts and lowers that of busy ones. The bias affects *who is chosen*, not how the outputs are mixed.
+    reveal:
+      q: |
+        With one user, an MoE reads few weights per token. What happens to that advantage when 64 users decode together, with 256 experts and 8 chosen per token?
+      a: |
+        Each token picks a different set. If the choices were random, the chance that an expert is used by at least one of 64 tokens is `1 − (1 − 8/256)^64 ≈ 87 percent`. So one step reads most of the weights, and
+        those reads are shared by 64 tokens. An MoE therefore likes **large batches**. The saving in *arithmetic* per token stays the same.
+  - h: Which one do you reach for?
+    md: |
+      | Situation | First move |
+      |---|---|
+      | The model is good, but does not fit or costs too much to host | Quantise. It takes hours, not weeks |
+      | One narrow task, high volume, stable rules | Distil into a small model |
+      | Broad tasks, many users, plenty of memory | Choose an MoE model |
+      | Little memory, one user | A small dense model, or an MoE that fits after quantisation |
+
+      You rarely *build* an MoE as an application engineer. You choose one, and then you must size its memory correctly.
+real:
+  name: "gpt-oss-120b: three ideas in one checkpoint"
+  md: |
+    OpenAI released gpt-oss-120b in August 2025 under the Apache 2.0 licence. Its model card lists **116.8 billion** parameters in total and **5.1 billion** active per token. More than 90 percent of the parameters
+    sit in the experts, and those are stored in a format called MXFP4, at 4.25 bits each: 4 bits for the number and a quarter of a bit for the shared scale. The checkpoint is **60.8 GiB**. In 16 bits it would be about
+    218 GiB. This is why the model fits on one 80 GB GPU. Fewer bits make it *fit*. Few active experts make it *fast*.
+numbers:
+  - { n: "2 / 1 / 0.5 bytes", what: "per parameter at 16, 8 and 4 bits, so 70B needs 140, 70 or 35 GB before overhead" }
+  - { n: "116.8B / 5.1B", what: "total and active parameters of gpt-oss-120b (OpenAI model card, 2025)" }
+  - { n: "671B / 37B", what: "total and active parameters of DeepSeek-V3 (technical report, December 2024)" }
+  - { n: "1.6T / 49B", what: "total and active parameters of DeepSeek-V4-Pro (model card, preview of April 2026)" }
+  - { n: "scale ÷ 2", what: largest rounding error for a weight inside the quantised range }
+say: |
+  "These three save different things. Quantisation cuts the bytes per parameter, so the model fits and reads less memory per token. Distillation trains a smaller student to copy a teacher, which works well on a
+  narrow task and badly outside it. A mixture of experts keeps every parameter in memory but uses only a few experts per token. gpt-oss-120b shows two of them: 117 billion parameters, 5 billion active,
+  stored in about 4 bits, so it fits on one 80-gigabyte GPU. I size memory from total parameters and speed from active ones. I start with FP8, move to 4-bit weights if memory requires it, and I compare on our own
+  examples, because averages hide damage to long reasoning and exact codes."
+traps:
+  - "Sizing GPU memory from *active* parameters. Every expert must be loaded."
+  - "Saying that 4-bit weights make everything four times faster. They help when memory reads are the limit. They do not cut the multiplications in prefill."
+  - "Describing experts as subject specialists, such as a maths expert and a law expert."
+  - "Approving a quantised model on a public benchmark average instead of a paired comparison on your own task."
+cards:
+  - { q: "In an MoE, which parameter count sets memory and which sets work per token?", a: "Total parameters set memory. Active parameters set work per token." }
+  - { q: "Why does one outlier hurt a quantised group?", a: "It makes the shared scale large, so small weights round to zero. Smaller groups limit the damage." }
+  - { q: "Weight-only 4-bit helps decode more than prefill. Why?", a: "Decode is usually limited by memory reads. Prefill is limited by arithmetic, which is still done in 16 bits." }
+  - { q: "Why do a teacher's probabilities teach more than its chosen token?", a: "They also show which wrong answers are nearly right, so each example carries more information." }
+  - { q: "Why does an MoE like large batches?", a: "Together, the tokens touch most experts. A large batch shares those reads and keeps every expert busy." }
+  - { q: "What does DeepSeek-V3's per-expert bias change?", a: "Only which experts are selected. The mixing weights still come from the original scores." }
+links:
+  - { t: "gpt-oss model card (arXiv 2508.10925)", u: "https://arxiv.org/abs/2508.10925" }
+  - { t: "DeepSeek-V3 Technical Report (arXiv 2412.19437)", u: "https://arxiv.org/abs/2412.19437" }
+  - { t: "\"Give Me BF16 or Give Me Death\"? (arXiv 2411.02355)", u: "https://arxiv.org/abs/2411.02355" }
+games:
+  - id: which-compression
+    type: sort
+    title: Which technique solves this problem?
+    level: 4
+    prompt: "A client describes each situation. Choose the move that solves **the stated problem** with the least work. Assume that good evaluations exist."
+    buckets: [Quantise, Distil, Choose an MoE, None of these]
+    items:
+      - { t: "\"The 70B model passes every test. In 16-bit it needs two GPUs and we own one with 80 GB.\"", b: 0, why: "Quality is fine and only bytes are the problem. At 4 bits the weights take about 35 GB." }
+      - { t: "\"We label 40 million tickets a day with 12 fixed labels. Any model of 8B or more costs too much, even in 4-bit. The large model labels them perfectly.\"", b: 1, why: "A narrow, stable task with a strong teacher. A much smaller student can copy it." }
+      - { t: "\"Hundreds of users ask about everything. We have a full 8-GPU server with spare memory, but dense models of the quality we need do too much arithmetic per token.\"", b: 2, why: "Memory is available and work per token is the problem. That is the trade an MoE makes." }
+      - { t: "\"Our 4-bit model mixes up columns in wide tables. We loaded the 16-bit original to compare, and it makes the same mistakes.\"", b: 3, why: "The original fails too, so rounding is not the cause. Change the table format, the prompt or the model. More bits would only cost more." }
+      - { t: "\"The phone has room for 2 GB of weights. The one task is rewriting text politely. The 8B model does it well, and even at 4 bits it needs about 4 GB.\"", b: 1, why: "Quantisation was tried on paper and is not enough. A smaller student on one task is the way down." }
+      - { t: "\"The dense model runs well. We only want longer conversations on the same GPU, and the weights are still in 16-bit.\"", b: 0, why: "Smaller weights free memory for the KV cache." }
+      - { t: "\"Answers are fast, but users wait 9 seconds in a queue behind a slow document search.\"", b: 3, why: "The time is lost before the model runs. Making the model smaller does not shorten the search." }
+    why: "Ask what is scarce. Bytes point to quantisation. Capability needed on only one task points to distillation. Work per token, with memory to spare, points to an MoE. If the model is not the bottleneck, none of them helps."
+  - id: size-the-moe
+    type: estimate
+    title: How many GPUs for this MoE?
+    level: 4
+    prompt: |
+      An MoE model has 400 billion parameters in total and 17 billion active per token. The file averages 4.25 bits per parameter. You must hold 40 conversations at once with 50,000 live tokens each.
+      The KV cache takes 60 KB per token (1 KB = 1,000 bytes). Each GPU has 96 GB, and you allow the model and cache to use 85 percent of it. What is the **smallest whole number of GPUs**? Assume that weights and cache can be split evenly.
+    calc: "Math.ceil((400*4.25/8 + 40*50000*60000/1e9) / (96*0.85))"
+    answer: 5
+    unit: GPUs
+    within: 1.1
+    steps:
+      - "Weights use **total** parameters: `400B × 4.25 ÷ 8 = 212.5 GB`."
+      - "Cache: `40 × 50,000 × 60 KB = 120 GB`."
+      - "Together: `332.5 GB`."
+      - "Usable per GPU: `96 × 0.85 = 81.6 GB`."
+      - "`332.5 ÷ 81.6 = 4.07`, so four GPUs are just too few. You need **5**."
+    why: "With active parameters you would get 2 GPUs, and the model would not load. Note also how close 4 is: a slightly smaller cache would fit. In a real engagement, ask whether 40 conversations really hold 50,000 tokens at the same moment before you buy the fifth GPU. Also check that the serving engine can split the model five ways."
+    hint: Which parameters must be in memory, the active ones or all of them?
+  - id: balance-the-experts
+    type: trace
+    title: Follow the balancing bias
+    level: 5
+    prompt: "This is the DeepSeek-V3 idea with small numbers. The bias decides who is *chosen*. The original scores decide how outputs are *mixed*."
+    setup: |
+      Four experts. Each token uses the best **2**, ranked by `score + bias`. After each training step, an expert with more tokens than average has its bias lowered by 0.05. One with fewer has it raised by 0.05.
+
+      | | E1 | E2 | E3 | E4 |
+      |---|---|---|---|---|
+      | Score for this token | 0.80 | 0.60 | 0.58 | 0.20 |
+      | Bias now | −0.23 | 0.00 | +0.05 | 0.00 |
+    steps:
+      - { q: "Which two experts are chosen for this token?", a: ["E2 and E3"], options: ["E1 and E2", "E2 and E3", "E1 and E3", "E2 and E4"], why: "Adjusted scores are 0.57, 0.60, 0.63 and 0.20. E1 has the best score, but it has been too busy, so its bias pushes it to third." }
+      - { q: "Of the chosen two, which gets the larger mixing weight?", a: [E2], options: [E2, E3, They are equal], why: "Mixing uses the original scores, 0.60 and 0.58. The bias helped E3 to be chosen, but it does not make its output count for more." }
+      - { q: "The batch had 8 tokens. What is the average number of tokens per expert?", a: ["4"], why: "Each token goes to 2 experts, so there are `8 × 2 = 16` assignments over 4 experts." }
+      - { q: "The counts were E1: 2, E2: 4, E3: 7, E4: 3. What is E3's bias after the step?", a: ["0", "0.00", "0.0"], why: "E3 had 7, more than the average of 4, so its bias falls from +0.05 to 0.00." }
+      - { q: "What is E1's bias after the step?", a: ["-0.18", "−0.18"], why: "E1 had 2, fewer than average, so its bias rises by 0.05 from −0.23." }
+      - { q: "The same token arrives again with the same scores. Which two are chosen now?", a: ["E1 and E2"], options: ["E1 and E2", "E2 and E3", "E1 and E3", "E1 and E4"], why: "Adjusted scores are now 0.62, 0.60, 0.58 and 0.25. A small change in bias moved the token back to E1." }
+    why: "The bias works like a thermostat for load. A balancing term in the loss pulls the model's weights towards balance even when that hurts prediction. Changing only the selection avoids most of that conflict."
+  - id: negative-kl
+    type: bug
+    title: The distillation loss that goes below zero
+    level: 4
+    lang: python
+    prompt: "A team distils a large model into a small one. The soft-target part of the loss is negative from the first step, although a KL divergence can never be negative. The student does not learn to imitate the teacher. Which line is wrong?"
+    code: |
+      import torch
+      import torch.nn.functional as F
+
+      def distill_loss(student, teacher, ids, T=2.0, alpha=0.7):
+          s_logits = student(ids).logits[:, :-1].flatten(0, 1)
+          with torch.no_grad():
+              t_logits = teacher(ids).logits[:, :-1].flatten(0, 1)
+          labels = ids[:, 1:].flatten()
+
+          s = F.softmax(s_logits / T, dim=-1)
+          t = F.softmax(t_logits / T, dim=-1)
+          soft = F.kl_div(s, t, reduction="batchmean") * T * T
+          hard = F.cross_entropy(s_logits, labels)
+          return alpha * soft + (1 - alpha) * hard
+    bug: "    s = F.softmax(s_logits / T, dim=-1)"
+    fix: |
+      `F.kl_div` expects **log**-probabilities for its first argument and probabilities for its second:
+      ```python
+      s = F.log_softmax(s_logits / T, dim=-1)
+      ```
+    why: |
+      The function computes `t × (log t − s)`. It assumes that `s` is already a logarithm. If you pass a probability, `log t − s` is always negative, so the total is too. Nothing crashes, because the shapes are right.
+      The factor `T × T` is correct: dividing logits by `T` makes the gradients smaller by about `T²`, and the factor restores them, as in Hinton's 2015 paper. The teacher is correctly kept out of the gradient.
+    hint: "Read what `F.kl_div` expects for each of its two arguments."
+  - id: group-quantiser
+    type: code
+    title: Quantise in groups and count the damage
+    level: 4
+    prompt: |
+      Write a symmetric quantiser. Split `weights` into consecutive groups of `groupSize` (the last group may be shorter). For each group:
+
+      - `limit = 2^(bits−1) − 1`, and `scale = largest absolute value ÷ limit`
+      - `code = weight ÷ scale`, rounded to the nearest integer, with halves rounded **away from zero**
+      - if the whole group is zero, every code is 0
+
+      Return `{ codes, lost }`. `lost` counts the weights that were not zero but got code 0.
+    fn: quantize
+    starter: |
+      function quantize(weights, groupSize, bits) {
+        return { codes: [], lost: 0 }
+      }
+    tests:
+      - { in: [[0.7, -0.3, 0.1, 0.0], 4, 4], out: { codes: [7, -3, 1, 0], lost: 0 } }
+      - { in: [[70, 1, -2, 3, 1, 2], 6, 4], out: { codes: [7, 0, 0, 0, 0, 0], lost: 5 } }
+      - { in: [[70, 1, -2, 3, 1, 2], 3, 4], out: { codes: [7, 0, 0, 7, 2, 5], lost: 2 } }
+      - { in: [[0, 0, 0, 5], 3, 8], out: { codes: [0, 0, 0, 127], lost: 0 } }
+      - { in: [[], 4, 4], out: { codes: [], lost: 0 } }
+      - { in: [[7, 2.5, -2.5, 0.5, -0.5], 5, 4], out: { codes: [7, 3, -3, 1, -1], lost: 0 } }
+      - { in: [[-127, 64, 1, 0.4, 254, 2, 1, -1], 4, 8], out: { codes: [-127, 64, 1, 0, 127, 1, 1, -1], lost: 1 } }
+    solution: |
+      function quantize(weights, groupSize, bits) {
+        const limit = 2 ** (bits - 1) - 1
+        const codes = []
+        let lost = 0
+        for (let i = 0; i < weights.length; i += groupSize) {
+          const group = weights.slice(i, i + groupSize)
+          const scale = Math.max(...group.map(Math.abs)) / limit
+          for (const w of group) {
+            const size = scale === 0 ? 0 : Math.floor(Math.abs(w) / scale + 0.5)
+            const code = size === 0 ? 0 : Math.sign(w) * size
+            if (w !== 0 && code === 0) lost++
+            codes.push(code)
+          }
+        }
+        return { codes, lost }
+      }
+    python: |
+      import math
+
+      def quantize(weights, groupSize, bits):
+          limit = 2 ** (bits - 1) - 1
+          codes, lost = [], 0
+          for i in range(0, len(weights), groupSize):
+              group = weights[i:i + groupSize]
+              scale = max(abs(w) for w in group) / limit
+              for w in group:
+                  size = 0 if scale == 0 else math.floor(abs(w) / scale + 0.5)
+                  code = size if w >= 0 else -size
+                  if w != 0 and code == 0:
+                      lost += 1
+                  codes.append(code)
+          return {"codes": codes, "lost": lost}
+    hints:
+      - "Loop with a step of `groupSize` and compute one scale for each slice."
+      - "Built-in rounding differs for negative halves. Round the absolute value with `floor(x + 0.5)`, then restore the sign."
+      - "Handle a group of zeros before you divide."
+    complexity: "O(n) time and O(n) space"
+    say: "One scale per group, taken from the largest value. The second and third tests use the same weights: with one group, a single outlier erases five weights. With two groups it erases two. The price of small groups is storing more scales."
+    why: "This is the core of real 4-bit formats. GPTQ and AWQ improve on it by choosing codes and scales that keep the layer's *output* close, not only each weight."
+  - id: four-bit-friday
+    type: sim
+    title: "The 4-bit model that forgot its codes"
+    level: 5
+    role: Forward deployed engineer at an insurer
+    prompt: "On Friday you moved the claims assistant from FP8 to a 4-bit build. Hosting cost fell by almost half. On Monday the claims lead, Dana, calls: some procedure codes in the summaries are wrong."
+    meters:
+      - { id: trust, label: Dana's trust, start: 60 }
+      - { id: saving, label: Saving kept, start: 90 }
+    start: s1
+    nodes:
+      s1:
+        text: "The public benchmark moved by only 0.4 points when you tested the 4-bit build. Dana has three examples of wrong codes. About 900 summaries went out since Friday."
+        choices:
+          - { t: "Explain that the benchmark shows almost no loss, so the source documents are probably bad", to: s1b, fx: { trust: -30 }, say: "Dana sends the source documents. The codes in them are clear and correct." }
+          - { t: "Switch traffic back to the FP8 build now, then investigate with both builds side by side", to: s2, fx: { trust: 10, saving: -20 }, say: "The old build is still loaded. New summaries are safe in four minutes, and you have lost a few days of savings." }
+          - { t: "Keep the 4-bit build and add \"copy codes exactly\" to the prompt", to: s1b, fx: { trust: -20 }, say: "Two of the three examples improve. Dana finds a fourth wrong code an hour later." }
+      s1b:
+        text: "It is noon. Wrong codes are still going out, and Dana has told her director."
+        choices:
+          - { t: "Roll back to FP8, and tell Dana how many summaries need a check", to: s2, fx: { trust: 5, saving: -20 }, say: "It is late, but it is honest. She stops the summaries before they reach payments." }
+          - { t: "Lower the temperature to 0 and watch for another day", to: fail, fx: { trust: -40 }, say: "The errors become repeatable. They do not become fewer." }
+      s2:
+        text: "Traffic is safe. You have the 900 inputs. How do you find out what changed?"
+        choices:
+          - { t: "Run a larger public benchmark on both builds", to: s2b, fx: { trust: -10 }, say: "It takes the afternoon. The difference is 0.3 points and says nothing about procedure codes." }
+          - { t: "Run both builds on the 900 inputs, and check each code in the output against the source", to: s3, fx: { trust: 10 }, say: "FP8 has 3 wrong codes. The 4-bit build has 41. Of those, 37 are in documents over 20,000 tokens." }
+      s2b:
+        text: "You still cannot say which summaries are affected. Dana needs a list by five o'clock."
+        choices:
+          - { t: "Run both builds on the 900 real inputs and check the codes by script", to: s3, fx: { trust: 5 }, say: "You have the list at 16:30: 41 wrong with 4-bit, 3 with FP8, almost all in long documents." }
+          - { t: "Ask Dana's team to read all 900 by hand", to: fail, fx: { trust: -35 }, say: "She asks what the software is for." }
+      s3:
+        text: "You know where it fails: exact copying from long documents. Finance still wants the saving. What do you propose?"
+        choices:
+          - { t: "Stay on FP8 for ever and close the topic", to: partial, fx: { saving: -60, trust: 5 }, say: "It is safe. Finance keeps asking why the cost went back up." }
+          - { t: "Send short claims to the 4-bit build and long ones to FP8, with a code check on every output and this test as a release gate", to: win, fx: { trust: 20, saving: 10 }, say: "On the 900 inputs, this mix has 6 wrong codes, and the check catches all of them. Most claims are short, so most of the saving stays." }
+          - { t: "Try a different 4-bit method and ship it if the average score is equal", to: again, fx: { trust: -30 }, say: "An average hid the problem once already." }
+      win: { text: "You rolled back first, measured on the real task, found where the damage was, and kept the saving where it was safe. The code check protects you from the next change too.", end: win }
+      partial: { text: "Safe, but expensive. You had the evidence to separate the easy traffic from the hard traffic.", end: partial }
+      again: { text: "Three weeks later the same errors return under a new file name. The gate was still an average, not the task.", end: fail }
+      fail: { text: "The client now checks everything by hand. The saving on GPUs is gone, and so is the trust.", end: fail }
+    why: "Quantisation damage is uneven. Compare builds on paired real inputs, look for the pattern in the changes, and make that check part of every release."

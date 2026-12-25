@@ -1,0 +1,297 @@
+id: sec-detection
+track: security
+title: Detection, response and breach case studies
+minutes: 45
+hook: |
+  At 03:12 on a Sunday, an integration reads 48,000 support cases from a company's CRM. The token is valid. The permissions are correct. The integration does this kind of thing every day.
+  Only two facts are new: the requests come from a rented server that has never been seen before, and the job has a new name. Nothing turns red.
+  Nine days later, the vendor sends an email: "We are investigating an incident." **The attack was in the log from the first minute. Nobody had asked the log a question.**
+predict:
+  q: |
+    An attacker uses a stolen but *valid* token. No login fails, no rule is broken, no malware runs. What could still make this activity different from normal?
+  a: |
+    **Behaviour**: a new network, a new hour, a new client name, a much larger volume, or tables that this integration never read before. You can see it only if you know what is normal for *this* identity, and if you keep logs of successful reads and not only of errors.
+layers:
+  child: |
+    A thief copied your key and walks in through the front door. The alarm stays quiet, because the key is right. But a neighbour knows that you never come home at three in the morning, in a van, and carry out boxes. Detection is that neighbour.
+  client: |
+    We cannot promise that nobody will ever get in. We can promise to notice quickly, to shut one door without closing the whole building, and to tell you exactly what was touched. That needs preparation: the right records, clear alarms, and practice before the bad day.
+  engineer: |
+    Detection engineering is a base-rate problem on top of a data problem. Log security-relevant successes, attach identity and context, write rules on attacker behaviour, and measure precision, coverage and time. Response is scoping under uncertainty: preserve evidence, find every credential and foothold, revoke
+    them together, then prove absence.
+diagram:
+  caption: A stolen vendor token, and where you can see it
+  nodes:
+    - { id: attacker, label: Attacker, x: 0, y: 0, kind: external }
+    - { id: vendor, label: Chat vendor, sub: stores your OAuth token, x: 1, y: 0, kind: external }
+    - { id: crm, label: Your CRM, sub: 48000 cases, x: 2, y: 0, kind: store }
+    - { id: keys, label: Keys in case text, x: 3, y: 0, kind: store }
+    - { id: cloud, label: Your cloud account, x: 4, y: 0, kind: service }
+    - { id: log, label: API access log, x: 2, y: 2, kind: store }
+    - { id: rule, label: Detection rule, sub: new network + volume, x: 3, y: 2, kind: compute }
+    - { id: analyst, label: On-call analyst, x: 4, y: 2, kind: actor }
+  edges:
+    - { from: attacker, to: vendor, label: breaks in }
+    - { from: vendor, to: crm, label: valid token }
+    - { from: crm, to: keys, label: search text }
+    - { from: keys, to: cloud, label: use keys }
+    - { from: crm, to: log, label: every read }
+    - { from: log, to: rule }
+    - { from: rule, to: analyst, label: alert }
+    - { from: analyst, to: crm, label: revoke token, dashed: true }
+  steps:
+    - { focus: [attacker, vendor], say: "The attacker breaks into a **vendor**, not into you. The vendor stores tokens for hundreds of customers." }
+    - { focus: [vendor, crm], say: "The token works as designed. Your CRM sees its usual integration." }
+    - { focus: [crm, keys, cloud], say: "The real prize is inside the text. Customers paste passwords and access keys into support cases. Each one opens a **second** system." }
+    - { focus: [crm, log, rule], say: "Each read is logged. A rule compares it with this token's own history: new network, unusual volume." }
+    - { focus: [analyst, crm], say: "The analyst revokes the token. That stops the reading. It does **not** help against the keys that were already copied." }
+sections:
+  - h: What to log
+    md: |
+      Most teams log failures. Attackers with stolen credentials produce **successes**. For each sensitive action, record: who (person or token ID), from where, what was touched, how much, when, and a request ID that joins the systems.
+
+      Put first: logins and new sessions, changes to rights and keys, reads of many records, outbound traffic, and changes to the logging itself. Then protect it. Send logs to a separate account in which the production admins cannot delete. Never log the tokens themselves. Use a hash or an ID.
+
+      Keep them long enough. Mandiant's M-Trends 2026 gives a median *dwell time*, the time from entry to discovery, of 14 days for its 2025 cases. For long espionage cases, the median was 122 days. If you keep logs for 30 days, you will find the intruder and never the entrance.
+  - h: The mathematics of a good alert
+    md: |
+      Real attacks are rare, and so even an accurate rule drowns people. Suppose one event in a million is bad, and a rule is wrong about only 0.1 percent of the good ones. Then about a thousand false alarms arrive for each true one.
+
+      Three ways out:
+
+      - **Look for behaviour that attackers need and normal users do not**, for example "logging switched off" or "a key in a decoy file was used". A **honeytoken**, a fake credential that nobody should use, has almost no false alarms.
+      - **Combine weak signals for one identity.** A new country is normal. So is a big export. Both from one token in ten minutes are not.
+      - **Compare each identity with itself**, and not with a global limit.
+
+      Treat rules like code: version control, tests with recorded attacks, an owner, and a note on what to do. An alert without a next step is a notification. The **MITRE ATT&CK** list of attacker techniques is useful to find gaps. It is not a bingo card to fill.
+    reveal:
+      q: Your rule has not fired for eight months. Is that good news?
+      a: |
+        You cannot know. Perhaps nothing happened. Perhaps a field was renamed in March, and the rule has matched nothing since. Run a harmless copy of the attack on a schedule and check that the alert arrives. Also raise an alarm when a log source goes **silent**.
+  - h: "Response: scope before you celebrate"
+    md: |
+      NIST's incident guide, revised in April 2025 (SP 800-61r3), puts response inside daily risk work: preparation goes on all the time, and lessons flow back. In the bad hour, these moves decide the result:
+
+      1. **Declare it and give roles.** One person leads, one writes the timeline. Use a channel that the attacker cannot read. If your email may be compromised, do not plan the response there.
+      2. **Save evidence**: copy logs, take disk and memory snapshots. Switching a machine off destroys its memory.
+      3. **Contain.** Stopping one token is quick, so do it. An intruder with *many* footholds is different: if you close one, he sees it and uses the others. Find them first, then close them together, unless serious damage is happening now.
+      4. **Follow every credential that was in reach.** Ask "what could be read from there?", and repeat for each answer. This is the step that teams stop too early.
+      5. **Remove, recover, and prove it.** Rebuild from known good sources. Watch for the attacker's return.
+
+      Rotating a key means three things: create the new one, move every user of it, and **disable the old one**. Teams often forget the last part.
+  - h: Read breaches like an engineer
+    md: |
+      Do not remember headlines. For each case, write the chain, and mark the link that was cheapest to break.
+
+      | Case | Chain in one line | Cheapest link |
+      |---|---|---|
+      | Capital One, 2019 | A server was tricked into fetching its own cloud credentials (SSRF); the role could read storage with about 106 million people's data | A narrow role, and metadata access that needs a session token |
+      | Okta support, 2023 | A service account's password was saved in an employee's personal Google profile; the attacker downloaded customers' files with session tokens | No personal profiles on work browsers; an alert on unusual downloads |
+      | Change Healthcare, 2024 | Stolen password, remote portal without MFA, nine days inside, then ransomware; 192.7 million people affected | MFA on that portal |
+      | Salesloft Drift, 2025 | Vendor broken into, customers' OAuth tokens stolen, over 700 organisations' CRM data searched for more keys | Token limited to the vendor's addresses and to a few tables |
+
+      Three patterns repeat. The entrance is often a **valid identity**. The path goes through a **vendor or a machine account**. And the first news often comes from **outside**.
+  - h: What you say while you do not know
+    md: |
+      Give facts, limits and the next time. "We confirmed X at 14:00. We do not yet know Y. We will write again at 18:00, also if there is nothing new." Never say "no evidence of access" when you mean "we have no logs". Those are different sentences, and the second one will come out later.
+real:
+  name: "\"Big Yellow Taxi\": the customer found it"
+  md: |
+    In June 2023, the US State Department noticed strange access to its mailboxes in Microsoft's cloud. A group with a stolen Microsoft signing key had been reading email as valid users. Nothing had failed.
+
+    The department found it because its analysts had written a **custom rule**, named *Big Yellow Taxi*, on a log that records when mail items are accessed. That log belonged to Microsoft's most expensive licence. Victims with cheaper licences could not have seen the same thing. They told Microsoft on 16 June. About 60,000 emails had been taken
+    from the State Department alone.
+
+    The US Cyber Safety Review Board called the intrusion preventable in its report of April 2024. Microsoft later gave more customers these logs without extra cost. Remember both parts: a rule on a **successful** action found a world-class attacker, and the question "is this log included in our plan?" is a security question.
+numbers:
+  - { n: "14 days", what: "median dwell time in Mandiant's 2025 cases (M-Trends 2026); it was 11 days a year earlier" }
+  - { n: "9 vs 25 days", what: "median when a company found the intrusion itself, and when others told it (M-Trends 2026)" }
+  - { n: "122 days", what: "median dwell time for espionage cases in the same report" }
+  - { n: "700+", what: "organisations hit through the Salesloft Drift tokens, August 2025" }
+  - { n: "192.7M", what: "people affected by the Change Healthcare attack, 2024" }
+say: |
+  "I assume that prevention fails one day, so I ask how fast we would know. I log successful sensitive actions, because attackers with stolen tokens do not fail logins. I write rules on behaviour and compare each identity with its own history, and I check precision, because at a million events per attack even 0.1 percent
+  false alarms destroys a team. In response, I save evidence, stop the token, and then follow each credential that was readable from there. In the Salesloft Drift case of 2025, attackers searched support tickets for cloud keys, so revoking the first token was only the beginning. With many footholds, I scope first and close them together.
+  To the client I say what we know, what we do not know, and when I will write again. And I test rules by replaying a harmless attack, since a silent rule may simply be broken."
+traps:
+  - "\"We would see it in the failed logins.\" Stolen tokens and cookies do not fail."
+  - "Declaring success after the first revoked token, without asking which secrets were readable behind it."
+  - "Saying \"no evidence of data access\" when reads were never logged."
+  - "Quoting a detection rate without the false alarms. Both are needed to know if anyone can work with it."
+  - "Wiping the infected machine at once. The memory and the logs were the only proof of how they came in."
+cards:
+  - { q: "Why does a 99.9% accurate rule still flood a team?", a: "Attacks are rare. At one in a million, a 0.1% false alarm rate gives about 1,000 false alerts for each true one." }
+  - { q: "What is a honeytoken, and why is it precise?", a: "A fake credential or file. Nobody has an honest reason to use it, so nearly every alert is real." }
+  - { q: "When do you delay containment?", a: "When the intruder has several footholds and no serious damage is happening now. Find them all, then close them together." }
+  - { q: "What is dwell time?", a: "The time from the first entry to discovery. Log retention should be longer than you fear it is." }
+  - { q: "What did attackers look for in the stolen Drift customers' CRM data?", a: "Secrets in the text, such as AWS keys, passwords and Snowflake tokens, to enter further systems." }
+  - { q: "What are the three parts of a real key rotation?", a: "Create the new one, move every user, and disable the old one." }
+  - { q: "How did the State Department find the 2023 mailbox intrusion?", a: "A custom rule on a log of successful mail access, not an error or a failed login." }
+links:
+  - { t: "CSRB: Review of the Summer 2023 Exchange Online Intrusion", u: "https://www.cisa.gov/sites/default/files/2024-04/CSRB_Review_of_the_Summer_2023_MEO_Intrusion_Final_508c.pdf" }
+  - { t: "NIST SP 800-61 Rev. 3: Incident Response", u: "https://csrc.nist.gov/pubs/sp/800/61/r3/final" }
+  - { t: "Cloudflare: response to the Salesloft Drift incident", u: "https://blog.cloudflare.com/response-to-salesloft-drift-incident" }
+  - { t: "Mandiant M-Trends 2026", u: "https://cloud.google.com/blog/topics/threat-intelligence/m-trends-2026" }
+games:
+  - id: alert-precision
+    type: estimate
+    title: Is this alert worth waking up for?
+    level: 4
+    prompt: |
+      A vendor offers a rule: "It finds 90 percent of token theft, with only 0.02 percent false alarms." You have 40 million API events a day, and in a bad week 30 of the events on one day belong to attackers.
+
+      Each alert is one event. What **percentage** of the day's alerts is real?
+    calc: "100 * 30*0.9 / (30*0.9 + (40e6-30)*0.0002)"
+    answer: 0.336
+    unit: "%"
+    within: 1.15
+    steps:
+      - "Real alerts: `30 × 0.9 = 27`."
+      - "False alerts: about `40,000,000 × 0.0002 = 8,000`."
+      - "Share that is real: `27 / 8,027 = 0.0034`, or about **0.34 percent**."
+      - "At 5 minutes each, 8,027 alerts need about 670 hours of work a day."
+    why: "The vendor told the truth, and the rule cannot be used as it is. Ask for the number of alerts **per day on your data**. Then group events by token and require a second signal. If this left 40 cases a day with all attacks in them, the same detector would become useful."
+  - id: never-new
+    type: bug
+    title: The rule that never fires
+    level: 5
+    lang: sql
+    prompt: |
+      This rule should alert when a token reads many records from a network (ASN) that this token has not used in the last 30 days. It ran every hour during a real token theft and returned nothing. The logs were complete.
+      `at` is the time of the event, and each event has its own time. Which line is wrong?
+    code: |
+      SELECT e.token_id, e.asn, SUM(e.rows_read) AS total_rows
+      FROM api_events e
+      WHERE e.at >= now() - interval '1 hour'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM api_events b
+          WHERE b.token_id = e.token_id
+            AND b.asn = e.asn
+            AND b.at >= now() - interval '30 days'
+            AND b.at <= e.at
+        )
+      GROUP BY e.token_id, e.asn
+      HAVING SUM(e.rows_read) > 10000;
+    bug: "      AND b.at <= e.at"
+    fix: |
+      End the baseline before the hour that you are testing:
+      ```sql
+      AND b.at < now() - interval '1 hour'
+      ```
+      Using `< e.at` is not enough. Then only the *first* request counts as new, and the sum of a theft in many small reads stays under 10,000.
+    why: |
+      Each event is compared with a history that **contains the event itself**. So a matching row always exists, `NOT EXISTS` is always false, and nothing is ever new. The query is valid, fast and silent.
+      This is why you test a rule with a planted attack before you trust it. A gap also remains after the fix: an attacker who stays longer than an hour becomes his own "normal" by the next run, so an alert must open a case and not only a message.
+    hint: "Take the attacker's very first request as `e`. Which rows does the inner query find?"
+  - id: okta-chain
+    type: order
+    title: Rebuild the chain
+    level: 4
+    prompt: "Okta's support system breach in 2023, simplified from its public root cause report. Each step needed the one before it. Put them in order."
+    items:
+      - "An employee signs in to a personal Google profile in the browser of a work laptop"
+      - "The password of a support service account is saved in that personal profile"
+      - "An attacker gets the password, probably through the personal account or device"
+      - "The attacker opens the support system as the service account"
+      - "The attacker downloads browser recordings (HAR files) that customers had uploaded"
+      - "The attacker takes session tokens from the files and acts as the customers' administrators"
+      - "A customer sees strange admin activity and gives Okta a suspicious IP address"
+      - "Okta searches its logs for that address and finds the service account's downloads"
+    why: "Look at the end. Customers reported a problem on 29 September, and the decisive clue, an IP address, came on 13 October. Okta said that it had not seen the downloads for 14 days, because opening a file in one part of the system wrote a different kind of log entry. Each link was small. Any one of them could have ended it."
+  - id: read-the-trace
+    type: match
+    title: What is he doing, and where do you look next?
+    level: 4
+    prompt: "Each line is something that you see in the logs. Match it with the best explanation and the most useful next step."
+    pairs:
+      - { l: "One address tried 900 different users, with one failed login each", r: "Password spraying. Search for the one login that **worked**" }
+      - { l: "The same session ID is used from Lyon and from São Paulo within two minutes, with no login in between", r: "A copied session cookie. End the session, then examine the user's laptop" }
+      - { l: "A new mailbox rule moves every message with the word \"invoice\" to a hidden folder", r: "Preparation for payment fraud. Warn finance and check recent changes of bank details" }
+      - { l: "A build job, which normally only deploys, creates an access key for an account unused since 2023", r: "A second way in. List all credentials that were created since the first sign of him" }
+      - { l: "A server still answers customers, but has sent no log lines since 02:14", r: "Somebody may have switched off the witness. Use network and cloud logs from outside the machine" }
+      - { l: "One server asks for 20,000 long random names below a single unknown domain", r: "Data may be leaving inside DNS queries. Block the domain and estimate how much was sent" }
+    decoys: ["Normal behaviour of a busy load balancer", "An expired TLS certificate. Renew it and close the case"]
+    why: "Good analysts do not stop at the name of the attack. Each sign points to the next question: which one worked, what else did he create, what did he take? Notice that several of these signs are **successful** actions, or silence."
+  - id: friday-token
+    type: sim
+    title: "Incident: the vendor writes on Friday"
+    level: 5
+    role: Security lead for the evening at a software company
+    prompt: "It is Friday, 17:40. Every action costs time, and the attacker may be reading with you."
+    meters:
+      - { id: control, label: Control of the incident, start: 25 }
+      - { id: proof, label: Evidence, start: 60 }
+      - { id: trust, label: Customer trust, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "Your chat vendor writes: \"OAuth tokens of some customers may have been misused since the 8th.\" Their app can read your whole CRM, including 48,000 support cases. What is your first move?"
+        choices:
+          - { t: "Revoke the integration's tokens now, and have a colleague export the CRM's API logs at the same time", to: s2, fx: { control: 30, proof: 15 }, say: "The chat widget stops working. The logs live in the CRM, so revoking destroys nothing. By 18:00 you have both." }
+          - { t: "Ask the vendor to confirm whether *your* token is affected", to: s1b, fx: { control: -10 }, say: "\"We will come back to you on Monday.\" The token still works." }
+          - { t: "Delete the integration completely, with its user account", to: s1c, fx: { control: 25, proof: -30 }, say: "Access is gone. The account's history and settings are gone too." }
+      s1b:
+        text: "It is 19:20. In the live view, your integration reads cases from a hosting company in another country. Nobody at your company has a server there."
+        choices:
+          - { t: "Revoke it, and export the logs", to: s2, fx: { control: 25, proof: 10 }, say: "The reads stop at 19:22. That pause cost you 6,100 more cases." }
+          - { t: "Watch a little longer, to learn what they want", to: bad, fx: { control: -25, trust: -30 }, say: "Watching makes sense when you control what they can reach. Here they are carrying out customer data." }
+      s1c:
+        text: "You need the list of what was read. The integration's page is empty. A colleague remembers that the platform keeps API logs for 30 days, separate from the account."
+        choices:
+          - { t: "Export them now, before anything else changes", to: s2, fx: { proof: 30 }, say: "You were lucky with the design of the platform. You write down: revoke first, delete later." }
+          - { t: "Rebuild the list from memory with the sales team", to: bad, fx: { trust: -25 }, say: "On Monday, a customer asks for the exact record. You do not have it." }
+      s2:
+        text: "The log shows 48,000 cases read between the 12th and the 17th, and searches for the texts `AKIA`, `password` and `secret`. The token is dead. A manager asks: \"So it is over?\""
+        choices:
+          - { t: "\"No. They were looking for keys. We now search the same cases for secrets, and treat each one as stolen.\"", to: s3, fx: { control: 25 }, say: "You find 71 customer keys for your own API, and 2 AWS keys that your engineers had pasted for a colleague." }
+          - { t: "\"Yes. Now we write the report.\"", to: s2b, fx: { control: -20 }, say: "At 02:10, your cloud account starts six large servers in a region that you do not use." }
+      s2b:
+        text: "The servers were started with an AWS key that an engineer had pasted into case 31077 last year. The key can also read a storage bucket."
+        choices:
+          - { t: "Disable the key, check everything that it did since the 12th, then search all cases for other secrets", to: s3, fx: { control: 30, trust: -10 }, say: "You find 71 customer keys and one more AWS key. The second one has not been used." }
+          - { t: "Stop the six servers", to: bad, fx: { control: -20 }, say: "The key still works. At 02:40, he copies the bucket." }
+      s3:
+        text: "It is 22:30. You have 71 exposed customer keys, with no sign of misuse. When do you tell the customers?"
+        choices:
+          - { t: "Tonight: rotate or disable the keys with them, and say exactly which case contained which key", to: s4, fx: { trust: 15, control: 15 }, say: "Some are annoyed by the work. Several thank you, because they can act before the weekend." }
+          - { t: "Disable all 71 at once without a message", to: s3b, fx: { trust: -25, control: 15 }, say: "Safe, and 23 customers' systems stop at 22:35 with no explanation." }
+          - { t: "On Monday, when the investigation is complete", to: s3b, fx: { trust: -20, control: -10 }, say: "On Saturday, a security journalist publishes the list of the vendor's customers. You are on it." }
+      s3b:
+        text: "The support line is full. A customer asks: \"Is my key in there, yes or no, and since when do you know?\""
+        choices:
+          - { t: "Answer precisely, admit the mistake in timing, and send all 71 their own details within the hour", to: s4, fx: { trust: 20 }, say: "\"That is the first clear answer that I have had today.\"" }
+          - { t: "\"We take security very seriously and are investigating.\"", to: part, fx: { trust: -25 }, say: "He posts the sentence with a screenshot." }
+      s4:
+        text: "It is Tuesday. Everything known is rotated. What do you change, so that the next vendor breach is a small one?"
+        choices:
+          - { t: "Limit each integration to the vendor's addresses and to needed fields, block secrets in case text, and alert on a new network plus high volume", to: win, fx: { control: 15, trust: 5 }, say: "You replay Friday's logs. The new rule fires after 4 minutes, and would have shown 2 alerts in the last month." }
+          - { t: "Send all vendors a longer security questionnaire", to: part, fx: { control: -5 }, say: "This vendor had answered every question correctly last year." }
+      win: { text: "Stop the token, save the proof, **follow the credentials**, tell people what concerns them, then make the next one small. And you proved the new rule with real data.", end: win }
+      part: { text: "The incident is closed, but customers or attackers will find the same weak point again.", end: partial }
+      bad: { text: "You reacted to what you could see, and the attacker used what you had not yet followed. The report now has two incidents in it.", end: fail }
+    why: "A token breach is a graph search. The first token is the start node. Each secret that was readable from it is an edge. You are finished when there is no node left that you have not checked."
+  - id: board-call
+    type: explain
+    title: Tell the client's board, with half the facts
+    level: 5
+    audience: The board of your client, on a call six hours after discovery. Two members are lawyers.
+    seconds: 90
+    prompt: |
+      Facts that you have at 15:00: a vendor's stolen token read 48,000 support cases between the 12th and the 17th. You revoked it at 09:10 today. Cases contain names, emails and free text. You found 71 customer API keys in the text and are replacing them.
+      You have complete logs for the CRM. You do **not** have logs that show whether the 71 keys were used before the 14th. Speak for 90 seconds.
+    rubric:
+      - "Begins with what happened to customers' data, and not with technology or the vendor's name"
+      - "Gives the exact number and dates"
+      - "Says clearly what is stopped, and at what time"
+      - "Says openly that key use before the 14th cannot be checked, and does not say \"no evidence\""
+      - "Names what the board must decide or do now, such as legal notification"
+      - "Gives a fixed time for the next update"
+      - "Does not blame the vendor or an employee"
+    model: |
+      "Between the 12th and the 17th, an outside party read 48,000 of our customers' support cases. These contain names, email addresses and whatever customers wrote to us. They came in with an access key that one of our suppliers held for us. We switched it off at 09:10 today, and our logs show no reads after that.
+
+      In the text of those cases, we found 71 keys that customers use to connect to our service. We are replacing all of them today, together with those customers. Since the 14th, we see no misuse of these keys. Before the 14th, we do not have the records, so I cannot tell you that nothing happened. We treat all 71 as used.
+
+      I need one thing from you now. Personal data is affected, so the legal deadline for reporting is running, and in Europe it is 72 hours. Please name one person from your legal team who can decide with me this evening. My next report is at 19:00, also if there is nothing new."
+    why: "The hard sentence is the one about missing logs. Said today, it builds trust. Discovered next month, it becomes the story. Boards can work with uncertainty if it has borders and a next appointment."

@@ -1,0 +1,277 @@
+id: dist-failure-models
+track: distributed
+title: Partial failure, timeouts and the network that lies
+minutes: 40
+hook: |
+  Your service asks a payment provider to charge 90 euros. Ten seconds pass. The call times out. Your code logs "payment failed" and shows the customer a retry button.
+  The provider charged the card in 200 milliseconds. Only the *reply* was lost. **The log line is not an error report. It is a guess, written as a fact.**
+predict:
+  q: |
+    You send a request and hear nothing for 10 seconds. List the different things that could have happened. Which of them can you rule out from your side?
+  a: |
+    The request was lost. The server crashed before doing the work. It crashed after doing the work. It is still working, or paused. Or it finished and the reply was lost.
+    From silence alone you can rule out **none** of them. In some cases the work was done, in others it was not, and in one it may still be done *later*.
+layers:
+  child: |
+    You post a letter to a friend and ask for an answer. No answer comes. Maybe your letter was lost. Maybe your friend is slow. Maybe the answer was lost.
+    You cannot tell which. So write "this is letter number 7", and then it is safe to send it again.
+  client: |
+    When two systems talk over a network, there are three results: yes, no, and "we do not know yet". Most double charges and lost orders come from software that treats "we do not know" as "no".
+    We handle the third result on purpose: we check, or we repeat in a way that cannot do the work twice.
+  engineer: |
+    In an asynchronous network you cannot distinguish a crashed peer from a slow one or a lost message. A timeout is therefore a suspicion. Design each remote call for an unknown outcome:
+    idempotent retries, a deadline that travels with the request, a retry budget, and fencing when a suspect could still act.
+diagram:
+  caption: Four places to fail, one symptom for the caller
+  nodes:
+    - { id: caller, label: Caller, sub: waits 10 s, x: 0, y: 1, kind: service }
+    - { id: net1, label: Request path, sub: may drop or delay, x: 2, y: 0, kind: external }
+    - { id: server, label: Server, sub: may crash or pause, x: 4, y: 1, kind: service }
+    - { id: net2, label: Reply path, sub: may drop or delay, x: 2, y: 2, kind: external }
+    - { id: db, label: Database, sub: the lasting effect, x: 4, y: 3, kind: store }
+    - { id: check, label: Status lookup, sub: by operation id, x: 0, y: 3, kind: compute }
+  edges:
+    - { from: caller, to: net1, label: request + id }
+    - { from: net1, to: server }
+    - { from: server, to: db, label: commit }
+    - { from: server, to: net2, label: reply }
+    - { from: net2, to: caller }
+    - { from: caller, to: check, label: after a timeout, dashed: true }
+    - { from: check, to: db, label: did id 7 happen?, dashed: true }
+  steps:
+    - { focus: [caller, net1], say: "Failure one: the request never arrives. Nothing happened, and the caller sees silence." }
+    - { focus: [server], say: "Failure two: the server stops **before** the commit. Nothing happened, and the caller sees silence." }
+    - { focus: [server, db], say: "Failure three: the server stops **after** the commit. The work is done, and the caller sees silence." }
+    - { focus: [net2, caller], say: "Failure four: the reply is lost. The work is done, and the caller sees silence." }
+    - { focus: [check, db], say: "Waiting longer does not separate the four. A lookup by operation id can show that the work was done. If it finds nothing, the request may still be on its way, so any resend must carry the same id." }
+sections:
+  - h: What makes it a distributed system
+    md: |
+      On one machine, a failure is usually total. The process dies, and everything in it dies together. Across machines you get **partial failure**: one part is broken, the rest runs on, and nobody can see the whole picture.
+
+      So each remote call has three results, not two:
+
+      | Result | What you know | What you may do |
+      |---|---|---|
+      | Success | It happened | Continue |
+      | Definite failure (connection refused, validation error) | It did not happen | Retry or report |
+      | **Unknown** (timeout, reset, most 502 and 504 replies) | Nothing | Look it up, or retry with the same operation id |
+
+      In code review, find the `except Timeout` block. If it says "failed", you have found a bug.
+    reveal:
+      q: TCP guarantees delivery. Why does it not remove the unknown result?
+      a: |
+        TCP retransmits lost packets while the connection lives. An acknowledgement only says that the other *kernel* has the bytes. The application may crash before it reads them,
+        or after it commits. When the connection breaks, you do not know which. Only an application-level reply says "done".
+  - h: Name your failure model
+    md: |
+      A **failure model** is the list of faults you promise to survive. Interviewers like to hear it early, because it decides the design.
+
+      - **Crash-stop**: a node works correctly, then stops for ever. Simple, and rarely the truth.
+      - **Crash-recovery**: it stops and comes back. It has its disk, but not its memory. Most databases assume this, so they write to disk before they promise anything.
+      - **Omission**: messages in or out are lost, perhaps in one direction only.
+      - **Byzantine**: a node can send anything, including different lies to different peers. Tolerating `f` such nodes needs `3f + 1` nodes in the classic result, against `2f + 1` for crashes with majority voting. Blockchains pay this price. Services inside one company rarely do. They use checksums and authentication instead.
+
+      Then name the *timing* model. In an **asynchronous** network there is no upper limit on delay. Fischer, Lynch and Paterson proved in 1985 that no deterministic algorithm can guarantee agreement there if even one process may crash.
+      Real systems assume **partial synchrony**: delays are normal most of the time. Protocols such as Raft stay *safe* at all times, and make *progress* only when the network behaves.
+  - h: Gray failures are worse than crashes
+    md: |
+      A dead server is easy: the load balancer removes it. The expensive cases are half alive:
+
+      - A disk that answers, 200 times slower than usual.
+      - A node that answers `/health` from memory while each real request hangs on a full connection pool.
+      - A one-way partition: A hears B, and B does not hear A.
+      - A process **paused** for 15 seconds by garbage collection or a virtual machine move. It wakes up and continues with the next line, sure that no time has passed.
+
+      Microsoft researchers call this **gray failure**. Its mark is *differential observability*: the application sees a problem and the failure detector does not. So measure what callers see (error rate and latency for each target), not only what the server says about itself.
+
+      The paused process matters most. It may still believe that it holds a lock. Checking the lock first does not help, because the pause can come right after the check. The **receiver** must reject old holders, with a number that grows each time the lock changes hands (a fencing token).
+  - h: Choosing a timeout
+    md: |
+      A short timeout calls healthy servers dead and adds retries. A long one holds threads and connections until the *caller* fails too.
+
+      1. Start from the callee's measured latency. If you accept 0.1 percent false timeouts, use its p99.9, plus some margin.
+      2. Set a **deadline** for the whole user request, and pass on the time that is left. If the user gave up at 3 seconds, work at 4 seconds is waste.
+      3. Retry in **one** layer only. With three attempts in each of four layers, one click can become `3 × 3 × 3 × 3 = 81` calls to the bottom service, exactly when it is weak.
+      4. Limit retries with a budget, for example at most 10 percent extra calls, and add random jitter so that clients do not come back together.
+
+      For slow but harmless reads, a **hedged request** can help: after the p95 time, send a second copy to another replica and take the first answer. That adds about 5 percent load and cuts the slowest tail. Never hedge a write that is not idempotent.
+    reveal:
+      q: Requests time out, so a colleague raises the timeout from 1 to 30 seconds. Why might that turn a slow dependency into a full outage?
+      a: |
+        Busy workers = arrival rate × time held. At 100 requests a second, 1 second holds 100 workers. 30 seconds holds 3,000. The pool is empty long before that, so requests that never touch the slow dependency fail too.
+real:
+  name: "DynamoDB, 20 September 2015: the timeout that became the outage"
+  md: |
+    DynamoDB storage servers ask an internal metadata service which data partitions they own. If a server cannot get its answer in time, it stops serving, which is a safe choice for *one* server.
+    A short network problem made many servers ask at the same moment. The answers had grown, because customers used more global secondary indexes, so many replies now took longer than the allowed time. Those servers removed themselves and asked again, which kept the metadata service overloaded.
+    The network recovered quickly. The service did not: AWS reports impact in its US-East region from 2:13 to 7:10 in the morning, Pacific time. The timeout had been safe when it was chosen. The data grew, and nobody checked it again.
+numbers:
+  - { n: "5.2 and 40.8", what: "device and link failures per day in a Microsoft data-centre study (2011), quoted in \"The Network is Reliable\"" }
+  - { n: "3⁴ = 81", what: calls at the bottom when four layers each make three attempts }
+  - { n: "2f + 1 and 3f + 1", what: "nodes needed to survive f crashes, and f Byzantine nodes, in classic consensus" }
+  - { n: rate × hold time, what: "workers in use, and why long timeouts empty pools" }
+say: |
+  "The hard part of a distributed system is partial failure. When a call times out, I do not know if the work happened, so I treat timeout as a third result, not as an error. The client creates an operation id, and a retry uses the same id, so doing it twice is harmless.
+  I choose the timeout from the measured p99.9 of the dependency, I pass the remaining deadline downstream, and I retry in only one layer with a budget and jitter, because three attempts across four layers is 81 calls. I also plan for nodes that are half alive.
+  If a paused node may wake up and act on an old lock, the storage has to reject it with a fencing token, because the node itself cannot know."
+traps:
+  - "Saying \"it timed out, so it failed\". The next question will be about a double charge."
+  - "Saying \"TCP makes it reliable\". TCP cannot tell you that the application finished."
+  - "Adding retries in every layer. Say which layer owns the retry."
+  - "Using a health check that never touches the dependency that breaks."
+  - "Offering Byzantine fault tolerance for an internal service. It costs more nodes and messages for a threat that you do not have."
+cards:
+  - { q: "What are the three results of a remote call?", a: "Success, definite failure, and unknown. A timeout is unknown." }
+  - { q: "What does a TCP acknowledgement prove?", a: "That the other machine's kernel received the bytes. It does not prove that the application processed them." }
+  - { q: "What is a gray failure?", a: "A component that is broken for its users and looks healthy to its monitoring." }
+  - { q: "What does the FLP result say?", a: "In a fully asynchronous network, no deterministic algorithm can guarantee consensus if even one process may crash." }
+  - { q: "Why is checking your lease just before a write not enough?", a: "The process can pause between the check and the write. The storage must reject old holders, for example with a fencing token." }
+  - { q: "Which latency percentile matches a false-timeout rate of 0.1 percent?", a: "p99.9 of the callee, measured from the caller, plus margin." }
+links:
+  - { t: "Amazon Builders' Library: Timeouts, retries and backoff with jitter", u: "https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" }
+  - { t: "The Network is Reliable (Bailis and Kingsbury)", u: "https://queue.acm.org/detail.cfm?id=2655736" }
+  - { t: "AWS summary: DynamoDB disruption, September 2015", u: "https://aws.amazon.com/message/5467D2/" }
+games:
+  - id: did-it-happen
+    type: sort
+    title: Did the charge happen?
+    level: 4
+    prompt: |
+      Your service sends `POST /charges` with no automatic retries. Each line is **all** that you know. What can you conclude about the charge?
+    buckets: [It did not happen, Unknown, It happened]
+    items:
+      - { t: "The TCP connect fails with `connection refused`", b: 0, why: "No connection opened, so no request bytes were ever sent." }
+      - { t: "The request was sent, and the read timed out after 10 seconds", b: 1, why: "The request, the work or the reply may be the missing part." }
+      - { t: "The peer's kernel acknowledged every request byte, and then the connection was reset", b: 1, why: "The kernel had the bytes. The application may have crashed before or after its commit." }
+      - { t: "A proxy returns 502 because the backend closed the connection before it answered", b: 1, why: "The proxy did forward the request. It knows as little as you do about what came next." }
+      - { t: "TLS certificate verification fails during the handshake, and your client stops", b: 0, why: "The client stopped before it sent the HTTP request." }
+      - { t: "The API gateway returns 429, and it checks limits before it forwards anything", b: 0, why: "The limit was applied in front of the charge service." }
+      - { t: "The call timed out, but a lookup by your operation id returns `status: captured`", b: 2, why: "Positive evidence settles it, although the original reply was lost." }
+      - { t: "The call timed out, and a lookup one second later finds no such operation id", b: 1, why: "The request may still be in a queue or in flight, and can run after your lookup." }
+    why: "A definite \"no\" needs proof that the request never reached the code that does the work. A lookup that finds something is proof. A lookup that finds nothing is only proof about that moment."
+    hint: For each line, ask whether the request could still have reached the charge code, now or later.
+  - id: fan-out-false-timeouts
+    type: estimate
+    title: How rare must a false timeout be?
+    level: 4
+    prompt: |
+      A search page calls **50** backends in parallel and needs all of them. It serves **1,000 pages a second**. The owner accepts at most **1 page a second** that is damaged by a false timeout, which means that a healthy backend was only slow.
+
+      There are no retries, and slow calls are independent. How many false timeouts per **million calls** may each backend have?
+    calc: "1e6*(1-Math.pow(1-1/1000,1/50))"
+    answer: 20
+    unit: per million calls
+    within: 1.15
+    steps:
+      - "Allowed damage: 1 of 1,000 pages, or `0.1%` of pages."
+      - "A page is damaged if any of its 50 calls is. For small numbers, that is about `50 × rate`."
+      - "`50 × rate = 0.001`, so `rate = 0.00002`, or 20 in a million."
+      - "So the timeout must sit at the **p99.998** of each backend. With p99.9, about 49 pages a second would be damaged."
+    why: |
+      Fan-out turns a rare event for one call into a common one for the page. A timeout at p99.998 is usually very long, so it protects nobody when a backend is really down. A better plan for harmless reads: keep the timeout at p99.9 and allow **one** retry.
+      Both tries fail about once in a million calls, if slow calls stay independent, for only 0.1 percent more load. The other plan is to show the page without the missing part.
+    hint: How many chances does one page have to go wrong?
+  - id: deadline-overrun
+    type: bug
+    title: The call that outlives its caller
+    level: 4
+    lang: python
+    prompt: |
+      The user request has a total limit of 3 seconds. `deadline` is a monotonic time in this same process, and `send` respects its `timeout`. During an incident, traces show calls that are still running 4 seconds after the request began. Which line causes that?
+    code: |
+      def call(send, request, deadline):
+          op_id = str(uuid4())
+          for attempt in range(3):
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  break
+              try:
+                  return send(request, op_id=op_id, timeout=2.0)
+              except TimeoutError:
+                  time.sleep(random.uniform(0, 0.05))
+          raise DeadlineExceeded()
+    bug: "            return send(request, op_id=op_id, timeout=2.0)"
+    fix: |
+      ```python
+      return send(request, op_id=op_id, timeout=min(2.0, remaining))
+      ```
+      Also send the remaining time to the server, so that it can stop work that nobody is waiting for.
+    why: |
+      The first attempt ends at 2 seconds. One second remains, so the check passes, and the second attempt may take 2 more seconds. It ends at about 4. The check before the call is correct, but it only decides if a call may *start*.
+      The operation id is created once, outside the loop. That part is right.
+    hint: Walk through the second attempt, second by second.
+  - id: perfect-detector
+    type: choice
+    title: The promise you must not sign
+    level: 5
+    prompt: |
+      A client's architect wants this in the contract for a two-zone system on a normal cloud network: *"A failed node is always detected within 5 seconds, and a working node is never declared failed."*
+      You must answer in the meeting. Which reply is technically honest **and** keeps their data safe?
+    options:
+      - { t: "\"We can promise both, if heartbeats run every 100 milliseconds instead of every second.\"", why: "More heartbeats detect faster. A 6-second pause or partition still makes a working node look dead." }
+      - { t: "\"We promise detection within 5 seconds. A slow node may be replaced by mistake, so storage rejects the old one.\"", ok: true, why: "It keeps the speed, admits false suspicion, and makes a wrong suspicion harmless. That is how real systems work." }
+      - { t: "\"We promise no false alarms. We only act when the node itself confirms that it has stopped working.\"", why: "A crashed node confirms nothing, so failover would never start in the case that matters." }
+      - { t: "\"We promise both, because a second monitor in the other zone will confirm each failure first.\"", why: "Two monitors reduce mistakes from one bad link. Both can still see silence from a paused node, or one from a cut between zones." }
+      - { t: "\"Neither is possible on a cloud network, so a person must approve each failover.\"", why: "Fast detection is possible if you accept false alarms. A person also cannot see whether a silent node is dead, and is slower." }
+    why: "You can have quick detection or no false alarms, not both, when delay has no upper limit. Choose quick, and use fencing to make mistakes harmless."
+    hint: What does a node look like from outside while it is paused for 6 seconds?
+  - id: orders-in-doubt
+    type: sim
+    title: "1,180 orders in doubt"
+    level: 5
+    role: Forward deployed engineer at a food distributor
+    prompt: "At 09:20 your new integration has sent 5,000 orders to the client's ERP system. 1,180 calls timed out. Picking in the warehouse starts at 11:00."
+    meters:
+      - { id: data, label: Order accuracy, start: 60 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "The operations lead says: \"1,180 failed. Just run those again.\" The ERP API has no idempotency key. Each order does carry your order number in a searchable `external_ref` field."
+        choices:
+          - { t: "Run only the 1,180 again, since the other 3,820 are confirmed", to: dup, fx: { data: -40, trust: -10 }, say: "Many of the 1,180 had been created. Only the replies were lost. Those orders now exist twice." }
+          - { t: "Say that a timeout means \"unknown\", and look up a sample by `external_ref`", to: s2, fx: { trust: 10 }, say: "You check 20 of them. 11 already exist in the ERP." }
+          - { t: "Export the 1,180 to a sheet, so that staff can type them in by hand", to: dup, fx: { data: -35, trust: -15 }, say: "People now create the duplicates instead of the script, and more slowly." }
+      dup:
+        text: "The ERP holds several hundred orders twice, all with the same `external_ref`. Picking starts in an hour. What now?"
+        choices:
+          - { t: "Hold picking, group by `external_ref`, and cancel the later copy of each pair", to: s3, fx: { data: 35, trust: 5 }, say: "The shared reference makes the pairs easy to find. Picking starts 25 minutes late with correct data." }
+          - { t: "Delete today's orders from the ERP and import all 5,000 again", to: lost, fx: { data: -40, trust: -40 }, say: "Staff had already changed delivery dates and added phone orders this morning. That work is gone." }
+      s2:
+        text: "The ERP vendor adds a detail: requests wait in an internal queue, and can still run up to 30 minutes after your connection closes. The last call timed out at 09:15. It is now 09:25."
+        choices:
+          - { t: "Look up all 1,180 now, and send the ones that are missing", to: dup, fx: { data: -20, trust: -5 }, say: "At 09:40 the queue delivers orders that were missing at 09:25. You had already sent them again." }
+          - { t: "Wait until 09:50, look up all 1,180, and send only the missing ones", to: s3, fx: { data: 35, trust: 15 }, say: "After the queue limit, \"missing\" means missing. You send 410 orders, and picking starts on time." }
+          - { t: "Raise the client timeout to 60 seconds and send all 1,180 again", to: dup, fx: { data: -40, trust: -5 }, say: "A longer timeout changes how long you wait. It does not undo the orders that already exist." }
+      s3:
+        text: "All 5,000 orders exist exactly once. The client asks: \"What stops this tomorrow night?\""
+        choices:
+          - { t: "A unique rule on `external_ref` in the ERP, and resending with the same reference", to: win, fx: { data: 15, trust: 20 }, say: "Now the receiver refuses the second copy. A resend is safe at any moment, even with the slow queue." }
+          - { t: "A 60-second timeout, so that slow replies are no longer cut off", to: slow, fx: { trust: -5 }, say: "Fewer calls end in doubt. A lost reply still does." }
+          - { t: "Up to five automatic retries, with exponential backoff and jitter", to: again, fx: { data: -30, trust: -25 }, say: "Backoff protects the server from load. It does not protect the data from copies." }
+      win: { text: "You named the unknown state, waited until a lookup was reliable, and moved the protection to the **receiver**. That is the pattern for each integration you will build.", end: win }
+      slow: { text: "Doubtful orders are now rare. When one comes, someone must do this morning's work again.", end: partial }
+      again: { text: "The next slow night creates up to six copies of some orders. Automatic retries need a receiver that recognises repeats.", end: fail }
+      lost: { text: "You repaired duplicates by destroying correct data. In production, make small changes that you can undo.", end: fail }
+    why: "Timeout means unknown. A lookup is safe only after the last moment when the request could still run. The lasting fix is a receiver that rejects the second copy."
+  - id: explain-unknown-payment
+    type: explain
+    title: "\"Did the payment go through or not?\""
+    level: 4
+    audience: The finance director of a client, who is not technical and is annoyed
+    seconds: 75
+    prompt: |
+      14 customer payments have shown "being checked" since this morning. She asks: *"How can a computer not know if it took the money?"* Answer out loud.
+    rubric:
+      - Says how many payments are affected, and that a check is running
+      - Explains the unknown result with one everyday comparison
+      - Says why simply trying again could charge a customer twice
+      - Explains how each payment will be settled, by asking the provider with a reference number
+      - Gives a time for the next update
+      - Uses no words such as idempotent, timeout or distributed
+    model: |
+      "Fourteen payments are open, and we are checking each one now. Here is what happened. We asked the payment company to take the money, and the line went dead before we heard the answer. It is like a phone call that drops just after you say 'please pay it'.
+      They may have done it, or they may not. If we simply asked again, some customers could pay twice. So we marked them as 'being checked' and nobody is charged again. Each payment has its own reference number, and the payment company can tell us what happened to that number.
+      I will send you the final list by two o'clock, with paid or not paid next to each name."
+    why: "An honest \"we do not know yet, and here is how we will know\" builds more trust than a quick answer that turns out to be wrong."

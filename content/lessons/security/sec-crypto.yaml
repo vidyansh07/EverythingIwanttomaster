@@ -1,0 +1,261 @@
+id: sec-crypto
+track: security
+title: Cryptography you must not invent
+minutes: 40
+hook: |
+  A payments team encrypts every message with AES-256. An auditor asks for two encrypted messages and one of the originals. Ten minutes later she reads the
+  other message aloud. She did not break AES, and she never saw the key. **A pod had restarted, its counter went back to zero, and the same nonce was used twice.**
+  In cryptography, the algorithm is almost never what fails. What fails is how you hold it.
+predict:
+  q: |
+    A stream cipher makes a secret sequence of bytes from a key and a nonce, and XORs it with the message. Two messages are encrypted with the same key **and** the same nonce. What
+    does someone learn from the two ciphertexts alone?
+  a: |
+    XOR the two ciphertexts and the secret sequence cancels: `c1 ⊕ c2 = p1 ⊕ p2`. They hold the difference between your two messages. If they know or guess one message, they have the other.
+    AES-GCM works this way inside, so a repeated nonce breaks it too.
+layers:
+  child: |
+    You and a friend share a secret code page. Use each page once and nobody can read your notes. Use the same page twice, and a clever person can lay the two notes on top of each other and see the
+    words. The code was good. Using it twice was the mistake.
+  client: |
+    We do not write our own cryptography. We use public, heavily reviewed building blocks and let a managed key service hold the master keys, so that no engineer can copy them. Our work is choosing
+    the right block for each job, never reusing what must be used once, and being able to change keys without downtime.
+  engineer: |
+    Choose by goal: AEAD for confidentiality with integrity, HMAC for shared-secret authenticity, signatures when the verifier must not be able to forge, and a slow, memory-hard hash for passwords.
+    Then hold the invariants: unique nonces per key, constant-time comparison, domain separation, algorithm fixed by the verifier, and keys that can be rotated.
+diagram:
+  caption: Envelope encryption. The big data and the powerful key never meet
+  nodes:
+    - { id: app, label: App worker, x: 1, y: 1, kind: compute }
+    - { id: kms, label: KMS or HSM, sub: "holds the KEK, never exports", x: 3, y: 0, kind: service }
+    - { id: dek, label: Data key (DEK), sub: in memory only, x: 1, y: 3, kind: compute }
+    - { id: blob, label: Object storage, sub: ciphertext + wrapped DEK, x: 3, y: 3, kind: store }
+    - { id: audit, label: Audit log, sub: every unwrap, x: 4, y: 1, kind: store }
+  edges:
+    - { from: app, to: kms, label: GenerateDataKey }
+    - { from: app, to: dek, label: use once }
+    - { from: dek, to: blob, label: AES-GCM }
+    - { from: kms, to: audit, dashed: true }
+  steps:
+    - { focus: [app, kms], say: "The worker asks KMS for a data key. It gets two forms of it: plaintext, and the same key **wrapped** (encrypted) by the key-encryption key, or KEK." }
+    - { focus: [app, dek, blob], say: "It encrypts the file locally with the plaintext DEK. Gigabytes never travel to KMS." }
+    - { focus: [blob], say: "It stores the ciphertext beside the wrapped DEK, and forgets the plaintext DEK." }
+    - { focus: [kms, audit], say: "To read, it must ask KMS to unwrap. Each request is authorised and logged. That is your detection point and your off switch." }
+sections:
+  - h: Start from the goal, not the algorithm
+    md: |
+      | You need | Use | Common wrong choice |
+      |---|---|---|
+      | Secret **and** unmodified | AEAD: AES-256-GCM, ChaCha20-Poly1305 | AES-CBC or CTR with no integrity check |
+      | Prove a message came from someone who shares a key | HMAC-SHA-256 | `sha256(secret + message)` |
+      | Prove it to others who must not be able to forge it | Signature: Ed25519, ECDSA | HMAC with a key given to everyone |
+      | Store passwords | Argon2id, scrypt or bcrypt | Any fast hash, salted or not |
+      | A token nobody can guess | A CSPRNG: `secrets.token_urlsafe(32)` | `random`, timestamps, UUIDv1 |
+
+      **AEAD** means authenticated encryption with associated data. The "associated data" is not secret but is tied to the ciphertext. Put the tenant id and record id there. If someone copies
+      an encrypted field into another customer's row, decryption fails instead of quietly working.
+
+      Encryption without integrity is a trap. In CTR mode, flipping a bit in the ciphertext flips the same bit in the plaintext. An attacker who knows the format can change an amount without reading it.
+  - h: "Nonces: used once means once per key"
+    md: |
+      A **nonce** is a number used once. It need not be secret. In AES-GCM, repeating one under the same key does two kinds of damage. It exposes the XOR of the two plaintexts, and it lets an attacker recover
+      the authentication subkey, and then **forge** messages.
+
+      Repeats come from ordinary operations: a counter that resets on restart, a VM restored from a snapshot, or two replicas that share a key and both start from zero.
+
+      - **Random 96-bit nonces** are fine up to a limit. NIST SP 800-38D caps them at 2^32 messages per key, about 4.3 billion.
+      - **One data key per object** makes the question disappear, because each key encrypts once.
+      - **AES-GCM-SIV** or **XChaCha20-Poly1305** forgive more: the first survives a repeat with little damage, and the second has a 192-bit nonce that is safe to pick at random.
+    reveal:
+      q: "Two replicas share one key. Each uses a counter nonce that starts at 0. What is the smallest good repair?"
+      a: |
+        Make the ranges impossible to overlap: give each replica its own key, or put a unique instance id in the fixed part of the nonce and store the counter so that it survives restarts. A fresh key at each start is simplest, because
+        then a counter that starts at zero is correct.
+  - h: Passwords need slowness
+    md: |
+      Fast hashes help the attacker. One consumer GPU can test billions of SHA-256 guesses a second. A salt stops one table from working against every user, but it does not slow down guessing against *one* user.
+      Argon2id makes each guess cost memory as well as time, which hurts GPUs most.
+
+      A common baseline from OWASP is Argon2id with 19 MiB of memory, 2 iterations and 1 lane. Where FIPS rules apply, use PBKDF2-HMAC-SHA-256 with 600,000 iterations. Tune it on your own hardware, and cap concurrent logins, because
+      you have just built a way for strangers to use your CPU.
+
+      API keys are different. A random 256-bit key cannot be guessed, so a plain SHA-256 of it is enough in your database, and it is fast on every request.
+  - h: The verifier decides, never the message
+    md: |
+      A signed token such as a JWT is only as safe as the checks around the signature:
+
+      1. **Fix the algorithm** in your code. Old libraries believed the token's own `alg` header. An attacker sent `none`, or switched RS256 to HS256 so that the *public* key was used as the HMAC secret.
+      2. **Choose keys from your own configuration.** Never fetch a key from a URL that the token names.
+      3. **Check issuer and audience.** A valid signature from the right key on a token meant for *another* service must fail.
+      4. **Check expiry**, with a small allowance for clock drift.
+
+      Rule 3 has a famous example. In 2023 the group known as Storm-0558 used a stolen Microsoft *consumer* signing key to forge tokens that *enterprise* mail accepted, because the validation did not
+      separate the two key sets. The signature was perfect. The question "may this key sign for this service?" was not asked.
+  - h: Rotation is a design property
+    md: |
+      Store a **key id** next to every ciphertext and signature. Encrypt with the newest key, and accept older ones when decrypting. Without the id, rotation means guessing or downtime.
+
+      Envelope encryption keeps rotation cheap: a new KEK means re-wrapping small data keys, not rewriting terabytes. It also gives you **crypto-shredding**: destroy one tenant's KEK, and that tenant's data becomes unreadable in every backup.
+      Be exact about the limit. Rotating a key protects *future* use. It does not take back data that was already read.
+real:
+  name: The PlayStation 3 signing key, 2010
+  md: |
+    The PS3 ran only software signed by Sony with ECDSA, a sound algorithm. Each ECDSA signature needs a fresh secret random number. In December 2010, at the 27C3 conference in Berlin, the group fail0verflow showed that Sony's code
+    used the **same** number for every signature.
+
+    With two signatures that share this number, the private key falls out of two equations with simple algebra. No supercomputer was needed. The key could not be rotated on millions of sold consoles. Modern designs avoid the trap: Ed25519 and RFC 6979
+    derive the number from the key and the message, so a weak random generator cannot repeat it.
+numbers:
+  - { n: 2^32, what: "maximum messages per key with random 96-bit GCM nonces (NIST SP 800-38D)" }
+  - { n: 19 MiB / 2 / 1, what: "Argon2id memory, iterations and lanes in OWASP's baseline" }
+  - { n: "600,000", what: "PBKDF2-HMAC-SHA-256 iterations in OWASP's guidance" }
+  - { n: 72 bytes, what: "bcrypt ignores or rejects password input beyond this length" }
+say: |
+  "I never design primitives. I pick by goal. For data at rest I use AES-GCM through envelope encryption: a fresh data key per object, wrapped by a key that stays in KMS. That makes nonce reuse almost impossible, makes rotation cheap, and gives me a log
+  entry for each unwrap. I bind the tenant and record id as associated data, so ciphertext cannot be moved between customers. For webhooks I use HMAC over the timestamp and the raw body, compared in constant time. If the verifier must not be able to forge, I use Ed25519. Passwords go through Argon2id. And
+  for tokens, the verifier fixes the algorithm, the keys, the issuer and the audience. The famous failures were not broken ciphers. They were repeated nonces and checks that nobody made."
+traps:
+  - "\"We hash passwords with SHA-256 and a salt.\" The salt stops shared tables. It does nothing about billions of guesses a second."
+  - "Saying \"encrypted\" when the goal is integrity. Ask what happens if someone changes the bytes."
+  - "Claiming key rotation fixes a leak. Whoever read the data, or unwrapped the data keys, still has them."
+  - "Base64 or a hidden key inside a mobile app or a browser bundle. Whatever ships to the user is public."
+cards:
+  - { q: "What does an AEAD give you that plain AES-CTR does not?", a: "Integrity: changed ciphertext or changed associated data makes decryption fail." }
+  - { q: "What are the two results of nonce reuse in AES-GCM?", a: "The XOR of the two plaintexts leaks, and the authentication subkey can be recovered, which allows forgery." }
+  - { q: "HMAC or signature: how do you decide?", a: "If the verifier may also create valid messages, HMAC is fine. If the verifier must not be able to forge, use a signature." }
+  - { q: "Why is SHA-256 fine for API keys but not for passwords?", a: "A random 256-bit key cannot be guessed. Human passwords can, so each guess must be slow." }
+  - { q: "What moves when you rotate a KEK in envelope encryption?", a: "Only the small wrapped data keys are re-wrapped. The bulk ciphertext stays." }
+  - { q: "Which four things does a JWT verifier fix or check itself?", a: "The algorithm, the key source, the issuer and audience, and the expiry." }
+  - { q: "What is crypto-shredding?", a: "Destroying the key for some data so that every copy, backups included, becomes unreadable." }
+links:
+  - { t: "OWASP Password Storage Cheat Sheet", u: "https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" }
+  - { t: "RFC 8725: JSON Web Token Best Current Practices", u: "https://www.rfc-editor.org/rfc/rfc8725" }
+  - { t: "CSRB review of the 2023 Exchange Online intrusion", u: "https://www.cisa.gov/sites/default/files/2024-04/CSRB_Review_of_the_Summer_2023_MEO_Intrusion_Final_508c.pdf" }
+games:
+  - id: goal-primitive
+    type: match
+    title: Pick the tool for the job
+    level: 3
+    prompt: "Match each job to the one tool that fits best."
+    pairs:
+      - { l: "Clients install your update file and must not be able to create a valid one", r: "Ed25519 signature" }
+      - { l: "One partner sends you webhooks, and you both hold the same secret", r: "HMAC-SHA-256" }
+      - { l: "Store a national id number that you must read back, tied to one customer's row", r: "AES-256-GCM with the row id as associated data" }
+      - { l: "Check a human's login without being able to recover their password", r: "Argon2id with a random salt" }
+      - { l: "Create a password reset link that cannot be guessed", r: "32 bytes from the operating system's secure random source" }
+      - { l: "Look up a random 256-bit API key on every request, without storing it in the clear", r: "One plain SHA-256 hash" }
+    decoys: [AES-256-CTR with a random nonce, HMAC-SHA-256 with the key built into the client]
+    why: "Two questions separate them. Must you read it back? Must the verifier be unable to forge? The API key pair surprises people: slowness only matters when the input can be guessed. The unused HMAC fails because anyone can take the key out of the client and forge updates. The unused CTR mode would let someone move or change the encrypted value unnoticed."
+  - id: two-time-pad
+    type: output
+    title: Read a message without the key
+    level: 4
+    lang: python
+    prompt: "The key stays secret, but a restart made the service use one nonce twice. The attacker holds `c1`, `c2` and the first plaintext. What is printed?"
+    code: |
+      import hashlib
+      xor = lambda a, b: bytes(x ^ y for x, y in zip(a, b))
+      stream = hashlib.sha256(b"secret-key" + b"nonce-0").digest()
+
+      p1 = b"PAY 0010 EUR TO ANNA"
+      c1 = xor(p1, stream)
+      c2 = xor(b"PAY 7500 EUR TO OMAR", stream)
+
+      print(xor(xor(c1, c2), p1).decode())
+
+      delta = xor(b"PAY 7500", b"PAY 0001")
+      forged = xor(c2[:8], delta) + c2[8:]
+      print(xor(forged, stream).decode())
+    answer: |
+      PAY 7500 EUR TO OMAR
+      PAY 0001 EUR TO OMAR
+    why: |
+      First line: `c1 ⊕ c2 ⊕ p1 = p2`, because the stream cancels. Second line: with no integrity check, changing the ciphertext by `old ⊕ new` changes the plaintext from old to new. The attacker never had the key. An AEAD with unique nonces stops both: the first by not repeating the stream, the second by
+      rejecting the changed bytes.
+    hint: "XOR a value with itself and it disappears. Which terms appear twice?"
+  - id: webhook-replay
+    type: bug
+    title: The signature that was correct for the wrong thing
+    level: 5
+    lang: python
+    prompt: |
+      You own both the sender and the receiver, and the sender signs exactly what this code expects. The five-minute window was added to stop replays. A tester still replays a captured "credit account" webhook a week later, and it is accepted. Which line is the cause?
+    code: |
+      def verify(headers, body: bytes) -> bool:
+          ts = headers.get("X-Timestamp", "")
+          sig = headers.get("X-Signature", "")
+          if not ts.isdecimal() or abs(time.time() - int(ts)) > 300:
+              return False
+          expected = hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+          return hmac.compare_digest(expected.encode(), sig.encode())
+    bug: "    expected = hmac.new(SECRET, body, hashlib.sha256).hexdigest()"
+    fix: |
+      Sign the timestamp together with the body, on both sides:
+      ```python
+      signed = ts.encode() + b"." + body
+      expected = hmac.new(SECRET, signed, hashlib.sha256).hexdigest()
+      ```
+      Also store each event id for at least five minutes, so that a fast replay is refused too.
+    why: |
+      The signature covers only the body. The timestamp is just a header that anyone may write, so the tester sends the old body and old signature with **today's** time. Both checks pass, but they are about different things. Rule: every field you make a decision on must be inside the signature.
+    hint: "List the values this function trusts. Which of them does the signature cover?"
+  - id: gcm-budget
+    type: estimate
+    title: How long until this key is used up?
+    level: 4
+    prompt: |
+      A gateway encrypts 50,000 messages a second with **one** AES-256-GCM key and random 96-bit nonces. NIST's limit for this method is 2^32 messages per key.
+      After how many **hours** must it change the key?
+    calc: "Math.pow(2,32)/50000/3600"
+    answer: 23.86
+    unit: hours
+    within: 1.3
+    steps:
+      - "The limit: `2^32 ≈ 4.29 billion` messages."
+      - "Time: `4.29 billion / 50,000 ≈ 85,900` seconds."
+      - "In hours: `85,900 / 3,600 ≈ 23.9`."
+    why: |
+      A yearly rotation policy would pass 2^32 on the second day. The limit comes from the birthday effect: with n messages, the chance of a repeat is about `n² / 2^97`, and at 2^32 that is about one in 8.6 billion. Rotate daily, or use one data key per session or object so that the budget never matters.
+  - id: rotate-trace
+    type: trace
+    title: Rotate, leak, revoke, erase
+    level: 5
+    prompt: "Work out what each event really changes."
+    setup: |
+      A document store holds 4 TB in 2 million files. Each file has its own data key (DEK). The DEK is wrapped by the tenant's key (KEK) in KMS and stored next to the file.
+    steps:
+      - q: "Policy says that tenant 7 needs a new KEK, and the old one must stop being needed. What must be rewritten?"
+        a: [Tenant 7's wrapped DEKs]
+        options: [Tenant 7's wrapped DEKs, All of tenant 7's files, All 4 TB, Nothing at all]
+        why: "Unwrap each small key with the old KEK and wrap it with the new one. File contents stay as they are."
+      - q: "A debug log exposed the **plaintext DEK** of one file. Someone proposes rotating the KEK. Does that help?"
+        a: [No, that file needs a new DEK and re-encryption]
+        options: [No, that file needs a new DEK and re-encryption, Yes, the DEK becomes invalid, Yes, if KMS logs are on, No, all 2 million files must be re-encrypted]
+        why: "The leaked DEK opens the file directly, without KMS. New wrapping does not change the inner key. The damage is one file, which is the point of one DEK per file."
+      - q: "An attacker held a role with KMS decrypt rights for one hour. The role is now removed. They also copied the bucket. Which files can they still read?"
+        a: [Those whose DEKs they unwrapped during that hour]
+        options: [Those whose DEKs they unwrapped during that hour, None, All of them, Only files written after the role was removed]
+        why: "Unwrapped keys work offline forever. The KMS audit log tells you which ones, so you can say exactly what was exposed."
+      - q: "What must be true for that log to name the files?"
+        a: [Each unwrap request carries the file id as context]
+        options: [Each unwrap request carries the file id as context, The bucket is versioned, The KEK was rotated yearly, TLS 1.3 was used]
+        why: "KMS services let you pass extra context that is authenticated and logged. Without it you only know that *something* was unwrapped."
+      - q: "Tenant 7 leaves and demands deletion, backups included. You destroy its KEK. What can still hold its data?"
+        a: [Copies in other forms such as search indexes and logs]
+        options: [Copies in other forms such as search indexes and logs, The nightly backups of the bucket, The wrapped DEKs, The bucket's old file versions]
+        why: "Backups and old versions are ciphertext whose key is gone. Anything derived from the plaintext was never under that KEK. This is the honest limit to tell the client."
+    why: "Follow the keys, not the policy document. Who has held which key in plaintext, and what does it open?"
+  - id: legacy-hashes
+    type: choice
+    title: Four million weak hashes and no forced reset
+    level: 5
+    prompt: |
+      A client stores 4 million passwords as `sha256(salt + password)`. About 40 percent of the users have not logged in for a year. The business refuses a forced reset, and logins must keep working. You must protect **every** user
+      against a stolen copy of the database **and** the application's configuration, starting this week. What do you do?
+    options:
+      - { t: "Replace each hash with Argon2id the next time that user logs in, and leave the others as they are", why: "This is the usual answer, and it leaves 1.6 million quiet accounts on a fast hash for years. Those people reuse passwords too." }
+      - { t: "Compute Argon2id over each stored SHA-256 value now, then move each user to plain Argon2id at their next login", ok: true, why: "You need no passwords to do this, so all 4 million are covered this week. At login you compute SHA-256 and then Argon2id. Delete the old column and its backups afterwards." }
+      - { t: "Encrypt the hash column with an AES key held in the application's configuration, and rotate that key monthly", why: "The attacker in this question has the configuration too, so the key goes with the data. A secret pepper in an HSM can be a good extra, but it does not replace slowness." }
+      - { t: "Run SHA-256 one thousand more times over each stored value, since this also needs no passwords", why: "The idea of wrapping is right, but the function is wrong. A thousand rounds is trivial for a GPU and costs it no memory. OWASP asks for 600,000 with PBKDF2." }
+      - { t: "Generate a new and longer random salt for every user, and store it beside the existing hash", why: "The salt is an input to the hash. You cannot change it without the password, and a longer salt does not slow a guess." }
+    why: "Wrapping the old hash is the trick to remember: it upgrades everyone without knowing a single password. The tempting answer protects only the active users."

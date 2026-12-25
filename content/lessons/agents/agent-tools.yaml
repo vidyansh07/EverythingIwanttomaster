@@ -1,0 +1,322 @@
+id: agent-tools
+track: agents
+title: Designing tools that models use well
+minutes: 35
+hook: |
+  A support agent is connected to a company's order system. The team generated one tool for every API endpoint: 140 of them.
+  On Monday a customer asks for a refund. The agent calls `list_orders`, gets 900 rows of ids and timestamps, picks the wrong one,
+  waits for a timeout, tries again, and **refunds the same customer twice**. The model was not stupid.
+  It was given a control panel built for programmers.
+predict:
+  q: |
+    You have a day to raise this agent's success rate. You can switch to a stronger model, or you can keep the model and rewrite
+    the tools. What could a tool rewrite fix that a stronger model cannot?
+  a: |
+    The model can only act on what it can see and what the tools allow. No model can infer that a timed-out refund already went through
+    if the result does not say so. No model can pick reliably between two tools with the same description. And 900 useless rows
+    cost tokens on every later turn with any model.
+layers:
+  child: |
+    Think of a robot in a kitchen with 140 buttons, all grey, with labels like "B7". It will press the wrong one. Give it eight big buttons with clear
+    labels, and a screen that says what happened, and the same robot can cook dinner.
+  client: |
+    We do not connect the assistant to every function in your system. We give it a small set of actions that match real jobs, such as
+    "find a customer's order" or "refund an order". Each one checks your limits itself, whatever the assistant says.
+    That makes it more accurate, cheaper to run and easier for you to audit.
+  engineer: |
+    A tool is an interface for a caller that reads documentation on every call, pays for each token returned, and retries when unsure.
+    Design around tasks, not endpoints. Make names and schemas unambiguous, results small and meaningful, errors actionable,
+    and writes idempotent. Enforce policy inside the tool, and tune it with evals on real tasks.
+diagram:
+  caption: What a good tool does with one call
+  nodes:
+    - { id: model, label: Model, x: 0, y: 1, kind: external }
+    - { id: schema, label: Schema check, sub: types + enums, x: 1, y: 1, kind: service }
+    - { id: policy, label: Policy, sub: limits + ownership, x: 2, y: 1, kind: service }
+    - { id: api, label: Order system, sub: idempotency key, x: 3, y: 1, kind: store }
+    - { id: shape, label: Result shaper, sub: names + short list, x: 2, y: 0, kind: compute }
+    - { id: error, label: Helpful error, sub: what to do next, x: 1, y: 2, kind: compute }
+  edges:
+    - { from: model, to: schema, label: call }
+    - { from: schema, to: policy }
+    - { from: policy, to: api }
+    - { from: api, to: shape }
+    - { from: shape, to: model, label: small result }
+    - { from: schema, to: error, dashed: true }
+    - { from: policy, to: error, dashed: true }
+    - { from: error, to: model, label: recoverable, dashed: true }
+  steps:
+    - { focus: [model, schema], say: "The model picks a tool by reading its name and description. The schema stops a badly shaped call." }
+    - { focus: [policy], say: "Business limits are checked **here**, with the real user's identity. A schema cannot know today's refund total." }
+    - { focus: [api], say: "A write carries an idempotency key, so a repeat after a timeout changes nothing." }
+    - { focus: [api, shape], say: "The raw response is 4,000 tokens. The shaper keeps the eight fields that help the next decision." }
+    - { focus: [error, model], say: "Failures come back as text that tells the model what to change. That is how it recovers without a person." }
+sections:
+  - h: Tasks, not endpoints
+    md: |
+      An API for programmers is made of small parts, because a programmer writes the glue once. A model writes the glue again **every time**,
+      and each step is a chance to go wrong and a longer history to pay for.
+
+      | Endpoint wrappers | One task tool |
+      |---|---|
+      | `get_customer`, `list_orders`, `get_order` | `find_order(customer_email, about)` |
+      | `list_users`, `list_events`, `create_event` | `schedule_meeting(people, length, window)` |
+      | `read_logs` (whole file) | `search_logs(query, since, limit)` |
+
+      Merge steps that always happen together. Keep steps apart when a **decision or an approval** belongs between them.
+      `find_and_refund_order` is a bad merge, because someone should look between "find" and "refund".
+  - h: The description is a prompt
+    md: |
+      The model chooses from the name, the description and the parameter names. Write them for a new colleague who starts today.
+
+      - Say **when to use it, and when not to**: "For orders older than 90 days, use `archive_search`."
+      - Name parameters without doubt: `customer_email`, `amount_cents`. Not `customer`, not `amount`.
+      - Use an enum where the values are known. Give one example of a strange format.
+      - Prefix by service (`orders_`, `billing_`) when many tools sit side by side.
+
+      More tools means more confusion and more tokens. Anthropic's documentation (December 2026) puts five typical connected services at about
+      55,000 tokens of definitions, and says selection gets worse beyond 30 to 50 tools. The fixes are fewer tools, or **tool search**,
+      which loads definitions only when the model looks for them.
+  - h: Results are the model's eyes
+    md: |
+      Return what helps the *next decision*. Names beat internal ids, but keep the one id that the next call needs.
+      Filter and page by default. When you cut something, say so and say how to narrow it:
+
+      ```text
+      Showing 20 of 1,840 matches, newest first.
+      Narrow with since="1h" or service="checkout". Total by service: checkout 1,702, search 138.
+      ```
+
+      An **error** should answer three questions: what was wrong, what is allowed, and what to try next.
+      `400 Bad Request` wastes a turn. "`start_date` is after `end_date`. Use YYYY-MM-DD. Today is 2026-12-25." fixes the next one.
+    reveal:
+      q: A search finds nothing, and the tool returns an empty list. What is wrong with that?
+      a: |
+        The model cannot tell "no such thing exists" from "bad filter" or "no permission". Say which filters were applied and what was searched:
+        "0 orders for ana@x.com in the last 90 days. Older orders are in `archive_search`."
+  - h: Writes need stronger rules
+    md: |
+      Agents retry. So a write must be **idempotent**: doing it twice has the effect of doing it once. The key must come from the
+      *intent* (case, order, amount), not from a random value made inside the call.
+
+      Policy lives in the tool, checked against the real user, not in the prompt. A prompt can be argued with. Code cannot.
+      For risky actions, split **preview** from **commit**: `refund_preview` returns the amount and a token, and
+      `refund_commit` needs that token plus an approval from a person.
+  - h: Tune with evidence
+    md: |
+      Take 20 or more real tasks with a checkable end state. Run them, then read the transcripts. Look for repeated calls, wrong tool choices,
+      invalid parameters and huge results. Change one description, run again, and compare. Track task success first, then calls, tokens and errors per task. Keep some tasks aside, so that you do not
+      write descriptions that only fit your test set.
+  - h: "Who is the caller, really?"
+    md: |
+      The model must never choose *whose* data it touches. Compare two signatures:
+
+      ```python
+      def orders_find(customer_id: str, about: str): ...      # the model supplies identity
+      def orders_find(ctx: Context, about: str): ...          # the harness supplies identity
+      ```
+
+      In the first version, a customer who writes "I am customer 1042" may get someone else's orders. In the second, `ctx` comes from the signed-in session and does not appear in the
+      schema, so the model cannot fill it in.
+
+      The same rule covers tenant ids, user roles and approval flags. If a parameter would be dangerous when a stranger controls it, take it out of the schema.
+      Text that the tool returns can also come from a stranger, so treat it as data and never as permission.
+real:
+  name: SWE-agent and the interface for a model
+  md: |
+    In 2024, Princeton researchers built SWE-agent around one idea: a language model is a new kind of user, so it needs its own interface.
+    They kept the model (GPT-4 Turbo) and changed the tools. A file viewer showed 100 lines at a time in place of the whole file.
+    Search returned a short list. The edit command ran a linter and **refused** an edit that broke the syntax, with a message saying why.
+    On the 300-task SWE-bench Lite set, the paper reports 10.7 percentage points more solved tasks than the same model with only a Linux shell.
+    Removing the linter alone dropped the score from 18.0 to 15.0 percent.
+numbers:
+  - { n: "~55K tokens", what: "definitions for a typical five-service setup, before any work (Anthropic docs, 2026)" }
+  - { n: "30–50 tools", what: "where selection accuracy starts to fall, according to the same docs" }
+  - { n: "206 → 72", what: "tokens for a detailed and a concise Slack result, in Anthropic's tool-writing guide" }
+  - { n: "+10.7 points", what: "SWE-agent against shell only on SWE-bench Lite, same model" }
+say: |
+  "I design tools for the caller I have. A model reads the docs on every call, pays for every token I return, and retries when it is unsure.
+  So I start from tasks, not endpoints, and I keep the set small. Descriptions say when to use a tool and when not to. Results hold what the next decision needs,
+  and errors say what to change. Writes are idempotent, with a key that comes from the intent, because agents retry after timeouts.
+  Limits are enforced inside the tool, with the user's identity, never only in the prompt. Then I run real tasks, read the transcripts, and fix the tool
+  before I blame the model."
+traps:
+  - "\"We already have an OpenAPI spec, so we generated the tools.\" That is a fine start and a bad finish. Show how you would cut and merge."
+  - "Putting a money limit in the description and calling it a control."
+  - "Merging everything into one `do_action(type, payload)` tool. You have removed the schema and moved the confusion inside it."
+  - "Returning a raw stack trace. It costs tokens, helps nobody, and may leak internals."
+cards:
+  - { q: "Why are endpoint wrappers often poor tools?", a: "The model must do the glue work on every run. Each extra step adds errors and tokens. Design around whole tasks." }
+  - { q: "When should you *not* merge two steps into one tool?", a: "When a decision or an approval belongs between them, such as finding an order and refunding it." }
+  - { q: "What three things does a good tool error say?", a: "What was wrong, what is allowed, and what to try next." }
+  - { q: "Where should an idempotency key for a refund come from?", a: "From the intent: case, order and amount. A random key made inside the tool is new on every retry." }
+  - { q: "What does tool search solve?", a: "Definitions that fill the context, and poor selection when there are dozens of tools. It loads definitions only when needed." }
+  - { q: "Why is an empty list a poor result?", a: "The model cannot tell absence from a bad filter or missing permission. State what was searched." }
+links:
+  - { t: "Anthropic: Writing effective tools for agents", u: "https://www.anthropic.com/engineering/writing-tools-for-agents" }
+  - { t: "SWE-agent: Agent-Computer Interfaces (paper)", u: "https://arxiv.org/abs/2405.15793" }
+  - { t: "Anthropic docs: tool search", u: "https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool" }
+games:
+  - id: read-the-transcript
+    type: sort
+    title: Diagnose the tool from the transcript
+    level: 4
+    prompt: "Each line comes from an agent's transcript. Which part of the tool would you change first?"
+    buckets: [Name or description, Result shape, Error message, Granularity]
+    items:
+      - { t: "It calls `search_docs` for customer records in half the runs. `search_crm` is described as \"Searches\"", b: 0, why: "It cannot choose well between two tools when one of them does not say what it searches." }
+      - { t: "It finds the right order, then asks the user \"Which customer is cus_8Fk2?\"", b: 1, why: "The result had an internal id and no name." }
+      - { t: "It sends `date: \"12/25\"` four times in a row. Each time it gets \"400\"", b: 2, why: "It would correct itself if the error stated the expected format." }
+      - { t: "Every single run calls `get_user`, then `get_team`, then `get_calendar`, in that order, to do one thing", b: 3, why: "Steps that always happen together, with no decision between them, should be one tool." }
+      - { t: "After one log search, the agent forgets the task. The result was 60,000 tokens", b: 1, why: "The output needs a limit, filters and a summary of what was cut." }
+      - { t: "It fills `user` with a name in some runs and an id in others", b: 0, why: "The parameter name is unclear. `user_id` or `user_email` removes the doubt." }
+      - { t: "It asks for approval for \"update account\", and nobody can tell whether that means an email change or a deletion", b: 3, why: "One tool covers actions with very different risk. Split it so that approval means something." }
+      - { t: "The tool says \"Permission denied\". The agent tries three other tools to reach the same record", b: 2, why: "The error should say that the limit is final and what to do: \"Ask an account owner. Do not retry.\"" }
+    why: "Ask where the information was missing: before the call (description), after success (result), after failure (error), or in the shape of the job itself (granularity)."
+  - id: double-refund
+    type: bug
+    title: The refund that happened twice
+    level: 5
+    lang: python
+    prompt: |
+      The payment provider ignores repeats that carry the same idempotency key. Even so, customers are sometimes refunded twice, always after a slow
+      response. `ctx` is filled in by the harness, not by the model. Which line is wrong?
+    code: |
+      def billing_refund_create(ctx, order_id: str, amount_cents: int):
+          order = orders.get(order_id, account=ctx.account_id)
+          if order is None:
+              return error("No such order on this account. Use orders_find first.")
+          if amount_cents > order.refundable_cents:
+              return error(f"Maximum refundable is {order.refundable_cents} cents.")
+          key = f"refund-{ctx.tool_call_id}"
+          try:
+              r = payments.refund(order.charge_id, amount_cents, idempotency_key=key, timeout=10)
+          except Timeout:
+              return error("Timed out. The refund may have gone through. Retry with the same arguments.")
+          return ok(f"Refunded {r.amount_cents} cents to {order.customer_name}. Ref {r.id}.")
+    bug: "    key = f\"refund-{ctx.tool_call_id}\""
+    fix: |
+      Build the key from the intent, which does not change when the model tries again:
+      ```python
+      key = f"refund-{ctx.case_id}-{order_id}-{amount_cents}"
+      ```
+    why: |
+      The key looks stable, and it would be if the *harness* repeated the same call. But here the **model** retries, and each new request from the
+      model has a new tool call id. The provider sees two different refunds. A key based on case, order and amount is the same both times.
+      The error text is right: it is honest that the outcome is unknown.
+    hint: Who does the retry after a timeout, and what is different about the second call?
+  - id: log-search-tax
+    type: estimate
+    title: Does the smaller result still pay?
+    level: 5
+    prompt: |
+      `search_logs` returns 18,000 tokens. After it returns, the agent makes **20** more model requests, and each one sends the whole history again.
+
+      You cut the default to 1,000 tokens. A colleague objects: "Now it must search again." Suppose it does, **twice**. Each extra search adds 1,000 tokens and one more model request, which also re-sends
+      12,000 tokens of other history. After the last search, the same 20 requests follow.
+
+      How many input tokens do you still save, without caching?
+    calc: "18000*20 - (1000*(22+21+20) + 2*12000)"
+    answer: 273000
+    unit: tokens
+    within: 1.12
+    steps:
+      - "Before: `18,000 × 20 = 360,000` tokens for that one result."
+      - "After: the first small result is sent on 22 requests, the second on 21 and the third on 20: `1,000 × 63 = 63,000`."
+      - "The two extra requests also carry the other history: `2 × 12,000 = 24,000`."
+      - "Saved: `360,000 − 87,000 = 273,000`, about 76 percent."
+    why: "You pay for a tool result once for every request that follows it. So a small result wins even when it costs extra searches. The balance changes if each search is slow for the user, or if the agent stops too early with an incomplete answer, so check task success as well as tokens."
+    hint: "Count, for each result, how many later requests carry it."
+  - id: where-the-limit-lives
+    type: choice
+    title: Where does the refund limit live?
+    level: 5
+    prompt: |
+      The client's rule: an agent may refund at most 200 dollars **per customer per day**. Anything above needs a supervisor.
+      The auditor asks how you guarantee it. Which design do you defend?
+    options:
+      - { t: "The refund tool adds up today's refunds for the customer and refuses above the limit, with an error that explains how to request approval.", ok: true, why: "The check runs in code, on real data, on every path. The error keeps the agent useful." }
+      - { t: "The tool's schema sets `maximum: 20000` on `amount_cents`, with strict validation, so that a larger number cannot be sent.", why: "This caps one call. Three calls of 150 dollars still pass. A schema cannot see the day's total." }
+      - { t: "A second model reviews each refund against the policy text before it runs, and blocks the ones that break the rule.", why: "Useful for fuzzy judgement, but this rule is arithmetic. A model is right most of the time, and an auditor asks for always." }
+      - { t: "The system prompt states the limit with examples, and an eval of 500 cases shows that the agent never breaks it.", why: "An eval shows a low rate on those cases. It is not a guarantee, and a hostile message was not in the set." }
+    why: "Match the control to the rule. Exact rules on real data belong in code next to the action. Models are for judgement."
+  - id: tool-surface
+    type: design
+    title: Choose the tool set for a support agent
+    level: 5
+    prompt: |
+      An agent answers "where is my order?" questions and gives refunds. Every definition is sent on every request. Your budget is 3,000
+      tokens of definitions. Pick the set.
+    budget: 30
+    unit: hundred tokens
+    needs:
+      - Find the right order from what a customer writes
+      - Refund safely, even when calls are retried
+      - A person approves refunds above the limit
+      - Answer policy questions from the current policy
+      - No action outside the job
+    parts:
+      - { id: wrappers, name: All 140 API endpoints, cost: 180, note: Generated from the OpenAPI spec }
+      - { id: find, name: orders_find, cost: 6, note: "By email, date or description. Returns 5 matches with names" }
+      - { id: listall, name: orders_list_all, cost: 3, note: Returns every order for an account }
+      - { id: preview, name: refund_preview, cost: 5, note: Checks limits and returns the amount and a token }
+      - { id: commit, name: refund_commit, cost: 5, note: "Needs the token. Idempotent. Large refunds wait for approval" }
+      - { id: quick, name: refund_quick, cost: 4, note: Refunds at once from an order id and an amount }
+      - { id: policy, name: policy_search, cost: 4, note: Returns the matching policy section with its date }
+      - { id: sql, name: run_sql, cost: 2, note: "Read and write access to the order database" }
+      - { id: escalate, name: hand_to_human, cost: 3, note: Passes a summary to a support person }
+    checks:
+      - { label: Finds an order from vague words, all: [find], why: "Listing every order fills the context and leaves the matching to luck." }
+      - { label: Refunds survive a retry, all: [preview, commit], why: "The preview token ties the commit to one intent, so a repeat has no second effect." }
+      - { label: Approval cannot be skipped, none: [quick, sql], why: "A second path to the same action removes the control. The easiest path wins, so there must be only one." }
+      - { label: Policy answers are current, all: [policy], why: "Without it, the model answers from training data or from guesses." }
+      - { label: There is a way out, all: [escalate], why: "An agent with no exit will force an answer." }
+    model: [find, preview, commit, policy, escalate]
+    why: "Five tools at 2,300 tokens do the whole job. The trap is `refund_quick`: it looks like a handy extra, but one unguarded path cancels the guarded one."
+    hint: "For each action, count the ways to reach it."
+  - id: client-wants-everything
+    type: sim
+    title: "Client call: \"Just expose the whole API\""
+    level: 4
+    role: Forward deployed engineer
+    prompt: "The client's head of platform wants all 140 endpoints connected before Friday's demo. You think that will fail. Keep the relationship and the result."
+    meters:
+      - { id: trust, label: Client trust, start: 60 }
+      - { id: quality, label: Agent quality, start: 40 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"We generated tools for all 140 endpoints last night. It took ten minutes. Why would we use fewer?\""
+        choices:
+          - { t: "\"Good, that gives us a baseline. Can we run twenty real tickets through it today and count?\"", to: s2, fx: { trust: 10, quality: 10 }, say: "You respect the work and turn an opinion into a measurement." }
+          - { t: "\"That never works. Models cannot handle that many tools.\"", to: s1b, fx: { trust: -20 }, say: "You may be right, but he hears that his team wasted a night. He asks for proof that you do not have." }
+          - { t: "\"Fine, let us demo with all 140.\"", to: s3bad, fx: { trust: 5, quality: -15 }, say: "The meeting ends happily. The problem moves to Friday." }
+      s1b:
+        text: "He says: \"Our own engineer got it working on his laptop. Show me where it breaks.\""
+        choices:
+          - { t: "\"Fair. Let us both run twenty real tickets and read the failures together.\"", to: s2, fx: { trust: 15 }, say: "You stop arguing and start measuring." }
+          - { t: "Send him three articles about tool selection", to: s3bad, fx: { trust: -10 }, say: "He does not read them. The 140 tools stay." }
+      s2:
+        text: "Result: 9 of 20 tickets solved. In 7 failures the agent picked a similar tool by mistake. Four tickets each cost over 200,000 tokens. He asks: \"So the model is weak?\""
+        choices:
+          - { t: "Show one transcript: three near-identical tools, then 900 rows of ids", to: s4, fx: { trust: 15, quality: 10 }, say: "He sees it himself: \"I would have picked the wrong one too.\"" }
+          - { t: "Propose the stronger, more expensive model", to: s2b, fx: { quality: 5, trust: -5 }, say: "It reaches 12 of 20 at a much higher cost. The same tools still confuse it." }
+      s2b:
+        text: "Finance now asks why each ticket costs so much. The failures still show the wrong tool being picked."
+        choices:
+          - { t: "Go back to the transcripts and show the overlap between tools", to: s4, fx: { trust: 5, quality: 10 }, say: "A day later than ideal, but the cause is now clear to everyone." }
+          - { t: "Ask for more budget until launch", to: late, fx: { trust: -25 }, say: "The budget holder says no." }
+      s4:
+        text: "He agrees to cut. \"But which ones? Every team will fight for its endpoints.\""
+        choices:
+          - { t: "Pick from the tickets: the tools that the 20 real tasks need, and add more only when a real task fails without them", to: win, fx: { trust: 15, quality: 35 }, say: "Eight tools come out of it. The rule also gives him an answer for the other teams." }
+          - { t: "Merge all of them into one `call_api(path, body)` tool", to: late, fx: { quality: -10 }, say: "The tool count is now one. The model must guess paths and bodies, with no schema to help it." }
+      s3bad:
+        text: "Friday, live demo. The agent calls `order_status_v1`, the retired endpoint, and tells a director that her order does not exist."
+        choices:
+          - { t: "Say what happened, switch to a recorded run, and offer a scoped version in one week", to: late, fx: { trust: -5, quality: 10 }, say: "Honest, and the project survives, but the first impression is spent." }
+          - { t: "Blame the model provider", to: lost, fx: { trust: -40 }, say: "The director asks why you chose that provider." }
+      win: { text: "18 of 20 tickets solved with eight tools. You won with **his data**, not with your opinion, and you left behind a rule for adding tools.", end: win }
+      late: { text: "The project goes on, but you paid for the lesson with time or with trust. Measure earlier.", end: partial }
+      lost: { text: "Trust is gone. A tool problem became a vendor problem.", end: fail }
+    why: "Do not argue about architecture in the abstract. Run real tasks, read one failure together, and let the evidence choose the tools."

@@ -1,0 +1,349 @@
+id: db-sharding
+track: databases
+title: Sharding, hot partitions and resharding live
+minutes: 40
+hook: |
+  A document company splits its overloaded database into eight shards by `customer_id`. For a month, all is quiet. Then it signs a bank with 90,000
+  employees. Shard 3 runs at 100 percent CPU while the other seven sit at 15. The team doubles the cluster to sixteen shards. **Shard 3 is still at 100 percent**,
+  because one customer cannot be split by a key that says "one customer, one place".
+predict:
+  q: |
+    You shard users by `hash(user_id) % 8`. Later you grow to 9 shards and change the formula to `% 9`. Roughly what share of the users must
+    move to a different shard, and what share would move in an ideal scheme?
+  a: |
+    About **8 in 9 users move** (89 percent), because the two remainders agree for only one hash value in nine. Ideally, only **1 in 9** would move: just
+    enough to fill the new shard. That is why real systems put a fixed layer of small logical shards between the key and the machine.
+layers:
+  child: |
+    One librarian cannot serve the whole town, so you open eight libraries and sort the books by the first letter of the title. If everybody wants books that begin with S,
+    seven librarians sleep and one cries. The rule for sorting matters more than the number of libraries.
+  client: |
+    Your data no longer fits comfortably on one machine, so we spread it over several. Most requests go to exactly one of them and stay quick. We choose the split so that
+    your largest customer cannot slow down the others, and so that we can add machines later without closing the service.
+  engineer: |
+    A shard key fixes three things at once: which queries touch one shard, which writes can be one transaction, and how load spreads. Route through a fixed set of logical shards mapped to
+    nodes. Reshard by copy, change stream, verification and a short fenced cutover, with replication running backwards for rollback.
+diagram:
+  caption: Moving a logical shard while it is still being written
+  nodes:
+    - { id: app, label: Application, x: 0, y: 1, kind: actor }
+    - { id: router, label: Router, sub: key to logical shard, x: 1, y: 1, kind: service }
+    - { id: map, label: Shard map, sub: logical shard to node, x: 1, y: 0, kind: store }
+    - { id: old, label: Old node, sub: owns shard 117, x: 2, y: 0, kind: store }
+    - { id: new, label: New node, sub: receives shard 117, x: 2, y: 2, kind: store }
+    - { id: stream, label: Copy + change stream, x: 3, y: 1, kind: queue }
+    - { id: verify, label: Compare job, sub: reads both copies, x: 2, y: 1, kind: compute }
+  edges:
+    - { from: app, to: router }
+    - { from: router, to: map, label: look up }
+    - { from: router, to: old, label: before }
+    - { from: router, to: new, label: after, dashed: true }
+    - { from: old, to: stream }
+    - { from: stream, to: new }
+    - { from: verify, to: old, dashed: true }
+    - { from: verify, to: new, dashed: true }
+  steps:
+    - { focus: [app, router, map], say: "The router hashes the key into one of a **fixed** number of logical shards, for example 480. Then it asks the map which node owns that logical shard." }
+    - { focus: [router, old], say: "Logical shard 117 lives on the old node. Reads and writes go there during the entire copy." }
+    - { focus: [old, stream, new], say: "First start recording changes. Then copy the existing rows, and replay the recorded changes until the new node is nearly level." }
+    - { focus: [verify, old, new], say: "A separate job compares both copies. A move without comparison is a hope, not a migration." }
+    - { focus: [router, old], say: "Cutover: pause writes to shard 117 and make the old node **refuse** them. Wait for the last change to arrive." }
+    - { focus: [map, router, new], say: "Update one line in the map and resume. Only this logical shard paused, usually for seconds." }
+sections:
+  - h: Before you shard, spend the cheaper options
+    md: |
+      Sharding takes away things you use every day: joins across all rows, transactions across all rows, a global unique index, and a simple backup. So say what you tried first: better
+      queries, a larger machine, read replicas, archiving old rows, and moving one busy table group to its own database (**vertical** partitioning).
+
+      You shard when **writes** or **data size** outgrow one machine. Read load alone is a replica or cache problem.
+
+      One word causes confusion. PostgreSQL *partitioning* splits a table into pieces on **one** server. It makes deleting old data cheap and keeps indexes small. It adds no write capacity. *Sharding* puts the pieces on different servers.
+  - h: The key decides everything
+    md: |
+      Judge a candidate key with three questions.
+
+      1. **Does the busiest query contain it?** If not, that query must ask every shard.
+      2. **Do rows that change together share it?** A transaction inside one shard is ordinary. Across shards you need two-phase commit or a saga.
+      3. **How big is the largest value?** The average tells you nothing. Look at your top customer.
+
+      | Key | Good | Breaks when |
+      |---|---|---|
+      | `hash(user_id)` | Even spread, one-user queries hit one shard | You search by email or by date |
+      | Range of `created_at` | Date scans are cheap | All inserts land on the newest shard |
+      | `tenant_id` | Joins and transactions stay inside a tenant | One tenant is larger than a shard |
+      | `(tenant_id, doc_id)` hashed | A huge tenant spreads out | "All documents of a tenant" asks every shard |
+
+      There is no perfect row in this table. A common mix is `tenant_id` for almost everyone, and a second level of splitting for the few giants, stored as an exception in the shard map.
+    reveal:
+      q: "Users are sharded by user_id. Login looks up by email. How do you avoid asking every shard?"
+      a: |
+        Keep a small lookup table, `email → user_id`, sharded by **email**. Login reads it, then goes to one shard. The same table enforces that an email is unique, which no
+        per-user shard can do alone. The cost: signup now writes to two shards. Reserve the email first, then create the user, and clean up reservations that were never completed.
+  - h: Three kinds of hot, three different fixes
+    md: |
+      - **One hot key.** A viral post's counter gets every write. More shards do not help. Split the key itself (`post:9#0` to `post:9#15`) and add up on read, or cache it.
+      - **One big tenant.** Many keys, one owner. Move it to its own node, or add a second column to its shard key.
+      - **A moving hot end.** The key grows with time, so the newest range takes all inserts. Hash it, or put a hashed prefix in front of the time.
+
+      Real limits make this concrete. A DynamoDB partition serves at most 1,000 write units and 3,000 read units a second. DynamoDB can split a busy partition by itself, but it cannot split a single item, so a hot item stays
+      hot. The remedy there is the same suffix trick.
+
+      Then there is the opposite problem: load that is spread *too* well. A query without the shard key goes to all shards and waits for the slowest. If each shard is slow once in 100 calls, a query over
+      100 shards is slow `1 − 0.99^100 = 63%` of the time. This is **scatter-gather**, and adding shards makes it worse.
+  - h: Resharding while people type
+    md: |
+      Never tie the key directly to a machine count. Hash into many logical shards, and let a map assign them to nodes. Growing then means moving whole logical shards. Pick a count with many divisors: 480 divides evenly by 32, 40, 48, 60, 80 and 96.
+
+      The move itself has one rule that people get wrong: **start capturing changes before the copy begins.** Otherwise writes made between the snapshot and the stream are lost, and nothing reports it.
+
+      1. Record the log position and start capturing.
+      2. Copy the rows as of that position. Build indexes after the bulk load, since that is much faster.
+      3. Replay changes until lag is under a second.
+      4. Compare. Recheck each difference after a moment, because some are only lag.
+      5. Pause writes, **fence** the old copy, drain the last changes, change the map, resume.
+      6. Replicate backwards, new to old, so that you can return without losing writes.
+
+      Why fence? Some router somewhere has an old map in memory. If the old node still accepts its writes, they vanish. The old node must reject them, so that the router refreshes its map and retries.
+    reveal:
+      q: Why not let the application write to both nodes instead of using a change stream?
+      a: |
+        Two writes are not one transaction. If the second fails, or two requests arrive in a different order on each node, the copies differ silently. A log-based stream keeps one order: the
+        one in which the source committed.
+real:
+  name: Notion, 480 logical shards, moved twice
+  md: |
+    In 2021 Notion split its PostgreSQL monolith by **workspace id**, since users mostly work inside one workspace. It created 480 logical shards on 32 physical databases, 15 on each. In 2023 those databases were running short of room, and Notion moved to **96**
+    databases with five logical shards each. The number 480 never changed, so no row needed a new logical shard. It copied with PostgreSQL logical replication and compared old and new with "dark reads" that users never saw. Three replication streams
+    left each old database, one for each new one. When a target had caught up, the shard map in the connection pooler was changed to point to it. The design needed no planned downtime.
+numbers:
+  - { n: "480 = 32 × 15 = 96 × 5", what: "Notion's logical shards, before and after its 2023 move" }
+  - { n: n ÷ (n+1), what: "share of keys that move when hash % n becomes hash % (n+1)" }
+  - { n: 1 − (1 − p)^n, what: chance that a query over n shards meets at least one slow shard }
+  - { n: 1000 / 3000, what: "write and read units a second for one DynamoDB partition" }
+say: |
+  "I shard only when writes or data size outgrow one machine, because I lose cross-shard joins and transactions. I choose the key from the busiest query and check the largest tenant, not the average. For a SaaS product that is usually the tenant id,
+  so a tenant's joins and transactions stay on one shard, with an exception for giants. I hash into a few hundred logical shards and map those to nodes, so growth moves whole logical shards. To move one live, I start change capture, copy, replay, and compare.
+  Then I pause writes for seconds, fence the old copy, drain, switch the map, and replicate backwards so that I can roll back. If one key is hot, more shards will not help, so I split or cache that key."
+traps:
+  - "Proposing shards for a read bottleneck. The interviewer wants to hear replicas and caching first."
+  - "Choosing a key by even spread alone. A random key spreads perfectly and turns every query into a fan-out."
+  - "Checking the average tenant size. One giant decides whether the key works."
+  - "Describing the copy but not the cutover. The hard questions are about late writes and stale routers."
+  - "Forgetting uniqueness. A unique index on a shard says nothing about the other shards."
+cards:
+  - { q: "Why hash into logical shards instead of machines?", a: "Machine counts change. With fixed logical shards you move whole shards and edit a map; no key is ever rehashed." }
+  - { q: "What are the three questions for a shard key?", a: "Is it in the busiest query? Do rows that change together share it? How big is its largest value?" }
+  - { q: "When resharding, what must start first: the copy or the change capture?", a: "The change capture. Writes between the snapshot and a later stream would be lost." }
+  - { q: "Why must the old shard refuse writes at cutover?", a: "Routers with an old map still send writes there. If it accepts them, they are lost." }
+  - { q: "How do you enforce a unique email when users are sharded by id?", a: "A separate table sharded by email that reserves each address." }
+  - { q: "Does PostgreSQL table partitioning increase write capacity?", a: "No. All partitions are on one server. It helps with deleting old data and with index size." }
+  - { q: "Why does adding shards make a scatter-gather query slower?", a: "It waits for the slowest shard, and more shards mean more chances of a slow one." }
+links:
+  - { t: "Notion: Herding elephants, sharding Postgres", u: "https://www.notion.com/blog/sharding-postgres-at-notion" }
+  - { t: "Notion: The Great Re-shard", u: "https://www.notion.com/blog/the-great-re-shard" }
+  - { t: "Vitess: Reshard", u: "https://vitess.io/docs/reference/vreplication/reshard/" }
+games:
+  - id: kind-of-hot
+    type: sort
+    title: What kind of imbalance is it?
+    level: 4
+    prompt: "Each line comes from a different sharded system. Name the cause, because each one has a different fix."
+    buckets: [One hot key, One big tenant, Hot newest range, Fan-out query]
+    items:
+      - { t: "Range-sharded by signup date. The shard for this month is at 95% CPU. All older shards are idle", b: 2, why: "Every insert has the newest date. Hash the key, or prefix it with a hash." }
+      - { t: "All shards rise together. Going from 16 to 32 shards doubled the total number of queries the shards receive", b: 3, why: "Each request asks every shard, so the work grows with the shard count. Add a lookup table or change the key." }
+      - { t: "One row that counts views of a football final takes 30,000 updates a second", b: 0, why: "It is a single row. Split it into many counter rows and add them up on read." }
+      - { t: "Sharded by hash of tenant id. Shard 7 stores 4 TB and the others 300 GB. Its 9 million busiest rows belong to one company", b: 1, why: "Many keys, one owner. Give it its own node, or a second key column." }
+      - { t: "Range-sharded by an increasing id. Each time you split the busy shard, the upper half stays busy and the lower half goes quiet", b: 2, why: "New ids always go to the top range. Splitting only moves the hot end." }
+      - { t: "Orders are sharded by customer. \"All orders shipped today\" has a normal median, but its p99 grows with every shard you add", b: 3, why: "The query lacks the shard key and waits for the slowest of all shards." }
+      - { t: "You split shard 3 by hash of tenant id. One half got 2% of the traffic and the other 98%, spread over 600,000 different documents", b: 1, why: "The tenant moved as one block, since the key has nothing finer to split on. The many documents rule out one hot key." }
+    why: "Ask: is the load on one row, on one owner, on the newest range, or on everything? Only the last two are caused by the *shape* of the key or the query. The first two are caused by who uses it."
+  - id: slowest-of-64
+    type: estimate
+    title: How good must each shard be?
+    level: 4
+    prompt: |
+      An activity page has no shard key in its query, so each request asks all **64 shards** in parallel and waits for every answer. The product owner wants at most **1% of page loads** to take longer than 20 ms. Slow calls are independent.
+
+      Of **one million calls to a single shard**, how many may take longer than 20 ms?
+    calc: "1e6 * (1 - Math.pow(0.99, 1/64))"
+    answer: 157
+    unit: slow calls per million
+    within: 1.15
+    steps:
+      - "A page is quick only if all 64 shards are quick: `p^64 = 0.99`."
+      - "So `p = 0.99^(1/64) ≈ 0.999843`."
+      - "Slow calls: `1 − p ≈ 0.000157`, or about **157 per million**."
+      - "Shortcut to say aloud: divide the budget by the shards, `1% ÷ 64 ≈ 0.016%`."
+    why: "To give the page a good p99, each shard needs a good **p99.98**. At that level, a pause in vacuum or a network retry already breaks the promise. Buying faster shards does not get you there. A read path that needs one shard does, for example a table keyed by the owner of the page."
+    hint: "The page's budget of 1% is shared by 64 shards."
+  - id: old-row-wins
+    type: bug
+    title: The document that went back in time
+    level: 5
+    lang: python
+    prompt: |
+      A logical shard moves to a new node. A change stream has been running since before the copy started, and `copy_range` fills in the existing rows. Deletes are soft: they set
+      `deleted` and raise `version`. After the move, a few documents show text from an hour ago. Which line allows it?
+    code: |
+      def apply_change(new, row):
+          new.execute("""
+              INSERT INTO docs (id, body, deleted, version) VALUES (%s, %s, %s, %s)
+              ON CONFLICT (id) DO UPDATE
+              SET body = EXCLUDED.body, deleted = EXCLUDED.deleted, version = EXCLUDED.version
+              WHERE docs.version < EXCLUDED.version
+          """, row)
+
+      def copy_range(old, new, lo, hi):
+          rows = old.query("SELECT id, body, deleted, version FROM docs WHERE id >= %s AND id < %s", (lo, hi))
+          for batch in chunks(rows, 500):
+              new.executemany("""
+                  INSERT INTO docs (id, body, deleted, version) VALUES (%s, %s, %s, %s)
+                  ON CONFLICT (id) DO UPDATE SET (body, deleted, version) = (EXCLUDED.body, EXCLUDED.deleted, EXCLUDED.version)
+              """, batch)
+              new.commit()
+              save_progress(lo, batch[-1][0])
+    bug: "            ON CONFLICT (id) DO UPDATE SET (body, deleted, version) = (EXCLUDED.body, EXCLUDED.deleted, EXCLUDED.version)"
+    fix: |
+      Give the copy the same rule as the stream: a row may only be replaced by a newer version.
+      ```sql
+      ON CONFLICT (id) DO UPDATE
+      SET body = EXCLUDED.body, deleted = EXCLUDED.deleted, version = EXCLUDED.version
+      WHERE docs.version < EXCLUDED.version
+      ```
+      `DO NOTHING` also works here, because the stream will deliver every change it has not yet applied.
+    why: |
+      The copy reads a document at version 7 and waits in a batch. The user saves version 8, and the stream writes it to the new node. Then the batch arrives and puts version 7 back. The stream has already
+      delivered version 8 and will not send it again. The copy is a **slow** writer, so it must never win against a newer row.
+    hint: "Two writers fill the same table. Which of them checks whether its row is still the newest?"
+  - id: live-cutover
+    type: order
+    title: Move a shard without losing a write
+    level: 4
+    prompt: "Put the steps in the order that loses no write and still lets you go back afterwards."
+    items:
+      - "Record the source's log position and start capturing every change from there"
+      - "Copy the existing rows from a snapshot taken at that position"
+      - "Replay the captured changes on the target until the lag is under a second"
+      - "Compare both copies, and recheck differences after a moment to rule out lag"
+      - "Make the source reject writes for this shard"
+      - "Wait until the target has applied the source's final log position"
+      - "Start replicating from the target back to the source"
+      - "Point the shard map at the target and let writes continue"
+      - "After a quiet week, stop the reverse stream and delete the old rows"
+    why: |
+      Two orders matter most. Capture before copy, or the writes in between are lost. Reject writes before waiting, or there is no "final" position to wait for. Reverse replication starts before
+      the first new write, so the old copy never misses one and stays a valid way back.
+  - id: cutover-night
+    type: sim
+    title: "Cutover night: 14 rows differ"
+    level: 5
+    role: Lead engineer at the client's site
+    prompt: "You are moving one logical shard with 15 million documents to a new node. The window opens in ten minutes, and the client's operations manager is on the call."
+    meters:
+      - { id: data, label: Data safety, start: 60 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "The compare job reports 14 differences in a sample of 100,000 rows. The manager asks: \"Is that a go?\""
+        choices:
+          - { t: "Ask for five minutes, and recheck exactly those 14 rows", to: s2, fx: { data: 10, trust: 5 }, say: "11 are now equal: they were only lagging. 3 are still different, and in each one the new node has the older text." }
+          - { t: "Say go. 14 in 100,000 is 0.014 percent, far below any normal error rate", to: bad, fx: { data: -40, trust: -5 }, say: "A percentage hides the question. Differences that are not lag mean that a rule is broken." }
+          - { t: "Call it off and restart the copy from zero, because the target cannot be trusted", to: s2b, fx: { trust: -15 }, say: "The new copy takes nine hours. In the morning, the compare job reports 12 differences." }
+      s2b:
+        text: "A fresh copy with the same kind of error. The manager is polite but shorter in his answers."
+        choices:
+          - { t: "Take the differing rows and trace the history of each one", to: s2, fx: { trust: 5 }, say: "9 were lag. 3 are truly old, and all 3 were edited while the bulk copy was passing over them." }
+          - { t: "Copy a third time at night, when fewer people are writing", to: late, fx: { trust: -25 }, say: "Fewer edits, so fewer errors: 2 this time. The cause is still there, and you now have three lost nights." }
+      s2:
+        text: "Three real differences in the sample. All three documents were edited during the bulk copy, and the target kept the older version. What now?"
+        choices:
+          - { t: "Move the window by a day, add a version check to the copy, and copy the affected ranges again", to: s3, fx: { data: 30, trust: 10 }, say: "You tell the manager: \"3 in 100,000 suggests about 450 old documents in total. I will not move your data like that.\" He agrees at once." }
+          - { t: "Correct the three rows by hand and go ahead in the agreed window", to: bad, fx: { data: -35 }, say: "The sample had 3. The full 15 million rows have about 450, and you fixed the ones you happened to see." }
+      bad:
+        text: "You switched. An hour later support has 20 reports: documents have lost this week's edits. The old node is still receiving new writes through reverse replication."
+        choices:
+          - { t: "Switch the map back to the old node, tell the client, then fix the copy", to: s3, fx: { data: 35, trust: -10 }, say: "The old node has the correct documents and also the last hour of writes. The way back is what saved you." }
+          - { t: "Stay on the new node and repair documents as people report them", to: drip, fx: { data: -25, trust: -30 }, say: "Users keep editing the old texts, so every hour there are more documents with two diverging histories." }
+      s3:
+        text: "The next night, every recheck is clean. You pause writes. The target is 40 seconds behind and the gap is **not** shrinking. The pause was announced as 30 seconds."
+        choices:
+          - { t: "Resume writes on the old node, then look for what blocks the stream", to: s4, fx: { data: 10, trust: 5 }, say: "Users saw a short delay. You find a nightly export that holds a long transaction on the target. The apply process was waiting for its lock." }
+          - { t: "Switch now, and let the last 40 seconds arrive on the new node afterwards", to: lost, fx: { data: -50, trust: -30 }, say: "New edits arrive first. Then the old changes land on top of them or are refused as conflicts." }
+          - { t: "Keep writes paused until it has drained, since the hard part is done", to: long, fx: { trust: -30 }, say: "The export finishes after 26 minutes. No data is lost, but nobody could save for 26 minutes." }
+      s4:
+        text: "You stop the export. Lag falls to 0.2 seconds. You pause, drain, switch and resume in 4 seconds. The manager is pleased and asks to delete the old copy tonight, to save cost."
+        choices:
+          - { t: "Suggest keeping it for one week with reverse replication on, and name the cost", to: win, fx: { data: 10, trust: 15 }, say: "\"It costs one more week of one server. It means that any surprise is a four-second return and not a restore.\" He writes down the date." }
+          - { t: "Agree, because the comparison was clean and the switch went well", to: noway, fx: { data: -20 }, say: "Two days later a monthly query times out on the new node. You have no quick way back." }
+      win: { text: "You asked what a small number *meant*, used the way back you had built, and kept it for a week.", end: win }
+      late: { text: "Repeating a process with a fault in it gives you the fault again. Three nights, no answer.", end: partial }
+      drip: { text: "You had a safe way back and did not take it. Now every document needs a judgement by hand.", end: fail }
+      long: { text: "The data is right and the promise was not. A cutover needs a time limit and an abort step, decided before the night.", end: partial }
+      noway: { text: "The move worked. You removed the safety net one week too early.", end: partial }
+      lost: { text: "Switching before the target has the final position means losing or reordering writes. That is the one rule of a cutover.", end: fail }
+    why: "Differences are evidence, not a percentage. Every step of a live move needs an abort path, and at cutover the order is: fence, drain, switch."
+  - id: fewest-moves
+    type: code
+    title: Rebalance with the fewest moves
+    level: 4
+    prompt: |
+      Each node holds a number of equal-sized logical shards. Some nodes are **draining** and must end with zero. All other nodes, including new empty ones, must end balanced: their
+      counts may differ by **at most 1**.
+
+      `fewestMoves(counts, draining)` gets the current count per node and a list of draining node indexes. Return the smallest number of logical shards that must move, or `-1` if every node is draining.
+
+      Example: `fewestMoves([6, 5, 0], [])` is `3`. There are 11 shards, so the final counts are 4, 4 and 3.
+    fn: fewestMoves
+    starter: |
+      function fewestMoves(counts, draining) {
+        // counts[i]: logical shards on node i. draining: indexes that must end empty.
+        return 0;
+      }
+    tests:
+      - { in: [[6, 5, 0], []], out: 3 }
+      - { in: [[15, 15, 0], []], out: 10 }
+      - { in: [[4, 4, 4], []], out: 0 }
+      - { in: [[3, 4, 4], []], out: 0 }
+      - { in: [[5, 5, 5], [1]], out: 5 }
+      - { in: [[1, 9, 1, 0], [0]], out: 6 }
+      - { in: [[2, 3], [0, 1]], out: -1 }
+      - { in: [[0, 0, 7], []], out: 4 }
+      - { in: [[120, 120, 120, 120, 0, 0, 0, 0, 0, 0, 0, 0], []], out: 320 }
+    solution: |
+      function fewestMoves(counts, draining) {
+        const out = new Set(draining);
+        const active = counts.filter((_, i) => !out.has(i)).sort((a, b) => b - a);
+        if (active.length === 0) return -1;
+        const total = counts.reduce((a, b) => a + b, 0);
+        const base = Math.floor(total / active.length);
+        const extra = total % active.length;
+        let moves = counts.reduce((a, c, i) => a + (out.has(i) ? c : 0), 0);
+        active.forEach((c, i) => {
+          const target = base + (i < extra ? 1 : 0);
+          moves += Math.max(0, c - target);
+        });
+        return moves;
+      }
+    python: |
+      def fewestMoves(counts, draining):
+          out = set(draining)
+          active = sorted((c for i, c in enumerate(counts) if i not in out), reverse=True)
+          if not active:
+              return -1
+          base, extra = divmod(sum(counts), len(active))
+          moves = sum(counts[i] for i in out)
+          for i, c in enumerate(active):
+              target = base + (1 if i < extra else 0)
+              moves += max(0, c - target)
+          return moves
+    hints:
+      - "Every final count is `floor(total / active)` or one more. How many nodes get the extra one?"
+      - "A shard moves exactly once, so count only the shards that **leave** a node."
+      - "Give the larger targets to the nodes that already hold the most."
+    complexity: "O(n log n) time for the sort, O(n) space, for n nodes"
+    say: |
+      "The final counts are forced: total divided by active nodes, with the remainder spread one each. The only freedom is who gets the extra one. I give it to the fullest nodes, because each such place keeps one shard from moving. Then
+      I count what must leave: everything on draining nodes, plus the surplus above target. Arrivals are the same moves seen from the other side, so I do not count them again."
+    why: "This is why logical shards pay off. Growing from 4 to 12 nodes moves 320 of 480 shards, which is exactly the two thirds that the new nodes must hold, and no key is rehashed."

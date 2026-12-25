@@ -1,0 +1,372 @@
+id: fde-case-interview
+track: fde
+title: The FDE case interview, worked end to end
+minutes: 45
+hook: |
+  The interviewer reads one sentence. "A supermarket chain throws away a lot of fresh food. Help them." Then she stops talking and picks up her pen. There is no data, no diagram and no question to answer. You have 45 minutes.
+  One candidate says, "I would train a demand forecasting model." **She writes something down. It is not good.**
+predict:
+  q: |
+    Before you know anything else, name four *different* reasons why a shop could throw food away. For each, say whether a better demand forecast would help.
+  a: |
+    **It ordered too much**: a forecast helps. **The food arrived too old**: a forecast does not help, the warehouse is the problem. **Old packs stayed behind new ones on the shelf**: no help. **The price was reduced too late in the day**: little help.
+    So the first candidate chose a solution for one cause in four, without asking which cause is the largest. That is what the interviewer wrote down.
+layers:
+  child: |
+    Your room is a mess and somebody says, "Fix it." You do not buy a bigger cupboard first. You look: are there too many toys, or do you never put them away? Then you fix the biggest reason, one corner today, and look again tomorrow.
+  client: |
+    You told us about a cost. We split it into the few things that can cause it, look in your data for the largest one, and put something small into your shops within weeks. Then we compare those shops with others, so that you can see whether it worked.
+  engineer: |
+    A decomposition case tests whether you can turn a vague goal into a metric, a tree of causes, the data that separates them, and a smallest system that changes a real decision. Structure and trade-offs are scored. A named algorithm without a decision behind it is not.
+diagram:
+  caption: The path through the case, and how the minutes are spent
+  nodes:
+    - { id: goal, label: Goal and user, sub: 0 to 6 min, x: 0, y: 1, kind: actor }
+    - { id: tree, label: Tree of causes, sub: 6 to 14 min, x: 1, y: 1, kind: service }
+    - { id: data, label: Data that decides, sub: 14 to 21 min, x: 2, y: 1, kind: store }
+    - { id: v1, label: Version one, sub: 21 to 34 min, x: 3, y: 1, kind: compute }
+    - { id: proof, label: Proof and rollout, sub: 34 to 41 min, x: 4, y: 1, kind: service }
+    - { id: twist, label: Interviewer's twist, sub: at any time, x: 2, y: 3, kind: external }
+    - { id: close, label: Close, sub: last 4 min, x: 4, y: 3, kind: actor }
+  edges:
+    - { from: goal, to: tree }
+    - { from: tree, to: data }
+    - { from: data, to: v1 }
+    - { from: v1, to: proof }
+    - { from: proof, to: close }
+    - { from: twist, to: tree, label: goal changes, dashed: true }
+    - { from: twist, to: v1, label: limit changes, dashed: true }
+  steps:
+    - { focus: [goal], say: "Agree on **one number**, the person whose decision changes, and the limits. Write them in the corner of the board." }
+    - { focus: [tree], say: "Split the number into causes that do not overlap. Say which branch you will follow, and why." }
+    - { focus: [data], say: "For each branch, name the record that would prove or exclude it. Name what will be dirty." }
+    - { focus: [v1], say: "Design the smallest thing that changes a real decision next week. Follow one item through it from end to end." }
+    - { focus: [twist], say: "A twist is a gift. Say which part of your board it changes, and which parts stay." }
+    - { focus: [proof, close], say: "Compare with a group that did not get it. Then close with the recommendation, the risk and the next step." }
+sections:
+  - h: What is really being scored
+    md: |
+      Companies use different names: decomposition, case, scenario, customer problem. Published candidate guides describe a similar shape for Palantir's version: 45 to 60 minutes, open-ended, little or no code, and the interviewer may play the customer. Ask your recruiter what
+      your round includes.
+
+      | They watch for | You show it by |
+      |---|---|
+      | Finding the real problem | Asking who decides, and what would change |
+      | Structure | A tree on the board, not a list of ideas |
+      | Technical judgement | Naming the tables, keys, failures and the simplest method that works |
+      | Trade-offs | "I choose A over B, because... I would change my mind if..." |
+      | Working with a customer | Summaries, checks, and calm when you are corrected |
+
+      It is not a consulting case with a slide at the end. They want something that runs, on data that exists.
+  - h: "Minutes 0 to 14: the goal, then the tree"
+    md: |
+      Repeat the problem in your own words, and then ask **three or four questions that change the design**. Say why you ask.
+
+      - "Which number should go down: weight, cost, or complaints?" *Cost of thrown-away fresh food.*
+      - "Who can act on it today?" *The store manager, every afternoon.*
+      - "What is not allowed?" *No new devices. Managers must approve price changes.*
+      - "By when?" *They want to see something in six weeks.*
+
+      If the interviewer says "you decide", state an assumption, write it down and go on.
+
+      Now split the number. Follow the pack of yoghurt through time:
+
+      1. **Ordered**: too much for this store and this day.
+      2. **Arrived**: too close to its date.
+      3. **On the shelf**: older packs behind newer ones.
+      4. **Near its date**: price reduced too late, or never.
+      5. **Counted**: stolen or damaged, but booked as waste.
+
+      Then choose. "I do not know which is largest. I would check that first. For today, suppose that late price reductions are 40 percent, and take that branch, because the manager can act on it this week."
+    reveal:
+      q: The interviewer says nothing for ten minutes. Is that a bad sign?
+      a: |
+        Usually not. Many interviewers wait, to see whether you can lead. Check the direction yourself every few minutes: "I plan to go deeper on price reductions and leave ordering for the end. Is that useful for you?" If she wants something else, she will now tell you.
+  - h: "Minutes 14 to 34: data, then version one"
+    md: |
+      Name the records, and be honest about their quality.
+
+      | Record | Key | What will be wrong with it |
+      |---|---|---|
+      | Deliveries | store, product, expiry date | Expiry date missing for some products |
+      | Sales | store, product, time | The till does **not** know the expiry date |
+      | Waste | store, product, day | Entered late, reason "other" |
+
+      The second row is the heart of the case. Nobody knows how many packs of each date are left. You must **estimate** it: assume that older packs sell first, subtract the sales, and ask staff to count only where a mistake is expensive.
+
+      Now the smallest useful system:
+
+      1. Each night, load deliveries, sales and waste.
+      2. For each batch, project the packs that will not sell in time. Use the average sales for that weekday. No machine learning yet.
+      3. At 14:00, the handheld that staff already use shows **twenty items** to reduce, ordered by money at risk.
+      4. The manager accepts or changes each one. Both answers are stored.
+
+      Follow one item aloud: "18 packs of yoghurt expire tomorrow. We expect to sell 7. So 11 are at risk, at 1.10 each. It is number three on the list." This shows that the design works.
+  - h: "Minutes 34 to 45: prove it, survive the twist, close"
+    md: |
+      **Prove it.** Choose 20 stores with the list and 20 similar ones without it, at random. Compare waste cost for each unit of sales. Watch a guardrail: do full-price sales fall because customers wait for the sticker?
+
+      **The twist.** The interviewer changes a fact. Do not defend your design, and do not start again. Say: "That changes this box. The rest stays." Typical twists are bad data, an unwilling user, ten times the scale, or a legal limit.
+
+      **Close in two minutes**: the recommendation, the expected value, the biggest risk, the first step on Monday, and what you left out.
+
+      When time is short, cut depth, not the ending. A finished simple answer beats half of a brilliant one.
+real:
+  name: New York City and the illegally divided flats
+  md: |
+    This real project has the same shape as the interview. In New York, some landlords illegally divide flats into many small rooms, which is a fire danger. As described in the book *Big Data* (2013), the city received about 25,000 complaints a year and had about 200 inspectors.
+    Inspectors visited the complaints that looked most urgent, but only **13 percent** of visits found something bad enough for an order to leave the building.
+
+    A small team under Mike Flowers did not build a tool for the citizens who complain. They asked a narrower question: *which complaint should an inspector visit first?* They listed all 900,000 lots in the city and joined data from many agencies, such as unpaid taxes, ambulance visits and
+    rodent complaints. They also spent time with inspectors. One could judge a house from its new brickwork, so permits for outside brickwork went into the model. The book reports that inspectors then issued such orders on more than **70 percent** of visits.
+
+    See the parts: one decision, one user, joined messy data, knowledge from the field, and a ranked list. And ask the strong question too. The 70 percent is a **hit rate**. It does not tell you how many dangerous buildings were never on the list.
+numbers:
+  - { n: "13% → 70%+", what: "visits that led to an order to leave, before and after ranking, as reported in the book Big Data" }
+  - { n: 6 / 8 / 7 / 13 / 7 / 4, what: "minutes for goal, tree, data, version one, proof and close in a 45-minute case (a starting plan)" }
+  - { n: 3 to 4, what: "clarifying questions before you show structure (a rule of thumb)" }
+say: |
+  "I would start with the number and the person. The number is the cost of fresh food thrown away, and the person who can act each day is the store manager. Waste has five possible causes: ordered too much, arrived too old, badly rotated, reduced too late, or wrongly
+  counted. I would measure the split first. Suppose late price reductions are the largest part. Then version one is a list at 14:00, on the device staff already have, with the twenty items that risk the most money. It uses deliveries, sales and a simple average, because the
+  hard part is stock by expiry date, not the forecast. The manager decides. I would test it in twenty stores against twenty similar ones, and watch that full-price sales do not fall."
+traps:
+  - "Naming a model or a tool in the first five minutes. You have solved one branch without knowing whether it matters."
+  - "Asking fifteen questions. After four, state assumptions and show structure."
+  - "Drawing services and queues, but never saying what the user sees and does differently on Monday."
+  - "Defending the first design against the interviewer's new fact. She is testing how you change your mind."
+  - "Running out of time without a recommendation. Protect the last four minutes."
+cards:
+  - { q: "What are the six stages of a decomposition case?", a: "Goal and user, tree of causes, data that decides, version one, proof, close." }
+  - { q: "Which clarifying questions are worth asking?", a: "Those whose answer would change your design. Say how." }
+  - { q: "What do you do when the interviewer answers \"you decide\"?", a: "State an assumption, write it down, and go on." }
+  - { q: "How do you respond to a twist?", a: "Say which part of the design it changes and which parts stay, then repair that part." }
+  - { q: "How do you test whether a design is concrete enough?", a: "Follow one real item through it from beginning to end, with numbers." }
+  - { q: "Why is a high hit rate not enough for a ranked list?", a: "It says nothing about the bad cases that never reached the list." }
+links:
+  - { t: "Slate: excerpt from Big Data on New York's building inspections (2013)", u: "https://slate.com/technology/2013/03/big-data-excerpt-how-mike-flowers-revolutionized-new-yorks-building-inspections.html" }
+games:
+  - id: which-branch
+    type: sort
+    title: From evidence to branch
+    level: 4
+    prompt: "You are at minute 15. The interviewer gives you findings from the client's stores. Which branch of the tree does each one support?"
+    buckets: [Ordered too much, Arrived too old, Badly rotated, Reduced too late]
+    items:
+      - { t: "Yoghurt has a life of 14 days. It reaches the shelf with 3 days left", b: 1, why: "Eleven days were lost before the store could do anything." }
+      - { t: "The order system copies last week's quantity, including the week before a public holiday", b: 0, why: "Last week's peak becomes this week's surplus." }
+      - { t: "Two stores receive the same goods with the same dates and sell the same number. In one of them, customers take today's delivery first, and the waste is three times higher", b: 2, why: "Orders, age and sales are equal. Only the sequence of selling differs." }
+      - { t: "The red sticker goes on at 19:30. The shop closes at 20:00", b: 3, why: "The action was right, but there was no time left for it to work." }
+      - { t: "Every Monday 40 salads arrive with a full life of 4 days. The store has never sold more than 22 in 4 days", b: 0, why: "They are fresh and there is time. There are simply too many." }
+      - { t: "The warehouse sends its oldest pallets to the stores with the longest route", b: 1, why: "The packs lose life in the warehouse, and then again on the road." }
+      - { t: "Stores that reduce at 15:00 sell 70 percent of the reduced packs. Similar stores that reduce at 19:00 sell 20 percent", b: 3, why: "Same goods and same discount. The hour makes the difference." }
+      - { t: "On the shelf, packs with tomorrow's date stand behind packs with next week's date", b: 2, why: "Customers take what is in front, so the old packs wait until it is too late." }
+    why: "Each branch has a typical record: order quantity against sales, remaining life on arrival, the sequence of dates sold, and the time of the sticker. Naming that record is what turns a tree into a plan."
+  - id: size-the-branch
+    type: estimate
+    title: Is this branch worth six weeks?
+    level: 4
+    prompt: |
+      Use the interviewer's numbers. The chain has **300 stores**. Each throws away fresh food that cost **450 pounds** a day, on 365 days a year. **40 percent** of it is food whose price was reduced too late or never. If it were reduced at 14:00, you expect **half** of
+      that food to be sold, at a price that recovers **60 percent** of its cost.
+      From an earlier tool, you know that busy managers follow such a list on only **70 percent** of days.
+
+      How much money would the chain recover in a year?
+    calc: "300*450*365*0.4*0.5*0.6*0.7"
+    answer: 4139100
+    unit: pounds a year
+    within: 1.1
+    steps:
+      - "All fresh waste: `300 × 450 × 365 ≈ 49.3 million` a year."
+      - "The branch you can reach: `× 0.4 ≈ 19.7 million`."
+      - "Half of it is sold: `× 0.5 ≈ 9.9 million` at cost."
+      - "It recovers 60 percent of cost: `× 0.6 ≈ 5.9 million`."
+      - "The list is followed on 70 percent of days: `× 0.7 ≈ 4.1 million`."
+    why: "Say both numbers. \"The problem is 49 million, and this version can reach about 4.\" Showing 49 million as your saving is the mistake that loses the finance director. Then name what is missing: some customers would have bought the full-price pack, so the true gain is lower. That is why full-price sales are your guardrail."
+  - id: packs-at-risk
+    type: code
+    title: Which packs will not sell in time?
+    level: 4
+    prompt: |
+      This is the core of version one. `batches` holds `[lastDay, quantity]`: the last day on which these packs may be sold. `sales[d]` is the expected number of packs sold on day `d`, starting with day 0.
+
+      Customers always take the pack with the **earliest** last day that is still allowed. Return the expected waste as `[lastDay, unsold]` for each last day with unsold packs, earliest first. Add batches with the same last day together.
+
+      Ignore waste for batches whose last day is after the end of the forecast. You cannot know it yet. `batches` is **not** sorted. Days and quantities are whole numbers of 0 or more.
+    fn: atRisk
+    starter: |
+      function atRisk(batches, sales) {
+        // Looks at every batch as if it were alone in the store.
+        return batches
+          .map(([day, qty]) => [day, qty - sales.slice(0, day + 1).reduce((a, b) => a + b, 0)])
+          .filter(([, left]) => left > 0)
+      }
+    tests:
+      - { in: [[[0, 5], [2, 10]], [3, 4, 2]], out: [[0, 2], [2, 4]] }
+      - { in: [[[2, 10], [0, 5]], [3, 4, 2]], out: [[0, 2], [2, 4]] }
+      - { in: [[[1, 10], [2, 10]], [4, 4, 4]], out: [[1, 2], [2, 6]] }
+      - { in: [[[0, 2], [1, 5]], [4, 1]], out: [[1, 2]] }
+      - { in: [[[1, 4], [1, 6]], [2, 3]], out: [[1, 5]] }
+      - { in: [[[5, 10], [0, 3]], [1, 1]], out: [[0, 2]] }
+      - { in: [[[1, 5]], [5, 5]], out: [] }
+      - { in: [[], [3, 3]], out: [] }
+      - { in: [[[3, 40], [1, 25], [6, 60], [3, 10], [4, 30]], [8, 9, 10, 11, 12, 13, 14]], out: [[1, 8], [3, 29], [4, 18], [6, 33]] }
+    solution: |
+      function atRisk(batches, sales) {
+        const stock = batches.map(b => [...b]).sort((a, b) => a[0] - b[0])
+        const waste = new Map()
+        let i = 0
+        for (let day = 0; day < sales.length; day++) {
+          let wanted = sales[day]
+          while (i < stock.length && wanted > 0) {
+            const sold = Math.min(wanted, stock[i][1])
+            stock[i][1] -= sold
+            wanted -= sold
+            if (stock[i][1] === 0) i++
+            else break
+          }
+          while (i < stock.length && stock[i][0] <= day) {
+            if (stock[i][1] > 0) waste.set(stock[i][0], (waste.get(stock[i][0]) ?? 0) + stock[i][1])
+            i++
+          }
+        }
+        return [...waste]
+      }
+    python: |
+      def atRisk(batches, sales):
+          stock = sorted([day, qty] for day, qty in batches)
+          waste = {}
+          i = 0
+          for day, wanted in enumerate(sales):
+              while i < len(stock) and wanted > 0:
+                  sold = min(wanted, stock[i][1])
+                  stock[i][1] -= sold
+                  wanted -= sold
+                  if stock[i][1] > 0:
+                      break
+                  i += 1
+              while i < len(stock) and stock[i][0] <= day:      # the shop closes
+                  if stock[i][1] > 0:
+                      waste[stock[i][0]] = waste.get(stock[i][0], 0) + stock[i][1]
+                  i += 1
+          return [[d, q] for d, q in waste.items()]
+    hints:
+      - "Two batches compete for the same customers. A pack sold from the first batch is a sale that the second one does not get."
+      - "Sort by last day and keep one pointer to the oldest batch that still has packs."
+      - "For each day: sell first, across several batches if needed. Then remove the batches whose last day is today, and record what is left."
+    complexity: "O(n log n + d) for n batches and d days"
+    say: |
+      "I simulate the shelf. I sort by last day and move one pointer. Each day the expected sales take from the oldest valid batch and continue into the next one. At closing time, whatever has reached its last day is waste. The mistake to avoid is to compare each batch
+      with total sales, because that counts the same customer twice. The assumption that people buy the oldest pack first is optimistic, so in reality the waste is higher. I would test it with a few shelf counts."
+    why: "In the last test, the starter finds only 10 packs at risk, because every batch is allowed to use the same customers. The real figure is 88. One wrong assumption would hide most of the problem that the client is paying you to find."
+  - id: whiteboard-v1
+    type: design
+    title: Version one, in front of the interviewer
+    level: 5
+    prompt: |
+      Six weeks, **20 engineer days**. The waste comes mainly from prices that are reduced too late. Managers must approve every price change. No new devices are allowed. Tills send yesterday's sales every night. Deliveries carry expiry dates, but **nobody knows how much stock is left of each date**.
+      What goes on the board?
+    budget: 20
+    unit: engineer days
+    needs:
+      - Know roughly how many packs of each expiry date are left
+      - Predict which ones will not sell in time
+      - Change what a manager does this afternoon
+      - Keep the price decision with the manager
+      - Prove the effect on waste cost
+    parts:
+      - { id: nightly, name: "Nightly load of sales, deliveries, waste", cost: 5, note: Uses files that already exist }
+      - { id: stream, name: Live event stream from all tills, cost: 9, note: Sales within seconds }
+      - { id: project, name: Shelf projection by expiry date, cost: 4, note: Oldest packs sell first }
+      - { id: average, name: Average sales per weekday, cost: 2, note: Per store and product }
+      - { id: deep, name: Neural demand forecast, cost: 11, note: "Weather, holidays, promotions" }
+      - { id: list, name: Ranked list on existing handhelds, cost: 5, note: "Accept or change, both stored" }
+      - { id: auto, name: Automatic price changes, cost: 6, note: Writes to the price system }
+      - { id: dash, name: Head office dashboard, cost: 4, note: Waste per region }
+      - { id: control, name: Random comparison stores, cost: 3, note: "20 with the list, 20 without" }
+    checks:
+      - { label: Data arrives every day, any: [nightly, stream], why: "Without deliveries and sales there is nothing to project." }
+      - { label: Stock by expiry date is estimated, all: [project], why: "No system in the company knows this number. It is the real invention in this case." }
+      - { label: Some view of expected sales, any: [average, deep], why: "You need an expected number of sales to say which packs will be left over." }
+      - { label: A manager acts differently today, all: [list], why: "A dashboard at head office does not put a sticker on a yoghurt." }
+      - { label: The manager approves each price, none: [auto], why: "The client's rule excludes automatic price changes." }
+      - { label: The effect can be proved, all: [control], why: "Waste changes with weather and season. Without comparison stores you cannot say what the list did." }
+    model: [nightly, project, average, list, control]
+    why: "The model costs 19 days. The neural forecast costs 11, and does not fit beside the four parts that create the value. In the interview, say when you would add it: when the manager's corrections show that wrong forecasts, and not wrong stock, cause most of the bad suggestions."
+    hint: "Which part turns data into a sticker on a pack this afternoon?"
+  - id: inside-the-interview
+    type: sim
+    title: Thirty minutes of the real thing
+    level: 5
+    role: Candidate
+    prompt: "\"A supermarket chain throws away a lot of fresh food. Help them.\" The interviewer, Sofia, plays the client's operations director. Each reply costs minutes."
+    meters:
+      - { id: signal, label: Hiring signal, start: 40 }
+      - { id: clock, label: Time left, start: 100 }
+    start: i1
+    nodes:
+      i1:
+        text: "Sofia has read the sentence and is waiting."
+        choices:
+          - { t: "\"I would like to agree on the number and the person first. Do we want to reduce the cost of waste? And who can act on it each day?\"", to: i2, fx: { signal: 15, clock: -10 }, say: "\"Cost. The store manager,\" she says. \"Go on.\" You write both on the board." }
+          - { t: "\"I would build a demand forecast, so that they order the right amount. Let me draw the pipeline.\"", to: i1b, fx: { signal: -15, clock: -20 }, say: "She lets you draw for five minutes. Then: \"How do you know that they order too much?\"" }
+          - { t: "\"May I ask some questions? How many stores, which countries, which products, which cloud, which database, how large is the team...\"", to: i1b, fx: { signal: -10, clock: -20 }, say: "She answers patiently. After the eleventh question: \"What will you do with these answers?\"" }
+      i1b:
+        text: "You have lost some time, and the board shows no structure. She is still friendly."
+        choices:
+          - { t: "\"Fair point. I have not shown why food is wasted. Let me split it into causes first, and then choose.\"", to: i2, fx: { signal: 15, clock: -10 }, say: "She smiles for the first time. A correction without defence is a good sign to her." }
+          - { t: "\"In my experience, it is almost always the ordering.\"", to: weak, fx: { signal: -25, clock: -10 }, say: "\"In your experience with supermarkets?\"" }
+      i2:
+        text: "Your tree has four branches: ordering, arrival, rotation, late price reduction. Sofia: \"Which one?\" You have no data."
+        choices:
+          - { t: "\"I would measure first: order quantity against sales, and the hour of the sticker. For today I will take price reduction, since the manager can act on it at once. Shall I?\"", to: i3, fx: { signal: 15, clock: -10 }, say: "\"Good. Take that one.\" You have named the test and the assumption, and asked for direction." }
+          - { t: "\"All four matter, so I will design one platform that covers all of them.\"", to: i2b, fx: { signal: -15, clock: -25 }, say: "Ten minutes later, you have eight boxes and nobody who uses them." }
+      i2b:
+        text: "Sofia: \"It is Monday in week three. What is different for the store manager?\" You look at your eight boxes."
+        choices:
+          - { t: "\"Nothing yet, and that is a problem. I will cut it to one thing: a list at 14:00 with what to reduce.\"", to: i3, fx: { signal: 15, clock: -5 }, say: "You draw a line through six boxes. She writes something down, and this time it is good." }
+          - { t: "\"She can see all the data on the new dashboard.\"", to: weak, fx: { signal: -20, clock: -5 }, say: "\"She has 90 employees and a delivery at the door. When does she look at it?\"" }
+      i3:
+        text: "You have designed a list at 14:00, from deliveries and sales. Now the twist. Sofia: \"We checked. In **a third** of cases, your estimate of the packs on the shelf is wrong.\""
+        choices:
+          - { t: "\"That changes this box, not the list. For the twenty items with the most money at risk, ask staff to count, and store the count. Then we learn which products drift.\"", to: i4, fx: { signal: 20, clock: -15 }, say: "\"Twenty counts take ten minutes. Fine.\" The system now improves from its own use." }
+          - { t: "\"Then we first need a project to clean up the stock data in all stores.\"", to: i3b, fx: { signal: -10, clock: -15 }, say: "\"That was tried in 2019. It took 14 months.\"" }
+          - { t: "\"A better model would learn to correct those errors.\"", to: i3b, fx: { signal: -15, clock: -15 }, say: "\"Learn from what? Nobody records the true number.\"" }
+      i3b:
+        text: "Sofia waits. The wrong count is still on the board."
+        choices:
+          - { t: "\"Then we collect the truth where it pays: staff count only the twenty riskiest items, and we save the answer.\"", to: i4, fx: { signal: 15, clock: -10 }, say: "\"So the list creates the data that it needs. Good.\"" }
+          - { t: "\"We could accept the error, since two thirds are right.\"", to: weak, fx: { signal: -20, clock: -5 }, say: "\"The manager will find two wrong items on the first day and never open it again.\"" }
+      i4:
+        text: "Four minutes left. Sofia: \"Anything else?\""
+        choices:
+          - { t: "Close: the recommendation, about 4 million a year, the risk to full-price sales, 20 test stores against 20 others, and the first step on Monday", to: win, fx: { signal: 20, clock: -15 }, say: "\"And what did you leave out?\" - \"Ordering and arrival. They come next, if this branch proves smaller than we think.\"" }
+          - { t: "Use the time to explain how the forecast could later use weather data", to: mid, fx: { signal: -10, clock: -15 }, say: "Interesting, and it is where the interview ends. There was no recommendation." }
+      win: { text: "She can write a clear note: found the user, structured the problem, adapted to the twist, finished. That is a yes that she can defend.", end: win }
+      mid: { text: "Good parts, no ending. Her note says, \"Strong thinking, did not land it.\" Another candidate landed it.", end: partial }
+      weak: { text: "You defended an answer that she was asking you to test. In a client's office, that would cost the project.", end: fail }
+    why: "Number and person, tree, choice with a reason, one small system, a repair after the twist, and a close. You can recover from one weak answer if you correct it openly."
+  - id: two-minute-close
+    type: explain
+    title: Close a case you have never seen
+    level: 5
+    audience: The interviewer, with two minutes on the clock
+    seconds: 120
+    prompt: |
+      A water company loses **22 percent** of its water through leaks. In the case you found this. It takes **9 days** on average from a report to a repair, and **5** of those days are spent deciding which crew goes where. There are 60 crews. Reports arrive by phone, app and sensor, and the same leak
+      is often reported several times. Your version one merges duplicate reports and gives each dispatcher a ranked list for the next morning.
+
+      The interviewer says: "Two minutes left. Convince me." Close out loud.
+    rubric:
+      - Opens with the recommendation, not with a history of the discussion
+      - Links it to the 5 waiting days and says why this comes before finding more leaks
+      - Describes what the dispatcher does differently tomorrow
+      - Says how the effect will be proved, with a comparison
+      - Names one real risk and how to watch it
+      - Says what was left out on purpose
+      - Ends with a concrete first step
+    model: |
+      "I recommend a ranked morning list for the dispatchers, built in six weeks for one region. A leak runs for nine days after it is reported, and five of those days are waiting for a decision. Better sensors would only add reports to that queue, so I would shorten the queue first. Version one
+      merges the reports about the same leak and ranks leaks by the water lost and by the distance to a crew. Tomorrow morning the dispatcher starts with thirty ranked jobs, not three hundred messages. She can change the order, and we record why. To prove it, we give the list to half of
+      the districts, chosen at random, and compare the days from report to repair. The main risk is that two different leaks in one street are merged, and one is forgotten. So a merged report stays open until the crew confirms that the street is dry. I left out the pipe replacement plan and new
+      sensors. They matter for the 22 percent, but they take years. On Monday I would sit with a dispatcher and go through the last fifty leaks by hand."
+    why: "The close is a complete small argument: do this, because of that number, we will know by this test, and here is what worries me. An interviewer can repeat it to the hiring committee."

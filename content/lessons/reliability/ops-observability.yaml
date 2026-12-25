@@ -1,0 +1,305 @@
+id: ops-observability
+track: reliability
+title: Logs, metrics, traces and finding the slow hop
+minutes: 35
+hook: |
+  Checkout takes 4 seconds for some customers. You call the four teams behind it. Each one opens a dashboard and says:
+  "Our p99 is under 300 milliseconds." **They are all telling the truth.**
+  The missing time is between them, and none of the four dashboards has a place to show it.
+predict:
+  q: |
+    Four services each report a p99 below 300 ms, measured inside their request handlers. The customer waits 4 seconds. Name three
+    places where the time could hide.
+  a: |
+    (1) **Before the handler starts**: a request that waits for a connection, a thread or a queue slot is not counted yet. (2) **In repetition**: one page calls the same quick service 40 times, one after another.
+    (3) **In retries**: the first attempt times out after 3 seconds and the second one takes 100 ms, so the server sees one quick success. Slow DNS, TLS handshakes and
+    the browser itself also fit.
+layers:
+  child: |
+    A parcel arrives late. Each driver says: "I drove quickly." A label on the parcel shows a stamp with the time at each stop. Now you can see that it lay in one hall for three days.
+  client: |
+    Today, when something is slow, your teams spend hours proving that it is not their fault. We attach one number to each customer request and record its whole trip.
+    When it is slow, we open that trip and see where the time went. It takes minutes, and nobody has to argue.
+  engineer: |
+    Metrics are cheap aggregates that tell you *that* something changed. Traces keep the cause-and-effect tree of one request across process borders. Logs keep local detail. Carry one trace id through
+    all three, keep high-cardinality values out of metric labels, and choose traces to keep *after* you know their outcome.
+diagram:
+  caption: One trace id, three kinds of data
+  nodes:
+    - { id: browser, label: Browser, x: 0, y: 0, kind: actor }
+    - { id: checkout, label: Checkout, x: 1, y: 0, kind: service }
+    - { id: pricing, label: Pricing, sub: 40 small queries, x: 2, y: 0, kind: service }
+    - { id: payment, label: Payment, sub: full connection pool, x: 1, y: 1, kind: service }
+    - { id: collector, label: Collector, sub: tail sampling, x: 2, y: 1, kind: compute }
+    - { id: metrics, label: Metrics, sub: "is something wrong?", x: 3, y: 0, kind: store }
+    - { id: traces, label: Traces, sub: "where?", x: 3, y: 1, kind: store }
+    - { id: logs, label: Logs, sub: "what exactly?", x: 3, y: 2, kind: store }
+    - { id: eng, label: Engineer, x: 4, y: 1, kind: actor }
+  edges:
+    - { from: browser, to: checkout, label: traceparent }
+    - { from: checkout, to: pricing, label: traceparent }
+    - { from: checkout, to: payment, label: traceparent }
+    - { from: checkout, to: collector, label: spans, dashed: true }
+    - { from: pricing, to: collector, label: spans, dashed: true }
+    - { from: payment, to: collector, label: spans, dashed: true }
+    - { from: collector, to: metrics }
+    - { from: collector, to: traces }
+    - { from: collector, to: logs }
+    - { from: eng, to: traces }
+  steps:
+    - { focus: [browser, checkout], say: "The first service creates a **trace id**. From here on, it travels in the `traceparent` header." }
+    - { focus: [checkout, pricing, payment], say: "Each service records spans: a name, a start, an end, and the id of the parent span." }
+    - { focus: [pricing, payment, collector], say: "Spans go to a collector in the background. The request does not wait for them." }
+    - { focus: [collector, traces], say: "The collector waits until the trace is complete, and then decides: keep all errors and slow traces, and a small random share of the rest." }
+    - { focus: [metrics, eng], say: "A metric raises the alarm. An **exemplar** on the chart, which is a stored trace id, links to one slow request." }
+    - { focus: [traces, logs, eng], say: "The trace shows which hop is slow. The logs of that hop, filtered by trace id, show what happened there." }
+sections:
+  - h: Three signals, three questions
+    md: |
+      | Signal | Question | Cost grows with | Weak at |
+      |---|---|---|---|
+      | **Metrics** | Is something wrong, and since when? | Number of distinct label combinations | One customer's story |
+      | **Traces** | Which hop is slow or broken? | Traffic × share that you keep | Totals and long trends |
+      | **Logs** | What exactly happened here? | Bytes written | Links between services |
+
+      A fourth signal, the **profile**, answers "which function uses the CPU or memory?". The next lessons use it.
+
+      For each service, start with **RED**: rate, errors, duration. For each resource, such as a disk or a pool, use **USE**: utilisation, saturation, errors. Saturation means work that waits, and it usually warns you before utilisation does.
+
+      Logs should be structured, one JSON object per event, with the trace id. A useful pattern is *one wide event per request*: a single line with the user's plan, region, model, retries, duration and result. Then you can ask questions that you did not plan for.
+  - h: Cardinality, the bill that explodes
+    md: |
+      A metric stores one time series for each combination of label values, so labels **multiply**. Method (5) × route (30) × status (6) × pod (50) gives 45,000 series for one counter. If you add `user_id`, each user multiplies that again, and the metrics
+      store runs out of memory.
+
+      The rule: labels must come from a small, closed list. Use the route template `/orders/{id}`, never the raw path. Put user ids, order ids and error texts in traces and logs, which are made for them.
+
+      A second trap: **you cannot average percentiles.** One pod with 10 requests and one with 10,000 do not have equal weight. Store histograms, add the buckets of all pods, and compute the percentile from the sum.
+  - h: Read a waterfall like a detective
+    md: |
+      A trace is a tree of **spans**. In the picture, look for four shapes:
+
+      1. **One long bar.** The work is slow. Go to that service's logs or profile.
+      2. **A staircase of many equal short bars.** Sequential calls, often one query per item (the N+1 problem). Batch them or run them in parallel.
+      3. **A gap between the caller's span and the server's span.** The request waited: connection pool, queue, DNS, TLS or network.
+      4. **A parent with much time that no child explains.** This is *self time*: its own CPU work, a lock, or code without instrumentation.
+
+      Speeding up a span helps only if it is on the **critical path**. If two calls run in parallel, making the shorter one faster changes nothing.
+
+      Clocks on two machines differ by some milliseconds, so a child may seem to start before its parent. Trust *durations*, which come from one clock. Be careful with start times across machines.
+    reveal:
+      q: The caller's span to the payment service is 580 ms. The payment service's own span is 165 ms. Do you need synchronised clocks to say that about 415 ms were spent outside the handler?
+      a: |
+        No. Each duration is measured on one machine, so their difference is safe. You need good clocks only to say how much of the 415 ms came *before* the handler and how much came *after* it.
+  - h: Which traces do you keep?
+    md: |
+      Storing every trace of a busy service is expensive. **Head sampling** decides at the first service: keep 1 percent. It is cheap and simple, but at that moment nobody knows whether the request will fail. So 99 percent of your rare failures are thrown away.
+
+      **Tail sampling** decides at the end: keep errors, slow requests, and 1 percent of the rest. The cost is memory. A collector must hold all spans of a trace until it is complete, and *all spans with one trace id must reach the same collector*.
+
+      In both cases, the decision must be the same in every service. If each service decides alone, you get traces with holes.
+  - h: Where it breaks
+    md: |
+      - **Queues and async work.** Headers do not cross a queue by themselves. Put the context in the message, and take it out in the consumer.
+      - **AI agents.** One user request can become 40 model and tool calls. Trace each call with the model, token counts, tool name and stop reason. OpenTelemetry has conventions for this. Remember that prompts can contain personal data, so decide who may read them.
+      - **Shared fate.** If your monitoring needs the system that it watches, both fail together.
+real:
+  name: Roblox, October 2021, blind during the outage
+  md: |
+    From 28 to 31 October 2021, Roblox was down for **73 hours**. The centre of the problem was Consul, the system that its services used to find each other. A new streaming feature caused contention under very high load, and
+    a second problem in Consul's storage library made it worse.
+
+    The report, published in January 2022, explains one reason why the diagnosis took so long. Roblox's monitoring systems depended on Consul. When Consul was unhealthy, the engineers **lost the very telemetry they needed** to understand Consul.
+
+    Afterwards, Roblox removed this circular dependency. The interview lesson: ask of each monitoring tool, "What must be healthy for this to work?" Also keep a second, simple check that runs from outside.
+numbers:
+  - { n: "73 hours", what: "Roblox outage, October 2021, with monitoring that depended on the failed system" }
+  - { n: "labels multiply", what: "time series = product of the distinct values of each label" }
+  - { n: "32 hex digits", what: "length of the trace id in the W3C `traceparent` header" }
+  - { n: "1 in 1,024", what: "sampling rate that Google's Dapper paper (2010) found enough for very busy services" }
+say: |
+  "I use metrics to know that something is wrong, traces to find which hop, and logs to see what happened there, and one trace id connects them. If every team says that its service is fast, I open one slow trace and look for the shape. Many equal small bars mean sequential calls. A gap between the client span and the server span
+  means waiting, often for a connection pool. A parent that no child explains is its own CPU work or missing instrumentation. For cost, I keep user ids out of metric labels, because labels multiply. And I use tail sampling, so that I keep every error and slow trace and only a small share of the normal ones."
+traps:
+  - "Saying \"I would check the logs\" as the first step for a slow request across six services. Logs have no picture of the whole trip."
+  - "Averaging the p99 of all pods. The result is not the p99 of anything."
+  - "Head sampling at 1 percent, and then promising that you can look up any failed request."
+  - "Measuring duration only in the server's handler. Time spent waiting to enter the handler disappears."
+cards:
+  - { q: "How many time series does a metric create?", a: "The product of the numbers of distinct values of its labels, for each metric (and for each bucket of a histogram)." }
+  - { q: "Head or tail sampling: which can keep all errors, and what does it cost?", a: "Tail sampling. The collector must hold all spans of each trace in memory until the outcome is known." }
+  - { q: "The client span is much longer than the server span. What does it suggest?", a: "Waiting outside the handler: connection pool, queue, DNS, TLS or network." }
+  - { q: "Why can you not average p99 values from pods?", a: "Percentiles do not add. Merge the histogram buckets first, then compute the percentile." }
+  - { q: "What is self time of a span?", a: "Its duration minus the time covered by at least one child span." }
+  - { q: "What do RED and USE stand for, and where do you use them?", a: "RED: rate, errors, duration, for services. USE: utilisation, saturation, errors, for resources." }
+links:
+  - { t: "Dapper, a Large-Scale Distributed Systems Tracing Infrastructure (Google, 2010)", u: "https://research.google/pubs/pub36356/" }
+  - { t: "Roblox Return to Service 10/28-10/31 2021", u: "https://about.roblox.com/newsroom/2022/01/roblox-return-to-service-10-28-10-31-2021" }
+  - { t: "W3C Trace Context", u: "https://www.w3.org/TR/trace-context/" }
+games:
+  - id: read-the-waterfall
+    type: trace
+    title: Two seconds, four honest teams
+    level: 4
+    prompt: "Read this trace of one slow checkout and find where the two seconds went. All times are in milliseconds since the start."
+    setup: |
+      ```
+      span                                 start    end
+      checkout   POST /checkout                0   2000
+        auth     GET /session                 10     60
+        pricing  GET /quote      (caller)     70   1370
+          pricing  handler       (server)     75   1365
+            db   SELECT price  x 40, one after another, 30 ms each
+        payment  POST /charge    (caller)   1380   1960
+          payment  handler       (server)   1790   1955
+      ```
+      Checkout makes its three calls one after another. The clocks of different machines may differ by up to 50 ms.
+    steps:
+      - { q: "Which direct child of `checkout` takes the most time?", a: [pricing], options: [auth, pricing, payment], why: "1,300 ms. Payment takes 580 and auth takes 50." }
+      - { q: "You replace the 40 queries with one batch query that takes 45 ms. How long does checkout take now, in ms?", a: ["845", "845 ms", "845ms"], why: "The queries took `40 × 30 = 1,200`. The batch takes 45, so you save 1,155: `2,000 − 1,155 = 845`. All calls are sequential, so the whole saving reaches the user." }
+      - { q: "The payment team shows that its handler took only 165 ms. How many ms of the payment call were *outside* the handler?", a: ["415", "415 ms", "415ms"], why: "`580 − 165 = 415`. This is a difference of two durations." }
+      - { q: "Which cause fits those 415 ms best?", a: ["Waiting for a free connection to payment"], options: ["Waiting for a free connection to payment", "A slow SQL query in the payment handler", "A slow JSON response written by the handler", "A slow auth check at the start of checkout"], why: "SQL and JSON work would be inside the handler's 165 ms. Auth ended at 60 ms. A wait before the handler starts is visible only from the caller's side." }
+      - { q: "With clocks that may differ by 50 ms, what can you still say for certain?", a: ["415 ms were outside the handler, and most of them came before it"], options: ["415 ms were outside the handler, and most of them came before it", "Exactly 410 ms were before the handler and 5 ms after it", "Nothing, because the two clocks do not agree"], why: "The total comes from durations, so it is exact. The split is 410 and 5, give or take 50 ms. So \"mostly before\" is safe, and \"exactly 410\" is not." }
+    why: "The largest bar was a staircase of small queries. The second problem was a gap that the payment team could never see on its own dashboard."
+  - id: one-more-label
+    type: estimate
+    title: "\"Just add the tenant id\""
+    level: 4
+    prompt: |
+      A request-duration histogram has 12 buckets (including `+Inf`), plus one sum and one count. Its labels are route (25 values), status class (5) and pod (40). A colleague adds a label with your 200 tenants.
+      If every combination occurs, how many time series does this one metric create **after** the change?
+    calc: "(12+2)*25*5*40*200"
+    answer: 14000000
+    unit: series
+    within: 1.1
+    steps:
+      - "Each label combination of a histogram stores `12 + 2 = 14` series."
+      - "Before: `14 × 25 × 5 × 40 = 70,000`."
+      - "After: `70,000 × 200 = 14,000,000`."
+    why: "In practice not every tenant uses every route, so the real number is lower, but it still grows with each customer that you sign. A cheaper design: keep a separate, small counter per tenant with only two labels, tenant and status class, and find the details in traces."
+  - id: broken-traces
+    type: bug
+    title: The traces with holes
+    level: 4
+    lang: python
+    prompt: |
+      Every service runs this function to keep about 5 percent of traces. Overall volume looks right. But when you open a trace, some services are almost always missing. Which line causes it?
+    code: |
+      SAMPLE_PCT = 5
+
+      def record(span, exporter):
+          low_bits = int(span.span_id[-8:], 16)
+          if low_bits % 100 >= SAMPLE_PCT:
+              return
+          span.attributes["service"] = SERVICE_NAME
+          span.attributes["sample_pct"] = SAMPLE_PCT
+          exporter.enqueue(span)
+    bug: "    low_bits = int(span.span_id[-8:], 16)"
+    fix: |
+      Decide from the id that all spans of the request share:
+      ```python
+      low_bits = int(span.trace_id[-8:], 16)
+      ```
+      Better still, let the first service decide, and pass the decision in the flags of the `traceparent` header.
+    why: |
+      Each span has its own id, so each span rolls its own dice. For a trace with 6 spans, the chance to keep all of them is `0.05^6`, which is almost zero. The volume stays at 5 percent, so no cost chart shows the problem.
+    hint: How many spans of one trace give the same answer here?
+  - id: rare-timeout
+    type: choice
+    title: The failure that is never in the trace store
+    level: 5
+    prompt: |
+      You serve 20 million requests a day through 9 services. About 200 of them fail with a strange timeout, deep in the seventh service. You keep 1 percent of traces, chosen at the first service, and can afford to store at most 2 percent.
+      Engineers need several *complete* failed traces every day. What do you change?
+    options:
+      - { t: "Decide in the collector after each trace ends: keep errors, slow traces and 1 percent of the rest", ok: true, why: "All 200 failures are kept, and they add only 0.001 percent. The price is collector memory, and routing by trace id so that one collector sees the whole trace." }
+      - { t: "Raise the sampling rate at the first service from 1 to 2 percent, which is still within the budget", why: "You would expect about 4 failed traces a day instead of 2. You doubled the bill and still throw away 98 percent of the failures." }
+      - { t: "Let the seventh service always record its span when it sees the timeout, whatever was decided before", why: "You get 200 lonely spans. The other eight services have already dropped theirs, and the cause may be earlier in the trip." }
+      - { t: "Log the full request and response in all nine services, and search the logs by time", why: "This stores details of 20 million requests to find 200. It costs far more than 2 percent of traces, and you must join nine logs by hand." }
+    why: "The information that you need (did it fail?) exists only at the end. So the decision must be at the end."
+  - id: across-the-queue
+    type: fill
+    title: Carry the trace across a queue
+    level: 4
+    lang: python
+    prompt: "Traces stop when a job enters the queue. Complete the producer and the consumer so that one trace covers both, and the time spent in the queue becomes visible (OpenTelemetry for Python). Producer and consumer run on different machines."
+    text: |
+      # producer
+      headers = {"enqueued_at": str(time.___5___())}
+      propagate.___1___(headers)
+      queue.send(body, headers=headers)
+
+      # consumer
+      ctx = propagate.___2___(message.headers)
+      with tracer.start_as_current_span("process", ___3___=ctx, kind=SpanKind.___4___):
+          waited = time.___5___() - float(message.headers["enqueued_at"])
+          trace.get_current_span().set_attribute("queue.wait_s", waited)
+          handle(message.body)
+    blanks: [[inject], [extract], [context], [CONSUMER], [time]]
+    bank: [export, parent_id, SERVER, monotonic, perf_counter]
+    why: "`inject` writes the current trace context into a carrier, here the message headers. `extract` reads it back. Without the `context` argument, the consumer would start a new trace, and you could never connect a slow job with the click that caused it. `monotonic` and `perf_counter` are better for durations *inside* one process, but their zero point is different on each machine. Across machines you need wall-clock time, and you accept an error of some milliseconds."
+  - id: self-time
+    type: code
+    title: Find the time that no child explains
+    level: 5
+    prompt: |
+      Each span is `[id, parentId, start, end]`, with `parentId` equal to `null` for the root. Return `[id, selfTime]` for every span, in the input order.
+
+      Self time is the span's duration minus the time during which **at least one** direct child was running. Children may overlap (parallel calls), and an async child may end after its parent: count only the part inside the parent.
+    fn: selfTimes
+    starter: |
+      function selfTimes(spans) {
+        // spans: [id, parentId, start, end][]
+      }
+    tests:
+      - { in: [[["a", null, 0, 100]]], out: [["a", 100]] }
+      - { in: [[["a", null, 0, 100], ["b", "a", 10, 40], ["c", "a", 50, 90]]], out: [["a", 30], ["b", 30], ["c", 40]] }
+      - { in: [[["a", null, 0, 100], ["b", "a", 10, 60], ["c", "a", 30, 80]]], out: [["a", 30], ["b", 50], ["c", 50]] }
+      - { in: [[["a", null, 0, 100], ["b", "a", 10, 90], ["c", "a", 20, 30], ["d", "a", 85, 95]]], out: [["a", 15], ["b", 80], ["c", 10], ["d", 10]] }
+      - { in: [[["a", null, 0, 100], ["late", "a", 80, 250]]], out: [["a", 80], ["late", 170]] }
+      - { in: [[["c", "b", 20, 30], ["b", "a", 10, 60], ["a", null, 0, 100]]], out: [["c", 10], ["b", 40], ["a", 50]] }
+      - { in: [[["a", null, 0, 100], ["after", "a", 120, 150]]], out: [["a", 100], ["after", 30]] }
+      - { in: [[["checkout", null, 0, 2000], ["auth", "checkout", 10, 60], ["quote", "checkout", 70, 1370], ["charge", "checkout", 1380, 1960], ["pricing", "quote", 75, 1365], ["payment", "charge", 1790, 1955]]], out: [["checkout", 70], ["auth", 50], ["quote", 10], ["charge", 415], ["pricing", 1290], ["payment", 165]] }
+    solution: |
+      function selfTimes(spans) {
+        const kids = new Map()
+        for (const [, parent, start, end] of spans) {
+          if (parent === null) continue
+          if (!kids.has(parent)) kids.set(parent, [])
+          kids.get(parent).push([start, end])
+        }
+        return spans.map(([id, , start, end]) => {
+          let covered = 0, reach = start
+          for (const [s, e] of (kids.get(id) ?? []).sort((a, b) => a[0] - b[0])) {
+            const from = Math.max(s, reach), to = Math.min(e, end)
+            if (to > from) { covered += to - from; reach = to }
+          }
+          return [id, end - start - covered]
+        })
+      }
+    python: |
+      from collections import defaultdict
+
+      def selfTimes(spans):
+          kids = defaultdict(list)
+          for _, parent, start, end in spans:
+              if parent is not None:
+                  kids[parent].append((start, end))
+          out = []
+          for id_, _, start, end in spans:
+              covered, reach = 0, start
+              for s, e in sorted(kids[id_]):
+                  lo, hi = max(s, reach), min(e, end)
+                  if hi > lo:
+                      covered += hi - lo
+                      reach = hi
+              out.append([id_, end - start - covered])
+          return out
+    hints:
+      - "Group the spans by parent first. The input order is not guaranteed."
+      - "Subtracting the sum of the children's durations goes wrong when two children run at the same time."
+      - "Sort the children by start. Keep `reach`, the latest moment already covered, and add only the part after it and before the parent's end."
+    complexity: "O(n log n) time for sorting the children, O(n) space."
+    say: |
+      "Self time is the parent's length minus the union of its children's intervals, so this is interval merging inside each parent. I group by parent, sort by start, and keep the furthest point already covered. I clip each child to the parent, because async children can outlive it. In the last test, the client span for the charge has 415 ms of self time, and that is the wait for a connection."
+    why: "Tracing tools do this to rank spans. A high self time in a *caller* span means waiting. A high self time in a *server* span means its own work, a lock, or missing instrumentation."

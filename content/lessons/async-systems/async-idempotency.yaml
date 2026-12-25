@@ -1,0 +1,361 @@
+id: async-idempotency
+track: async-systems
+title: "Exactly-once is a lie: idempotency and deduplication"
+minutes: 40
+hook: |
+  A customer taps "Pay" on a train. The bank charges the card, but the train enters a tunnel and the reply is lost. The app
+  waits, sees a timeout, and tries again. **From the app's side, "the charge failed" and "the charge worked but the reply was lost"
+  look identical.** Whether she pays once or twice depends on one decision, taken before the first request was sent.
+predict:
+  q: |
+    A worker charges a card and then writes "message 81 is done" to its database. You swap the two steps to be safe: first write
+    "done", then charge. Does that remove the double charge? What new problem do you get?
+  a: |
+    It removes the double charge and creates a **missing** charge. If the worker dies between the two steps, message 81 is marked done
+    and nobody was charged. Swapping the order only chooses which mistake you make. To avoid both, the mark and the effect must
+    succeed or fail together, or the receiver of the effect must recognise a repeat.
+layers:
+  child: |
+    You post a letter that says "please send me one cake". No answer comes. Was the letter lost, or was the answer lost? If you write
+    again, you may get two cakes. So you write "cake order number 7" on both letters. The baker sees number 7 twice and bakes one.
+  client: |
+    Networks sometimes lose the reply, so our system must be allowed to ask twice. Each payment carries its own number. If the same
+    number arrives again, we give the first answer back instead of charging again. A retry is always safe, for you and your customer.
+  engineer: |
+    Delivery can be at most once or at least once. Exactly-once **effects** come from at-least-once delivery plus an idempotent
+    receiver: a stable operation id, chosen by the caller, claimed atomically and committed with the effect. When the effect is in
+    another system, pass the id through and make that system the one that deduplicates.
+diagram:
+  caption: One key travels from the first click to the last system
+  nodes:
+    - { id: app, label: Phone app, sub: creates key K once, x: 0, y: 1, kind: actor }
+    - { id: api, label: Payments API, x: 1, y: 1, kind: service }
+    - { id: keys, label: Key table, sub: UNIQUE (caller and key), x: 1, y: 3, kind: store }
+    - { id: bank, label: Card provider, sub: gets K as its key, x: 3, y: 1, kind: external }
+    - { id: ledger, label: Ledger, sub: same DB as keys, x: 3, y: 3, kind: store }
+  edges:
+    - { from: app, to: api, label: "POST, key K" }
+    - { from: api, to: keys, label: claim K }
+    - { from: api, to: bank, label: "charge, key K" }
+    - { from: keys, to: ledger, label: one transaction }
+  steps:
+    - { focus: [app], say: "The app creates key K **when the customer taps**, and stores it. Every retry of this tap sends the same K." }
+    - { focus: [api, keys], say: "The API inserts K under a unique constraint and commits. Of two simultaneous requests, only one insert succeeds." }
+    - { focus: [api, bank], say: "It charges the card and passes an id made from K. If we crash and repeat this call, the provider recognises it." }
+    - { focus: [keys, ledger], say: "The ledger entry and \"K is complete, here is the answer\" commit in one transaction." }
+    - { focus: [app, api, keys], say: "The reply is lost. The app retries with K. The API finds the stored answer and returns it. No second charge." }
+sections:
+  - h: Why nobody can sell you exactly-once delivery
+    md: |
+      A sender needs a confirmation to know that a message arrived. The confirmation is also a message, and it can be lost. After a
+      silence the sender must choose:
+
+      - **do not send again**: at most once, and sometimes nothing arrives
+      - **send again**: at least once, and sometimes it arrives twice
+
+      No protocol removes this choice. It only moves it. When a product says "exactly-once", ask: *inside which boundary?* The honest
+      version is "we may deliver it twice, and inside our own storage the second copy has no effect".
+
+      Duplicates come from more places than networks: a slow worker loses its lease, a user double-clicks, an engineer replays a day of
+      events, a mobile app resends its offline queue after a week. Your design should not care which one it was.
+  - h: Four ways to make a repeat harmless
+    md: |
+      An operation is **idempotent** if doing it twice leaves the same state as doing it once.
+
+      | Way | Example | Weak point |
+      |---|---|---|
+      | Set, do not add | `SET status = 'paid'` | an old message can overwrite a newer state |
+      | Natural key | `UNIQUE (invoice_id, reminder_no)` | the business fact must really be unique |
+      | Conditional write | `UPDATE ... WHERE version = 7` | the caller must handle "no row changed" |
+      | Stored operation id | table of processed keys | needs storage and an expiry |
+
+      Prefer the ways near the top. They need no extra table to clean. The first one hides a trap: *idempotent* is not the same as *safe
+      in any order*. "Set to shipped" repeated after "set to returned" is wrong, although it is idempotent. Add a version check.
+  - h: The key table, done properly
+    md: |
+      The common mistake is **check, then act**: `SELECT` the key, find nothing, do the work, insert the key. Two copies that arrive
+      together both find nothing. Let a unique constraint decide instead, and store three things with the key:
+
+      1. **State**: `in_progress` or `done`. A second request during the work gets "409, try again soon", not a second run.
+      2. **A hash of the request**. The same key with a different amount is a client bug. Reject it. Do not return the old answer.
+      3. **The response**. A retry should get the same answer as the first attempt.
+
+      `in_progress` also needs a time limit. If the process dies, somebody must be allowed to take over.
+
+      When the effect is in the **same database**, put the key and the effect in one transaction. Then there is no gap, and no
+      `in_progress` state to clean. This is the strongest form, and it is a good reason to keep both in one database.
+    reveal:
+      q: Why should the key be created when the user taps, and not inside the HTTP client's retry function?
+      a: |
+        The key must name the **intention**, not the attempt. A new key for each attempt tells the server that each retry is a new payment.
+        And a key that lives only in memory is lost when the app restarts, so store it before the first send.
+  - h: When the effect is outside your database
+    md: |
+      You cannot roll back an email or a card charge. For these effects, in order of preference:
+
+      1. **Pass a stable key to the other system** and let it deduplicate. Stripe's v1 API stores the first status and body for a key, even a 500 error,
+         and rejects the same key with different parameters. Keys can be removed once they are at least 24 hours old.
+      2. **Ask before you repeat.** Put your own reference on the operation. After an unclear result, search for that reference first.
+      3. **Accept a rare duplicate** and say so. A second "your report is ready" email costs little. A second bank transfer does not.
+
+      Compare the lifetimes. If your queue can replay a message after three days and the provider forgets keys after one, the replay is a new
+      charge. *The deduplication window must be longer than the longest possible retry*, including the engineer who replays the dead letters.
+  - h: What Kafka's exactly-once really covers
+    md: |
+      Kafka has two real features with a confusing name.
+
+      - The **idempotent producer** numbers its batches, so the broker drops a network-level resend. It covers one producer session. If
+        your application restarts and sends the same business event again, Kafka stores it twice.
+      - **Transactions** commit output records *and* input offsets together. Read, process, write, all inside Kafka, then takes effect once
+        for readers that use `read_committed`. The default is `read_uncommitted`, which also shows records from aborted transactions.
+
+      Your processing code can still **run** twice. Only the Kafka writes of the failed run are hidden. A call to an email service in the
+      middle is outside the boundary.
+real:
+  name: Segment's deduplication service
+  md: |
+    Segment collects events from phones and browsers, which resend when a connection drops. Its engineers explained the design in
+    *Delivering billions of messages exactly once*. They reported that about 0.6 percent of events were repeats caused by client retries.
+    Each event has a `messageId`, and Kafka is partitioned so that the same id always reaches the same worker. That worker keeps the ids it has
+    seen in RocksDB, an embedded database on local disk, where Bloom filters avoid most disk reads for ids that are new. After a crash the
+    worker reads its own Kafka **output** topic to learn what it really published. The output is the truth, and the local database is only an index
+    of it. Deduplication has a limited window, so "exactly once" here means "once within the window".
+numbers:
+  - { n: 24 h, what: "minimum age before Stripe may remove a v1 idempotency key" }
+  - { n: 5 min, what: "deduplication interval of an SQS FIFO queue, for repeated sends" }
+  - { n: ~0.6%, what: "share of duplicate events that Segment reported from client retries" }
+  - { n: window > longest retry, what: "the rule for how long to remember keys" }
+say: |
+  "Exactly-once delivery is not possible over a network that loses replies, because the sender cannot tell a lost request from a
+  lost answer. So I use at-least-once delivery and make the effect idempotent. The client creates one key for each intention and
+  reuses it on every retry. The server claims that key with a unique constraint, checks that the request body matches, and commits
+  the key together with the effect. If the effect is outside, such as a card charge, I pass a stable key to the provider, and I
+  search by my own reference if the result is unclear. I also check that keys live longer than my longest retry, including a
+  manual replay. Kafka transactions help inside Kafka, but they do not cover an email or a payment."
+traps:
+  - "Saying \"we turned on Kafka exactly-once, so the customer cannot be charged twice\". The charge happens outside Kafka."
+  - "Checking for the key with a SELECT and inserting it after the work. Two simultaneous copies both pass the check."
+  - "Using a hash of the request body as the key. Two honest purchases of the same coffee then become one."
+  - "Marking the message as done in Redis and doing the work in PostgreSQL. A crash between them loses or repeats the work."
+  - "Returning an error for a duplicate. The caller retries or alerts, although its work is already done. Return the first answer."
+cards:
+  - { q: "Why is exactly-once delivery impossible over an unreliable network?", a: "Silence after a send can mean a lost request or a lost reply. Resending risks a duplicate, and not resending risks a loss." }
+  - { q: "What must an idempotency key identify?", a: "The caller's intention, such as one tap on Pay. It stays the same for every retry." }
+  - { q: "What should the server do with a known key and a different request body?", a: "Reject it as a client error. Do not run it, and do not return the old answer." }
+  - { q: "Where is the best place to store the processed key?", a: "In the same database transaction as the effect." }
+  - { q: "How long must deduplication keys be kept?", a: "Longer than the longest possible retry or replay, including manual ones." }
+  - { q: "What does Kafka's idempotent producer not protect against?", a: "The application sending the same business event again, for example after a restart." }
+  - { q: "Give an operation that is idempotent but still wrong when an old copy arrives late.", a: "`SET status = 'shipped'` after the order was returned. Add a version check." }
+links:
+  - { t: "Stripe API: idempotent requests", u: "https://docs.stripe.com/api/idempotent_requests" }
+  - { t: "Segment: Delivering billions of messages exactly once", u: "https://segment.com/blog/exactly-once-delivery" }
+  - { t: "Kafka message delivery guarantees (Confluent docs)", u: "https://docs.confluent.io/kafka/design/delivery-semantics.html" }
+games:
+  - id: key-store
+    type: code
+    title: Build the idempotency layer
+    level: 5
+    prompt: |
+      Write `decide(requests, ttl, lease)`. Each request is `[t, key, body, duration]`, sorted by time `t` in seconds. Return one word for each request.
+
+      Check these rules **in this order**:
+
+      1. The key is unknown, or its record was created `ttl` or more seconds ago: `"run"`. Create a new record.
+      2. The body differs from the recorded body: `"mismatch"`.
+      3. The current attempt has finished (`t` is at or after its start + duration): `"replay"`.
+      4. The current attempt started `lease` or more seconds ago: `"takeover"`. This request starts a new attempt now, with its own duration. The record's creation time does not change.
+      5. Otherwise: `"wait"`.
+
+      A duration of `-1` means that the worker crashed, so this attempt never finishes. Each normal duration is shorter than `lease`.
+    fn: decide
+    starter: |
+      function decide(requests, ttl, lease) {
+        // records: key -> { body, created, start, duration }
+        const records = new Map()
+        return requests.map(([t, key, body, duration]) => 'run')
+      }
+    tests:
+      - { in: [[[0, a, pay5, 3], [1, a, pay5, 3], [3, a, pay5, 3]], 100, 30], out: [run, wait, replay] }
+      - { in: [[[0, a, pay5, 3], [5, a, pay9, 3], [6, b, pay9, 3]], 100, 30], out: [run, mismatch, run] }
+      - { in: [[[0, a, x, -1], [29, a, x, 2], [30, a, x, 2], [31, a, x, 2], [32, a, x, 2]], 100, 30], out: [run, wait, takeover, wait, replay] }
+      - { in: [[[0, a, x, 2], [99, a, x, 2], [100, a, x, 2], [101, a, x, 2]], 100, 30], out: [run, replay, run, wait] }
+      - { in: [[], 100, 30], out: [] }
+      - { in: [[[0, a, x, -1], [40, a, x, -1], [60, a, x, 1], [70, a, x, 1], [100, a, y, 1]], 100, 30], out: [run, takeover, wait, takeover, run] }
+      - { in: [[[0, a, x, -1], [50, a, y, 1], [50, a, x, 1], [50, a, x, 1], [51, a, x, 1]], 100, 30], out: [run, mismatch, takeover, wait, replay] }
+      - { in: [[[0, a, x, 5], [0, b, x, -1], [4, b, x, 5], [5, a, x, 5], [31, b, z, 5], [31, b, x, 5], [35, b, x, 5], [36, b, x, 5], [100, b, x, 5]], 100, 30], out: [run, run, wait, replay, mismatch, takeover, wait, replay, run] }
+    solution: |
+      function decide(requests, ttl, lease) {
+        const records = new Map()
+        return requests.map(([t, key, body, duration]) => {
+          const r = records.get(key)
+          if (!r || t - r.created >= ttl) {
+            records.set(key, { body, created: t, start: t, duration })
+            return 'run'
+          }
+          if (r.body !== body) return 'mismatch'
+          if (r.duration >= 0 && t >= r.start + r.duration) return 'replay'
+          if (t - r.start >= lease) {
+            r.start = t
+            r.duration = duration
+            return 'takeover'
+          }
+          return 'wait'
+        })
+      }
+    python: |
+      def decide(requests, ttl, lease):
+          records, out = {}, []
+          for t, key, body, duration in requests:
+              r = records.get(key)
+              if r is None or t - r["created"] >= ttl:
+                  records[key] = dict(body=body, created=t, start=t, duration=duration)
+                  out.append("run")
+              elif r["body"] != body:
+                  out.append("mismatch")
+              elif r["duration"] >= 0 and t >= r["start"] + r["duration"]:
+                  out.append("replay")
+              elif t - r["start"] >= lease:
+                  r["start"], r["duration"] = t, duration
+                  out.append("takeover")
+              else:
+                  out.append("wait")
+          return out
+    hints:
+      - "Keep two times in the record: when the key was created, and when the current attempt started."
+      - "A crashed attempt has duration -1. Do not let `start + (-1)` look like \"already finished\"."
+      - "A takeover changes the start and the duration. It must not extend the life of the key."
+    complexity: "O(n) time for n requests, O(k) space for k distinct keys."
+    say: |
+      "I keep one record for each key with the body, the creation time and the current attempt. Expired or unknown means run. A different body is a
+      client bug. Finished means I replay the stored answer. An attempt older than the lease is treated as dead and taken over. In production the
+      claim and the takeover are conditional writes in the database, and a takeover is safe only if the effect itself accepts the same key again."
+    why: "A key table is a small state machine. The two times do different jobs: `created` limits memory, and `start` detects a dead worker. A takeover can also catch a worker that is only slow, so the effect behind it still needs its own protection."
+  - id: fresh-key-each-time
+    type: bug
+    title: The retry that pays twice
+    level: 5
+    lang: python
+    prompt: |
+      Finance finds a few double payouts each week, always during network trouble. The provider handles idempotency keys correctly. `payout.update()` saves the row and raises
+      `payout.version` by one. Operators can correct a payout before it is sent, and that also raises the version. Which line is at fault?
+    code: |
+      def send_payout(payout):
+          for attempt in range(4):
+              body = {"amount": payout.cents, "currency": payout.currency, "account": payout.account_id}
+              key = f"payout-{payout.id}-v{payout.version}"
+              payout.update(attempts=payout.attempts + 1)
+              try:
+                  r = http.post(PROVIDER_URL, json=body, headers={"Idempotency-Key": key}, timeout=5)
+              except Timeout:
+                  time.sleep(backoff_with_jitter(attempt))
+                  continue
+              if r.status_code < 500:
+                  return record_result(payout.id, r)
+              time.sleep(backoff_with_jitter(attempt))
+          raise PayoutUnclear(payout.id)
+    bug: "        key = f\"payout-{payout.id}-v{payout.version}\""
+    fix: |
+      The key must name the payout, and nothing that changes between attempts:
+      ```python
+      key = f"payout-{payout.id}"
+      ```
+      A correction after the first send should be a new payout with a new id.
+    why: |
+      The first attempt uses `v1`, and counting the attempt raises the version to 2. After a timeout the second attempt uses `v2`, so the provider sees a new payout, although the first may have worked. The author wanted a corrected
+      amount to get a new key. But a correction after an unclear attempt is exactly when a new key is dangerous. With the stable key, the provider would reject a changed amount, which is the alarm you want. The last line is
+      good: the result is "unclear", not "failed", so somebody must look the payout up.
+    hint: Write down the exact key of attempt 0 and of attempt 1.
+  - id: harmless-repeat
+    type: sort
+    title: Does a second copy do damage?
+    level: 4
+    prompt: "The same message is delivered twice, seconds apart, with nothing else in between. Judge each handler exactly as written."
+    buckets: [Second copy is harmless, Second copy does damage]
+    items:
+      - { t: "`UPDATE orders SET status = 'paid' WHERE id = 9`", b: 0, why: "Both runs leave the same state." }
+      - { t: "`UPDATE stock SET qty = qty - 1 WHERE sku = 'A'`", b: 1, why: "A relative change runs twice, so two units disappear." }
+      - { t: "`UPDATE stock SET qty = 4 WHERE sku = 'A' AND qty = 5`", b: 0, why: "The second copy finds 4, matches no row and changes nothing. It would be unsafe if stock could return to 5 in between." }
+      - { t: "Upload the report to `reports/2026-12-24.pdf`, replacing any old file", b: 0, why: "A fixed name and the same content: the second write replaces the first." }
+      - { t: "Upload the report to `reports/<random uuid>.pdf` and email the link", b: 1, why: "Two files and two emails." }
+      - { t: "`INSERT INTO payments (invoice_id, cents)`, with only an auto-increment primary key", b: 1, why: "Nothing in the table knows that both rows mean the same payment." }
+      - { t: "`INSERT ... ON CONFLICT (invoice_id) DO UPDATE SET attempts = payments.attempts + 1`, where fraud rules block at 3 attempts", b: 1, why: "It creates no second row, but the counter goes up on every copy. An upsert is idempotent only if its update part is." }
+      - { t: "`DELETE FROM carts WHERE id = 7`, and answer 200 even when no row was found", b: 0, why: "The cart is gone after both. Answering 404 for the second copy could make the caller think it failed." }
+    why: "Look for relative changes, new random names and hidden counters. An upsert is the tempting one: it looks safe because it cannot create a second row."
+  - id: refund-crash
+    type: trace
+    title: Crash at every step of a refund
+    level: 5
+    prompt: "A worker handles one refund message. For each crash, decide what the next delivery does and how much money has moved."
+    setup: |
+      Refund `r-7` returns 40 euros of a 200-euro payment, so the provider would accept several such refunds. The steps:
+
+      1. Insert row `r-7` with state `started`, and commit
+      2. Call the card provider with idempotency key `r-7`
+      3. In one transaction: write the ledger entry and set the row to `done`
+      4. Acknowledge the message
+
+      If the row is `started`, the next delivery continues from step 2. If it is `done`, it goes to step 4.
+      The provider remembers keys for exactly 24 hours in this exercise.
+    steps:
+      - q: "The worker dies after step 2 and before step 3. The message comes back two minutes later. What does the provider do with the second call?"
+        a: ["Returns the first result and moves no money"]
+        options: ["Returns the first result and moves no money", "Makes a second refund", "Rejects it because the ledger has no entry"]
+        why: "Same key, same parameters, inside 24 hours. The provider replays its stored answer. Total moved: 40 euros."
+      - q: "The worker dies after step 3 and before step 4. How many provider calls does the next delivery make?"
+        a: ["0", "zero", "none"]
+        why: "The row says `done`. The worker only acknowledges. The ledger entry and the state were committed together, so `done` can be trusted."
+      - q: "A colleague suggests skipping step 1, \"because the provider deduplicates anyway\". With steps 2 to 4 only, how much money moves in the first crash case (dies after 2, back in two minutes)?"
+        a: ["40 euros"]
+        options: ["40 euros", "80 euros", "0 euros"]
+        why: "The colleague is right about this case. The provider's key alone protects the money within 24 hours. Step 1 matters for what comes next: it leaves evidence that a call may have been made."
+      - q: "The worker dies after step 2. The message lands in the dead-letter queue and an engineer replays it **three days** later. Following the steps exactly, how many euros have been refunded in total?"
+        a: ["80", "80 euros", "€80"]
+        why: "The row says `started`, so step 2 runs again. The provider forgot the key two days ago. It is a new refund to them: 40 + 40."
+      - q: Which rule fixes the three-day case and does not block refunds that never reached the provider?
+        a: ["If `started` is older than 24 hours, look up `r-7` at the provider before calling step 2"]
+        options: ["If `started` is older than 24 hours, look up `r-7` at the provider before calling step 2", "If the row is `started`, treat it as `done`", "Use a new key for each replay", "Run step 3 before step 2"]
+        why: "Treating it as done loses refunds that never happened. A new key makes the duplicate certain. Running step 3 first records a refund that may never be sent. Asking the provider gives the truth. This works if the refund carries your own reference."
+    why: "Three protections have three jobs: the provider's key covers short retries, the `started` row leaves evidence, and one transaction makes `done` true. The gap opens where the replay outlives the provider's memory."
+  - id: claim-in-sql
+    type: fill
+    title: Claim and apply in one transaction
+    level: 4
+    lang: sql
+    prompt: "Complete this PostgreSQL consumer. A second copy of the message must change nothing, even when both copies run at the same moment."
+    text: |
+      BEGIN;
+      WITH claimed AS (
+        INSERT INTO processed (consumer, message_id)
+        VALUES ('wallet', 'm-81')
+        ON ___1___ (consumer, message_id) DO ___2___
+        ___3___ message_id
+      )
+      UPDATE wallets
+      SET    cents = cents + 500
+      WHERE  id = 42
+        AND  ___4___ (SELECT 1 FROM claimed);
+      COMMIT;
+      -- acknowledge the message ___5___ the commit succeeds
+    blanks: [[CONFLICT], [NOTHING], [RETURNING], [EXISTS], [after]]
+    bank: [DUPLICATE, UPDATE, SELECT, NOT EXISTS, before]
+    why: |
+      If the key is new, the insert returns one row and the update runs. If it exists, nothing is returned and `EXISTS` is false. When two copies run together, the second
+      insert **waits** for the first transaction. If that one commits, the second does nothing. If it rolls back, the second one takes over. The consumer name is part of the key because
+      another service must be able to process the same message.
+  - id: kafka-eos-boundary
+    type: choice
+    title: What did exactly-once buy us?
+    level: 5
+    prompt: |
+      A Kafka Streams app runs with `processing.guarantee=exactly_once_v2`. It reads `orders`, writes running totals to `totals`, and inside one processing step it
+      calls an external email API. The app crashes in the middle of a transaction and restarts.
+
+      Which statements are true? Select all that apply.
+    options:
+      - { t: "A `read_committed` consumer of `totals` sees the effect of each order once", ok: true, why: "Output records, state changes and input offsets commit together. The aborted attempt is filtered out for this reader." }
+      - { t: "Some customers can receive the same email twice", ok: true, why: "The step runs again after the restart. The email API is not part of the Kafka transaction, so an abort cannot take the first email back." }
+      - { t: "A consumer of `totals` with default settings may see records from the aborted attempt", ok: true, why: "The consumer default is `read_uncommitted`. The guarantee needs the reader to take part." }
+      - { t: "If the upstream service restarts and publishes the same order again, the app counts it once", why: "To Kafka these are two different records at two offsets. Only a check on the order id would notice." }
+      - { t: "Moving the email call to a separate consumer of an `emails` topic makes duplicate emails impossible", why: "This is a better design, but that consumer can still crash after sending and before committing its offset. It needs a key at the email API or its own record of sent ids." }
+      - { t: "A longer transaction timeout prevents the duplicate emails", why: "The timeout controls when a stuck transaction is aborted. It does not change what happens to outside calls." }
+    why: "Draw the boundary around Kafka's own storage. Inside it, once. Everything that crosses it, in either direction, needs its own identity check."

@@ -1,0 +1,281 @@
+id: sp-earth-observation
+track: space
+title: Satellite data pipelines and Earth observation
+minutes: 35
+hook: |
+  A company sells a crop health index to insurers. At the end of January 2022 the index for fields across a whole continent drops overnight. No drought, no frost. The satellite is fine,
+  the pipeline is green, and no code has changed. Claims start to arrive. **The space agency had announced a change to the way pixels are stored. Nobody at the company
+  had read the note.**
+predict:
+  q: |
+    You need the average greenness of one 20-hectare field on 100 dates. Each satellite image tile covers 110 × 110 km, and one full band is about 240 MB uncompressed. How could you avoid downloading 100 full tiles?
+  a: |
+    Store each image so that it can be read in **pieces**. Inside the file, pixels are cut into small blocks, with an index at the start. The client reads the index, then asks the web server for only the few blocks
+    that touch the field, using HTTP range requests. A few megabytes replace many gigabytes.
+layers:
+  child: |
+    A camera in the sky takes a photo of everywhere, again and again. The photo is huge, so we cut it into small squares and make a list of which square is where. If you want to see your garden,
+    you ask for one square and not for the whole country.
+  client: |
+    Raw satellite data is not a picture yet. It has to be corrected for position, sunlight, haze and cloud before you can compare two dates. Public satellites pass every few days, and clouds hide the ground from ordinary cameras.
+    Radar sees through clouds. We choose the source by the decision you must make and how quickly.
+  engineer: |
+    An Earth observation pipeline turns raw instrument data into calibrated, geolocated, analysis-ready arrays with known lineage. Chunked cloud formats and a searchable catalogue move compute to the data. The hard problems
+    are semantic: changes in processing version, cloud masks, mixed resolutions and spatial leakage in machine learning.
+diagram:
+  caption: From raw signal to a decision, with a version attached at each step
+  nodes:
+    - { id: sat, label: Satellite, x: 0, y: 1, kind: external }
+    - { id: l0, label: Level 0, sub: raw instrument data, x: 1, y: 1, kind: store }
+    - { id: l1, label: Level 1, sub: calibrated + located, x: 2, y: 1, kind: compute }
+    - { id: l2, label: Level 2, sub: surface values + mask, x: 3, y: 1, kind: compute }
+    - { id: cog, label: Object storage, sub: chunked COG or Zarr, x: 3, y: 3, kind: store }
+    - { id: stac, label: STAC catalogue, sub: where + when + version, x: 1, y: 3, kind: store }
+    - { id: app, label: Analysis jobs, sub: same cloud region, x: 2, y: 5, kind: service }
+  edges:
+    - { from: sat, to: l0, label: downlink }
+    - { from: l0, to: l1, label: calibrate }
+    - { from: l1, to: l2, label: remove atmosphere }
+    - { from: l2, to: cog, label: write }
+    - { from: cog, to: stac, label: register }
+    - { from: app, to: stac, label: 1 search }
+    - { from: app, to: cog, label: 2 range reads }
+  steps:
+    - { focus: [sat, l0], say: "Raw packets are stored first and never changed. Every later product can be rebuilt from them." }
+    - { focus: [l0, l1], say: "Numbers from the sensor become physical units, and each pixel gets a place on Earth. This needs an accurate orbit, which may arrive hours later." }
+    - { focus: [l1, l2], say: "Haze is removed, so that the value describes the ground. A mask marks cloud, shadow and snow." }
+    - { focus: [l2, cog, stac], say: "The result is written in blocks and registered with place, time and **processing version**." }
+    - { focus: [app, stac, cog], say: "A job searches the catalogue first, then reads only the blocks it needs. Data stays, compute moves." }
+sections:
+  - h: Choose the sensor by the question
+    md: |
+      **Optical** sensors photograph reflected sunlight. They are easy to understand, but blind at night and under cloud. **Radar (SAR)** sends its own microwaves and listens. It works through cloud and at night, and by comparing the phase
+      of two passes (**InSAR**) it can measure ground movement of centimetres or less. Its images are noisy, and hard for people to read.
+
+      Four kinds of resolution compete, and you cannot have the best of all:
+
+      | Kind | Question | Example: Sentinel-2 |
+      |---|---|---|
+      | Spatial | How small a thing can I see? | 10 to 60 m |
+      | Temporal | How often do I see it? | 5 days with two satellites, before clouds |
+      | Spectral | How many colours? | 13 bands |
+      | Radiometric | How fine a brightness step? | 12 bits |
+
+      A wide swath (290 km for Sentinel-2) gives frequent visits and coarser pixels. A 30 cm satellite sees a car, but only where somebody asked it to look.
+  - h: Levels are contracts
+    md: |
+      - **Level 0**: raw data. Keep it for ever.
+      - **Level 1**: calibrated and geolocated. The brightness seen from space, *with* the atmosphere.
+      - **Level 2**: a physical value on the ground, such as surface reflectance, usually with a quality mask.
+      - **Level 3**: combined over time or space, such as a monthly cloud-free mosaic.
+
+      Each level adds assumptions. Speed fights quality here: a fast product uses a predicted orbit, a better one waits for the measured orbit. So offer both, and mark them. A fire alert takes the fast one. A scientific trend waits.
+
+      **Reprocessing** is normal. When an algorithm improves, the agency recalculates the archive. Your results need to carry the processing version of their input, or you cannot tell a change on the Earth from a change in the software.
+  - h: Storage built for reading a small piece
+    md: |
+      A **Cloud Optimized GeoTIFF (COG)** is a normal image file with a strict layout: metadata first, pixels in blocks (often 512 × 512), and smaller copies called **overviews**. Since a web server can return any byte range, no special server is needed. It has been an official OGC standard since 2023.
+      **Zarr** uses the same idea for data with many dimensions: each chunk is an object, so time × height × latitude × longitude fits naturally.
+
+      **STAC** is the catalogue: a JSON description per scene with footprint, time, cloud cover, and links to files. Search first, then read.
+
+      Choose the chunk shape by the *reading pattern*. Chunks that are wide in space make maps fast and time series slow, because 100 dates mean 100 chunks. And run the job in the cloud region where the data is. Moving petabytes out costs more than the computing.
+    reveal:
+      q: Your job reads one pixel on 1,000 dates and is slow, although every file is a perfect COG. Why?
+      a: |
+        Each date is a separate file: 1,000 opens and 1,000 block reads for 1,000 values. Read many files in parallel, cache their headers, or build a second copy with chunks that are long in *time* and small in space.
+  - h: Why the pipeline is green and the answer is wrong
+    md: |
+      - **Changed encoding.** See the Sentinel-2 case below.
+      - **Clouds.** A thin cloud lowers a vegetation index just as drought does. Mask it, and also mask *shadows*.
+      - **Mixed grids.** Putting 20 m data on a 10 m grid adds pixels, not information.
+      - **Position error.** A shift of one pixel between two dates creates "change" along every road and field edge.
+      - **No data stored as 0.** It looks like a valid dark pixel, and pulls the average down.
+
+      The defence is a **stable target**: a desert or a large roof that should never change. Plot it every day. If it moves, the fault is in the data and not on the Earth.
+  - h: Machine learning on the map, and in orbit
+    md: |
+      Neighbouring pixels are nearly copies. If you split them randomly, the test set holds near-duplicates of the training set, and the score is a fantasy. Split by **region**, and by season, then test in a place the model has never seen.
+
+      Inference also moves into space. In March 2026 Planet's Pelican-4 took a picture of an airport and found the aircraft in it with an onboard NVIDIA Jetson. Planet called its models early-stage. The reason to do it is not compute but the **downlink**: send "12 aircraft at this position" in
+      seconds, and the full image later. The cost is a model that you must update over a thin link, and raw data that you may never see.
+
+      Volume keeps growing. NASA planned for about 85 TB a day from the radar mission NISAR. In July 2026 its scientists spoke of dozens of terabytes a day, distributed from the cloud.
+real:
+  name: "Sentinel-2, 25 January 2022: the shift of 1,000"
+  md: |
+    With processing baseline 04.00, ESA began to add **1,000** to the stored pixel values of Sentinel-2 products. The reason was good. Over dark water, noise can give slightly negative reflectance. Earlier products cut those values to zero,
+    which loses information. With an offset they can be stored. The product metadata carries the correction, and reflectance is now `(DN − 1000) / 10000`.
+
+    Code that divided by 10,000 kept running with no error. An index like NDVI, `(NIR − red) / (NIR + red)`, shrinks when both bands grow by the same amount: a healthy field with values 4,000 and 400 falls
+    from 0.82 to 0.56. The change was announced in advance. A pipeline that applied the offset *from the metadata*, or watched a stable target, had no incident.
+numbers:
+  - { n: 13 bands, what: "on Sentinel-2, at 10, 20 and 60 m, with a 290 km swath" }
+  - { n: 5 days, what: "revisit at the equator with two Sentinel-2 satellites, under a clear sky" }
+  - { n: "0.82 → 0.56", what: "false drop in NDVI for a healthy field if the 1,000 offset is ignored" }
+  - { n: 85 TB/day, what: "planned data volume of NISAR before launch" }
+say: |
+  "I start from the decision. If it has to work under cloud, I need radar. If it is crop health, I need optical bands every few days. Then I treat processing levels as contracts: raw data stays unchanged, and each
+  product carries its processing version, because an algorithm change looks exactly like a change on the ground. I store cloud-optimised files with a searchable catalogue, run the compute beside the data, and read only the blocks I need. For quality I
+  track a stable target such as a desert every day. For machine learning I split by region, not by random pixel, because neighbouring pixels are almost duplicates."
+traps:
+  - "Promising a clear image every five days. Revisit is not the same as a cloud-free view."
+  - "Random train and test splits on pixels or neighbouring tiles. The score measures memory."
+  - "Downloading full scenes to a central server. Search the catalogue, then read ranges in the region where the data is."
+  - "Comparing two dates without comparing their processing versions."
+cards:
+  - { q: "What are the three layout features of a COG?", a: "Metadata at the start, pixels in internal blocks, and reduced-size overviews. Together they allow HTTP range reads." }
+  - { q: "Optical or radar for a flood during a storm?", a: "Radar. It brings its own illumination and passes through cloud." }
+  - { q: "Level 1 against Level 2?", a: "Level 1 is calibrated and located, but still includes the atmosphere. Level 2 describes the ground, usually with a quality mask." }
+  - { q: "What changed in Sentinel-2 products on 25 January 2022?", a: "Stored values were shifted by 1,000. Subtract it, using the metadata, before you calculate reflectance." }
+  - { q: "Why split training data by region?", a: "Neighbouring pixels are almost the same, so a random split leaks the answer into the test set." }
+  - { q: "Why process images on the satellite?", a: "The downlink is the bottleneck. A small answer can arrive long before the full image." }
+links:
+  - { t: "OGC Cloud Optimized GeoTIFF standard", u: "https://docs.ogc.org/is/21-026/21-026.html" }
+  - { t: "ESA: the radiometric offset in processing baseline 04.00", u: "https://forum.step.esa.int/t/info-introduction-of-additional-radiometric-offset-in-pb04-00-products/35431" }
+  - { t: "Planet: AI run in space (April 2026)", u: "https://www.businesswire.com/news/home/20260407165913/en/Planet-Successfully-Runs-AI-in-Space" }
+games:
+  - id: ndvi-step
+    type: bug
+    title: The continent that lost its colour
+    level: 4
+    lang: python
+    prompt: |
+      NDVI runs from −1 to 1, and healthy crops are near 0.8. For Sentinel-2 images from 25 January 2022 onwards, this function gives values that are too low everywhere, even for evergreen forest. No error is raised. Which line has to change?
+    code: |
+      def field_ndvi(item, geometry):
+          red = read_window(item.assets["B04"].href, geometry).astype("float32")
+          nir = read_window(item.assets["B08"].href, geometry).astype("float32")
+          classes = read_window(item.assets["SCL"].href, geometry, resample="nearest")
+          valid = np.isin(classes, [4, 5]) & (red > 0) & (nir > 0)
+          red, nir = red / 10_000, nir / 10_000
+          ndvi = (nir - red) / (nir + red)
+          return float(np.mean(ndvi[valid])) if valid.any() else None
+    bug: "    red, nir = red / 10_000, nir / 10_000"
+    fix: |
+      Apply the scale **and** the offset from each item's metadata (offset −1000 since baseline 04.00, 0 before it):
+      ```python
+      off = item.properties_offset          # -1000 or 0, read from the product metadata
+      red, nir = (red + off) / 10_000, (nir + off) / 10_000
+      ```
+      Check first whether your data provider has already applied it. Some do, and subtracting twice is the same mistake in the other direction.
+    why: "Dividing by 10,000 cancels in a ratio, so it looks harmless. An added constant does not cancel: `(n − r) / (n + r + 2000)` is always closer to zero. The mask is correct: classes 4 and 5 are vegetation and bare soil, and a class map must be resampled with nearest."
+    hint: "Scaling both bands cannot change NDVI. What can?"
+  - id: range-read-savings
+    type: estimate
+    title: A field at the worst possible corner
+    level: 4
+    prompt: |
+      A band is 10,980 × 10,980 pixels with 2 bytes each. It is stored in 512 × 512 blocks, without compression to keep the sum simple. A small field lies exactly where **four blocks meet**. Your client reads a 16 KB header, then the
+      blocks it needs. How many times less data is that than downloading the whole band?
+    calc: "(10980*10980*2) / (4*512*512*2 + 16*1024)"
+    answer: 114
+    unit: times
+    within: 1.2
+    steps:
+      - "Whole band: `10,980² × 2 = 241 MB`."
+      - "One block: `512² × 2 = 524,288` bytes. Four blocks: `2.10 MB`."
+      - "With the header: `2.11 MB`."
+      - "`241 / 2.11 ≈ 114` times less."
+    why: "Even the worst corner saves 99 percent. The remaining cost is round trips: one for the header, then the blocks. For 100 dates, send those requests in parallel, or latency becomes the new bottleneck."
+  - id: new-baseline
+    type: order
+    title: The agency reprocessed its archive
+    level: 4
+    prompt: |
+      A space agency publishes a better version of ten years of images. Your crop index has paying customers, and some contracts refer to its values. A full recalculation is expensive. Customers must never see a series that mixes both versions. Order the migration.
+    items:
+      - "Record which input version each value that you have already published was built from"
+      - "Calculate a small sample with both versions, including deserts and forests that should not change"
+      - "Give customers the measured difference, and agree a date for the change"
+      - "Recalculate the full history into a new dataset beside the old one"
+      - "Move all readers to the new dataset at the agreed date"
+      - "Delete the old dataset, when no contract refers to it any more"
+    why: "Without lineage you cannot say what the old values were. The cheap sample comes before the customer talk, because you need numbers, and before the expensive recalculation, because it may show an error. Writing beside the old data makes the switch one step, and makes a way back possible."
+  - id: flood-service
+    type: design
+    title: Flood maps for an insurer
+    level: 5
+    prompt: |
+      An insurer wants a flood map within 6 hours after a suitable satellite scene is **published**, also while the storm is still overhead. A court may ask in two years why a claim was refused. Build it with 11 points.
+    budget: 11
+    unit: cost points
+    needs:
+      - See water through storm cloud, by day and night
+      - Produce the map within 6 hours of the scene being published
+      - Reproduce any past map exactly, two years later
+      - Read only the areas that the insurer covers
+      - No claim refused on an uncertain pixel alone
+    parts:
+      - { id: sar, name: Public radar (SAR) scenes, cost: 2, note: Works through cloud }
+      - { id: optical, name: Optical scenes at 3 m, cost: 4, note: Sharp daily pictures }
+      - { id: event, name: Job on each new scene, cost: 1, note: Starts when the catalogue changes }
+      - { id: nightly, name: Nightly batch job, cost: 1, note: Runs at 02:00 }
+      - { id: cog, name: Range reads in the data's region, cost: 2, note: Catalogue search and block reads }
+      - { id: mirror, name: Own copy of the full archive, cost: 5, note: Every scene on your own disks }
+      - { id: lineage, name: Lineage record per map, cost: 2, note: "Scene ids, versions, model, and saved input blocks" }
+      - { id: review, name: Human review of unsure areas, cost: 2, note: Low-confidence pixels only }
+      - { id: orbit-ai, name: AI on board your own satellite, cost: 9, note: Answers within minutes }
+    checks:
+      - { label: Works under storm cloud, all: [sar], why: "Optical images show the top of the storm. Sharper pixels do not help." }
+      - { label: Ready within 6 hours, any: [event, orbit-ai], why: "A scene published at 03:00 would wait 23 hours for the nightly batch." }
+      - { label: Any map can be reproduced, all: [lineage], why: "Agencies reprocess and replace scenes. You need the versions *and* the input pixels that you used." }
+      - { label: Reads only what it needs, all: [cog], none: [mirror], why: "The insurer covers a small part of each scene. A full mirror moves and stores petabytes for nothing." }
+      - { label: Uncertain pixels do not refuse a claim, all: [review], why: "Radar confuses flooded streets, shadows and smooth roads. A person must see the doubtful cases." }
+    model: [sar, event, cog, lineage, review]
+    why: "Nine points are enough. The full mirror feels like the safe answer for a court, but saving the input blocks of each map gives the same proof for almost nothing."
+    hint: "Which parts still work at 3 am with the storm overhead?"
+  - id: leaky-split
+    type: choice
+    title: 95 percent in the lab, 62 in the field
+    level: 5
+    prompt: |
+      A model finds illegal mines in satellite images. The team cut 40 large scenes from one country into 200,000 small tiles, shuffled them, and held out 20 percent. Test accuracy: 95 percent. In a neighbouring country with the *same satellite and the same share
+      of mines*, it reaches 62 percent. What should they change first?
+    options:
+      - { t: "Hold out whole scenes and regions for the test, then measure again before touching the model", ok: true, why: "Shuffled tiles from one scene share light, soil and even the same mine. The 95 percent was never real, and until it is measured honestly, no improvement can be trusted." }
+      - { t: "Collect ten times more tiles from the 40 scenes, because the model is short of data", why: "More tiles from the same scenes add near-copies. The model still learns only 40 landscapes." }
+      - { t: "Train a larger model, because 62 percent shows that it lacks capacity", why: "A model that reaches 95 percent on this data has enough capacity. A larger one remembers scenes even better." }
+      - { t: "Choose a lower decision threshold for the new country, because fewer mines are detected there", why: "The text does not say that errors are misses only, and a threshold moves errors from one kind to the other. It does not create knowledge of a new landscape." }
+    why: "Fix the measurement first. After an honest split, the fix is usually more *different places*, not more pixels."
+  - id: realtime-farm
+    type: sim
+    title: "Client call: \"We want real-time satellite monitoring\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A farm insurer covers 80,000 fields. The head of claims has seen a competitor's demo with live satellite pictures and wants the same by spring."
+    meters:
+      - { id: value, label: Value to the client, start: 30 }
+      - { id: trust, label: Client trust, start: 55 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"We need real time. Our competitor shows live images. When a farmer calls about hail, I want to see the field at that moment. What does that cost?\""
+        choices:
+          - { t: "Ask what the claims team decides after a hail call, and by when", to: s2, fx: { value: 25, trust: 10 }, say: "\"Whether to send an inspector. We must decide within five working days. Half of the visits find nothing.\"" }
+          - { t: "Quote a price for daily high-resolution images of all 80,000 fields", to: s1b, fx: { value: -10, trust: -5 }, say: "The number is larger than their yearly inspection budget. \"Nobody mentioned this at the conference.\"" }
+          - { t: "Explain that real-time satellite images do not exist", to: s1b, fx: { trust: -15 }, say: "\"I saw them.\" You are now arguing about a demo instead of a problem." }
+      s1b:
+        text: "The meeting has turned to price and technology. The head of claims folds her arms. \"So what can you do?\""
+        choices:
+          - { t: "Go back a step: \"When a hail call comes in, what do you have to decide, and by when?\"", to: s2, fx: { value: 25, trust: 10 }, say: "\"If we send an inspector. Within five working days. Half of those trips are wasted.\"" }
+          - { t: "Offer a pilot of the live dashboard on 100 fields", to: demo, fx: { value: -15, trust: -10 }, say: "The pilot looks beautiful. After six weeks nobody has made one decision with it." }
+      s2:
+        text: "So the job is to avoid wasted visits within five days. She asks: \"Will you have a picture in five days, yes or no?\""
+        choices:
+          - { t: "\"Not always. A public satellite passes about every five days, and clouds follow hail. I will tell you per field how often we would have had a clear view last season.\"", to: s3, fx: { value: 20, trust: 15 }, say: "\"Finally someone who says not always.\" She sends you last year's 600 hail claims." }
+          - { t: "\"Yes, the satellite passes every five days\"", to: s2b, fx: { trust: -5 }, say: "Her agronomist asks how many of those passes were free of cloud in May." }
+      s2b:
+        text: "The agronomist waits. In May, about half of the passes over that region are cloudy."
+        choices:
+          - { t: "Correct yourself, and offer to measure it on last year's claims", to: s3, fx: { value: 20, trust: 5 }, say: "\"Good. Measure it.\" You get the 600 claims." }
+          - { t: "Say that radar solves the cloud problem", to: demo, fx: { value: -10, trust: -20 }, say: "Radar sees through cloud, but nobody in the room can say what hail damage looks like in it. Neither can you." }
+      s3:
+        text: "On the 600 old claims: 58 percent had a clear view in five days. For those, the images separate \"no damage\" from \"damage\" well, but severity is unreliable. What do you propose?"
+        choices:
+          - { t: "Use images only to rank visits: clear damage first, unclear or cloudy fields to an inspector as today, and no automatic refusals", to: win, fx: { value: 25, trust: 15 }, say: "\"So I save visits, and no farmer is refused by a satellite.\" She signs a paid pilot for one region." }
+          - { t: "Refuse claims automatically if the image shows no damage", to: refuse, fx: { value: -10, trust: -30 }, say: "The first refused farmer brings photographs of broken stems under green leaves. The local newspaper prints them." }
+      win: { text: "You replaced \"real time\" with a decision and a deadline, measured on their own history, and kept a person in charge of refusals.", end: win }
+      demo: { text: "The client has a demo like the competitor's, and the same wasted visits.", end: partial }
+      refuse: { text: "A model that ranks well was used to judge. The insurer stops the project and apologises in public.", end: fail }
+    why: "\"Real time\" is a wish, not a requirement. Find the decision and its deadline, test on past cases, and say clearly when the data will be missing."

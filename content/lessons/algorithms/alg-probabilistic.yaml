@@ -1,0 +1,337 @@
+id: alg-probabilistic
+track: algorithms
+title: Bloom filters, sketches and reservoir sampling
+minutes: 45
+hook: |
+  A media client wants one table: unique visitors per article, per day, for 3 million articles. An engineer stores the visitor ids in sets. The nightly
+  job needs 400 GB of memory and dies. A second engineer stores only the daily *counts*, which is tiny. Then the client asks for unique visitors
+  per **week**, and there is no way to get it. One design keeps too much. The other keeps the wrong thing. A **sketch** is the
+  small summary in between: it is slightly wrong on purpose, by an amount you choose, and it can still be combined.
+predict:
+  q: |
+    An article had 100,000 unique visitors on each of 7 days. You stored only those seven numbers. What can you say about its unique visitors for the
+    whole week?
+  a: |
+    Only that the answer is between **100,000** (the same people every day) and **700,000** (new people every day). That factor of seven cannot be
+    recovered later, because counts do not remember *who*. If you had stored a HyperLogLog per day, you could merge seven of them and be
+    within a few percent.
+layers:
+  child: |
+    You want to know how many different children visit the playground. You could write down every name, but the list gets very long.
+    So you use a trick that needs only a small card and gives nearly the right number. It is a good guess, and we know how good.
+  client: |
+    An exact answer over billions of events is slow and costly. We can keep a very small summary instead, with a known error, for example within one
+    percent. It is right for trends and dashboards. It is wrong for invoices, and we will keep exact numbers there.
+  engineer: |
+    Sketches trade exactness for fixed memory, one pass and mergeability. A Bloom filter gives one-sided membership errors, Count-Min gives one-sided
+    frequency errors relative to the stream's total, and HyperLogLog gives a relative error on distinct counts. A reservoir keeps a uniform sample of a
+    stream of unknown length. All of them assume that hashes or random numbers are not under an attacker's control.
+diagram:
+  caption: Cache only on the second request
+  nodes:
+    - { id: user, label: Viewer, x: 0, y: 1, kind: actor }
+    - { id: edge, label: Edge server, x: 1, y: 1, kind: service }
+    - { id: disk, label: Disk cache, x: 2, y: 0, kind: store }
+    - { id: bloom, label: Bloom filter, sub: seen in last 2 days?, x: 2, y: 2, kind: compute }
+    - { id: origin, label: Origin, x: 3, y: 1, kind: external }
+  edges:
+    - { from: user, to: edge }
+    - { from: edge, to: disk, label: 1. look up }
+    - { from: edge, to: origin, label: 2. fetch on a miss }
+    - { from: edge, to: bloom, label: 3. seen before? }
+    - { from: bloom, to: disk, label: 4. only if yes, dashed: true }
+  steps:
+    - { focus: [user, edge, disk], say: "A request arrives. If the object is on disk, it is served and we are done." }
+    - { focus: [edge, origin], say: "On a miss, the edge fetches the object from the origin and sends it to the viewer." }
+    - { focus: [edge, bloom], say: "Before writing to disk, it asks the filter: *did anyone ask for this recently?* The first time the answer is no, so the object is only added to the filter." }
+    - { focus: [bloom, disk], say: "On the second request the filter says \"probably yes\", and now the object is worth a disk write." }
+    - { focus: [bloom], say: "If the filter is wrong, one unpopular object is written to disk. That mistake is cheap, which is **why** an approximate answer is fine here." }
+sections:
+  - h: Match the question to the structure
+    md: |
+      | Question | Structure | Its mistake | Merge two of them |
+      |---|---|---|---|
+      | Have I seen this key? | Bloom filter | Sometimes says yes to a new key | Bitwise OR |
+      | How often did this key appear? | Count-Min sketch | Counts too high, never too low | Add cells |
+      | How many different keys? | HyperLogLog | Roughly ±0.8% with 12 KB | Larger value per register |
+      | Give me fair examples | Reservoir sample | Normal sampling error | Needs both stream lengths |
+
+      Merging works only if both sides use the same size and the same hash functions. The useful property is that the merged sketch is *exactly* what you would
+      have built from all the data in one place. That lets you compute per shard and per hour, then combine in any order.
+  - h: "Bloom filters: sizing, and what a yes means"
+    md: |
+      Take `m` bits, all 0. To add a key, hash it `k` ways and set those bits. To check, look at the same bits. Any 0 means *definitely not
+      here*. All 1 means *maybe*, because other keys may have set them.
+
+      - Bits per key: `1.44 × log2(1/p)`. For a false positive rate `p` of 1% that is about 9.6 bits. Each further factor of ten costs about 4.8 bits.
+      - Best number of hashes: `k = 0.69 × m/n`, which is 7 at 1%.
+      - The size of the key does not matter. A 200-byte URL still costs 10 bits.
+
+      Three limits come up in interviews. You **cannot delete**, because a bit may belong to several keys (counting filters or cuckoo filters can).
+      You must **know `n` first**: a filter built for 1% with twice the planned keys gives about 16%. And `p` is the share of *absent* keys that
+      pass, which is not the share of yes answers that are wrong. If nearly everything you look up is absent, most yes answers can be false.
+    reveal:
+      q: Half of your lookups are for keys that exist. A filter with 1% false positives sits in front of the disk. How much disk reading does it save?
+      a: |
+        About half. Keys that exist always pass. Of the absent half, 99% are stopped, so about 49.5% of reads disappear. A Bloom filter helps in
+        proportion to how many lookups are for *absent* keys.
+  - h: Counting without remembering
+    md: |
+      **HyperLogLog** uses a simple fact: in random hashes, a run of 20 leading zeros appears about once in a million. The longest run seen hints at how many
+      different values went by. It splits the hashes over `m` registers and combines them, with a standard error of `1.04 / √m`.
+
+      Unions are free. **Intersections are a trap.** `|A ∩ B| = |A| + |B| − |A ∪ B|` is correct algebra, but each error is relative to a *big* number.
+      Two audiences of 10 million that share 100,000 people have a union near 19.9 million. At 0.81%, the union alone is off by about 160,000. The error is larger than the answer, which can even
+      come out negative.
+
+      **Count-Min** has `d` rows of `w` counters. Each key adds 1 to one counter per row, and the estimate is the *smallest* of its counters. With
+      `w = e/ε` and `d = ln(1/δ)`, it is too high by more than `ε × N` with probability at most `δ`. `N` is the length of the *whole stream*. So it is good for heavy keys, and useless for rare ones.
+  - h: "Reservoir sampling: fair without knowing the length"
+    md: |
+      You want `k` lines from a log, each equally likely, in one pass. Keep the first `k`. For the item with zero-based index `i ≥ k`, choose a random slot
+      `j` from `0` to `i` *inclusive*. If `j < k`, replace slot `j`.
+
+      Why it is fair: the new item enters with probability `k/(i+1)`. An old item was in with probability `k/i`. It leaves only if the new one lands on its slot, with
+      probability `1/(i+1)`. So it stays with `i/(i+1)`, and `k/i × i/(i+1) = k/(i+1)`. Everybody is equal after every step.
+
+      To combine samples from two servers, each sample must count in proportion to its *stream length*. Mixing them half and half over-represents the quiet server. For weighted
+      items, give each one the key `random() ** (1/weight)` and keep the `k` largest keys.
+  - h: Where the guarantees stop
+    md: |
+      The mathematics assumes good hashes and inputs that do not know them. If users control the keys and the hash is public, they can choose
+      keys that fill a Bloom filter's bits or raise one HyperLogLog register to its maximum. Use a hash with a **secret key**, such as SipHash, when the input is hostile.
+
+      And do not use a sketch where one wrong answer has a victim: billing, legal reports, access control. There, use it as a first pass
+      and check the exact store before you act.
+real:
+  name: "Akamai and the one-hit wonders"
+  md: |
+    Akamai found that about three quarters of the web objects it served were requested only once within two days. Writing them to disk was pure waste. In *Algorithmic
+    Nuggets in Content Delivery* (2015), Bruce Maggs and Ramesh Sitaraman describe the fix in the diagram above: cache on the **second** request, and use Bloom filters to remember the
+    first. Two filters take turns, so old entries can be forgotten, since a single filter cannot delete. In their experiment on 47 production
+    servers, the hit rate rose from about 74% to 83%, and disk writes fell by roughly 44%.
+numbers:
+  - { n: 9.6 bits, what: Bloom filter space per key for 1% false positives }
+  - { n: +4.8 bits, what: extra bits per key for each further factor of ten }
+  - { n: 1.04 / √m, what: standard error of HyperLogLog with m registers }
+  - { n: "1% → 16%", what: false positives when a filter holds twice the planned keys }
+say: |
+  "I first ask which question we need: membership, frequency, distinct count or a sample. For distinct visitors per page I would store one HyperLogLog
+  per page per day. It takes at most about 12 kilobytes, has around 0.8 percent standard error, and seven days merge by taking the larger register, so weekly uniques work.
+  Daily counts could never give that. I would not use it for overlaps between two audiences, because the error is relative to the union.
+  For 'have we seen this key', I use a Bloom filter at about ten bits per key for one percent. It never says no by mistake, so I put it where a false yes costs only an extra lookup.
+  Anything that ends on an invoice stays exact."
+traps:
+  - "Saying \"1% false positives means 99% of yes answers are right\". That depends on how many keys are really present."
+  - "Computing overlaps by subtracting HyperLogLogs, when the overlap is small compared with the union."
+  - "Averaging p99 values or adding daily unique counts. The information needed is already gone."
+  - "Forgetting that a Bloom filter gets worse as it fills. Plan its size, and plan how you rebuild it."
+cards:
+  - { q: "Which mistake can a Bloom filter never make?", a: "A false negative. If it says no, the key was not added." }
+  - { q: "How many bits per key does a Bloom filter need for 1%?", a: "About 9.6, whatever the size of the key." }
+  - { q: "Why does Count-Min take the smallest counter?", a: "Collisions only add. The smallest counter has the least extra in it." }
+  - { q: "Why are HyperLogLog intersections unreliable?", a: "The error is relative to the size of the union, and it can be larger than a small overlap." }
+  - { q: "In reservoir sampling, how likely is the item at zero-based index i to enter?", a: "`k / (i + 1)`. Choose a slot from 0 to i inclusive." }
+  - { q: "What do you need to merge two reservoirs fairly?", a: "The length of each stream, so that each sample is weighted by it." }
+  - { q: "How do you defend a sketch against chosen inputs?", a: "Use a keyed hash with a secret, such as SipHash." }
+links:
+  - { t: "Maggs and Sitaraman: Algorithmic Nuggets in Content Delivery", u: "https://people.cs.umass.edu/~ramesh/Site/HOME_files/CCRpaper_1.pdf" }
+  - { t: "Flajolet et al.: HyperLogLog (2007)", u: "http://algo.inria.fr/flajolet/Publications/FlFuGaJo07.pdf" }
+games:
+  - id: filter-memory
+    type: estimate
+    title: Filter memory for each node
+    level: 4
+    prompt: |
+      A 12-node key-value store holds **1.2 billion** distinct keys. Each key is stored on **3** nodes, spread evenly. Keys are 180 bytes long on average. Each node keeps Bloom filters in memory for the
+      keys it holds, sized for **0.1%** false positives. Ignore duplicates between files. How many GB (10⁹ bytes) of filters does **one node** need?
+    calc: "1.2e9*3/12 * Math.log2(1000)/Math.LN2 / 8 / 1e9"
+    answer: 0.54
+    unit: GB
+    within: 1.3
+    steps:
+      - "Keys on one node: `1.2 billion × 3 / 12 = 300 million`."
+      - "Bits per key: `1.44 × log2(1000) ≈ 1.44 × 9.97 ≈ 14.4`."
+      - "`300 million × 14.4 / 8 ≈ 540 million bytes`, about 0.54 GB."
+    why: "Half a gigabyte removes 99.9% of useless disk reads for absent keys. Going from 1% to 0.1% cost only about 4.8 more bits per key. The 180 bytes do not matter, because the filter stores bits of hashes and not keys. Two things are easy to forget: replication, and dividing by 8."
+  - id: merge-or-lose
+    type: sort
+    title: What survives a merge?
+    level: 4
+    prompt: "Two servers each kept only what is described. You want the correct answer for their combined traffic, with the same accuracy as one server that saw everything. Can you get it?"
+    buckets: [Combine cell by cell, Only with extra information, Impossible from what was kept]
+    items:
+      - { t: "HyperLogLogs with the same register count and hash. Wanted: distinct users", b: 0, why: "Take the larger value in each register." }
+      - { t: "Count-Min sketches of the same shape and hashes. Wanted: how often each key appears", b: 0, why: "Add each pair of counters." }
+      - { t: "Bloom filters of the same size and hashes. Wanted: was this key seen anywhere?", b: 0, why: "OR the bits. It is the filter you would have built from all the keys." }
+      - { t: "Random samples of 1,000 requests each, and nothing else. Wanted: a fair sample of 1,000", b: 1, why: "You need the two stream lengths. With them, draw from each sample in proportion." }
+      - { t: "The average response time of each server. Wanted: the overall average", b: 1, why: "You need the number of requests on each server to weight them." }
+      - { t: "The p99 response time of each server and its request count. Wanted: the overall p99", b: 2, why: "Two percentiles and two counts do not tell you the shape between them. Merge histograms or quantile sketches instead." }
+      - { t: "Only the final number of unique users on each server. The ids and events are deleted. Wanted: unique users overall", b: 2, why: "Anything from the larger number to the sum is possible. You would have to go back to the ids that were thrown away." }
+      - { t: "Each server's own top 10 search terms, with counts. Wanted: the exact overall top 10", b: 2, why: "A term at place 11 on both servers may be first overall. It was thrown away." }
+    why: "Ask: if one more event arrived, could I update the summary, and is the order of merging irrelevant? Those summaries combine. A final answer, such as a percentile or a distinct count, usually does not."
+  - id: hll-across-shards
+    type: code
+    title: Count distinct users across shards
+    level: 5
+    prompt: |
+      Build a small HyperLogLog with **16 registers**. Write `uniqueAcross(shards)`, where each shard is a list of 32-bit hashes, as unsigned integers. A user may appear many times and on several shards.
+
+      Return `[registers, estimate]` for all shards together.
+
+      1. The **top 4 bits** of a hash choose the register.
+      2. In the remaining **28 bits**, the *rank* is the position of the first 1 from the left, starting at 1. If all 28 bits are 0, the rank is 29.
+      3. Each register keeps its largest rank. It starts at 0.
+      4. `E = 0.673 × 16 × 16 / sum(2^−register)`.
+      5. If `E ≤ 40` and `Z > 0` registers are still 0, use `E = 16 × ln(16 / Z)` instead.
+      6. Round to the nearest integer.
+    fn: uniqueAcross
+    starter: |
+      function uniqueAcross(shards) {
+        const regs = Array(16).fill(0);
+        // fill the registers, then estimate
+        return [regs, 0];
+      }
+    tests:
+      - { in: [[[]]], out: [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],0] }
+      - { in: [[[2684354560]]], out: [[0,0,0,0,0,0,0,0,0,0,29,0,0,0,0,0],1] }
+      - { in: [[[2147483648,2281701376,2151677952]]], out: [[0,0,0,0,0,0,0,0,29,0,0,0,0,0,0,0],1] }
+      - { in: [[[2684354560,2684354560],[2684354560]]], out: [[0,0,0,0,0,0,0,0,0,0,29,0,0,0,0,0],1] }
+      - { in: [[[1,2],[268435456,4294967295]]], out: [[28,29,0,0,0,0,0,0,0,0,0,0,0,0,0,1],3] }
+      - { in: [[[0]]], out: [[29,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],1] }
+      - { in: [[[493009611,1059954845,100097173,1007616808,2303572566,2007225770,3432877968,1655559385,3328472367,229898442,1933950016,3132382944,747842609,1619602486,2430130155,1307815918,2015339333,2406908209,1325003930,4010166419],[1933950016,3132382944,747842609,1619602486,2430130155,1307815918,2015339333,2406908209,1325003930,4010166419,2189862863,1812018409,2919234357,1135873563,1393341928,2557303373,2216599644,3707353470,3703600059,2069105069]]], out: [[2,1,1,1,3,3,5,3,3,5,1,1,2,1,1,0],44] }
+      - { in: [[[493009611,1059954845,100097173,1007616808,2303572566,2007225770,3432877968,1655559385,3328472367,229898442,1933950016,3132382944,747842609,1619602486,2430130155,1307815918,2015339333,2406908209,1325003930,4010166419,2189862863,1812018409,2919234357,1135873563,1393341928,2557303373,2216599644,3707353470,3703600059,2069105069,3807033031,2827912362,3324359566,4099965854,3363588956,2575915501,3026475750,524928262,3936844516,1369544903,793752645,1904713888,2599351197,2461471105,3714089316,715816450,3948813380,27169185,3196726750,276934897,63857196,5321878,4248846459,3451028396,403087774,3942193005,1120923332,1871562083,2068036307,2383430820],[793752645,1904713888,2599351197,2461471105,3714089316,715816450,3948813380,27169185,3196726750,276934897,63857196,5321878,4248846459,3451028396,403087774,3942193005,1120923332,1871562083,2068036307,2383430820,1198208329,4091497088,873132121,837018341,2888139229,2222869879,919396633,3730720925,1192395301,4216254164,1248285827,3245617641,320291485,3943853408,1582702914,2126743558,2376333338,3324194379,2413504321,2855836978,1163013403,2436589515,1812081696,2231276716,1638648187,4109671069,688873282,1363781149,3601983785,2884670153,3818412061,1725503725,2216713538,465007837,3110844511,1936786956,4282753631,3873225454,3586384839,303177639,1154707898,3917664074,3955112980,3522263179,1447644432,1680155685,2290980239,1437211224,3279146163,1020608620]]], out: [[6,5,1,4,3,4,5,4,3,5,1,2,4,4,3,3],79] }
+    solution: |
+      function uniqueAcross(shards) {
+        const M = 16, regs = Array(M).fill(0);
+        for (const hashes of shards) {
+          for (const h of hashes) {
+            const slot = h >>> 28;
+            const rest = (h << 4) >>> 0;
+            const rank = rest === 0 ? 29 : Math.clz32(rest) + 1;
+            regs[slot] = Math.max(regs[slot], rank);
+          }
+        }
+        const sum = regs.reduce((a, r) => a + 2 ** -r, 0);
+        let estimate = 0.673 * M * M / sum;
+        const empty = regs.filter(r => r === 0).length;
+        if (estimate <= 2.5 * M && empty > 0) estimate = M * Math.log(M / empty);
+        return [regs, Math.floor(estimate + 0.5)];
+      }
+    python: |
+      import math
+
+      def uniqueAcross(shards):
+          M, regs = 16, [0] * 16
+          for hashes in shards:
+              for h in hashes:
+                  slot = h >> 28
+                  rest = h & 0x0FFFFFFF
+                  rank = 28 - rest.bit_length() + 1      # 29 when rest is 0
+                  regs[slot] = max(regs[slot], rank)
+          estimate = 0.673 * M * M / sum(2.0 ** -r for r in regs)
+          empty = regs.count(0)
+          if estimate <= 2.5 * M and empty:
+              estimate = M * math.log(M / empty)         # linear counting
+          return [regs, math.floor(estimate + 0.5)]
+    hints:
+      - "In JavaScript, `>>` keeps the sign. For hashes above 2³¹ you need `>>>`."
+      - "`Math.clz32` counts leading zeros in 32 bits. Shift the four used bits out to the left first, and turn the result back into an unsigned number with `>>> 0`."
+      - "Taking the maximum over all shards is the same as merging one sketch per shard. You do not need a separate merge step."
+      - "Step 5 matters for small counts. Without it, an empty sketch would claim about 11 users."
+    complexity: "O(total hashes) time and O(1) memory: 16 small registers."
+    say: |
+      "Four bits of the hash pick a register, and I keep the longest run of leading zeros that it has seen. Duplicates change nothing, because the same user gives the same hash.
+      Shards merge by taking the maximum per register. The harmonic mean keeps one lucky hash from dominating, and linear counting on the empty registers corrects small counts. With 16 registers the error is around
+      26 percent. Real systems use thousands of registers to get below one percent."
+    why: "The same user on two shards must count once. The maximum gives you that for free, and adding per-shard counts does not. Look at the last two tests: 30 real users give 44 and 110 give 79, which is what 16 registers buy. `1.04 / √16` is 26%, and one unlucky draw can be further out."
+  - id: unfair-sample
+    type: bug
+    title: The sample that dislikes early lines
+    level: 5
+    lang: python
+    prompt: "An auditor takes 100 log lines from each file. Over thousands of files, lines near the start are chosen slightly less often than they should be. No error is raised. Which line causes it?"
+    code: |
+      def sample(stream, k, rng):
+          kept = []
+          for i, item in enumerate(stream):
+              if i < k:
+                  kept.append(item)
+              else:
+                  j = rng.randrange(i)
+                  if j < k:
+                      kept[j] = item
+          return kept
+    bug: "            j = rng.randrange(i)"
+    fix: |
+      `randrange(i)` never returns `i`. The new item is the `(i + 1)`-th one, so there must be `i + 1` possible slots:
+      ```python
+      j = rng.randrange(i + 1)
+      ```
+    why: |
+      With index `i`, the item should enter with probability `k/(i+1)`, but it enters with `k/i`, which is a little too often. New items push out old ones, so early lines lose.
+      The case `k = 1` with two lines shows it best: `randrange(1)` is always 0, so the second line *always* wins. Test sampling code with tiny inputs and many repeats. One run looks fine.
+    hint: "Work out by hand what happens with k = 1 and a stream of two lines."
+  - id: blocked-customers
+    type: choice
+    title: Nine blocked customers in ten are innocent
+    level: 5
+    prompt: |
+      A payment API checks each card against a Bloom filter of 2 million stolen cards and rejects on "yes". The filter is built for 1% false positives and is not overfull.
+      About 0.1% of real requests use a stolen card. Support finds that roughly **9 in 10** rejected customers are innocent. What do you tell the client?
+    options:
+      - { t: "The filter works as designed. Treat \"yes\" as \"check the exact list\", and reject only if the list agrees", ok: true, why: "Of 100,000 requests, 100 are stolen and about 999 innocent ones also pass the filter. That is 9% real. An exact lookup for about 1.1% of traffic is cheap." }
+      - { t: "The filter must be overfull. Rebuild it at its proper size, and the share of innocent rejections will fall to 1%", why: "The numbers fit a healthy filter: `999 / 1,099` is 91%. The 1% is a share of innocent requests, and not a share of rejections." }
+      - { t: "The hash functions are weak. Use a cryptographic hash, so that two different cards cannot set the same bits", why: "Collisions come from putting many keys in few bits. A perfect hash gives the same 1%." }
+      - { t: "Rebuild the filter for 0.1% false positives. Then almost every rejected customer will be a thief", why: "Tempting, but you would still have about 100 innocent and 100 stolen: half of the rejections would be wrong." }
+      - { t: "Remove the innocent cards from the filter each time support confirms one, until the problem is gone", why: "Clearing their bits also clears bits of stolen cards. Then the filter can say \"no\" to a stolen card, which breaks its only guarantee." }
+    why: "When the thing you look for is rare, even a small error rate produces mostly false alarms. A filter is a cheap way to say *no*. Its *yes* is a reason to look, and not a decision."
+    hint: "Imagine 100,000 requests and count both kinds of yes."
+  - id: negative-overlap
+    type: sim
+    title: "Client call: the overlap is minus 41,000"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "An advertising client pays partners for audience overlap. Your dashboard, built on HyperLogLogs, shows an overlap of −41,000 people for one pair of campaigns. The client's head of data is on the call."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: time, label: Days before the invoice run, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"How can fewer than zero people have seen both campaigns? If this is wrong, what else is wrong?\" Each campaign reached about 10 million people. How do you open?"
+        choices:
+          - { t: "\"That number is meaningless, and I can tell you why. The totals per campaign are fine. The overlaps are not. Please do not use any of them until we finish this call.\"", to: s2, fx: { trust: 15 }, say: "You separate what is safe from what is not, in three sentences. She stops asking about the rest." }
+          - { t: "\"It is a rounding problem. We will show zero when the value is negative.\"", to: s1b, fx: { trust: -20 }, say: "She opens another pair: overlap 212,000. \"And is this one a rounding problem too?\"" }
+          - { t: "\"The sketch has a 0.8 percent error, which is in our documentation.\"", to: s1b, fx: { trust: -15 }, say: "\"0.8 percent of 100,000 is 800 people. You are off by more than 100,000.\" She is right to object." }
+      s1b:
+        text: "Nobody believes the page now. You have one chance to explain where the error comes from."
+        choices:
+          - { t: "\"The error is 0.8 percent of the 20 million people in the union, so about 160,000. A small overlap disappears in that.\"", to: s2, fx: { trust: 15 }, say: "She does the sum herself and nods. \"So small overlaps are never usable.\" Correct." }
+          - { t: "\"Give us until next week, and we will tune the sketch settings.\"", to: s2b, fx: { trust: -10, time: -25 }, say: "To cut the error ten times, you need a hundred times more registers. You have promised something without doing the arithmetic." }
+      s2b:
+        text: "A week later. With 16 times more memory, the error is 4 times smaller: around 40,000 people. Many overlaps are smaller than that. The invoice run is close."
+        choices:
+          - { t: "Say that tuning failed, and ask which overlaps are used to pay partners", to: s3, fx: { trust: 5 }, say: "\"Forty pairs,\" she says. That is far fewer than the 80,000 pairs that the dashboard can show." }
+          - { t: "Ship the tuned version and add a small \"estimate\" label", to: bill, fx: { trust: -25 }, say: "Finance does not read the label. The numbers go into the invoices." }
+      s2:
+        text: "She asks what you will do. The raw events are in the warehouse. The dashboard can show 80,000 campaign pairs, and people open it all day."
+        choices:
+          - { t: "Ask which of these pairs decide money, and which are only for exploring", to: s3, fx: { trust: 10 }, say: "\"Forty pairs go on invoices. The rest is people looking around.\" The problem has become small." }
+          - { t: "Propose exact overlaps for all 80,000 pairs, every hour", to: s2c, fx: { time: -20 }, say: "Your first test on 500 pairs takes 50 minutes. The full set will not fit in an hour, or in the budget." }
+          - { t: "Propose more registers, so that the error gets small enough", to: s2b, fx: { time: -25 }, say: "Error falls with the square root of memory. You find this out a week later." }
+      s2c:
+        text: "The head of data sees the cost estimate. \"Do we really need all of them to be exact?\""
+        choices:
+          - { t: "\"No. Which ones are used to pay someone?\"", to: s3, fx: { trust: 5 }, say: "\"Forty,\" she says. You could have asked first, but you got there." }
+          - { t: "\"Yes, or the dashboard will not be consistent.\"", to: late, fx: { trust: -15, time: -30 }, say: "You spend the days on a large cluster that nobody asked for." }
+      s3:
+        text: "Forty pairs are paid. 80,000 are for exploring. What do you deliver?"
+        choices:
+          - { t: "Exact nightly joins for the 40 paid pairs. For the rest, show the estimate with its range, and hide it when the range is larger than the value", to: win, fx: { trust: 20, time: -10 }, say: "The nightly job takes six minutes. The page now says \"too small to measure\" where that is true." }
+          - { t: "Exact nightly joins for the 40 paid pairs, and leave the other overlaps as they are", to: partial, fx: { trust: -5 }, say: "The invoices are right. Two weeks later someone plans a campaign on an overlap that is only noise." }
+      win: { text: "Exact where money moves, approximate where people explore, and the page says which is which. The question that solved it was about the business and not about the sketch.", end: win }
+      partial: { text: "You fixed the invoices, but wrong numbers without a warning are still on the screen. Someone will trust them.", end: partial }
+      bill: { text: "Two partners dispute their invoices and win. An estimate reached a place where it was never allowed.", end: fail }
+      late: { text: "The invoice run happened with the old numbers, while you built exact answers for pairs that nobody bills.", end: fail }
+    why: "The error of a subtracted sketch is relative to the union. More memory helps only with its square root. So find the few answers that must be exact, compute those exactly, and be honest about the rest."

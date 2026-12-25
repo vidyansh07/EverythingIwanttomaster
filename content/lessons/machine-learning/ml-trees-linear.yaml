@@ -1,0 +1,314 @@
+id: ml-trees-linear
+track: machine-learning
+title: "Linear models, trees and boosting"
+minutes: 40
+hook: |
+  A parcel company forecasts daily volume with boosted trees. In testing, the model beats the old spreadsheet easily. Then the business grows. In late November the real volume passes every day in the
+  training data, and the forecast goes flat. It says 1.2 million parcels on Monday, Tuesday and Wednesday, while 1.5 million arrive. **The model cannot say a number much higher than those it has already seen.**
+predict:
+  q: |
+    You train on `y = 3x` for every whole number `x` from 1 to 100, with no noise. What does a fully grown decision tree predict for `x = 200`? What does linear regression predict?
+  a: |
+    The tree says **300**. The value 200 falls into the last leaf, next to `x = 100`, and a leaf returns the average of its training targets. Linear regression says **600**, because it learned a slope.
+    A tree learns *regions*. A line learns a *direction*. That single difference explains when each one wins.
+layers:
+  child: |
+    A line is like a rule: "each extra scoop costs 3 coins". It works for any number of scoops. A tree is like a game of twenty questions: "more than 5 scoops? With nuts?" At the end you get the price of ice creams
+    that looked similar before. It is clever about strange cases, and lost with an ice cream bigger than any it has seen.
+  client: |
+    For tables of business data, we usually start with two kinds of model. One is a simple weighted sum that your team can read line by line. The other combines hundreds of small decision trees, and is often more accurate. We build both. If the
+    difference is small, you should probably take the readable one.
+  engineer: |
+    Linear models have high bias and low variance, and they extrapolate. Deep trees have low bias, high variance and constant leaves. Bagging averages deep trees to cut variance. Boosting adds shallow trees along the negative gradient of the
+    loss to cut bias, and it can overfit with more rounds.
+diagram:
+  caption: "Two ways to combine trees: in parallel, or each one repairing the last"
+  nodes:
+    - { id: data, label: Training table, x: 0, y: 2, kind: store }
+    - { id: f1, label: Deep tree A, sub: random rows and columns, x: 1, y: 0, kind: compute }
+    - { id: f2, label: Deep tree B, sub: another random sample, x: 1, y: 1, kind: compute }
+    - { id: avg, label: Average, sub: errors cancel, x: 2, y: 0, kind: service }
+    - { id: b1, label: Small tree 1, x: 1, y: 3, kind: compute }
+    - { id: r1, label: What is still wrong, sub: negative gradient, x: 2, y: 3, kind: store }
+    - { id: b2, label: Small tree 2, x: 3, y: 3, kind: compute }
+    - { id: sum, label: Weighted sum, sub: each step is shrunk, x: 4, y: 3, kind: service }
+  edges:
+    - { from: data, to: f1 }
+    - { from: data, to: f2 }
+    - { from: f1, to: avg }
+    - { from: f2, to: avg }
+    - { from: data, to: b1 }
+    - { from: b1, to: r1 }
+    - { from: r1, to: b2 }
+    - { from: b2, to: sum }
+  steps:
+    - { focus: [data, f1, f2], say: "**Random forest.** Many deep trees train independently, each on a random sample of rows, with random columns at each split." }
+    - { focus: [f1, f2, avg], say: "Each tree overfits in its own way. The average cancels the parts of the errors that are not shared." }
+    - { focus: [data, b1], say: "**Boosting.** Start with a small, weak tree." }
+    - { focus: [b1, r1], say: "Compute what the current model still gets wrong, for each row." }
+    - { focus: [r1, b2, sum], say: "The next small tree predicts that remainder. Add a shrunken part of it, and repeat hundreds of times. The order matters, so trees cannot train in parallel." }
+sections:
+  - h: "Linear models: weak alone, easy to trust"
+    md: |
+      **Linear regression** adds up `weight × feature`. **Logistic regression** does the same, and passes the sum through a sigmoid to get a probability. The sum is the *log odds*, so a weight of 0.69, which is `ln 2`, means: one more
+      unit of this feature doubles the odds, if the other features stay the same.
+
+      Three things that interviewers probe:
+
+      - **Correlated features.** If `income_monthly` and `income_yearly` are both present, the model can split the effect between them in endless ways. Predictions stay good. The individual weights become meaningless and can even change sign.
+      - **L1 and L2.** L1 (`λ Σ|w|`) keeps pulling with the same force until a weight is exactly zero, so it selects features. L2 (`λ Σw²`) pulls less as a weight gets smaller, so weights shrink but rarely reach zero. Scale the features first, or the penalty is unfair.
+      - **Interactions.** "Discounts work, but only for new customers" is invisible to a linear model until you add the column `discount × is_new`.
+  - h: Trees ask questions, one at a time
+    md: |
+      A tree picks the column and cut that make the two sides purest, then repeats inside each side. This is **greedy**: it takes the best cut now, and never looks ahead.
+
+      | Property | Consequence |
+      |---|---|
+      | Uses only the order of values | No scaling is needed. Taking the log of a feature changes almost nothing |
+      | Leaves return constants | It cannot extrapolate |
+      | Splits inside splits | It finds interactions by itself |
+      | Small data changes move the top split | High variance, so one tree is unstable |
+
+      Watch **feature importance**. The default score, based on impurity, favours columns with many distinct values. A random customer id can look important. Use permutation importance on held-out data: shuffle one column and see how much the score drops.
+    reveal:
+      q: "Two almost identical columns are both useful. You shuffle one of them to measure its importance. What do you see?"
+      a: |
+        Very little drop, because the model reads the same information from the other column. Then you shuffle the second and again see little. Both look useless, although the pair is vital. Group correlated columns and shuffle them together.
+  - h: Averaging against correcting
+    md: |
+      **A random forest reduces variance.** Suppose each of `B` trees has variance `v`, and any two trees have correlation `ρ`. The average then has variance `ρv + (1 − ρ)v / B`. More trees remove only the second term. The first is a floor, and
+      that is why each split sees a random subset of columns: it lowers `ρ`. Adding trees to a forest does not make it overfit more. It just stops helping.
+
+      **Boosting reduces bias.** Each new tree predicts the negative gradient of the loss. For squared error, that is simply `truth − current prediction`. For log loss it is `label − current probability`.
+
+      ```python
+      pred = base
+      for _ in range(rounds):
+          tree = fit_small_tree(X, y - pred)   # squared error
+          pred = pred + lr * tree(X)
+      ```
+
+      More rounds **can** overfit here, because the trees start to chase noise. So use a small learning rate, many rounds, and early stopping on validation data. Halving the learning rate needs roughly twice as many rounds.
+  - h: Inside an XGBoost split
+    md: |
+      XGBoost uses two numbers per row: the slope `g` and the curvature `h` of the loss. For log loss, `g = p − y` and `h = p(1 − p)`. In a leaf, sum them to `G` and `H`.
+
+      - Best leaf value: `−G / (H + λ)`
+      - Gain of a split: `½ × [G_L²/(H_L+λ) + G_R²/(H_R+λ) − G²/(H+λ)] − γ`
+
+      Read what the symbols do. `λ` shrinks leaves that have little evidence. `γ` is a fee for each split. `min_child_weight` is a minimum for `H`. For log loss, `H` is small where the model is already sure, so this setting stops the tree from cutting up rows that are nearly solved.
+
+      **Missing values** need no filling. For each split, XGBoost tries sending the missing rows left and then right, and stores the better side as the default direction.
+
+      Its relatives differ mainly in growth and categories. LightGBM grows the leaf with the highest gain first, so limit `num_leaves`. CatBoost encodes categories using only rows that come earlier in a random order, so a row's own label cannot leak into its features.
+  - h: What to choose for a table of business data
+    md: |
+      1. **Always fit a linear baseline.** It takes an hour, and it finds broken data.
+      2. **Try boosted trees next** for thresholds, interactions, mixed types and gaps.
+      3. **Stay linear** with few rows, many sparse text features, a true trend to continue, or a duty to explain each weight.
+      4. **Use neural networks** when the input is text, images or sound.
+
+      The table field is moving. Pretrained models such as TabPFN read the training rows as context and predict without a normal training phase. TabPFN's authors report in 2026 that version 3 beats tuned boosted trees on tables with up to one million rows and 200 features. Test such a claim on your own data, and compare latency and cost too.
+
+      Trees can also obey rules. A **monotone constraint** guarantees that, with everything else equal, a higher income never lowers the credit score.
+real:
+  name: XGBoost and the year of 17 out of 29
+  md: |
+    Tianqi Chen and Carlos Guestrin published XGBoost in 2016. In the paper they counted the winning solutions that Kaggle described on its blog in 2015. **17 of 29** used XGBoost, and 8 of those used nothing else. The next most popular method, deep neural networks, appeared in 11.
+
+    Gradient boosting was not new: Jerome Friedman described it around 2000. Much of the success was *systems* work. The authors stored columns pre-sorted in blocks, so threads could search splits in parallel. They also skipped missing entries. In their test on sparse insurance data, that alone was about
+    50 times faster than a naive version.
+
+    This is a good interview story, because it shows that engineering made a known idea win.
+numbers:
+  - { n: "ρv + (1−ρ)v/B", what: "variance of an average of B trees; the first term never goes away" }
+  - { n: "17 of 29", what: "winning Kaggle solutions of 2015 that used XGBoost, by the authors' count" }
+  - { n: "0.3 / 6 / 1", what: "XGBoost defaults for learning rate, depth and λ" }
+  - { n: "0.69", what: "logistic weight that doubles the odds" }
+say: |
+  "For tabular data I fit a regularised linear model first, then boosted trees. The linear model is readable and it extrapolates, but I must add interactions by hand. A tree finds interactions and thresholds, but it is unstable and returns constants. A forest averages deep trees that are
+  as uncorrelated as possible, so it cuts variance. Boosting adds shallow trees one after another, each fitted to the gradient of the loss, so it cuts bias, and I need early stopping. The failure that I watch for is a trend: trees cannot predict beyond the range of their training targets, so I model the change or
+  the ratio instead of the level."
+traps:
+  - "Scaling features for a tree model and calling it an improvement. Trees use only the order of the values."
+  - "Reading logistic weights as importance when features are correlated or on different scales."
+  - "Saying that more trees always overfit. That is true for boosting and not for a random forest."
+  - "Using boosted trees on a growing series without removing the trend."
+cards:
+  - { q: "Why can a decision tree not extrapolate?", a: "Each leaf returns a constant taken from training targets, and new extreme inputs fall into an edge leaf." }
+  - { q: "Forest or boosting: which one reduces variance, and which one bias?", a: "A forest averages deep trees and reduces variance. Boosting adds shallow trees and mainly reduces bias." }
+  - { q: "Why does a random forest use random columns at each split?", a: "To lower the correlation between trees, which sets the floor of the ensemble's variance." }
+  - { q: "Why does L1 produce exact zeros?", a: "Its pull has constant size, however small the weight is. The L2 pull fades with the weight." }
+  - { q: "What does a boosted tree fit when the loss is log loss?", a: "The negative gradient: label minus current predicted probability." }
+  - { q: "How does XGBoost handle a missing value?", a: "Each split learns a default side, whichever gave the higher gain in training." }
+links:
+  - { t: "Chen and Guestrin: XGBoost, A Scalable Tree Boosting System (2016)", u: "https://arxiv.org/abs/1603.02754" }
+  - { t: "XGBoost parameters, official documentation", u: "https://xgboost.readthedocs.io/en/stable/parameter.html" }
+games:
+  - id: one-boosting-round
+    type: trace
+    title: One round of XGBoost by hand
+    level: 5
+    prompt: "Four customers, one feature, one tree with a single split. Work out what the library does."
+    setup: |
+      Feature `x = 1, 2, 3, 4`. Churn labels `y = 0, 1, 1, 1`. The loss is log loss, and every customer starts at `p = 0.5` (raw score 0).
+      Settings: `λ = 0.25`, `γ = 0`, `min_child_weight = 0`, learning rate `0.3`.
+      Formulas: `g = p − y`, `h = p(1 − p)`, leaf `= −G / (H + λ)`, score of a node `= G² / (H + λ)`, gain `= ½ (left + right − parent)`.
+    steps:
+      - { q: "What are `g` and `h` for customer 1, who did not churn? Answer as `g, h`.", a: ["0.5, 0.25", "0.5,0.25", ".5, .25", ".5,.25"], why: "`g = 0.5 − 0 = 0.5` and `h = 0.5 × 0.5 = 0.25`. The other three have `g = −0.5` and the same `h`." }
+      - { q: "What is the score `G² / (H + λ)` of the parent node?", a: ["0.8", ".8"], why: "`G = 0.5 − 1.5 = −1` and `H = 1`. So `1 / 1.25 = 0.8`." }
+      - { q: "Split between `x = 1` and `x = 2`. What is the score of the right side?", a: ["2.25"], why: "`G = −1.5`, `H = 0.75`, so `2.25 / 1 = 2.25`." }
+      - { q: "What is the gain of this split?", a: ["0.975", ".975"], why: "The left score is `0.25 / 0.5 = 0.5`. Then `½ × (0.5 + 2.25 − 0.8) = 0.975`." }
+      - { q: "What value does the right leaf get, before the learning rate?", a: ["1.5"], why: "`−(−1.5) / (0.75 + 0.25) = 1.5`. It is added to the *raw score*, not to the probability." }
+      - { q: "What is the new churn probability for the customers on the right?", a: ["0.61"], options: ["0.61", "0.95", "0.82", "0.65"], why: "The raw score becomes `0.3 × 1.5 = 0.45`, and `sigmoid(0.45) = 0.61`. If you add 0.45 to 0.5 you get 0.95, which mixes scores with probabilities. Without the learning rate you get 0.82." }
+      - { q: "Now set `min_child_weight` to its default, 1. What happens to this split?", a: ["It is refused, because both sides have H below 1"], options: ["It is refused, because both sides have H below 1", "It is kept, because each side has at least 1 row", "It is refused, because the gain is below 1", "It is kept, but the leaves are smaller"], why: "The minimum applies to `H`, the summed curvature, and not to the number of rows. At `p = 0.5`, a leaf needs at least 4 rows to reach 1." }
+    why: "Everything runs on two sums per side. That is why histograms make it fast, and why the settings act on `H` and not on row counts."
+  - id: best-split
+    type: code
+    title: Find the best cut in one pass
+    level: 4
+    prompt: |
+      This is the inner loop of every tree library. For one feature `xs` and targets `ys`, find the cut that reduces squared error most, when each side predicts its own mean.
+      Return the largest `x` that goes **left**. If no cut reduces the error, return `null`. On a tie, return the smallest `x`.
+
+      Minimising squared error is the same as maximising `S_L²/n_L + S_R²/n_R`, where `S` is the sum of the targets on a side. Aim for `O(n log n)`.
+    fn: bestSplit
+    starter: |
+      function bestSplit(xs, ys) {
+        // sort once, then move rows from right to left
+        return null
+      }
+    tests:
+      - { in: [[1, 2, 3, 4], [0, 0, 10, 10]], out: 2 }
+      - { in: [[3, 1, 2, 4], [9, 1, 1, 9]], out: 2 }
+      - { in: [[5, 5, 5], [1, 2, 3]], out: null }
+      - { in: [[1, 1, 2, 2], [0, 10, 0, 10]], out: null }
+      - { in: [[1, 2, 2, 3], [0, 0, 9, 6]], out: 1 }
+      - { in: [[10, -5, 0], [-4, 2, 2]], out: 0 }
+      - { in: [[7], [3]], out: null }
+      - { in: [[8, 1, 6, 3, 10, 5, 2, 9, 4, 7], [19, 3, 20, 4, 3, 21, 3, 2, 3, 20]], out: 4 }
+    solution: |
+      function bestSplit(xs, ys) {
+        const rows = xs.map((x, i) => [x, ys[i]]).sort((a, b) => a[0] - b[0])
+        const n = rows.length, total = ys.reduce((a, b) => a + b, 0)
+        let best = null, bestScore = total * total / n + 1e-9, left = 0
+        for (let i = 1; i < n; i++) {
+          left += rows[i - 1][1]
+          if (rows[i][0] === rows[i - 1][0]) continue
+          const right = total - left
+          const score = left * left / i + right * right / (n - i)
+          if (score > bestScore + 1e-9) { bestScore = score; best = rows[i - 1][0] }
+        }
+        return best
+      }
+    python: |
+      def bestSplit(xs, ys):
+          rows = sorted(zip(xs, ys))
+          n, total = len(rows), sum(ys)
+          best, best_score, left = None, total * total / n + 1e-9, 0
+          for i in range(1, n):
+              left += rows[i - 1][1]
+              if rows[i][0] == rows[i - 1][0]:
+                  continue
+              right = total - left
+              score = left * left / i + right * right / (n - i)
+              if score > best_score + 1e-9:
+                  best_score, best = score, rows[i - 1][0]
+          return best
+    hints:
+      - "Sort the rows by `x`. Keep a running sum of the targets on the left. The right sum is the total minus that."
+      - "The score without any cut is `total² / n`. A cut must beat it."
+      - "Two rows with the same `x` can never be separated, so skip a cut between them."
+    complexity: "O(n log n) for the sort, then one O(n) pass."
+    say: |
+      "The sum of squared y never changes, so I only need the two sums and the two counts. I sort once and scan, updating in constant time. I skip positions between equal feature values. Real libraries place values in a few hundred bins first. Then the scan costs the number of bins, not the number of rows."
+    why: "Recomputing both means for every cut is O(n²). The running sum is the whole trick, and XGBoost does the same with `G` and `H`."
+  - id: loud-ensemble
+    type: bug
+    title: Perfect in the log, absurd in production
+    level: 4
+    lang: python
+    prompt: |
+      During training, `pred` tracks `y` closely. Calling `predict` on the very same rows returns values that are far too extreme. Which line is wrong?
+    code: |
+      class Boost:
+          def __init__(self, rounds=200, lr=0.1):
+              self.rounds, self.lr, self.trees = rounds, lr, []
+
+          def fit(self, X, y):
+              self.base = y.mean()
+              pred = np.full(len(y), self.base)
+              for _ in range(self.rounds):
+                  tree = DecisionTreeRegressor(max_depth=3)
+                  tree.fit(X, y - pred)
+                  pred += self.lr * tree.predict(X)
+                  self.trees.append(tree)
+              return self
+
+          def predict(self, X):
+              return self.base + sum(t.predict(X) for t in self.trees)
+    bug: "        return self.base + sum(t.predict(X) for t in self.trees)"
+    fix: |
+      ```python
+      return self.base + self.lr * sum(t.predict(X) for t in self.trees)
+      ```
+    why: |
+      Each tree was fitted to what remained after **shrunken** steps. At prediction time, the trees are added at full size, so the total correction is ten times too large. This is a small case of training and serving skew: the same formula written twice, and changed once. A cheap test catches it:
+      `predict(X_train)` must equal the last `pred`.
+    hint: "Write down the formula for `pred` after 200 rounds and compare it with `predict`."
+  - id: symptom-to-cause
+    type: match
+    title: The model behaves strangely. Why?
+    level: 4
+    prompt: "Match each observation to its cause."
+    pairs:
+      - { l: "The weight for `rooms` is negative, although larger homes cost more. `area_m2` is also in the linear model", r: "Correlated features share one effect" }
+      - { l: "`customer_id` ranks third in the forest's default importance list", r: "Impurity scores favour columns with many distinct values" }
+      - { l: "The forest went from 500 to 5,000 trees, and the error did not move", r: "Only the shared part of the trees' errors is left" }
+      - { l: "Boosting: the validation error was lowest at round 300 and is worse at round 3,000", r: "New trees fit the noise in what remains" }
+      - { l: "Two weekly retrains on nearly equal data give single trees with different first questions", r: "Greedy choices amplify tiny differences in gain" }
+      - { l: "Logistic regression with an L1 penalty keeps `distance` when it is stored in metres, and drops it when it is stored in kilometres", r: "The penalty depends on the units of each column" }
+    decoys: ["The leaves return constant values"]
+    why: |
+      The last pair is the subtle one. The same effect needs a weight 1,000 times larger per kilometre than per metre. L1 charges for the size of the weight, so the kilometre version pays 1,000 times more and is removed. Scale the columns first, or the units choose your features.
+    hint: "Ask for each one: is this about the data, the penalty, a single tree, or the way that trees are combined?"
+  - id: greedy-and-xor
+    type: output
+    title: The pattern that greed cannot see
+    level: 4
+    prompt: "The label is 1 when exactly one of the two features is 1. The code measures the gain in purity for a split on each feature. What does it print?"
+    lang: python
+    code: |
+      rows = [(0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 0)]   # a, b, label
+
+      def gini(r):
+          p = sum(x[2] for x in r) / len(r)
+          return 2 * p * (1 - p)
+
+      def gain(r, col):
+          sides = [[x for x in r if x[col] == v] for v in (0, 1)]
+          return gini(r) - sum(len(s) / len(r) * gini(s) for s in sides)
+
+      print(gain(rows, 0), gain(rows, 1))
+      print(gain([x for x in rows if x[0] == 0], 1))
+    answer: |
+      0.0 0.0
+      0.5
+    why: |
+      After either first split, each side is still half ones and half zeros, so the gain is 0. After splitting on `a`, a split on `b` is perfect. A greedy tree that demands a positive gain at every step stops before it gets there.
+      In real data, noise usually gives a small first gain, and deep trees then find the pattern. A setting such as `γ > 0` can cut it off.
+  - id: flat-forecast
+    type: choice
+    title: Break through the ceiling
+    level: 5
+    prompt: |
+      Back to the parcel company. Volume grows about 25 percent a year, with the same weekly pattern. The boosted-tree forecast for next week cannot rise above last year's peak. The team must keep the tree model. Which change removes the ceiling?
+    options:
+      - { t: "Predict next week's volume divided by this week's, then multiply back", ok: true, why: "The ratio stays in a familiar range while the level grows. The multiplication carries the growth, and the trees learn the pattern around it." }
+      - { t: "Train on the logarithm of the volume, then convert the forecast back", why: "This is the tempting one. The log makes growth steady, but leaves still average log volumes from training. The highest forecast is still about the old peak." }
+      - { t: "Allow deeper trees and more rounds, so that the model can fit the peak", why: "It will fit the old peak better. No leaf can hold a value for days that never happened." }
+      - { t: "Add the date as a number, so that the model can learn the growth", why: "All future dates fall on the right of the last date cut. They all receive the value of the most recent period." }
+      - { t: "Add last week's volume as a feature, and keep the volume as the target", why: "This helps inside the known range. When last week is higher than anything in training, it lands in the same edge leaf and the forecast stops there." }
+    why: |
+      Change the **target** so that the future looks like the past. Ratios, differences, or a linear trend with trees on what remains all work. Transforming inputs, or transforming the target one value at a time, does not, because the target's new range has the same ceiling.
+    hint: "For each idea, ask: which training row could supply the number that you need in November?"

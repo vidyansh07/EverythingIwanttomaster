@@ -1,0 +1,341 @@
+id: gi-amazon-dynamo
+track: giants
+title: Amazon and DynamoDB
+minutes: 40
+hook: |
+  On 19 October 2025 at 11:48 PM Pacific time, the name `dynamodb.us-east-1.amazonaws.com` stopped pointing to anything.
+  The database servers were healthy. No table was lost. But nobody could find the front door, including other AWS services
+  that depend on it. **One of the most carefully replicated databases in the world went dark because two copies of a small
+  program updated a DNS record in the wrong order.**
+predict:
+  q: |
+    In the first years of DynamoDB, the write capacity you bought was divided evenly between the partitions of your table.
+    One partition has a share of 1,000 writes a second. It grows too large on disk, so it splits into two. Your application
+    still sends 800 writes a second to a single popular key. What happens after the split, and why is it confusing?
+  a: |
+    Each half now owns 500 writes a second, so the popular key is limited to **500**, and 300 writes a second are rejected.
+    You bought the same capacity, sent the same traffic, and started to see errors because the table *grew*. The DynamoDB
+    paper calls this **throughput dilution**. Much of the system's later design exists to remove it.
+layers:
+  child: |
+    A giant library keeps every book in three different buildings, so a fire in one does not matter. A helper at the desk knows
+    which shelf holds your book. One day the sign that says where the desk is goes blank. All the books are safe, but nobody
+    can borrow one.
+  client: |
+    DynamoDB is a database that Amazon runs for you. It keeps three copies of your data in separate buildings and aims to answer
+    just as fast with a thousand customers as with a hundred million. You give up some freedom in how you ask questions. In
+    exchange you do not manage servers. We still plan for the day when a whole region cannot be reached.
+  engineer: |
+    A hash of the partition key maps an item to a partition. Each partition is a three-replica Multi-Paxos group across
+    availability zones, with a leader that serves writes and strongly consistent reads. Stateless routers authenticate, look up
+    the partition map and spend admission tokens. The hard engineering is predictability: isolating tenants, moving capacity to
+    hot partitions, and keeping recovery load equal to normal load.
+diagram:
+  caption: One write, from the DNS name to a durable quorum
+  nodes:
+    - { id: client, label: Your service, x: 0, y: 1, kind: actor }
+    - { id: dns, label: Regional DNS name, sub: "written by automation", x: 0, y: 0, kind: external }
+    - { id: router, label: Request router, sub: "stateless, thousands", x: 1, y: 1, kind: service }
+    - { id: memds, label: MemDS, sub: "key range to partition", x: 1, y: 0, kind: store }
+    - { id: gac, label: Admission control, sub: "table-wide tokens", x: 1, y: 2, kind: service }
+    - { id: leader, label: Leader replica, sub: "log + B-tree, zone A", x: 2, y: 1, kind: store }
+    - { id: f1, label: Follower, sub: "log + B-tree, zone B", x: 3, y: 0, kind: store }
+    - { id: f2, label: Follower, sub: "zone C, just died", x: 3, y: 1, kind: store }
+    - { id: log, label: Log replica, sub: "recent log only", x: 3, y: 2, kind: store }
+    - { id: s3, label: S3 log archive, x: 2, y: 3, kind: external }
+  edges:
+    - { from: client, to: dns, label: resolve }
+    - { from: client, to: router, label: PutItem }
+    - { from: router, to: memds, label: "which partition?" }
+    - { from: router, to: gac, label: tokens }
+    - { from: router, to: leader, label: write }
+    - { from: leader, to: f1, label: log record }
+    - { from: leader, to: f2, label: no answer, dashed: true }
+    - { from: leader, to: log, label: log record }
+    - { from: leader, to: s3, label: archive log, dashed: true }
+  steps:
+    - { focus: [client, dns], say: "Your code resolves the regional name. This step looks trivial. In October 2025 it was the one that failed." }
+    - { focus: [router, memds], say: "A request router checks identity, then finds the partition that owns the key. It nearly always has the answer in its own cache." }
+    - { focus: [router, gac], say: "The router spends tokens from the table's budget. The budget is shared by all routers, so it does not matter which one you reached." }
+    - { focus: [leader, f1], say: "The leader appends a log record and sends it to its peers. The write is acknowledged when **two of three** have it on disk." }
+    - { focus: [leader, f2], say: "Zone C has lost its replica. Writes continue with two, but one more failure would stop them." }
+    - { focus: [log, leader], say: "Copying the whole B-tree to a new node takes minutes. A **log replica** holds only recent log records, so it joins the quorum in seconds." }
+    - { focus: [leader, s3], say: "Older log records are archived in S3, which also makes point-in-time restore possible." }
+sections:
+  - h: Dynamo is not DynamoDB
+    md: |
+      Interviewers like this question because many candidates mix the two. **Dynamo** is the system in Amazon's 2007 paper.
+      **DynamoDB** is the public service launched in 2012 and described in a 2022 paper. They share a name and a goal.
+
+      | | Dynamo (2007 paper) | DynamoDB (2022 paper) |
+      |---|---|---|
+      | Who accepts a write | Any replica of the key | The partition's leader |
+      | Agreement | Sloppy quorum, conflicts allowed | Multi-Paxos, one order of writes |
+      | Conflicts | Versions with vector clocks, merged by the application | None inside one region |
+      | Operated by | Each team ran its own cluster | One multi-tenant service |
+
+      The change is a trade. With a leader, a write waits if the leader is lost, until a new one takes over. In return,
+      developers get conditional writes and strongly consistent reads, and do not have to write merge code. An *eventually
+      consistent* read can go to any of the three replicas and costs half as much.
+  - h: The cache that must not matter
+    md: |
+      Routers need the map from key ranges to partitions. Routers cached it, and the paper gives the hit rate: about **99.75%**.
+      That sounds excellent. It is also a trap. When many new routers start with empty caches, the store behind the map gets up
+      to 400 times its usual traffic (`1 / 0.0025`), at the worst moment.
+
+      DynamoDB's answer has two parts. **MemDS** keeps the map in memory across a large fleet. And a router that *hits* its local
+      cache still sends a refresh to MemDS in the background. This wastes work on purpose. MemDS always carries the full load,
+      so losing every router cache changes latency a little and MemDS load not at all.
+
+      This is called **constant work**. The rule: a cache may make you faster, but the system must survive without it.
+    reveal:
+      q: "If every hit still calls MemDS, what did the local cache buy?"
+      a: |
+        Latency and independence. The request does not *wait* for the refresh, so it is as fast as a local lookup, and a slow
+        MemDS node does not slow it. What the cache does not buy is a smaller MemDS fleet, and that is deliberate.
+  - h: Four attempts at fair capacity
+    md: |
+      Customers think in tables. Hardware thinks in partitions. The paper tells the history honestly:
+
+      1. **Static split.** Each partition gets an equal share. Uneven traffic is throttled while most of the table sits idle.
+      2. **Bursting.** A partition may use capacity it saved over the last 300 seconds, if the machine has room. This hides short spikes.
+      3. **Adaptive capacity.** The system raises a throttled partition's share. It works, but only *after* you have seen errors.
+      4. **Global admission control.** Routers draw tokens from one budget for the table, so any partition can use it.
+         Partitions keep a hard cap, and hot ones are split at a point chosen from the traffic they actually see.
+
+      The hard cap matters in design interviews. AWS documents **1,000 write units and 3,000 read units a second per partition**.
+      A write unit is one write of up to 1 KB. A split can separate two hot *items*. It cannot divide **one** hot item, and
+      on-demand billing does not change that.
+  - h: Healing before the second failure
+    md: |
+      With three replicas and a quorum of two, one loss is harmless and two losses stop writes. So the risk is the *time spent*
+      with only two. A full replica has gigabytes of B-tree to copy, which takes minutes. A log replica copies only the recent
+      write-ahead log, which takes seconds. It cannot answer reads, but it can vote.
+
+      A second problem is the **grey failure**: a follower that cannot hear a leader who is perfectly well. If it starts
+      an election, it interrupts healthy writes. So the follower first asks the other replicas, "Can you hear the leader?" If they
+      can, it stays quiet. One extra question removed many false elections.
+  - h: The address book is part of the database
+    md: |
+      The regional DNS name covers a very large, changing set of load balancers. A **Planner** writes numbered plans. Three independent
+      **Enactors**, one in each of three zones, apply the newest plan. They are redundant on purpose. Each one does this:
+
+      ```python
+      if plan.number > live.number:      # check
+          for endpoint in endpoints:     # may take a long time
+              dns.apply(endpoint, plan)  # act
+      delete_plans_much_older_than(plan)
+      ```
+
+      One Enactor became very slow between the check and the act. Another applied a newer plan and began to clean up. The slow one
+      then overwrote the new plan with its old one, and the clean-up deleted that old plan because it was out of date. The live
+      record became **empty**, and the automation could not repair a state it had never expected.
+
+      This is a check-then-act race. Three workers protected against a dead worker, not against a *late* one.
+real:
+  name: DynamoDB in us-east-1, 19-20 October 2025
+  md: |
+    AWS's own summary gives these times (Pacific). At **11:48 PM** the regional endpoint lost its addresses. By **2:25 AM**
+    engineers had restored the DNS records by hand, and customers recovered by about 2:40 AM as cached answers expired. The rest
+    of the region took far longer. The EC2 system that manages physical servers keeps leases on them and stores its state in DynamoDB. The
+    leases had expired, and re-creating them all at once overloaded that system. New EC2 instances and some network load
+    balancers had trouble until the early afternoon. AWS turned off the DNS automation worldwide until it could add
+    protections.
+
+    For scale: AWS reported a DynamoDB peak of **192 million requests a second** during Prime Day in June 2026.
+numbers:
+  - { n: 2 of 3, what: replicas that must store a write before it is acknowledged }
+  - { n: 99.75%, what: "router metadata cache hit rate in the 2022 paper, so an empty cache means up to 400 times the misses" }
+  - { n: "1,000 / 3,000", what: "write and read units per second that one partition can serve, from AWS documentation" }
+  - { n: 192 million/s, what: "peak DynamoDB requests on Prime Day, June 2026, reported by AWS" }
+  - { n: about 3 hours, what: "how long the DynamoDB endpoint was broken in October 2025; dependent services took much longer" }
+say: |
+  "DynamoDB hashes the partition key to a partition, and each partition is three replicas in three zones with a Paxos leader. Two
+  of three must store the log record before a write is acknowledged. That differs from the 2007 Dynamo paper, which had no leader and
+  let the application merge conflicts. What I find most useful is how it stays predictable. Capacity belongs to the table, not
+  the partition, but one partition still tops out at a thousand writes a second, so I design keys to spread. And routers call the
+  metadata service even on a cache hit, so losing the cache adds no load. The 2025 outage is the counter-example: the data plane
+  was fine, and a race in DNS automation hid it. So I ask what my system needs in order to *recover*, not only to run."
+traps:
+  - "Describing DynamoDB with vector clocks, sloppy quorums and no leader. That is the 2007 paper, not the service."
+  - "Believing that on-demand mode removes hot keys. It removes capacity planning for the table. The cap on one partition stays."
+  - "Adding a global secondary index with a low-variety key, such as `status`. If the index cannot keep up, writes to the *base table* are throttled."
+  - "Calling October 2025 \"a DNS outage\". DNS answered correctly with what it was given. The automation wrote an empty answer."
+cards:
+  - { q: "Dynamo or DynamoDB: which one has a leader for each partition?", a: "DynamoDB. The 2007 Dynamo accepted writes at any replica and allowed conflicts." }
+  - { q: "What is a log replica, and why is it useful?", a: "A replica with only recent log records. It restores the write quorum in seconds, while a full copy takes minutes." }
+  - { q: "What does \"constant work\" mean in MemDS?", a: "Routers send the refresh even on a cache hit, so the load is the same whether caches are full or empty." }
+  - { q: "Why does a partition split not fix one hot item?", a: "A split separates items. One item always lives in one partition, capped at 1,000 write units a second." }
+  - { q: "Why can a global secondary index throttle the base table?", a: "Every base write must reach the index. If the index partition is saturated, DynamoDB pushes back on the base writes." }
+  - { q: "How did three redundant Enactors cause an empty DNS record?", a: "A late one passed its version check, then overwrote a newer plan. Clean-up then deleted the old plan that was now live." }
+  - { q: "How does a follower avoid a needless election?", a: "It asks the other replicas whether they still hear the leader. If they do, it does not start one." }
+links:
+  - { t: "Amazon DynamoDB (USENIX ATC 2022)", u: "https://www.usenix.org/system/files/atc22-elhemali.pdf" }
+  - { t: "AWS summary of the October 2025 DynamoDB event", u: "https://aws.amazon.com/message/101925/" }
+games:
+  - id: two-enactors
+    type: trace
+    title: Replay the race that emptied the record
+    level: 5
+    prompt: "Follow two Enactors, A and B, that share one DNS record. This is a simplified version of the October 2025 event."
+    setup: |
+      - The live record comes from **plan 100**.
+      - An Enactor checks once that its plan is newer than the live one, and then writes. After writing, it deletes every
+        stored plan that is **more than 5 versions older** than the plan it just applied.
+      - A plan's addresses live inside the plan. If a plan is deleted, a record that points to it has no addresses.
+      - Enactor A picks up **plan 101**, checks `101 > 100`, passes, and then stalls.
+    steps:
+      - q: "B picks up plan 109, checks it and writes it. A is still stalled. Which plan is live now?"
+        a: ["109", "plan 109"]
+        why: "`109 > 100`, so B's check passes and its write succeeds. Everything is still correct."
+      - q: "A wakes up and continues exactly where it stopped. Which plan is live now?"
+        a: ["101", "plan 101"]
+        why: "A already passed its check, against plan 100. It does not look again. An old truth just overwrote a new one."
+      - q: "B now runs its clean-up. Which plans does it delete?"
+        a: ["Every plan older than 104"]
+        options: ["Every plan older than 104", "Only plan 100", "Nothing, because plan 101 is live", "Every plan older than 109"]
+        why: "B applied 109, so anything more than 5 versions older goes: 103 and below. The rule never asks whether a plan is live."
+      - q: "What does a client get when it resolves the name?"
+        a: ["No addresses"]
+        options: ["No addresses", "The addresses of plan 109", "The addresses of plan 100", "Some addresses from 101 and some from 109"]
+        why: "The record points to plan 101, and plan 101 is gone. Both Enactors followed their rules, and the result is empty."
+      - q: "Which single change makes this sequence impossible?"
+        a: ["Make the write itself conditional on the live version still being older"]
+        options: ["Make the write itself conditional on the live version still being older", "Let A check the version a second time just before it writes", "Add a fourth Enactor in another zone", "Shorten the time-to-live of the DNS record"]
+        why: "A second check only makes the gap smaller. A conditional write closes it, because check and act become one step. More Enactors add more possible late writers."
+    why: "Redundancy protects against workers that die. It does not protect against workers that are late. For late workers you need a version check that is part of the write."
+  - id: guard-the-write
+    type: fill
+    title: Close the gap with one conditional write
+    level: 4
+    prompt: "Your deploy tool stores the active release for each service in DynamoDB. Several workers may apply releases, and any of them may be slow. Complete the write so that a late worker can never replace a newer release."
+    lang: python
+    text: |
+      def activate(table, service, release, seq):
+          try:
+              table.update_item(
+                  Key={"service": service},
+                  UpdateExpression="SET active = :r, seq = :s",
+                  ___1___="attribute_not_exists(seq) ___2___ seq ___3___ :s",
+                  ExpressionAttributeValues={":r": release, ":s": seq},
+              )
+              return "activated"
+          except table.meta.client.exceptions.ConditionalCheckFailedException:
+              return "___4___"
+    blanks: [[ConditionExpression], [OR, or], ["<"], [superseded]]
+    bank: [FilterExpression, AND, ">", retry]
+    why: |
+      The partition's leader evaluates the condition and the update as one step, so nothing can happen in between. `OR` covers the
+      first release, when no item exists. `AND` would reject it for ever. A failed condition is **not** an error to retry:
+      it means a newer release already won. `FilterExpression` belongs to queries and removes results after reading.
+    hint: What must be true about the stored `seq` for this worker to be allowed to write?
+  - id: cold-routers
+    type: estimate
+    title: Half the routers restart
+    level: 4
+    prompt: |
+      A made-up service has routers that handle **10 million** requests a second in total. Each request needs one partition lookup.
+      Router caches hit 99.75% of the time, and only misses go to the metadata store. A bad deploy restarts **half** the routers,
+      which come back with empty caches and at first miss every time. Traffic is spread evenly.
+
+      In that first moment, the metadata store gets how many times its normal load?
+    calc: "(0.5 + 0.5*0.0025) / 0.0025"
+    answer: 200.5
+    unit: times normal
+    within: 1.1
+    steps:
+      - "Normal: `10,000,000 × 0.0025 = 25,000` lookups a second."
+      - "Cold half: `5,000,000 × 1 = 5,000,000` a second."
+      - "Warm half: `5,000,000 × 0.0025 = 12,500` a second."
+      - "Ratio: `5,012,500 / 25,000 = 200.5`."
+    why: "No one keeps 200 times spare capacity in a store that looks idle. DynamoDB avoids the cliff by sending the lookup to MemDS even on a hit, so the ratio is always 1. The better the hit rate, the higher the cliff."
+  - id: split-point
+    type: code
+    title: Choose where to split a hot partition
+    level: 4
+    prompt: |
+      A partition holds items in key order. `heat[i]` is the number of writes a second to item `i`. `cap` is the most that one
+      partition can serve.
+
+      Return the index where the **right** half begins, so that the hotter of the two halves is as cool as possible. Each half
+      needs at least one item. If two split points are equally good, return the smaller index.
+
+      Return `-1` if splitting once cannot bring **both** halves to `cap` or below.
+    fn: splitPoint
+    starter: |
+      function splitPoint(heat, cap) {
+        // index where the right half starts, or -1
+        return Math.floor(heat.length / 2)
+      }
+    tests:
+      - { in: [[600, 100, 100, 600], 1000], out: 2 }
+      - { in: [[900, 100, 100, 100], 1000], out: 1 }
+      - { in: [[10, 2500, 10], 1000], out: -1 }
+      - { in: [[700], 1000], out: -1 }
+      - { in: [[500, 500], 500], out: 1 }
+      - { in: [[0, 0, 0, 800, 800], 1000], out: 4 }
+      - { in: [[400, 400, 400, 400, 400, 400], 1000], out: -1 }
+      - { in: [[5, 5, 5, 5, 5, 5, 5, 5, 5, 955, 200, 300], 1000], out: 10 }
+    solution: |
+      function splitPoint(heat, cap) {
+        const total = heat.reduce((a, b) => a + b, 0)
+        let left = 0, best = -1, bestHot = Infinity
+        for (let i = 1; i < heat.length; i++) {
+          left += heat[i - 1]
+          const hot = Math.max(left, total - left)
+          if (hot < bestHot) { bestHot = hot; best = i }
+        }
+        return bestHot <= cap ? best : -1
+      }
+    python: |
+      def splitPoint(heat, cap):
+          total, left = sum(heat), 0
+          best, best_hot = -1, float("inf")
+          for i in range(1, len(heat)):
+              left += heat[i - 1]
+              hot = max(left, total - left)
+              if hot < best_hot:
+                  best_hot, best = hot, i
+          return best if best_hot <= cap else -1
+    hints:
+      - "The middle key is a bad split point if all the traffic is at one end."
+      - "Keep a running sum for the left half. The right half is the total minus that."
+      - "Track the lowest value of `max(left, right)` and compare it with `cap` only at the end."
+    complexity: O(n) time, O(1) extra space
+    say: |
+      "I sweep the possible boundaries with a running left sum and keep the one whose hotter side is coolest. The useful part is the -1
+      case. If one item is above the cap, no boundary helps, because a split separates items and cannot cut one in half. Then the
+      fix is in the data model: spread that item over several keys."
+    why: "DynamoDB splits on observed traffic, not at the middle of the key range. A middle split could leave all the heat on one side and achieve nothing."
+  - id: idle-table-throttles
+    type: choice
+    title: The table is idle, and writes are rejected
+    level: 5
+    prompt: |
+      An order table uses `order_id` (random) as its partition key and runs in on-demand mode. Last week the team added a global
+      secondary index with partition key `status` and sort key `created_at`, so that a dashboard can list open orders. New orders always have status `OPEN`.
+
+      During a promotion, `PutItem` on the **table** is throttled at about 1,100 orders a second. Each order is under 1 KB. The table's
+      key metrics show perfectly even traffic. Which change fixes the cause?
+    options:
+      - { t: "Spread the index key, for example `OPEN#0` to `OPEN#9`, and have the dashboard query all ten", ok: true, why: "Every new order lands on the one index partition for `OPEN`, which can take about 1,000 write units a second. When it cannot keep up, DynamoDB throttles the base table. Splitting does not help either: `created_at` always grows, so the newest slice stays the hot one. Ten index keys give roughly ten times the room." }
+      - { t: "Switch the table to provisioned mode with 10,000 write units, and give the index the same amount", why: "Capacity for the table and index is not the limit. One index partition key is, and its cap does not move when you buy more." }
+      - { t: "Add a random suffix to `order_id`, so that the base table's writes reach more partitions", why: "`order_id` is already random and the metrics show even traffic. This changes the part that works." }
+      - { t: "Put a DAX cache in front of the table to absorb the extra load during promotions", why: "DAX speeds up reads. Each write still goes through to the table and to the index." }
+      - { t: "Retry throttled writes with exponential backoff and jitter until the promotion ends", why: "Backoff is good manners for short spikes. Here arrivals stay above the limit, so the retry queue only grows." }
+    why: "A global secondary index is a second table with its own partitions, fed by the first. Its hot key becomes your write limit. Clue to remember: base keys are even, writes are throttled, and an index has few distinct values."
+    hint: "How many different partitions of the index receive a new order?"
+  - id: what-it-prevents
+    type: match
+    title: What was each mechanism invented to stop?
+    level: 4
+    prompt: "Match each DynamoDB mechanism to the failure that it prevents."
+    pairs:
+      - { l: Log replica, r: "A second machine fails while the first is still being replaced, and writes stop" }
+      - { l: Asking peers before an election, r: "One bad network link makes a healthy leader lose its job" }
+      - { l: Lookup sent to MemDS even on a cache hit, r: "A fleet restart sends hundreds of times the usual load to one service" }
+      - { l: Global admission control, r: "A table at 20% of its paid capacity rejects requests to a busy partition" }
+      - { l: Hard cap on each partition, r: "One customer's burst slows other customers on the same storage node" }
+      - { l: Leader lease, r: "An old leader that was cut off answers a strongly consistent read with stale data" }
+    decoys: ["Two regions accept conflicting writes to the same item"]
+    why: "Each mechanism answers a specific failure. In an interview, give the failure first and the mechanism second. It shows that you understand why it exists. Conflicts between regions belong to global tables, not to any of these."

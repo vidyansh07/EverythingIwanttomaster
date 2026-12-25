@@ -1,0 +1,322 @@
+id: dist-quorums-crdt
+track: distributed
+title: Quorums, repair and CRDTs
+minutes: 40
+hook: |
+  A customer removes a television from her cart on her phone, in a tunnel. Her laptop adds a cable to the same cart. Both
+  devices are told "saved", by two different replicas. That night the replicas compare notes. If the store merges carts
+  by keeping everything, **the television comes back**. If it keeps the latest write, the cable disappears.
+  Neither replica was broken. Someone had to decide what "merge" means, and nobody did.
+predict:
+  q: |
+    A store keeps 3 copies. Writes need 2 confirmations and reads ask 2 replicas. A write reaches **one** replica, then the
+    coordinator reports failure to the client. What can later reads return?
+  a: |
+    Either value. A read that includes the updated replica sees the "failed" write. A read of the other two does not. Without
+    repair, a client could even see the new value and then the old one. In a quorum store, **"failed" means "not confirmed"**,
+    not "did not happen". There is no rollback, so retries must be idempotent.
+layers:
+  child: |
+    Three friends each keep a copy of the score. You always tell two of them, and you always ask two of them. Any two friends you ask
+    include at least one you told, so you hear the newest score.
+  client: |
+    We keep several copies of your data so that a broken machine does not stop you. We can choose to wait for more copies to
+    agree, which is safer and slower, or fewer, which is faster. For things like carts and shared notes, both sides can
+    keep working offline and we combine their changes by a rule that we agree with you first.
+  engineer: |
+    With N replicas, `W + R > N` makes every read set intersect every write set, so a read sees the last acknowledged write if
+    membership is strict and versions order writes correctly. It is not consensus. Replicas converge through hints, read repair and
+    anti-entropy. CRDTs make concurrent updates converge without coordination, but they cannot enforce a global invariant.
+diagram:
+  caption: A quorum write with one replica down, and how the copy is repaired
+  nodes:
+    - { id: client, label: Client, x: 0, y: 2, kind: actor }
+    - { id: coord, label: Coordinator, sub: "N=3, W=2, R=2", x: 1, y: 2, kind: service }
+    - { id: ra, label: Replica A, x: 3, y: 0, kind: store }
+    - { id: rb, label: Replica B, x: 3, y: 2, kind: store }
+    - { id: rc, label: Replica C, sub: down for 1 hour, x: 3, y: 4, kind: store }
+    - { id: hint, label: Hint log, sub: on the coordinator, x: 1, y: 4, kind: queue }
+  edges:
+    - { from: client, to: coord, label: write v2 }
+    - { from: coord, to: ra, label: ack }
+    - { from: coord, to: rb, label: ack }
+    - { from: coord, to: hint, label: C missed v2 }
+    - { from: hint, to: rc, label: replay, dashed: true }
+    - { from: rb, to: rc, label: Merkle compare, dashed: true }
+  steps:
+    - { focus: [client, coord], say: "The client sends `v2`. The coordinator sends it to all three replicas and needs **two** confirmations." }
+    - { focus: [coord, ra, rb], say: "A and B confirm. The client hears success, although C is down." }
+    - { focus: [coord, hint], say: "The coordinator stores a **hint**: \"C missed this write\". In Cassandra, hints are collected for 3 hours of downtime by default." }
+    - { focus: [hint, rc], say: "C returns and the hint is replayed. Until then, a read of B and C sees `v2` and `v1`, and the newer version wins." }
+    - { focus: [rb, rc], say: "If C was away too long, hints are missing. **Anti-entropy repair** compares Merkle trees and copies only the ranges that differ." }
+sections:
+  - h: What the overlap gives you
+    md: |
+      `N` is the number of copies, `W` the confirmations a write waits for, and `R` the replicas a read asks. If `W + R > N`,
+      any read set shares at least one replica with any write set.
+
+      | N, W, R | Reads see last confirmed write? | Writes survive | Good for |
+      |---|---|---|---|
+      | 3, 2, 2 | Yes | 1 replica down | The usual balance |
+      | 3, 3, 1 | Yes | 0 down | Read-heavy, rarely written |
+      | 3, 1, 1 | No | 2 down | Metrics, likes |
+      | 5, 3, 3 | Yes | 2 down | Failure during maintenance |
+
+      Latency follows the count too. With `W = 2` of 3 you wait for the *second fastest* reply, which hides one slow
+      machine. With `W = 3` you always wait for the slowest.
+  - h: What the overlap does not give you
+    md: |
+      Interviewers often ask "so is `W + R > N` strongly consistent?" The honest answer is "not by itself":
+
+      - **Sloppy quorums.** Dynamo may accept a write on stand-in nodes when the home replicas are unreachable. The read set
+        and write set then need not overlap.
+      - **Concurrent writes.** The overlap says a read *meets* both versions. It does not say which is newer. With
+        last-write-wins, a machine whose clock runs 2 seconds ahead beats correct writes for 2 seconds.
+      - **Writes in progress.** One read may see a half-finished write and the next may miss it, unless the reader writes the new value back
+        to a quorum before it answers.
+      - **Read, then write.** Two clients read a balance of 100 and both write 20. Both quorums succeed and one withdrawal is lost.
+        That needs compare-and-set through consensus, such as Cassandra's lightweight transactions, which run Paxos.
+    reveal:
+      q: "Two data centres have 3 replicas each. You write and read with a local quorum of 2. Does a read in one see a write just confirmed in the other?"
+      a: |
+        Not necessarily. There are 6 replicas in total, and `2 + 2` is not greater than 6. You get read-your-writes only while the user stays
+        in one data centre. Failover to the other can show older data.
+  - h: Three kinds of repair, and the delete that comes back
+    md: |
+      1. **Hinted handoff** replays writes to a node that was away for a short time.
+      2. **Read repair** fixes a stale replica when a read notices it. It never touches keys that nobody reads.
+      3. **Anti-entropy** compares everything in the background with Merkle trees, which are trees of hashes. Equal roots mean equal data, so two
+         replicas find one bad range among millions of keys with a few dozen comparisons.
+
+      Deletes are the trap. A replica that missed a delete still holds the old value and looks *ahead* of the others. So a delete
+      writes a marker called a **tombstone**. If the tombstone is thrown away before every replica has seen it, repair copies the old
+      value back. In Cassandra the default waiting time, `gc_grace_seconds`, is 10 days. Hence the rule: finish a full repair more
+      often than that.
+  - h: CRDTs make merging a property of the data type
+    md: |
+      A CRDT, or conflict-free replicated data type, has a merge that is **commutative, associative and idempotent**. Order,
+      grouping and duplicates do not matter, so replicas that saw the same updates hold the same state.
+
+      ```python
+      # Grow-only counter: one slot per replica, and only that replica raises it
+      def merge(a, b):
+          return {r: max(a.get(r, 0), b.get(r, 0)) for r in a.keys() | b.keys()}
+      def value(c):
+          return sum(c.values())
+      ```
+
+      | Type | Rule on conflict | Cost |
+      |---|---|---|
+      | PN-Counter | Two grow-only counters: adds minus removes | One slot per replica |
+      | LWW register | Highest timestamp wins | Silently drops the other write |
+      | OR-Set | A remove cancels only the adds it has *seen* | A tag for each add |
+      | Sequence CRDT | Each character has a unique position | Metadata per character |
+  - h: Where CRDTs stop
+    md: |
+      Convergence is not correctness. Replicas agree, but possibly on something the business forbids. **"Stock must not go below zero"
+      is a global rule**, and two shops that each sell the last item both make a legal local change. No merge can un-sell it.
+
+      For such rules, coordinate, or divide the right to act in advance. Give each region 200 of 1,000 tickets, and let it sell only from its
+      own allowance. This is called **escrow**. Good CRDT uses are presence, view counts, shared documents, offline notes and
+      feature settings. A payment ledger is not one, although an append-only set of entries with unique ids comes close.
+real:
+  name: Amazon's Dynamo and the shopping cart
+  md: |
+    The 2007 Dynamo paper gives `(N, R, W) = (3, 2, 2)` as a common setting. The cart had to accept every "add", even
+    during failures, so Dynamo returned all conflicting versions and the application merged them. The paper states the
+    cost openly: added items are never lost, but **deleted items can come back**. Conflicts were rare. Over 24 hours, 99.94 percent of requests
+    saw exactly one version. Today's DynamoDB is a different system in which each partition has a leader and uses Multi-Paxos.
+numbers:
+  - { n: W + R > N, what: condition for every read set to meet every write set }
+  - { n: "3, 2, 2", what: "common N, R, W in the Dynamo paper" }
+  - { n: 99.94%, what: "cart requests that saw a single version over 24 hours, in the Dynamo paper" }
+  - { n: 3 hours, what: default time Cassandra collects hints for a dead node }
+  - { n: 10 days, what: "Cassandra's default gc_grace_seconds: repair must finish within it" }
+say: |
+  "With three copies, two write confirmations and two read replies, every read meets the last confirmed write, and one machine
+  can be down. I would not call that linearizable. A failed write may still appear, concurrent writes need a version
+  rule, and a read followed by a write can lose an update, so claims and balances need consensus. Copies that missed a write are fixed by hints, read
+  repair and Merkle-tree repair, and I would run repair before tombstones expire so that deletes do not come back. If users must
+  keep working during a partition, I would use a CRDT such as an OR-Set, where the merge gives the same result in any order. But a CRDT
+  cannot protect a rule like 'never oversell'. For that I would coordinate, or give each region its own allowance."
+traps:
+  - "Saying that `W + R > N` means linearizable. Name at least one exception."
+  - "Treating a failed quorum write as rolled back. It may be on one replica and can spread later."
+  - "Proposing a CRDT counter for stock or money without noticing the invariant."
+  - "Saying that DynamoDB is a leaderless quorum store. That was the 2007 Dynamo system."
+cards:
+  - { q: "A quorum write returns failure. Is the old value safe?", a: "No. The write may exist on some replicas and may win later. Retry it idempotently." }
+  - { q: "Which repair fixes keys that nobody reads?", a: "Anti-entropy with Merkle trees. Hints cover short outages and read repair covers only keys that are read." }
+  - { q: "How can a deleted row come back?", a: "A replica missed the delete, the tombstone was purged elsewhere, and repair copied the old value back." }
+  - { q: "Which three properties must a state-based CRDT merge have?", a: "Commutative, associative and idempotent." }
+  - { q: "In an OR-Set, an add and a remove of the same item are concurrent. What wins?", a: "The add. The remove cancels only the add tags it had seen." }
+  - { q: "Why can a CRDT not guarantee that stock stays at zero or above?", a: "It is a global rule. Two local changes can each be legal and break it together. Use coordination or escrow." }
+links:
+  - { t: "Dynamo: Amazon's Highly Available Key-value Store (2007)", u: "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf" }
+  - { t: "A comprehensive study of CRDTs (Shapiro and others, 2011)", u: "https://inria.hal.science/inria-00555588" }
+  - { t: "Cassandra documentation: hints", u: "https://cassandra.apache.org/doc/4.0/operating/hints.html" }
+games:
+  - id: which-guarantee
+    type: sort
+    title: Is a quorum enough?
+    level: 4
+    prompt: |
+      A store uses N=3, W=2, R=2 with strict replica sets and correct version order. For each need, choose the **cheapest mechanism that is enough**.
+    buckets: [Quorum overlap, Consensus or compare-and-set, Background repair]
+    items:
+      - { t: "A user saves her address, sees \"saved\", and the next page must show it while one replica is down", b: 0, why: "One writer, and a read after a confirmed write. The overlap covers it." }
+      - { t: "Two people submit the same new username, and exactly one may get it", b: 1, why: "Both can read \"free\" and both can write. Something must order the two claims." }
+      - { t: "A node came back after 2 days, and it holds many keys that are rarely read", b: 2, why: "Hints stopped after hours, and read repair needs a read. Only a full comparison finds these keys." }
+      - { t: "Two clerks each read a balance of 100 and withdraw 80", b: 1, why: "This is a lost update. Both quorum writes succeed." }
+      - { t: "One nightly job writes a config value, and every read after its success must see it", b: 0, why: "A single writer means no conflicts. A quorum read meets the write." }
+      - { t: "One replica missed a delete, and the tombstone will be purged next week", b: 2, why: "Repair must carry the tombstone to that replica before it is purged, or the row returns." }
+      - { t: "One of 30 workers must hold the lease for a shard", b: 1, why: "Holding a lease alone is agreement on one value. Overlapping reads do not stop two winners." }
+      - { t: "A disk was replaced and its node started empty", b: 2, why: "Waiting for reads would leave it with missing data for months. Stream or repair the ranges." }
+    why: "Ask what can go wrong. Missing a finished write is a job for overlap. Two actors deciding at once is a job for consensus. Copies drifting apart in silence is a job for repair."
+  - id: or-set-tunnel
+    type: trace
+    title: Offline edits to a shared list
+    level: 5
+    prompt: "Follow an OR-Set through two offline devices. Each add gets a unique tag. A remove cancels exactly the tags it can see."
+    setup: |
+      The phone and the laptop both hold a shopping list with `milk`, added under tag `p1`. Both go offline.
+
+      - The **phone** removes `milk`.
+      - The **laptop** removes `milk`, then adds `milk` again. The new add gets tag `l1`.
+
+      Then they sync and merge.
+    steps:
+      - { q: "Which tags has the phone cancelled before the sync?", a: [p1 only], options: [p1 only, l1 only, p1 and l1, none], why: "It can cancel only what it has seen, and `l1` was created on the laptop." }
+      - { q: "After the merge, is `milk` on the list?", a: ["yes"], options: ["yes", "no", it depends on which device syncs first], why: "The live tags are `{p1, l1}` minus `{p1}`, so `l1` survives. Merge order cannot change that." }
+      - { q: "Suppose the list was a 2P-Set, where a removed *item* can never return. Is `milk` on the list?", a: ["no"], options: ["yes", "no"], why: "A 2P-Set remembers removed items and not tags, so the second add has no effect, for ever. It converges, but on something the user did not want." }
+      - { q: "Suppose it was last-write-wins per item. The laptop added `milk` again one minute *after* the phone's remove, but its clock runs 5 minutes slow. Is `milk` on the list?", a: ["no"], options: ["yes", "no"], why: "The laptop's add carries an earlier timestamp than the phone's remove, so the remove wins and a real edit is lost without any error." }
+      - { q: "Back to the OR-Set, fully synced. The phone removes `milk` again. Which tags are cancelled now?", a: [p1 and l1], options: [p1 only, l1 only, p1 and l1, none], why: "The phone has now seen both tags, so the remove covers both and `milk` disappears everywhere." }
+    why: "All three types converge. Only the OR-Set matches what a person expects here: a remove applies to what you could see when you removed it."
+  - id: hint-backlog
+    type: estimate
+    title: How long is the returning node behind?
+    level: 4
+    prompt: |
+      A 12-node cluster takes 30,000 writes a second, spread evenly, with N=3. A stored hint is 1.2 KB. One node is down for
+      exactly 2 hours, and the other nodes store hints for it. When it returns, they replay at a combined limit of 15 MB a second, so that it is
+      not overloaded. New writes reach it normally. How many **hours** pass before all hints are replayed? Use 1 MB = 1,000 KB.
+    calc: "30000 * 3/12 * 2*3600 * 1.2 / 1000 / 15 / 3600"
+    answer: 1.2
+    unit: hours
+    within: 1.3
+    steps:
+      - "Each write has 3 copies on 12 nodes, so the dead node missed `3/12` of writes: `7,500` a second."
+      - "Two hours is `7,200` seconds: `7,500 × 7,200 = 54,000,000` hints, or `64,800 MB`."
+      - "`64,800 / 15 = 4,320` seconds, which is `1.2` hours."
+    why: "The node looks healthy for more than an hour while it still lacks old writes. A read with `R = 1` that lands there returns stale data, and a second node failing in that time can leave `R = 2` without a fresh copy. The dashboard says \"up\". The data says \"not yet\"."
+    hint: "First find what share of all writes has the dead node as one of its three replicas."
+  - id: merkle-diff
+    type: code
+    title: Find the damaged ranges with a Merkle tree
+    level: 4
+    prompt: |
+      Two replicas each build a full binary Merkle tree over the same key ranges. A tree is an array in heap order: the root is
+      index 0, and the children of `i` are `2i+1` and `2i+2`. The length is always `2^k - 1`, and the last level holds the leaves.
+
+      Implement `merkleDiff(a, b)`. Start at the root and go down **only** where hashes differ. Return
+      `{ leaves, compared }`: the differing leaves, numbered from 0 on the left, and how many pairs of hashes you compared.
+    fn: merkleDiff
+    starter: |
+      function merkleDiff(a, b) {
+        const firstLeaf = (a.length - 1) / 2
+        const leaves = []
+        for (let i = firstLeaf; i < a.length; i++) if (a[i] !== b[i]) leaves.push(i - firstLeaf)
+        return { leaves, compared: a.length - firstLeaf } // compares every leaf: too much traffic
+      }
+    tests:
+      - { in: [[r, x, y, h1, h2, h3, h4], [r, x, y, h1, h2, h3, h4]], out: { leaves: [], compared: 1 } }
+      - { in: [[r, x, y, h1, h2, h3, h4], [R, x, Y, h1, h2, H3, h4]], out: { leaves: [2], compared: 5 } }
+      - { in: [[a], [b]], out: { leaves: [0], compared: 1 } }
+      - { in: [[a], [a]], out: { leaves: [], compared: 1 } }
+      - { in: [[r, x, y, h1, h2, h3, h4], [R, X, Y, H1, H2, H3, H4]], out: { leaves: [0, 1, 2, 3], compared: 7 } }
+      - { in: [[r, x, y, h1, h2, h3, h4], [R, X, Y, H1, h2, h3, H4]], out: { leaves: [0, 3], compared: 7 } }
+      - { in: [[n0, n1, n2, n3, n4, n5, n6, a, b, c, d, e, f, g, h], [m0, n1, m2, n3, n4, n5, m6, a, b, c, d, e, f, G, h]], out: { leaves: [6], compared: 7 } }
+    solution: |
+      function merkleDiff(a, b) {
+        const firstLeaf = (a.length - 1) / 2
+        const leaves = []
+        let compared = 0
+        const visit = i => {
+          compared++
+          if (a[i] === b[i]) return
+          if (i >= firstLeaf) { leaves.push(i - firstLeaf); return }
+          visit(2 * i + 1)
+          visit(2 * i + 2)
+        }
+        visit(0)
+        return { leaves, compared }
+      }
+    python: |
+      def merkleDiff(a, b):
+          first_leaf = (len(a) - 1) // 2
+          leaves, compared, stack = [], 0, [0]
+          while stack:
+              i = stack.pop()
+              compared += 1
+              if a[i] == b[i]:
+                  continue
+              if i >= first_leaf:
+                  leaves.append(i - first_leaf)
+              else:
+                  stack.append(2 * i + 2)
+                  stack.append(2 * i + 1)
+          return {"leaves": leaves, "compared": compared}
+    hints:
+      - "Equal hashes at a node mean the whole subtree is equal, so stop there."
+      - "A node is a leaf when its index is at least `(length - 1) / 2`."
+      - "Visit the left child before the right, so that leaves come out in order."
+    complexity: "O(d · log L) comparisons for d differing leaves out of L, and one comparison when nothing differs."
+    say: "Replicas swap the root hash first. If it matches, they are done after one comparison. If not, they go down only into the branches that differ. One damaged range among a million leaves takes about 41 comparisons. The cost I would mention is that building the tree means reading all the data, and that a leaf covers many keys, so one wrong key streams the whole range."
+    why: "Comparing every leaf sends a million hashes across the network to find one. The tree turns that into a walk from root to leaf."
+  - id: quarter-count
+    type: bug
+    title: The counter that shows a quarter of the truth
+    level: 5
+    lang: python
+    prompt: "Each host runs four worker processes, and each process keeps its own counter in memory. The processes gossip and merge their counters. After all have synced, the total is only about a quarter of the real number of views. Which line causes it?"
+    code: |
+      class ViewCounter:
+          def __init__(self):
+              self.replica = socket.gethostname()
+              self.slots = {self.replica: 0}
+
+          def add(self, n: int = 1):
+              self.slots[self.replica] += n
+
+          def merge(self, other: dict[str, int]):
+              for replica, count in other.items():
+                  self.slots[replica] = max(self.slots.get(replica, 0), count)
+
+          def total(self) -> int:
+              return sum(self.slots.values())
+    bug: "        self.replica = socket.gethostname()"
+    fix: |
+      Give every independent writer its own slot:
+      ```python
+      self.replica = f"{socket.gethostname()}:{uuid4()}"
+      ```
+      A new id for each start also protects a process that restarts from zero. The price is more slots, so old ones must be folded together at some point.
+    why: |
+      A grow-only counter is correct only if **one writer owns each slot**. Four processes share the hostname, so they hold four
+      different counts under one name. `max` keeps the largest and drops the other three. The tempting "fix" is to replace `max` with
+      `+`, but then every repeated gossip message counts the same views again.
+    hint: "`max` is right when two values for a slot are an old and a new copy of the same count. When is that not true?"
+  - id: last-ticket
+    type: choice
+    title: Sell 1,000 tickets in five regions
+    level: 5
+    prompt: |
+      Five regions sell the same 1,000 tickets. **Overselling is never allowed.** Each region must keep selling during a
+      network cut of a few minutes. It is acceptable that a few tickets stay unsold until the cut ends. What do you build?
+    options:
+      - { t: "Give each region an allowance of tickets that it alone sells from, and move spare allowance between regions when connected", ok: true, why: "Each sale is a local decision inside a limit agreed earlier. The sum can never pass 1,000, and a cut region sells until its share runs out." }
+      - { t: "A PN-Counter for stock, where every region checks that the merged value is above zero before each sale", why: "During the cut, each region sees an old value above zero. Five regions can each sell the same last tickets. The counter converges to a negative number." }
+      - { t: "One leader region that approves each sale, with the other regions forwarding their requests to it over the network", why: "It never oversells, but a region cut off from the leader cannot sell anything, and that was a requirement." }
+      - { t: "A quorum write to three of the five regions for each sale, using compare-and-set on the remaining count", why: "Also safe, but regions on the minority side of the cut cannot reach three, so they stop selling." }
+    why: "You cannot have a global rule, full availability and shared stock at once. Escrow gives up the *shared* part. It turns one global rule into five local ones, at the price of some stranded tickets."
+    hint: "Two options never oversell but fail a different requirement."

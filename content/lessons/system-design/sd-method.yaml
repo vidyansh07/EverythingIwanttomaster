@@ -1,0 +1,301 @@
+id: sd-method
+track: system-design
+title: The 45-minute design method
+minutes: 35
+hook: |
+  "Design ticket sales for a stadium concert." You draw a load balancer, eight services, Kafka and Redis. It looks impressive.
+  At minute 31 the interviewer asks one question: "Two people click seat 14C at the same moment. What happens?" You have
+  no answer ready and 14 minutes left. **You designed boxes. They asked for decisions.**
+predict:
+  q: |
+    A concert has 60,000 seats. Two million fans arrive in the first minute. Before reading on: which single fact about these two
+    numbers should shape the whole design?
+  a: |
+    At least **97 percent of the fans cannot get a seat**, whatever you build. So the system does not need to serve two million checkouts.
+    It needs to let people in at a safe rate, tell everyone else the truth quickly, and never sell a seat twice. One division
+    has removed most of the "scale" problem and pointed at the real one, which is contention for each seat.
+layers:
+  child: |
+    Before you build a tree house, you ask who will sit in it and how many. Then you build the floor. Then you jump on it to
+    see where it creaks, and fix that part first. You do not start by painting the door.
+  client: |
+    We first agree what the system must do and what must never go wrong. Then we do quick sums to find the hard part. We build
+    the simplest version that works from end to end, and spend our effort where your business would lose money or trust.
+  engineer: |
+    Turn a vague prompt into a few user actions with measurable targets. Use arithmetic to find the constraint that dominates.
+    Draw one complete request path, then deepen the component that the constraint breaks first. Close with failure modes and
+    the signals that would tell you the design is wrong.
+diagram:
+  caption: The ticket sale, drawn in the order you should draw it
+  nodes:
+    - { id: fans, label: 2M fans, sub: first minute, x: 0, y: 1, kind: actor }
+    - { id: gate, label: Waiting room, sub: admits at a safe rate, x: 1, y: 1, kind: queue }
+    - { id: api, label: Booking API, x: 2, y: 1, kind: service }
+    - { id: map, label: Seat map cache, sub: up to 3 s old, x: 2, y: 0, kind: store }
+    - { id: db, label: Seat database, sub: one truth per seat, x: 3, y: 1, kind: store }
+    - { id: pay, label: Payment provider, x: 3, y: 2, kind: external }
+    - { id: log, label: Sales ledger, sub: append only, x: 4, y: 1, kind: store }
+  edges:
+    - { from: fans, to: gate }
+    - { from: gate, to: api, label: signed pass }
+    - { from: api, to: map, label: read map }
+    - { from: api, to: db, label: hold seat }
+    - { from: api, to: pay, label: authorise }
+    - { from: db, to: log, label: every change }
+  steps:
+    - { focus: [fans, api, db], say: "**First, one path.** A fan asks for a seat, the API holds it in the database. This version is complete and works for 100 people." }
+    - { focus: [db], say: "**Then the rule that must never break.** One seat, one owner. A single conditional write in one database row enforces it." }
+    - { focus: [gate], say: "**Then the number that breaks it.** 33,000 arrivals a second for a few thousand safe checkouts. A waiting room goes in front." }
+    - { focus: [map], say: "Many reads can be slightly old. The seat map comes from a cache. If it is wrong, the hold fails and the fan picks again." }
+    - { focus: [pay, db], say: "**Then the failure.** Payment succeeds after the hold has expired. Authorise first, convert the hold to a sale, and only then capture the money." }
+    - { focus: [log], say: "**Last, how you would know.** Every state change is recorded, so support can explain any seat and you can check that sold seats never exceed 60,000." }
+sections:
+  - h: Six phases, and what each must leave on the board
+    md: |
+      The interviewer is judging decisions made under uncertainty. Each phase therefore has an output, not only a duration.
+
+      | Minutes | Phase | What must exist when it ends |
+      |---|---|---|
+      | 0-6 | Requirements | 2-3 user actions, targets, and a list of what is out of scope |
+      | 6-10 | Numbers | Peak reads, peak writes, data size, and **one sentence on what they mean** |
+      | 10-15 | API and data | 3-4 calls, the main entities, and the key each one is looked up by |
+      | 15-23 | Simplest full design | One request traced from the user to disk and back |
+      | 23-38 | Deep dives | One or two hard parts, with alternatives and a reason for the choice |
+      | 38-45 | Failure and close | What breaks, how you would notice, what you would do next |
+
+      The timings bend. The order mostly does not, because each phase uses the output of the one before. If the interviewer wants
+      to jump to a deep part, follow them. They are telling you what they need to score.
+  - h: Requirements that change the design
+    md: |
+      A useful requirement removes an option. "It should be scalable" removes nothing. "A seat may never be sold twice" removes
+      every design in which two servers can decide independently.
+
+      Ask about five things: **who** does what, **how many** at the worst moment, **how fast**, **how wrong** the data may be,
+      and **what must never happen**. The fourth is the one most candidates skip. "May the seat map be three seconds old?" is worth
+      more than ten questions about features, because a yes lets you cache most of the traffic.
+
+      Do not interrogate. Propose and let them correct you: "I will assume one country, one currency and assigned seats. I will
+      leave out resale. Is that fair?" That takes ten seconds and shows judgement.
+    reveal:
+      q: The interviewer answers "whatever you think is reasonable" to every question. What is happening, and what do you do?
+      a: |
+        They are testing whether you can own a decision. State an assumption, give a reason, write it down and move on: "I will take two million
+        fans in the first minute, because a stadium tour can do that." If it is wrong for their purpose, they will correct it. Asking again
+        looks like waiting for permission.
+  - h: One path first, then the part that breaks
+    md: |
+      Draw the smallest design that satisfies the actions, even if you know it fails at scale. Then break it yourself:
+      "This works for 100 fans. At 33,000 arrivals a second, the seat database fails first. So let me fix that." You have now given a
+      **reason** for each extra box.
+
+      For the ticket sale, the deep part is the hold. It is one write:
+
+      ```sql
+      UPDATE seats
+         SET status = 'held', held_by = :fan, held_until = now() + interval '5 minutes'
+       WHERE seat_id = :seat
+         AND (status = 'free' OR (status = 'held' AND held_until < now()));
+      ```
+
+      If one row changed, the fan has the seat. If zero rows changed, somebody else does. The check and the change are a single atomic
+      step, so there is no gap between them. An expired hold needs no cleanup job, because the next buyer can take it over.
+      Put the alternative next to it: "I could lock the seat in Redis, but the lock can expire while the owner still
+      believes they hold it. The database must check anyway, so I will let the database decide."
+  - h: Trade-offs in one sentence, and the last seven minutes
+    md: |
+      Use a fixed shape for each decision: **"I choose A over B because of requirement R. It costs us C. I would change my mind if D."**
+      For example: "I choose one relational database per event over a leaderless store, because each seat needs one decision-maker. It
+      limits writes to one machine per event, and the waiting room keeps us below that. I would change it if one event had millions of seats."
+
+      Then keep time for failure. Walk along the path you drew and ask, for each arrow, *what if this is slow, repeated, or lost?*
+      Slow is usually worse than dead, because a dead call fails quickly and a slow one holds resources. End by naming the weakest
+      point of your own design. Interviewers find it anyway. You get the credit if you say it first.
+real:
+  name: Prime Video's monitoring service
+  md: |
+    In March 2023 Amazon's Prime Video team wrote about a service that watches live streams for defects. The first version was split into
+    serverless components: AWS Step Functions coordinated the work and S3 passed video frames between the parts. The design made several state
+    transitions for every second of every stream, so it reached account limits, and moving frames through S3 was expensive. The team put the
+    components into one process that passes frames in memory. They reported a cost reduction of more than 90 percent. The lesson is not
+    "monoliths win". Multiplying *transitions per second of video* by *streams* on day one would have shown the problem.
+numbers:
+  - { n: "6 / 4 / 5 / 8 / 15 / 7", what: "minutes for requirements, numbers, API, simple design, deep dives, failure" }
+  - { n: "2-3", what: user actions in scope. More than that and nothing gets deep }
+  - { n: "1 sentence", what: "what each number means for the design. Without it, the sum was wasted time" }
+say: |
+  "I will spend about five minutes agreeing what matters, then do quick numbers, then draw the simplest version that works, and use most of
+  our time on the hardest part. For ticket sales I see three actions: see the seat map, hold a seat, pay for it. I will leave out resale.
+  Two million fans want 60,000 seats, so almost everyone will leave without one. That tells me the problem is not serving every checkout. It
+  is admitting people at a safe rate and never selling a seat twice. The seat map can be a few seconds old. The hold cannot be wrong at all. So I will draw the
+  hold path first, and then we can attack it. Does that match what you want to focus on?"
+traps:
+  - "Naming a product before the need. \"We will use Kafka\" invites \"why?\", and \"for scale\" is not an answer."
+  - "Doing arithmetic and never using it. If the number did not add or remove a box, say so and move on."
+  - "Treating a hint as small talk. \"What about when payment is slow?\" means that is the next thing being scored."
+  - "Polishing the easy parts because they are comfortable, and reaching the hard part with four minutes left."
+cards:
+  - { q: "What are the six phases, in order?", a: "Requirements, numbers, API and data, simplest full design, deep dives, failure and close." }
+  - { q: "How do you test whether a requirement is useful?", a: "It removes at least one design option. \"Scalable\" removes none." }
+  - { q: "What requirement question do most candidates forget?", a: "How wrong or old the data may be, for each action." }
+  - { q: "What is the one-sentence shape of a trade-off?", a: "I choose A over B because of R. It costs C. I would change if D." }
+  - { q: "Why draw a design that you know will not scale?", a: "It proves the path works, and it gives a reason for every box you add later." }
+  - { q: "How do you stop two buyers getting one seat?", a: "One conditional write that checks and changes the row together. Zero rows changed means you lost." }
+links:
+  - { t: "InfoQ: Prime Video moves from serverless to EC2 and ECS", u: "https://www.infoq.com/news/2023/05/prime-ec2-ecs-saves-costs/" }
+  - { t: "PostgreSQL: UPDATE", u: "https://www.postgresql.org/docs/current/sql-update.html" }
+games:
+  - id: requirement-consequence
+    type: match
+    title: What does this requirement force?
+    level: 4
+    prompt: "An interviewer gives you these requirements for a ticketing platform. Match each one to the design consequence it forces."
+    pairs:
+      - { l: "A seat may never be sold twice", r: "One authoritative place decides each seat, with a conditional write" }
+      - { l: "The seat map may be three seconds old", r: "Most reads can be answered by a cache close to the user" }
+      - { l: "Two million fans arrive in the first minute", r: "Admission control sits in front of the booking service" }
+      - { l: "Some bank payments are confirmed hours later", r: "An order state that outlives the web request and is moved on by events" }
+      - { l: "EU attendee data must stay in the EU", r: "Every event has a home region, and requests are routed to it" }
+      - { l: "Support must explain any disputed seat after two years", r: "State changes are appended to a history, never only overwritten" }
+    decoys: ["A graph database for neighbouring seats", "Every write is accepted by any region and merged later"]
+    why: "A requirement earns its place by forcing or removing something. Merging writes later is a trap here: two regions could both sell the seat, and no merge can seat two people in one chair."
+  - id: forced-order
+    type: order
+    title: Put the method in its forced order
+    level: 3
+    prompt: "Each step needs the output of the step before it. Order them."
+    items:
+      - "Agree on the two or three user actions that are in scope"
+      - "Agree on peak load, speed and allowed staleness for those actions"
+      - "Turn those targets into peak reads, peak writes and data size"
+      - "Define the calls and entities that carry that load, and their lookup keys"
+      - "Draw the simplest path that serves one call from end to end"
+      - "Point at the component on that path that the numbers break first, and redesign it"
+      - "Walk the redesigned path and ask what happens when each arrow is slow, repeated or lost"
+    why: "You cannot set a target for an action you have not chosen, size a load without a target, or find the weakest component before there is a path. Failure analysis comes last because it needs the real path, not the first sketch."
+  - id: sellout-time
+    type: estimate
+    title: How long until the concert sells out?
+    level: 4
+    prompt: |
+      The booking service is safe with **3,000 people in checkout at once**. The waiting room keeps it exactly full. An average checkout visit lasts
+      **4 minutes**, including people who give up. **40 percent** of visits end in a purchase, and an average purchase is **2 seats**. There are
+      **60,000 seats**. How many minutes until they are gone?
+    calc: "60000 / (3000/4 * 0.4 * 2)"
+    answer: 100
+    unit: minutes
+    within: 1.3
+    steps:
+      - "Little's law: people inside = arrival rate × time inside. So the rate is `3,000 / 4 = 750` visits a minute."
+      - "Purchases: `750 × 0.4 = 300` a minute."
+      - "Seats: `300 × 2 = 600` a minute."
+      - "`60,000 / 600 = 100` minutes."
+    why: "If the client wants to sell out in 20 minutes, you need 15,000 people in checkout at once, or a much shorter visit. Now the deep dive has a target. Shortening the visit is often the cheaper route."
+    hint: "How many visits finish per minute if 3,000 are always in progress?"
+  - id: wrong-sale
+    type: bug
+    title: The fan who bought someone else's seat
+    level: 5
+    lang: python
+    prompt: |
+      Holds last five minutes. The hold query is correct, and an expired hold can be taken over by another fan. In production, a fan
+      sometimes sees "seat held for you" and then loses the seat to a stranger, seconds later. Which line allows it?
+    code: |
+      def confirm(conn, seat_id, fan_id, auth_id):
+          with conn.transaction():
+              row = conn.execute(
+                  """
+                  UPDATE seats
+                     SET status = 'sold', sold_auth = %(auth)s
+                   WHERE seat_id = %(seat)s AND status = 'held'
+                  RETURNING seat_id
+                  """,
+                  {"seat": seat_id, "fan": fan_id, "auth": auth_id},
+              ).fetchone()
+          if row is None:
+              payments.void(auth_id)
+              raise HoldLost(seat_id)
+          payments.capture(auth_id)
+    bug: "             WHERE seat_id = %(seat)s AND status = 'held'"
+    fix: |
+      Require that the hold still belongs to this fan:
+      ```sql
+      WHERE seat_id = %(seat)s AND status = 'held' AND held_by = %(fan)s
+      ```
+    why: |
+      Fan A holds the seat and their bank takes six minutes. The hold expires and fan B takes it over, so the status is `held` again. A's late
+      confirmation finds a held seat and sells it to A. The check asked "is it held?" when the rule was "is it held **by me**?" With the
+      owner check, A's update changes zero rows and the authorisation is voided. If nobody took the seat over, A can still
+      complete, which is what you want.
+    hint: Who is holding the seat when a slow payment comes back after six minutes?
+  - id: pick-the-dive
+    type: choice
+    title: Choose your deep dive
+    level: 4
+    prompt: |
+      Minute 24. Your simple ticketing design is on the board: a waiting room, a booking API, a cached seat map and one seat database.
+      The interviewer says, "Pick the part you want to go deeper on." Which answer gives the strongest signal?
+    options:
+      - { t: "The seat hold, from first click to captured payment. That is where we can sell a seat twice or charge without a seat.", ok: true, why: "It connects the dive to the rule that must never break, and it contains races, timeouts and an external dependency." }
+      - { t: "The seat map cache. It receives the most requests, so it matters most to performance and is worth careful tuning.", why: "Volume alone does not make it hard. You agreed that the map may be three seconds old, so a short expiry solves it in one sentence." }
+      - { t: "The split into services. I would separate users, venues, events, seats and orders so that each team can deploy alone.", why: "This is a question about team structure. Nothing in the prompt mentioned teams, and it adds network calls to the critical path." }
+      - { t: "The database engine. I would compare PostgreSQL, MySQL and CockroachDB on replication, tooling and running cost.", why: "Any of them can do an atomic conditional update on a row. The choice does not decide whether the design works." }
+    why: "Choose the part where a wrong decision breaks a stated rule. If they wanted something else they will say so, and you have still shown that you can rank risks."
+  - id: live-interview
+    type: sim
+    title: "Interview: sell 60,000 seats"
+    level: 5
+    role: Candidate
+    prompt: "The interviewer is friendly and says little. Minutes are your budget. Signal is what they can write in the feedback form."
+    meters:
+      - { id: time, label: Minutes left, start: 45 }
+      - { id: signal, label: Interviewer signal, start: 40 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"Design ticket sales for a stadium concert.\" They sit back. How do you open?"
+        choices:
+          - { t: "Propose three actions in scope, leave out resale, and ask how stale the map may be and what must never happen", to: s2, fx: { time: -5, signal: 15 }, say: "\"Good. 60,000 seats, two million fans in the first minute. Never sell a seat twice. The map can be a few seconds old.\"" }
+          - { t: "Draw a load balancer, eight services, Kafka and Redis, so there is something concrete to discuss", to: s1b, fx: { time: -9, signal: -15 }, say: "They watch politely, then point at one box. \"What goes through Kafka?\"" }
+          - { t: "Ask about every feature: refunds, transfers, promo codes, accessibility, mobile, languages, taxes", to: s2, fx: { time: -13, signal: -5 }, say: "All fair questions, but 13 minutes are gone. They cut in: \"60,000 seats, two million fans, never sell twice. Let us move.\"" }
+      s1b:
+        text: "You do not yet know what goes through Kafka. What do you say?"
+        choices:
+          - { t: "\"I added it before I had a reason. Let me take it off and agree the requirements first.\"", to: s2, fx: { time: -4, signal: 12 }, say: "They nod and write something. Correcting yourself is a signal too. \"Two million fans, 60,000 seats, never sell twice.\"" }
+          - { t: "\"It decouples the services, so that we can scale later.\"", to: s2, fx: { time: -4, signal: -12 }, say: "\"Scale to what?\" You have no number. They give you one: two million fans in the first minute." }
+      s2:
+        text: "You have the targets. What do you do with them?"
+        choices:
+          - { t: "Say: 33,000 arrivals a second, at least 97% will get nothing, so admit people gradually and protect the seat database", to: s3, fx: { time: -5, signal: 15 }, say: "\"Nice. So what is behind the waiting room?\" You draw a booking API and one seat database." }
+          - { t: "Work out storage, bandwidth and cache memory for five years, carefully, to two decimal places", to: s3, fx: { time: -12, signal: -8 }, say: "The storage is a few gigabytes. Nothing on the board changes. They look at the clock." }
+          - { t: "Choose a leaderless multi-region store, since two million users need that kind of write scale", to: s3b, fx: { time: -6, signal: -10 }, say: "\"Two fans in different regions take seat 14C at the same moment. Both writes are accepted. Then what?\"" }
+      s3:
+        text: "\"Two fans click seat 14C in the same millisecond. Show me exactly what happens.\""
+        choices:
+          - { t: "Write one conditional UPDATE that takes the seat only if it is free or its hold has expired, and check the row count", to: s4, fx: { time: -7, signal: 18 }, say: "\"And the loser?\" Zero rows changed, so the API says the seat has gone and refreshes the map." }
+          - { t: "Read the seat, and if it is free, update it to held", to: s3b, fx: { time: -5, signal: -8 }, say: "They draw two arrows arriving between your read and your write." }
+          - { t: "Take a lock for the seat in Redis, then update the database without conditions", to: s3b, fx: { time: -6, signal: -4 }, say: "\"Your process pauses for ten seconds and the lock expires. Now two processes believe they own it.\"" }
+      s3b:
+        text: "They have shown two buyers both passing your check. How do you respond?"
+        choices:
+          - { t: "\"You are right. The check has to be part of the write, on one row with one owner.\" Then show the conditional UPDATE", to: s4, fx: { time: -5, signal: 14 }, say: "\"That works.\" The recovery scored almost as well as a clean answer." }
+          - { t: "\"That is very unlikely. We can refund the second person if it ever happens.\"", to: lost, fx: { time: -3, signal: -35 }, say: "They read out your own requirement: never sell a seat twice." }
+      s4:
+        text: "\"The bank takes six minutes. Your holds last five. What now?\""
+        choices:
+          - { t: "Authorise first, turn the hold into a sale only if it is still this fan's, capture on success, void the authorisation if not", to: s5, fx: { time: -6, signal: 16 }, say: "\"So nobody pays for a seat they did not get. Good.\"" }
+          - { t: "Make every hold 30 minutes, so that payments always finish in time", to: s4b, fx: { time: -3, signal: -10 }, say: "\"Then a bot can lock the whole stadium for half an hour with no money. And this bank takes 31 minutes.\"" }
+      s4b:
+        text: "A longer hold only moved the race. A payment can still come back after the seat has gone to someone else."
+        choices:
+          - { t: "\"Then lateness must be safe at any length. Authorise, sell only if the hold is still mine, then capture or void.\"", to: s5, fx: { time: -4, signal: 14 }, say: "\"Right. No timeout value fixes a missing rule.\"" }
+          - { t: "\"A nightly job can find fans who paid without getting a seat, and refund them.\"", to: ok2, fx: { time: -4, signal: -12 }, say: "\"So some fans travel to the stadium with a payment and no seat?\" Time runs out while you add an email to the design." }
+      s5:
+        text: "Two minutes remain. \"Anything you would like to add?\""
+        choices:
+          - { t: "Name the weakest point (one database per event), the number to watch (hold failures per second) and the next step", to: win, fx: { time: -2, signal: 10 }, say: "They were about to ask exactly that." }
+          - { t: "\"No, I think the design covers all the requirements.\"", to: ok, fx: { time: -1, signal: -8 }, say: "They write: did not discuss limits of own design." }
+      win: { text: "You agreed the target, let one number choose the hard part, and defended it under attack. That is a strong hire signal, even with an ordinary diagram.", end: win }
+      ok: { text: "A solid design with a flat ending. The last two minutes are free marks: name your weakest point before they do.", end: partial }
+      ok2: { text: "Your hold was correct, but the failure path takes money first and apologises later. Reconciliation is a good safety net. It is not a replacement for ordering the steps safely.", end: partial }
+      lost: { text: "You argued against a requirement you had agreed. A wrong design can be repaired in the room. Dismissing the rule cannot.", end: fail }
+    why: "The interviewer never asked for more boxes. Each question tested one thing: can you connect a stated requirement to a concrete mechanism, and change your mind when shown a flaw?"

@@ -1,0 +1,316 @@
+id: db-migrations
+track: databases
+title: Zero-downtime schema changes
+minutes: 35
+hook: |
+  At 10:00:05 you run `ALTER TABLE orders ADD COLUMN note text`. On your laptop it took 3 milliseconds. In production, one analyst has had a report open on `orders` since 10:00. Your statement waits for the report. **Every customer request then waits
+  for your statement.** At 10:00:07 checkout is down, and no query on the server is actually working on anything but that report.
+predict:
+  q: |
+    The analyst's report only *reads* `orders`, and the customers' queries only read it too. Readers never block readers. So why does everything stop when an `ALTER TABLE` waits between them?
+  a: |
+    Because lock requests form a **queue**. `ALTER TABLE` needs a lock that conflicts with everything, so it waits for the report. Each new reader is compared with those holding the lock *and* with those waiting ahead of it. It conflicts with the waiting `ALTER`, so
+    it lines up behind. A fast statement that waits is as harmful as a slow statement that runs.
+layers:
+  child: |
+    You want to repaint the school corridor, but children walk through it all day. So you do not close it. You paint one side while everyone walks on the other. Then they change sides, and you paint the rest.
+  client: |
+    We change the structure of your database while customers use it. Each change is cut into small steps, and at every step both the old and the new version of the software work. If something looks wrong, we stop or go back one step. It takes days, not minutes, but nobody is locked out.
+  engineer: |
+    Two risks: locks and version overlap. Keep every exclusive lock to milliseconds with `lock_timeout` and retry, and do scans and builds under weaker locks. Because old and new code run side by side during a deploy, use expand, migrate, contract, so that each schema state works with both neighbouring releases.
+diagram:
+  caption: Expand, migrate, contract
+  nodes:
+    - { id: v1, label: Release 1, sub: uses old column, x: 0, y: 0, kind: service }
+    - { id: v2, label: Release 2, sub: "writes both, reads old", x: 1, y: 0, kind: service }
+    - { id: v3, label: Release 3, sub: "writes both, reads new", x: 2, y: 0, kind: service }
+    - { id: v4, label: Release 4, sub: uses new column, x: 3, y: 0, kind: service }
+    - { id: old, label: Old column, x: 1, y: 2, kind: store }
+    - { id: new, label: New column, x: 2, y: 2, kind: store }
+    - { id: fill, label: Backfill job, sub: "small batches, throttled", x: 1, y: 3, kind: compute }
+  edges:
+    - { from: v1, to: v2, label: deploy }
+    - { from: v2, to: v3, label: deploy }
+    - { from: v3, to: v4, label: deploy }
+    - { from: v2, to: old }
+    - { from: v2, to: new }
+    - { from: v3, to: new }
+    - { from: v3, to: old, dashed: true }
+    - { from: v4, to: new }
+    - { from: fill, to: old, label: reads }
+    - { from: fill, to: new, label: fills gaps }
+  steps:
+    - { focus: [v1, old, new], say: "**Expand.** Add the new column, empty and nullable. Release 1 does not know about it and keeps working." }
+    - { focus: [v2, old, new], say: "Release 2 writes both columns and still reads the old one. From now on, no new row lacks the new value." }
+    - { focus: [fill, old, new], say: "**Migrate.** The backfill copies old values into the new column in small batches, and only where the new one is empty." }
+    - { focus: [v3, new, old], say: "Release 3 reads the new column but still writes both. If it misbehaves, you return to release 2 and nothing is missing." }
+    - { focus: [v4, new], say: "Release 4 stops touching the old column. Now rolling back is only safe as far as release 3." }
+    - { focus: [old], say: "**Contract.** Drop the old column days later, when no running code or report names it. This is the only step you cannot undo." }
+sections:
+  - h: The lock queue is the real enemy
+    md: |
+      Most forms of `ALTER TABLE` in PostgreSQL need an `ACCESS EXCLUSIVE` lock, which conflicts even with `SELECT`. If the change only touches the catalogue, it holds the lock for milliseconds. The danger is the time spent **waiting** for it.
+
+      So limit the wait, and try again:
+
+      ```sql
+      SET lock_timeout = '2s';
+      ALTER TABLE orders ADD COLUMN note text;   -- gives up after 2 s of waiting
+      ```
+
+      If it fails, the queue behind it empties at once, and a script retries a little later. `lock_timeout` is off by default. It limits only waiting for locks. `statement_timeout` limits the total run time, so it would also kill a long but harmless index build.
+
+      Two more habits: look for long transactions before you begin, and never put a slow step in the same transaction as one that holds a strong lock, because locks are held until **commit**.
+  - h: What each change really does
+    md: |
+      The following is for PostgreSQL. MySQL has different rules, so check them before you promise anything.
+
+      | Change | Effect | Safe way |
+      |---|---|---|
+      | Add a column, with no default or a constant one | Catalogue only (since version 11) | Run it with `lock_timeout` |
+      | Add a column with `gen_random_uuid()` as default | **Rewrites the table** | Add it empty, set the default, backfill |
+      | `CREATE INDEX` | Blocks writes during the whole build | `CREATE INDEX CONCURRENTLY` |
+      | Add a foreign key or check | Scans all rows under a lock | `NOT VALID`, then `VALIDATE CONSTRAINT` |
+      | `SET NOT NULL` | Scans all rows under an exclusive lock | Validate a constraint first |
+      | `integer` to `bigint` | **Rewrites the table and its indexes** | New column, backfill, swap |
+      | `varchar(50)` to `varchar(200)` | Catalogue only | Run it with `lock_timeout` |
+
+      The pattern behind `NOT VALID` is worth explaining aloud. It splits one long locked step into two. First, new rows are checked from now on: a short lock. Then old rows are checked under a weak lock that allows reads and writes.
+
+      Since version 18, `NOT NULL` itself accepts `NOT VALID`. Before that, you add a `CHECK (col IS NOT NULL) NOT VALID`, validate it, and then `SET NOT NULL` sees the proof and skips the scan.
+    reveal:
+      q: "`CREATE INDEX CONCURRENTLY` fails halfway. What is left, and why does it matter?"
+      a: |
+        An index marked **INVALID**. Queries do not use it, yet writes may still have to update it. Drop it with `DROP INDEX CONCURRENTLY` and build again. Beware of `CREATE INDEX CONCURRENTLY IF NOT EXISTS` in a retry: it sees the broken index by name and
+        reports success.
+  - h: Old and new code run at the same time
+    md: |
+      A rolling deploy takes minutes. During it, release N and release N+1 share one database. So each schema state must work with **both**. A rename breaks this rule in one line: whichever moment you choose, one of the two releases asks for a column that does not exist.
+
+      Dropping a column has a quieter trap. Many ORMs load the list of columns at start and name them all in every `SELECT` and `INSERT`. Code that "does not use" a column still asks for it by name. First ship a release that tells the ORM to ignore the column. Drop it in a later one.
+
+      The same rule holds outside the database: queue messages, cached objects and API responses also outlive the release that wrote them.
+  - h: Backfills that do not hurt
+    md: |
+      One `UPDATE` over 400 million rows is one enormous transaction. It holds row locks to the end, writes a huge amount of log, stops vacuum from cleaning, and throws everything away if it fails at 98 percent.
+
+      Do this instead:
+
+      - Walk the primary key in batches of about 1,000 rows, and commit each batch.
+      - Only fill rows that are still empty, so that you never overwrite fresher data and can run it again.
+      - Save the last id, so a crash resumes.
+      - Pause while replicas lag or the database is busy.
+
+      Do the arithmetic before you promise a date. 400 million rows in batches of 1,000 is 400,000 batches. At 100 ms each, that is 40,000 seconds, or **11 hours**, before any throttling.
+  - h: When the table must be rewritten
+    md: |
+      Some changes need a new copy of the table. The online recipe is always the same: build a **shadow table**, copy rows in batches, apply the changes made meanwhile, then swap names under a short lock. GitHub's **gh-ost** does this for MySQL and reads the changes from the binary log, so
+      it adds no triggers and can be paused.
+
+      PostgreSQL 19, released in November 2026, added `REPACK (CONCURRENTLY)`. It rewrites a table online to reclaim space, but it does not change a column's type.
+real:
+  name: GoCardless, 15 seconds from an empty table
+  md: |
+    The payments company GoCardless described how a planned migration took its API down for about 15 seconds. The new tables were **empty** and the statements were quick in tests. But adding a foreign key also locks the table it points to, and that was one of their busiest. A long read was running there, so the migration waited, and all
+    API queries lined up behind it until they timed out. Newer PostgreSQL versions take a weaker lock for foreign keys, one that blocks writes but not reads. The lesson did not change: a migration's risk depends on **what else is running**, which a test on an idle copy never shows. GoCardless published a Ruby library that sets `lock_timeout` for
+    every migration.
+numbers:
+  - { n: 2 s, what: "a sensible lock_timeout. It is also the longest pause that users can feel" }
+  - { n: "2,147,483,647", what: "largest 32-bit integer id. Check how much of it you have used" }
+  - { n: 1 batch, what: "the most work you should lose when a backfill crashes" }
+say: |
+  "I split each change so that no strong lock lasts longer than a moment, and so that old and new code both work at every step. For locks, I set a lock timeout of two seconds and retry, since a waiting ALTER blocks every query behind it. I build indexes concurrently, and add constraints as NOT VALID and validate them later. For a rename or type change I use expand and contract: add
+  the new column, write both, backfill in small batches that pause when replicas lag, compare, switch reads, stop writing the old one, and drop it days later. Until the drop, I can go back one release at any time. Before I start, I look for long-running transactions, because they decide whether my three-millisecond change takes three milliseconds."
+traps:
+  - "\"It is only a metadata change, so it is safe.\" The lock is short. The wait for it may not be."
+  - "Testing on an idle copy and calling the result proof. Nothing was competing for the lock."
+  - "Shipping the migration and the code that needs it as one step, with no thought for the old pods still running."
+  - "Relying on a down migration. It cannot bring back data written to a dropped column."
+  - "Starting the backfill before the application writes both columns. Rows created in between are missed."
+cards:
+  - { q: "Why does a waiting ALTER TABLE block plain SELECTs?", a: "New requests also conflict with locks that are waiting ahead of them in the queue, not only with locks already held." }
+  - { q: "lock_timeout or statement_timeout for DDL?", a: "`lock_timeout`: it limits waiting only. `statement_timeout` also kills long, harmless work." }
+  - { q: "What does NOT VALID buy you?", a: "New rows are checked at once under a short lock. Old rows are checked later under a weak lock." }
+  - { q: "What are the phases of expand and contract?", a: "Add the new shape, write both, backfill, switch reads, stop writing the old, drop it." }
+  - { q: "Why must a column drop come one release after the code stops using it?", a: "Old pods are still running during the deploy, and many ORMs name every column they loaded at start." }
+  - { q: "When do you start a backfill?", a: "After every writer fills the new column. Otherwise rows created in between are missed." }
+  - { q: "What does a failed CREATE INDEX CONCURRENTLY leave?", a: "An INVALID index. Drop it before you try again." }
+links:
+  - { t: "PostgreSQL: ALTER TABLE", u: "https://www.postgresql.org/docs/current/sql-altertable.html" }
+  - { t: "GoCardless: Zero-downtime Postgres migrations, the hard parts", u: "https://gocardless.com/blog/zero-downtime-postgres-migrations-the-hard-parts/" }
+  - { t: "gh-ost: GitHub's online schema migration tool", u: "https://github.com/github/gh-ost" }
+games:
+  - id: what-it-does
+    type: sort
+    title: Three milliseconds or three hours?
+    level: 5
+    prompt: "PostgreSQL 18 or later, a table with 800 million rows, constant reads and writes. Assume each statement gets its lock at once. What happens next?"
+    buckets: ["Finishes in milliseconds", "Takes long, users keep working", "Takes long and blocks users"]
+    items:
+      - { t: "ADD COLUMN created_at timestamptz NOT NULL DEFAULT now()", b: 0, why: "`now()` has one value for the entire statement, so it is stored once in the catalogue like a constant. All old rows show the time of the migration." }
+      - { t: "ADD COLUMN seen_at timestamptz DEFAULT clock_timestamp()", b: 2, why: "`clock_timestamp()` is volatile: each call may differ. So each old row needs its own value, and the table is rewritten." }
+      - { t: "ADD COLUMN total numeric GENERATED ALWAYS AS (price * qty) STORED", b: 2, why: "The value must be computed and stored in each old row, so the table is rewritten under an exclusive lock." }
+      - { t: "DROP COLUMN legacy_notes", b: 0, why: "The column is only marked as dropped. The bytes stay until rows are rewritten. The danger is in old code, and not in the lock time." }
+      - { t: "CREATE INDEX ON orders (customer_id)", b: 2, why: "Reads continue, but all inserts, updates and deletes wait until the build ends." }
+      - { t: "CREATE INDEX CONCURRENTLY ON orders (customer_id)", b: 1, why: "It scans the table twice and waits for older transactions, but writes continue." }
+      - { t: "ALTER COLUMN id TYPE bigint, from integer", b: 2, why: "The stored bytes change from 4 to 8, so table and indexes are rewritten." }
+      - { t: "VALIDATE CONSTRAINT on a foreign key that was added as NOT VALID", b: 1, why: "It reads all rows under a weak lock that allows reads and writes." }
+      - { t: "ADD CONSTRAINT ... CHECK (total >= 0), written without NOT VALID", b: 2, why: "All 800 million rows are checked while an exclusive lock is held." }
+    why: "Ask two questions. Must every row be read or rewritten? If so, which lock is held meanwhile? The pair `now()` and `clock_timestamp()` shows how small the difference on the page can be: one is a constant within the statement, the other is not."
+    hint: "For each default, ask whether all old rows can share one stored value."
+  - id: lock-queue
+    type: trace
+    title: Follow the lock queue, second by second
+    level: 5
+    prompt: "PostgreSQL. Every request in this application needs the `orders` table. Work out who waits for whom."
+    setup: |
+      ```
+      10:00:00  A (analyst)    a SELECT over orders starts. It will run for 6 minutes
+      10:00:05  B (you)        ALTER TABLE orders ADD COLUMN note text;
+      10:00:06  C (customer)   SELECT * FROM orders WHERE id = 42;
+      ```
+      The application gets 200 requests a second and has a pool of 100 connections. Before 10:00:05 almost all connections were free.
+    steps:
+      - { q: "What is B doing at 10:00:06?", a: ["Waiting for A to finish"], options: ["Waiting for A to finish", "Rewriting the table", "Already finished", "Waiting for C to finish"], why: "A's read holds `ACCESS SHARE`. B needs `ACCESS EXCLUSIVE`, which conflicts with it. B has not begun its work." }
+      - { q: "What happens to C, which only reads one row?", a: ["It waits behind B"], options: ["It runs, because readers do not block readers", "It waits behind B", "It fails with a deadlock error", "It reads an older version of the row"], why: "C is compatible with A, but not with B, and B is ahead in the queue. MVCC does not help: it avoids row conflicts, not table locks." }
+      - { q: "How many **seconds** after B starts are all 100 connections stuck?", a: ["0.5", "half", "0.5 s", "0.5 seconds"], why: "200 requests a second fill 100 connections in half a second. Then requests that never touch the database wait too, if they need a connection." }
+      - { q: "Which session do you cancel to recover fastest and lose the least?", a: ["B"], options: ["A", "B", "C", "All of them"], why: "Cancelling B frees the queue at once and loses nothing, as B had not started. Cancelling A also works, but it throws away the analyst's report. Then your ALTER runs in the middle of an incident." }
+      - { q: "Replay it with `lock_timeout = '2s'` in B. For how many seconds does C wait?", a: ["1", "1 s", "1 second", "one"], why: "B starts at :05 and gives up at :07. C arrived at :06. The timeout puts a limit on the damage, which is why it should be short." }
+      - { q: "B now fails every time, because reports run all morning. What is the best next step?", a: ["Retry with pauses, and run it when no long reads are active"], options: ["Raise lock_timeout to 10 minutes", "Retry with pauses, and run it when no long reads are active", "Use statement_timeout instead", "Turn off MVCC for the table"], why: "A long timeout brings back the original outage. The change needs only a few milliseconds without long readers, so look for that moment." }
+    why: "Your ALTER needs milliseconds of work. The outage came from its *place in the queue*. That is why lock_timeout and retry belong in every migration."
+  - id: split-a-column
+    type: order
+    title: Replace a column while traffic flows
+    level: 4
+    prompt: "`phone` holds free text. You want `phone_e164` in a strict format instead. Order the steps so that every step works with the release before and after it, and no row is missed."
+    items:
+      - "Add `phone_e164` as an empty column that allows NULL"
+      - "Deploy code that writes both columns and still reads `phone`"
+      - "Backfill `phone_e164` for the old rows, only where it is empty"
+      - "Compare the two columns over the whole table, and repair the differences"
+      - "Deploy code that reads `phone_e164` and still writes both"
+      - "Deploy code that no longer mentions `phone` anywhere"
+      - "Drop the `phone` column"
+    why: |
+      Write both **before** the backfill, or rows created during it are missed. Switch reads while still writing both, so that going back is safe. The most skipped step is the comparison. The most rushed step is the drop, which is the only one that cannot be undone.
+  - id: half-filled
+    type: bug
+    title: The backfill that fills half the table
+    level: 4
+    lang: python
+    prompt: |
+      This job finished without errors, yet about **half** of the 60 million customers still have no `country_code`. `lookup_country` returns a value for every input, and no other job changes this column. Which line is at fault?
+    code: |
+      def backfill_country(db, size=1000):
+          offset = 0
+          while True:
+              with db.transaction():
+                  ids = db.fetch_column(
+                      "SELECT id FROM customers WHERE country_code IS NULL "
+                      "ORDER BY id LIMIT %s OFFSET %s", (size, offset))
+                  if not ids:
+                      return
+                  db.execute(
+                      "UPDATE customers SET country_code = lookup_country(country) "
+                      "WHERE id = ANY(%s) AND country_code IS NULL", (ids,))
+              offset += size
+              wait_while_replicas_lag(max_seconds=5)
+    bug: "        offset += size"
+    fix: |
+      Rows that are filled leave the result set, so the next batch is already at the front. The smallest fix is to delete this line. The better one is to remember the last id, which also avoids searching past millions of filled rows:
+      ```python
+      ids = db.fetch_column(
+          "SELECT id FROM customers WHERE id > %s AND country_code IS NULL "
+          "ORDER BY id LIMIT %s", (last_id, size))
+      ...
+      last_id = ids[-1]
+      ```
+    why: |
+      The first batch fills rows 1 to 1,000, and they no longer match `IS NULL`. Row 1,001 is now first, but the query skips 1,000 rows and starts at row 2,001. So every second batch is skipped. It stops when the offset passes what remains, at about half. Paging by offset over a set that shrinks always skips. Finish each backfill with
+      `SELECT count(*) ... IS NULL`.
+    hint: "After the first batch commits, how many rows match the SELECT?"
+  - id: safe-constraints
+    type: fill
+    title: Add two guarantees without blocking anyone
+    level: 4
+    lang: sql
+    prompt: |
+      Add NOT NULL on `region` and a unique constraint on `ref`, on a busy table. It must also work on PostgreSQL 16. The first setting must limit **waiting**, but must not cancel the long check.
+    text: |
+      SET ___1___ = '2s';
+
+      ALTER TABLE orders ADD CONSTRAINT region_present
+        CHECK (region IS NOT NULL) ___2___;
+      ALTER TABLE orders ___3___ CONSTRAINT region_present;
+      ALTER TABLE orders ALTER COLUMN region SET NOT NULL;
+      ALTER TABLE orders DROP CONSTRAINT region_present;
+
+      CREATE UNIQUE INDEX ___4___ orders_ref_key ON orders (ref);
+      ALTER TABLE orders ADD CONSTRAINT orders_ref_key UNIQUE ___5___ INDEX orders_ref_key;
+    blanks: [[lock_timeout], [NOT VALID, not valid], [VALIDATE, validate], [CONCURRENTLY, concurrently], [USING, using]]
+    bank: [statement_timeout, DEFERRABLE, ENABLE, IF NOT EXISTS]
+    why: |
+      The check is added instantly and then proved under a weak lock. `SET NOT NULL` finds the proof and skips its scan. The index is built while writes continue, and then *adopted* as a constraint, which takes a moment. From PostgreSQL 18 you can write `ADD CONSTRAINT ... NOT NULL region NOT VALID` and validate it directly.
+    hint: "Each long task is separated from its short, strongly locked part."
+  - id: ids-run-out
+    type: sim
+    title: The ids are running out
+    level: 5
+    role: Forward deployed engineer at an online retailer
+    prompt: "The client's `orders.id` is a 32-bit integer. The largest id today is 1,954,000,000. The limit is 2,147,483,647. The table has 1.9 billion rows and 2 TB."
+    meters:
+      - { id: time, label: Time left, start: 60 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "A capacity report shows 91% of ids used. The shop takes 12 million orders a day. The client's CTO asks: \"How worried should I be?\""
+        choices:
+          - { t: "\"193 million ids are left. That is 16 days, so this is this week's first priority\"", to: s2, fx: { trust: 15 }, say: "A number and a date. He moves two of his engineers to help you." }
+          - { t: "\"9 percent is a fair margin. Let us plan it for next quarter with the other changes\"", to: s1c, fx: { time: -45, trust: -10 }, say: "Percentages feel safe. Two weeks later, the alert says 99%." }
+          - { t: "\"Not very. I will run ALTER COLUMN TYPE bigint tonight when it is quiet\"", to: s1b, fx: { time: -5, trust: -30 }, say: "The statement takes an exclusive lock and starts to rewrite 2 TB." }
+      s1b:
+        text: "The rewrite has run for 40 minutes. The shop is completely down, and disk use climbs, since a second copy of the table is being written."
+        choices:
+          - { t: "Cancel it. The old table is untouched and the shop returns", to: s2, fx: { trust: 5 }, say: "The rollback is immediate, because the new copy was never visible. You explain what went wrong and what comes next." }
+          - { t: "Let it finish, or else the 40 minutes were lost for nothing", to: dead, fx: { trust: -40, time: -5 }, say: "At 6 in the morning the disk is full, and the statement fails. Nothing was gained." }
+      s1c:
+        text: "25 million ids are left: two days. A full backfill needs about five. What now?"
+        choices:
+          - { t: "Point the sequence at the unused negative range, after checking that no code rejects negative ids", to: s2, fx: { time: 40, trust: -5 }, say: "It looks odd, but it gives another two billion ids. One export needed a small fix. Now you can do the real change properly." }
+          - { t: "Run the backfill at full speed without pauses, and hope that it takes two days", to: dead, fx: { time: -20, trust: -30 }, say: "Replicas fall hours behind and the shop slows down. On day two, inserts fail with \"integer out of range\"." }
+      s2:
+        text: "The plan: a new `id_big` column, a backfill, a unique index built concurrently, then a swap of names. Three services and one outside vendor insert into `orders`. How do you make sure that **new** rows also fill `id_big`?"
+        choices:
+          - { t: "A trigger in the database that copies the id on each insert, removed after the swap", to: s3, fx: { trust: 10 }, say: "It catches every writer, including the vendor you cannot redeploy. The cost is a little extra work per insert." }
+          - { t: "Dual writes in the application code, as in any other expand and contract", to: s2b, fx: { time: -10 }, say: "Your three services do it well. The vendor's inserts leave `id_big` empty." }
+      s2b:
+        text: "The comparison finds 240,000 rows a day without `id_big`. All come from the vendor, whose next release is in six weeks."
+        choices:
+          - { t: "Add a trigger, then fill the gaps", to: s3, fx: { trust: 5 }, say: "The check found it in time. Dual writes only work when you control every writer." }
+          - { t: "Run the backfill again each night until the vendor is ready", to: slow, fx: { time: -30, trust: -15 }, say: "The rows from today are always missing, so you can never set the column to NOT NULL, and never swap." }
+      s3:
+        text: "Day three. The backfill is half done, and replicas are nine minutes behind. Support says that customers cannot find orders they have just placed."
+        choices:
+          - { t: "Pause it until lag is gone, then continue with a limit of a few seconds of lag", to: s4, fx: { trust: 10, time: -5 }, say: "Lag is gone in 12 minutes. The new estimate is four more days. You have them." }
+          - { t: "Keep going, since the ids are the bigger danger and customers can wait", to: s3b, fx: { trust: -30 }, say: "You made the choice for them. Customers place orders twice, because the first one seems lost." }
+      s3b:
+        text: "4,000 duplicate orders. The CTO wants to know who decided this."
+        choices:
+          - { t: "\"I did, and it was wrong. The job is paused, and from now on it stops by itself when lag passes five seconds\"", to: s4, fx: { trust: 10 }, say: "He is not happy, but he accepts an answer with a mechanism in it." }
+          - { t: "\"The replicas are too small for this kind of job\"", to: slow, fx: { trust: -25 }, say: "It is true, and it is not an answer. He takes over the planning himself." }
+      s4:
+        text: "Swap night. The swap transaction asks for its exclusive lock and has waited 3 seconds. The checkout queue is growing."
+        choices:
+          - { t: "Let lock_timeout cancel it, and retry when the long read is over", to: s5, fx: { trust: 5 }, say: "The third try gets the lock and commits in 30 ms. Nobody noticed." }
+          - { t: "Stay in the queue, since the lock could come at any moment", to: slow, fx: { trust: -25 }, say: "It comes after four minutes. For four minutes nobody could buy." }
+      s5:
+        text: "`orders.id` is now bigint. The CTO asks: \"So we are finished?\""
+        choices:
+          - { t: "\"Not yet. Each place that stores an order id must hold a bigger number: order_lines, exports, the mobile app\"", to: win, fx: { trust: 15 }, say: "`order_lines.order_id` is an integer too. You repeat the same recipe there, with days to spare." }
+          - { t: "\"Yes. The primary key was the problem, and it is solved\"", to: half, fx: { trust: -20 }, say: "A week later the first id above 2,147,483,647 is created. Its order lines cannot be stored." }
+      win: { text: "You turned a percentage into a date, moved in small reversible steps, and followed the id to every place it lives.", end: win }
+      half: { text: "The table was ready. The columns that point to it were not, and checkout failed at the same number as before.", end: partial }
+      slow: { text: "The change can still be saved, but customers or the client paid for a step without a limit.", end: partial }
+      dead: { text: "Orders stopped. A rewrite under an exclusive lock, or a rush without pauses, is how id exhaustion becomes an outage.", end: fail }
+    why: "Convert capacity into days, make the change online, catch **every** writer, and limit both lag and lock waits. Then look at every column that refers to the one you changed."

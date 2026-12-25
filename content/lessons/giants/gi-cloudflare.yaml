@@ -1,0 +1,399 @@
+id: gi-cloudflare
+track: giants
+title: Cloudflare and stopping a giant DDoS
+minutes: 40
+hook: |
+  In late 2025 a botnet that included infected Android TV boxes sent **31.4 terabits a second** at Cloudflare's network. It lasted 35 seconds. In that time
+  an engineer cannot open a laptop, and by the time a manager has joined the call it is over. Cloudflare says that no engineer was
+  paged. This lesson is about the design that makes "nobody was paged" possible, and about the price of that design.
+predict:
+  q: |
+    You have 330 data centres and one attack of 31.4 Tbps. You could send all the traffic to a few large "cleaning" sites with special
+    hardware. Or you could let every ordinary server in every city clean what arrives there. Which one scales better, and what must be true
+    for it to work?
+  a: |
+    Clean it everywhere. Spread evenly, 31.4 Tbps over 330 sites is about 95 Gbps each, far below what a large site can take in.
+    Two things must be true. The network must **spread** the attack, with the same address announced from every city. And **each server** must be able to detect and
+    drop on its own, because there is no time to ask a central brain. Real attacks do not spread evenly, so busy cities still need spare room.
+layers:
+  child: |
+    A thousand people try to block the door of one shop. But this shop has a door with the same address in every city. So each
+    door gets only a few troublemakers, and each door has a guard who can spot them. Real customers walk in as usual.
+  client: |
+    Attackers rent thousands of hijacked devices to flood your site with junk until customers cannot get in. We put a very large network
+    in front of you, in hundreds of cities. It absorbs the junk close to where it starts and passes on only real visitors. It decides in
+    seconds, without waiting for a person. Your part is to make sure that nobody can go around it.
+  engineer: |
+    Anycast spreads the flood by routing. Every server runs the full stack and drops packets with XDP before the kernel spends
+    memory on them. A local daemon samples traffic, builds fingerprints of the heaviest patterns and installs drop rules in seconds.
+    Layer 7 abuse is handled later and costs more. The same fast global configuration that saves customers can also take down the whole network.
+diagram:
+  caption: Spread by routing, drop on the server, share the fingerprint
+  nodes:
+    - { id: bots1, label: Bots in Brazil, x: 0, y: 0, kind: external }
+    - { id: bots2, label: Bots in Vietnam, x: 0, y: 2, kind: external }
+    - { id: city1, label: São Paulo site, sub: "192.0.2.0/24", x: 1, y: 0, kind: service }
+    - { id: city2, label: Hanoi site, sub: "192.0.2.0/24 too", x: 1, y: 2, kind: service }
+    - { id: xdp, label: XDP drop filter, sub: "on every server", x: 2, y: 0, kind: compute }
+    - { id: daemon, label: Detection daemon, sub: "samples, fingerprints", x: 2, y: 1, kind: compute }
+    - { id: kv, label: Global config store, sub: "rules to every city", x: 2, y: 2, kind: store }
+    - { id: http, label: TLS and HTTP rules, x: 3, y: 0, kind: service }
+    - { id: origin, label: "Customer's server", sub: "address kept secret", x: 4, y: 0, kind: store }
+  edges:
+    - { from: bots1, to: city1, label: nearest route }
+    - { from: bots2, to: city2, label: nearest route }
+    - { from: city1, to: xdp, label: every packet }
+    - { from: xdp, to: daemon, label: "sample out, rule in" }
+    - { from: daemon, to: kv, label: share rule }
+    - { from: kv, to: city2, label: rule arrives, dashed: true }
+    - { from: xdp, to: http, label: survivors }
+    - { from: http, to: origin, label: real visitors }
+  steps:
+    - { focus: [bots1, bots2, city1, city2], say: "Both cities announce the **same** IP addresses. Internet routing sends each bot to a nearby site. The botnet has divided itself." }
+    - { focus: [city1, xdp], say: "Each packet meets a tiny program in the network driver. At this point the kernel has not yet built its own record for it." }
+    - { focus: [xdp, daemon], say: "A small sample goes to a daemon on the same server. It counts which combinations of header fields suddenly became common." }
+    - { focus: [daemon, xdp], say: "It installs a rule such as \"UDP, source port 123, length 468: drop\". No central system took part." }
+    - { focus: [daemon, kv, city2], say: "Servers in one site share what they see, and good rules travel to other cities within seconds." }
+    - { focus: [http, origin], say: "Only survivors reach the expensive steps. The customer's server sees normal traffic, **if** attackers do not know its real address." }
+sections:
+  - h: Three different things can run out
+    md: |
+      "How big is the attack?" has three answers, because a flood exhausts one of three resources:
+
+      | Unit | What runs out | Example | Cheapest place to stop it |
+      |---|---|---|---|
+      | Bits a second | The link | UDP reflection | Before your link, in a larger network |
+      | Packets a second | CPU for each packet | SYN flood, tiny UDP packets | In the network driver |
+      | Requests a second | Application and database | HTTP flood on `/search` | After decryption, with a rule for each client |
+
+      A **reflection** attack uses innocent servers. The bot sends a small question with *your* address as the sender, and the server sends
+      a large answer to you.
+
+      The first row holds the key point. If your link is 10 Gbps and 40 Gbps arrive, a perfect firewall on your machine does not help.
+      The link is full **before** your rule runs. Somebody upstream, with a larger pipe, must drop it.
+  - h: Anycast makes the attacker do the spreading
+    md: |
+      With **anycast**, many sites announce the same address block through BGP, the protocol that networks use to exchange routes. Each network then
+      sends packets to the site that looks nearest to it. The attacker cannot aim all the bots at one city, because the *bots' own
+      networks* choose the city.
+
+      The limits are worth saying in an interview:
+
+      - The spread follows the botnet. If most bots are in one country, a few sites take most of the load.
+      - "Nearest" means route preference, not distance.
+      - A route change can move a TCP connection to another site in the middle of its life.
+
+      In April 2026, Cloudflare said that its external capacity had reached 500 Tbps in more than 330 cities. Most of that is idle on a normal day.
+      Spare capacity *is* the product.
+  - h: Drop before you spend
+    md: |
+      Each step inside a server costs more than the one before. So the order of the steps is the defence:
+
+      1. **XDP program** (Cloudflare calls its own *l4drop*): runs in the network driver, before the kernel allocates memory for the packet.
+      2. **Layer 4 load balancer** (*Unimog*): gives the packet to a server with free capacity.
+      3. **Kernel TCP**: during a SYN flood, **SYN cookies** let the server answer without remembering anything.
+      4. **TLS**: real cryptographic work.
+      5. **HTTP rules**: rate limits, bot scores, firewall.
+      6. **Cache**, and only then the customer's origin.
+
+      ```c
+      if (ip->protocol == IPPROTO_UDP && udp->source == bpf_htons(123) && payload_len == 468)
+          return XDP_DROP;      // an NTP reflection flood ends here
+      return XDP_PASS;
+      ```
+
+      Because every server runs every step, each new server adds capacity for *all* of them.
+  - h: Find a fingerprint in seconds
+    md: |
+      IP blocklists are weak here. Source addresses in UDP floods can be forged, and thousands of bots are real homes. Instead, look for what the
+      packets have **in common**. Bots run the same code, so they share something: a length, a port, a TTL, a few bytes.
+
+      Cloudflare's daemon, *dosd*, samples packets, builds many combinations of fields and uses a streaming algorithm to find the
+      ones that cover most of the attack. A rule can fail in two directions. Too wide (`all UDP`) blocks video calls and QUIC. Too narrow
+      (one source port of thousands) misses the flood. A good rule catches nearly all of the attack and almost none of last hour's
+      normal traffic.
+    reveal:
+      q: "A rule fires on traffic that is also a customer's successful product launch. What should have been different?"
+      a: |
+        A launch and an HTTP flood both look like "ten times more requests". Volume alone cannot decide. Useful signals are variety
+        (real visitors have many browsers and paths, bots have few), the state of the origin (is it suffering?) and a softer action first, such as
+        a rate limit or a challenge. Let customers set the sensitivity for each site.
+  - h: When the attack follows the rules
+    md: |
+      In August 2023, Cloudflare saw a peak of **201 million requests a second** from only about 20,000 machines. Google saw 398 million. The trick,
+      **HTTP/2 Rapid Reset**, was to open a request and cancel it at once, again and again. HTTP/2 limits how many requests may be *open*
+      at the same time. A cancelled request is no longer open, so the limit was never reached. But the server had already begun to work.
+
+      The lesson: limit the **work that you started**, not the state that the protocol shows you.
+  - h: The shield can break too
+    md: |
+      Drop rules must reach every city in seconds. On **18 November 2025**, a different file used the same kind of speed. A bot-detection file became
+      about twice as large as expected, passed a hard limit in the proxy and crashed it across the network. The company first suspected an attack.
+
+      So one fast path is not enough. Classify changes by *what the worst version can do*. A drop rule for one customer, with an expiry time, may go
+      everywhere now. A file that every proxy must load goes to one city first, is checked for size, and the proxy must keep
+      the last good version if the new one is bad.
+real:
+  name: 7.3 terabits a second, May 2025
+  md: |
+    Cloudflare published an unusually detailed account of an earlier record. In mid-May 2025, a hosting provider that uses its
+    network protection received **37.4 terabytes in 45 seconds**, with a peak of 7.3 Tbps. About 99.996% was UDP flood. Traffic came from
+    5,433 networks, with 26,855 different source addresses a second on average. The servers found the fingerprint, shared it inside each data centre
+    and compiled it into eBPF drop rules, with no human action. Records do not last: 31.4 Tbps followed within the year, and
+    Cloudflare counted 935 attacks above 1 Tbps in the first half of 2026.
+numbers:
+  - { n: 31.4 Tbps / 35 s, what: "Cloudflare's largest published attack as of its report for the first half of 2026" }
+  - { n: 500 Tbps, what: "Cloudflare's external capacity, April 2026" }
+  - { n: "935", what: "attacks above 1 Tbps that Cloudflare counted in the first half of 2026" }
+  - { n: 201 million/s, what: "HTTP requests at the peak of Rapid Reset at Cloudflare, August 2023" }
+say: |
+  "I first ask which resource is running out: the link, packets per CPU, or the application. You cannot fix a full link at your own
+  end, so you need a larger network in front. Anycast gives you that. The same address is announced in hundreds of cities, so the botnet
+  is divided by routing. Then each server drops as early as possible, in the network driver, using fingerprints that a local daemon learns
+  from samples. That must be automatic, because the 31 terabit attack lasted 35 seconds. For HTTP attacks I limit the work started and
+  not the open connections, which is the lesson of Rapid Reset. Two weak points remain. If the origin's address is known, attackers go around the
+  shield. And the global rule system can itself cause an outage, so I roll out risky configuration in stages."
+traps:
+  - "Proposing autoscaling as DDoS protection. You pay to serve the attacker, and your link or your database fills up first."
+  - "Putting a CDN in front and leaving the origin's IP open. Old DNS records, mail servers and certificate logs reveal it."
+  - "Blocking countries or IP lists as the main plan. Bots are real homes in many countries, and UDP sources can be forged."
+  - "Giving one number for the size. State bits, packets or requests a second, because each needs a different defence."
+cards:
+  - { q: "Which three resources can a DDoS exhaust?", a: "The link (bits/s), CPU per packet (packets/s), and the application (requests/s)." }
+  - { q: "Why does a firewall on your own server fail against a flood larger than your link?", a: "The link is full before the packet reaches the firewall. It must be dropped upstream." }
+  - { q: "How does anycast help?", a: "Many sites announce the same address, so routing divides the bots between sites." }
+  - { q: "Why drop in XDP and not in iptables?", a: "XDP runs in the network driver, before the kernel allocates memory for the packet, so each drop is much cheaper." }
+  - { q: "What did HTTP/2 Rapid Reset bypass?", a: "The limit on open streams. Cancelled streams did not count, but the server had already started work." }
+  - { q: "What does a SYN cookie avoid?", a: "Storing state for a half-open connection. The needed data is encoded in the sequence number of the reply." }
+  - { q: "Which configuration should not go everywhere at once?", a: "Anything that every proxy must load and that can crash it. Stage it, check it, and keep the last good version." }
+links:
+  - { t: "Cloudflare: the 7.3 Tbps attack", u: "https://blog.cloudflare.com/defending-the-internet-how-cloudflare-blocked-a-monumental-7-3-tbps-ddos/" }
+  - { t: "Cloudflare: 500 Tbps of capacity", u: "https://blog.cloudflare.com/500-tbps-of-capacity/" }
+  - { t: "Cloudflare: technical breakdown of Rapid Reset", u: "https://blog.cloudflare.com/technical-breakdown-http2-rapid-reset-ddos-attack/" }
+games:
+  - id: attack-to-defence
+    type: match
+    title: The right tool for each flood
+    level: 4
+    prompt: "Match each attack to the defence that removes its advantage. Every defence is useful somewhere, but only one fits each attack."
+    pairs:
+      - { l: "Millions of connection openings with forged senders. No handshake is ever completed", r: "Reply with SYN cookies, so nothing is stored until the third packet" }
+      - { l: "Huge DNS answers that you never asked for", r: "Drop UDP with source port 53 at a network larger than yours, for hosts that send no DNS queries" }
+      - { l: "Requests that are opened and cancelled at once, inside a few HTTP/2 connections", r: "Count cancelled requests per connection, and close the ones that misbehave" }
+      - { l: "Clients that send one header byte every ten seconds and hold every worker", r: "Set a deadline for receiving the complete request headers" }
+      - { l: "The home page requested as `/?a=81723`, `/?a=55120` and so on. Each one misses the cache", r: "Leave unknown query parameters out of the cache key" }
+      - { l: "A little traffic to each of 256 neighbouring addresses. No single address looks unusual", r: "Measure and trigger on the whole address block" }
+      - { l: "DNS queries for random names such as `x7f3.shop.example`. They pass every resolver cache", r: "Answer \"no such name\" at the edge, from a full copy of the zone" }
+    decoys: ["Add more application servers behind the load balancer"]
+    why: "Each attack exploits one asymmetry: something that is cheap for the sender and expensive for you. Name the asymmetry, then make that step cheap or bounded. More servers leave the asymmetry in place."
+  - id: per-bot-rate
+    type: estimate
+    title: How hard does each bot push?
+    level: 4
+    prompt: |
+      In the May 2025 attack, 37.4 terabytes (use `37.4 × 10¹²` bytes) arrived in 45 seconds, from 26,855 different source addresses a second
+      on average. What did each source send, on average, in **megabits a second**?
+    calc: "37.4e12*8/45/26855/1e6"
+    answer: 247.6
+    unit: Mbps
+    within: 1.3
+    steps:
+      - "Bits: `37.4 × 10¹² × 8 = 299 × 10¹²`."
+      - "Average rate: `299 × 10¹² / 45 = 6.65 × 10¹²` bits a second, so 6.65 Tbps. That is close to the 7.3 Tbps peak."
+      - "Per source: `6.65 × 10¹² / 26,855 ≈ 248` million bits a second."
+    why: "About 250 Mbps is within reach of a good home fibre line or a small rented server. So a record attack does not need millions of devices or exotic hardware. It also shows why the attack must be spread out: 40 of these sources already fill a 10 Gbps link."
+    hint: "Watch the units: bytes to bits first."
+  - id: earliest-stage
+    type: sort
+    title: Where is the earliest place to decide?
+    level: 4
+    prompt: "Earlier is cheaper, but an early stage sees less. Put each decision at the **earliest** stage that has enough information to make it."
+    buckets: ["XDP, before the kernel", "TCP state on the server", "HTTP rules, after TLS", "The customer's application"]
+    items:
+      - { t: "Drop UDP packets with source port 123 and length 468", b: 0, why: "Everything needed is in the headers of this one packet." }
+      - { t: "Tell a real visitor's connection opening from one with a forged sender", b: 1, why: "One opening packet proves nothing. The sender must receive the reply and answer it, which is what a SYN cookie checks." }
+      - { t: "Allow each client five attempts a minute on `POST /login`", b: 2, why: "The method and path are encrypted until TLS is finished." }
+      - { t: "Stop a bot that puts scarce concert tickets into 3,000 baskets and never pays", b: 3, why: "Each request is a valid basket action. Only the application knows about stock, baskets and payments." }
+      - { t: "Close a connection that cancels almost every HTTP/2 request it opens", b: 2, why: "Cancel frames are inside the encrypted stream." }
+      - { t: "Reject a TCP packet that claims to belong to a connection nobody opened", b: 1, why: "The packet looks normal on its own. You need the list of existing connections." }
+      - { t: "Drop everything sent to TCP port 25 of a customer who only runs a website", b: 0, why: "Destination address and port are enough. No state is needed." }
+      - { t: "Notice that one paid account runs the most expensive report 400 times, from 400 addresses", b: 3, why: "The requests share an account and a cost, not a network pattern. The application must limit work per account." }
+    why: "A drop in the network driver costs very little. A drop in the application costs a TLS handshake, a session lookup and maybe a query. So move each rule as early as it can go, and no earlier: a rule that lacks information must guess, and guessing blocks customers."
+    hint: "For each line, ask: one packet, one connection, one readable request, or business knowledge?"
+  - id: find-fingerprint
+    type: code
+    title: Learn the drop rule from samples
+    level: 5
+    prompt: |
+      You have a sample of packets from the attack and a sample from the hour before. Each packet is a list of values, one for each name in
+      `fields`. A **fingerprint** fixes the values of one or more fields. It matches a packet if all of those fields are equal.
+
+      Return the best fingerprint as an object, for example `{ proto: 17, len: 468 }`. Consider only fingerprints that match at least
+      `minPct` percent of the attack sample. Then prefer, in this order:
+
+      1. the fewest matches in the normal sample
+      2. the most matches in the attack sample
+      3. the fewest fields
+
+      Return `null` if none qualifies. The tests contain no other ties. There are at most 6 fields.
+    fn: fingerprint
+    starter: |
+      function fingerprint(fields, attack, normal, minPct) {
+        // block everything that shares the first field: far too wide
+        return { [fields[0]]: attack[0][0] }
+      }
+    tests:
+      - { in: [[proto, dport, len], [[17, 53, 1400], [17, 80, 1400], [17, 443, 1400], [17, 9, 1400]], [[17, 443, 1200], [6, 443, 1400], [6, 443, 60], [17, 53, 80]], 90], out: { proto: 17, len: 1400 } }
+      - { in: [[proto, dport, len], [[17, 7, 100], [17, 7, 100], [17, 7, 100], [17, 8, 100]], [[17, 7, 500], [17, 9, 100]], 75], out: { dport: 7, len: 100 } }
+      - { in: [[proto, dport, len], [[17, 7, 100], [17, 7, 100], [17, 7, 100], [17, 8, 100]], [[17, 7, 500], [17, 9, 100]], 100], out: { len: 100 } }
+      - { in: [[proto, dport, len], [[1, 1, 1], [2, 2, 2]], [], 60], out: null }
+      - { in: [[proto, dport, len], [[6, 443, 60], [6, 443, 60]], [[6, 443, 60], [6, 443, 900]], 50], out: { len: 60 } }
+      - { in: [[proto, dport, len], [[17, 1, 5], [17, 2, 5], [17, 3, 6]], [], 60], out: { proto: 17 } }
+      - { in: [[sport, dport, len, ttl], [[123, 1001, 468, 54], [123, 1002, 468, 51], [123, 1003, 468, 54], [123, 1004, 468, 49], [123, 1005, 468, 54], [53, 1006, 512, 54]], [[123, 1001, 76, 54], [53, 1002, 468, 60], [443, 1003, 468, 54], [123, 1004, 76, 49]], 80], out: { sport: 123, len: 468 } }
+    solution: |
+      function fingerprint(fields, attack, normal, minPct) {
+        const matches = (list, idx, vals) => list.filter(p => idx.every((f, k) => p[f] === vals[k])).length
+        let best = null
+        for (let mask = 1; mask < 1 << fields.length; mask++) {
+          const idx = fields.map((_, i) => i).filter(i => mask >> i & 1)
+          const seen = new Set()
+          for (const p of attack) {
+            const vals = idx.map(i => p[i]), key = JSON.stringify(vals)
+            if (seen.has(key)) continue
+            seen.add(key)
+            const hit = matches(attack, idx, vals)
+            if (hit * 100 < minPct * attack.length) continue
+            const score = [matches(normal, idx, vals), -hit, idx.length]
+            const d = best ? score.map((s, i) => s - best.score[i]).find(x => x !== 0) : -1
+            if (d < 0) best = { score, rule: Object.fromEntries(idx.map((f, k) => [fields[f], vals[k]])) }
+          }
+        }
+        return best && best.rule
+      }
+    python: |
+      from collections import Counter
+
+      def fingerprint(fields, attack, normal, minPct):
+          best, rule = None, None
+          for mask in range(1, 1 << len(fields)):
+              idx = [i for i in range(len(fields)) if mask >> i & 1]
+              pick = lambda p: tuple(p[i] for i in idx)
+              bad, good = Counter(map(pick, attack)), Counter(map(pick, normal))
+              for vals, hit in bad.items():
+                  if hit * 100 < minPct * len(attack):
+                      continue
+                  score = (good[vals], -hit, len(idx))
+                  if best is None or score < best:
+                      best, rule = score, {fields[i]: v for i, v in zip(idx, vals)}
+          return rule
+    hints:
+      - "With at most 6 fields there are only 63 combinations of fields. You can try all of them."
+      - "For one combination, the only values worth trying are those that appear in the attack sample."
+      - "Count matches for each combination with a hash map, then compare the scores as a triple."
+    complexity: O(2^F × (A + N) × F) with hash maps, for F fields, A attack packets and N normal packets
+    say: |
+      "I try each subset of header fields and count the value combinations in the attack sample. I keep those that catch enough of the
+      attack, and choose the one that would have blocked the fewest normal packets an hour ago. That baseline is the
+      important part. Without it, the best rule is always the widest one, and it blocks real users. In production, packets arrive as a stream, so I
+      would replace exact counting with a heavy-hitters sketch and give each rule an expiry time."
+    why: "The test with `minPct` 75 and the one with 100 use the same packets and give different rules. Asking for the last 25% of the attack makes the rule wide enough to hit a normal user. That trade is a real product setting."
+  - id: rapid-reset
+    type: bug
+    title: The limit that never triggers
+    level: 5
+    lang: python
+    prompt: |
+      This HTTP/2 server allows 100 requests in progress for each connection. During an attack, a single connection keeps thousands of handlers
+      running, and the limit is never reached. Handlers run in threads, so a handler that has started cannot be interrupted.
+      Which line lets this happen?
+    code: |
+      class Connection:
+          LIMIT = 100
+
+          def __init__(self, pool):
+              self.pool = pool
+              self.busy = set()
+
+          def on_headers(self, stream_id, request):
+              if len(self.busy) >= self.LIMIT:
+                  return self.refuse(stream_id)
+              self.busy.add(stream_id)
+              job = self.pool.submit(handle, request)
+              job.add_done_callback(lambda _: self.on_done(stream_id))
+
+          def on_done(self, stream_id):
+              self.busy.discard(stream_id)
+              self.send_response(stream_id)
+
+          def on_reset(self, sid):
+              self.mark_unwanted(sid)
+              self.busy.discard(sid)
+    bug: "        self.busy.discard(sid)"
+    fix: |
+      In `on_reset`, keep the slot until the handler has really finished. `on_done` already releases it:
+      ```python
+      def on_reset(self, sid):
+          self.mark_unwanted(sid)            # skip the response, keep the slot
+          self.resets += 1
+          if self.resets > 100 and self.resets > self.completed / 2:
+              self.close_connection()
+      ```
+      Counting resets as well lets you close a connection that only cancels.
+    why: |
+      The client opens request 1 and cancels it. The slot is free again, but the thread is still working. The client repeats this as fast as it
+      can send. `busy` measures what the *client* still wants, while the threads pay for what the client *started*. This is the core of the
+      2023 Rapid Reset attack.
+    hint: "After a reset, who is still working?"
+  - id: around-the-shield
+    type: sim
+    title: "Incident: the shield shows green, and the shop is down"
+    level: 5
+    role: Engineer helping an online shop
+    prompt: "The shop sits behind a large DDoS protection network. It is down anyway. Get it back, and keep it back."
+    meters:
+      - { id: shop, label: Shop availability, start: 5 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "Visitors see errors that say the origin cannot be reached. The protection dashboard shows normal traffic and no attack. The origin's 1 Gbps link is 100% full. What do you check first?"
+        choices:
+          - { t: "Where the packets on the origin's link come from", to: s2, fx: { trust: 5 }, say: "Almost all of it is UDP, and none of it comes from the protection network. The attackers know the origin's real address." }
+          - { t: "Turn on the strictest challenge mode in the protection network", to: s1b, fx: { trust: -15 }, say: "The few real visitors now have to pass a test before they see the same error. The link is still full." }
+          - { t: "Add a firewall rule on the origin that drops all UDP", to: s1b, fx: { trust: -5 }, say: "The rule matches millions of packets, and nothing improves. They have already crossed the full link when it sees them." }
+      s1b:
+        text: "The link is still full and ten minutes have passed. The owner asks, \"Are we not paying to be protected from exactly this?\""
+        choices:
+          - { t: "Say that the traffic may be going around the protection, and check the source addresses", to: s2, fx: { trust: 10 }, say: "You are right. The packets go straight to the origin's own address." }
+          - { t: "Move the origin to a server with twice the CPU", to: s1c, fx: { trust: -20 }, say: "CPU was at 6%. The new server has the same network, and its link is full a minute later." }
+      s1c:
+        text: "25 minutes down. The hosting provider calls: 40 Gbps is arriving for your single 1 Gbps server."
+        choices:
+          - { t: "Ask where it comes from, and compare that with the protection network's address ranges", to: s2, fx: { trust: 5 }, say: "None of it matches. It is direct traffic to the origin." }
+          - { t: "Agree when they offer to discard all traffic to that address until tomorrow", to: hole, fx: { shop: -5, trust: -30 }, say: "The provider's network is safe. Your shop is not reachable for anyone, including the protection network." }
+      s2:
+        text: "40 Gbps arrives at a 1 Gbps link, sent directly to the origin's address. What stops it?"
+        choices:
+          - { t: "Ask the hosting provider to drop, in its own network, everything for this address except the protection network's ranges", to: s3, fx: { shop: 75, trust: 10 }, say: "It takes effect in four minutes, on their side, where the pipe is large enough. Orders start again." }
+          - { t: "Get a new IP address and update the shop's record in the protection network", to: s3b, fx: { shop: 60, trust: 5 }, say: "The flood continues to hit the old address, and the shop is back. The attackers will look for the new one." }
+          - { t: "Rent a 10 Gbps link for the origin", to: s2b, fx: { trust: -20 }, say: "It would take days, and 40 Gbps would fill it just the same." }
+      s2b:
+        text: "The provider asks whether you want help from their network team in the meantime."
+        choices:
+          - { t: "Yes: drop everything for this address except the protection network's ranges", to: s3, fx: { shop: 70, trust: 5 }, say: "Four minutes later the link is quiet." }
+          - { t: "Yes: discard all traffic to this address", to: hole, fx: { trust: -30 }, say: "The attack stops hurting them. The shop is completely offline, which is what the attackers wanted." }
+      s3b:
+        text: "The shop is up on a new address. Two hours later, the flood finds it again. A DNS record `ftp.shop.example` points straight at the new server. What now?"
+        choices:
+          - { t: "Connect the origin through an outbound tunnel, close all inbound ports, remove the revealing records, and take a new address", to: win, fx: { shop: 25, trust: 10 }, say: "Now there is no open door to find, even if somebody learns the address." }
+          - { t: "Change the address again and delete that one record", to: loop, fx: { shop: -20, trust: -25 }, say: "The next order confirmation email contains the new address in its headers." }
+      s3:
+        text: "Stable. The owner asks how the attackers got the address, and whether it can happen again. What do you do?"
+        choices:
+          - { t: "Search for leaks (old DNS records, email headers, certificate logs), take a new address, and connect the origin through an outbound tunnel only", to: win, fx: { shop: 20, trust: 20 }, say: "You find `ftp.shop.example`, from 2019. Then you show the owner that the origin no longer accepts any inbound connection." }
+          - { t: "Keep the provider's filter and call it finished", to: rented, fx: { trust: -10 }, say: "It works, as long as nobody at the provider removes a rule that has no owner and no expiry date." }
+      win: { text: "You asked *which* resource was full, dropped the flood where the pipe was large enough, and then removed the way around the shield. Now all traffic must pass through the protection that the client pays for.", end: win }
+      rented: { text: "The shop is up, but it depends on a manual rule at another company, and the address is still known. This is mitigation without a fix.", end: partial }
+      loop: { text: "You are changing the locks while the key is printed on every receipt. An address is not a secret that you can keep for long.", end: fail }
+      hole: { text: "Discarding all traffic protects the provider and finishes the attacker's work. It is the last resort, for when other customers are suffering.", end: fail }
+    why: "Green dashboard, dead origin: suspect a path around the shield. A full link can only be fixed upstream. And a hidden address is weak protection. An origin that accepts no inbound connections is strong protection."

@@ -1,0 +1,328 @@
+id: sd-search-autocomplete
+track: system-design
+title: Design search and autocomplete
+minutes: 45
+hook: |
+  A shopper types "wirless hedphones". Your box suggests nothing. She presses Enter, and the first result is a **headphone
+  stand**. The product team says "search is slow and bad". Those are two different systems with two different clocks. One must
+  answer after every key press. The other must find, rank and filter 50 million documents. If you design them as one system, both fail.
+predict:
+  q: |
+    A search is sent to 100 shards at once, and it must wait for all of them. Each shard answers in 10 ms, except for 1 request
+    in 100, which takes a full second. What share of searches takes about a second?
+  a: |
+    About **63 percent**. All 100 shards are fast with probability `0.99^100 = 0.37`. So a one-in-a-hundred problem on a shard
+    becomes the *normal* experience for users. This example is from Google's 2013 article *The Tail at Scale*.
+layers:
+  child: |
+    At the back of a big book there is a list: each word, and the pages where it appears. To find "whales", you do not read the
+    book. You look at the list. Autocomplete is a friend who has seen everybody's questions, and finishes your sentence.
+  client: |
+    There are two parts. While people type, we show popular searches that we prepared in advance, so it feels instant.
+    When they press Enter, we look in an index, like the one at the back of a book. Then we put the most useful results first,
+    and show only what that person is allowed to see.
+  engineer: |
+    Autocomplete is a precomputed top-k lookup by prefix, served from memory and cached at the edge. Search is an inverted index, sharded
+    by document, with scatter-gather queries: cheap retrieval first, then reranking of a few hundred candidates. The index is a
+    derived copy, fed by change events, and it must be rebuildable without downtime.
+diagram:
+  caption: Two read paths with different clocks, and one write path that feeds both
+  nodes:
+    - { id: user, label: Shopper, x: 0, y: 1, kind: actor }
+    - { id: sug, label: Suggest service, sub: prefix to top 10, x: 1, y: 0, kind: service }
+    - { id: search, label: Search service, x: 1, y: 2, kind: service }
+    - { id: shards, label: Index shards, sub: inverted index, x: 2, y: 2, kind: store }
+    - { id: rank, label: Reranker, sub: top 300 only, x: 1, y: 4, kind: compute }
+    - { id: logs, label: Query log, x: 3, y: 0, kind: queue }
+    - { id: db, label: Product database, x: 4, y: 2, kind: store }
+    - { id: cdc, label: Change events, x: 3, y: 2, kind: queue }
+  edges:
+    - { from: user, to: sug, label: each key press }
+    - { from: user, to: search, label: Enter }
+    - { from: search, to: shards, label: scatter-gather }
+    - { from: search, to: rank, label: best 300 }
+    - { from: logs, to: sug, label: hourly top-k, dashed: true }
+    - { from: db, to: cdc }
+    - { from: cdc, to: shards, label: upsert by version }
+  steps:
+    - { focus: [user, sug], say: "While she types, the browser asks for suggestions. The answer was computed earlier, so this is one memory lookup." }
+    - { focus: [user, search], say: "Enter starts the expensive path. The query is cleaned, corrected and expanded with synonyms." }
+    - { focus: [search, shards], say: "Every shard holds part of the documents. Each returns its own best matches, and the service merges them." }
+    - { focus: [search, rank], say: "Only about 300 candidates reach the slow, clever ranking model." }
+    - { focus: [db, cdc, shards], say: "The database stays the source of truth. Changes flow to the index within seconds, and old versions are ignored." }
+    - { focus: [logs, sug], say: "What people searched for becomes tomorrow's suggestions, after filtering out rare and harmful text." }
+sections:
+  - h: Two systems, two clocks
+    md: |
+      | | Autocomplete | Search |
+      |---|---|---|
+      | Input | A prefix, after each key press | A full query |
+      | Time budget | Under 100 ms, including the network | A few hundred ms |
+      | Work per request | Look up a prepared list | Match, score, filter, rank |
+      | Size of data | Millions of popular queries | Every document |
+      | If it fails | Show nothing. Nobody notices | Shopping stops |
+
+      The last row matters. Autocomplete must be able to fail silently. Never let it share a thread pool or a cluster with search.
+  - h: Autocomplete is a precomputation problem
+    md: |
+      The obvious answer is a trie: walk to the prefix, collect everything below it, sort by popularity. The walk is cheap.
+      The collecting is not, because below `s` there may be a million queries. So **store the top 10 at each node**, or build a flat map
+      `prefix → top 10` and drop the trie. Reads become one lookup.
+
+      - **Popularity decays.** Score each query as a sum of hourly counts, where older hours count less. Otherwise last year's news always wins.
+      - **Trends need a fast path.** Merge the hourly batch list with a small list of the last few minutes.
+      - **Privacy.** Suggest a query only if enough *different* people have typed it. Someone will paste a password into your box.
+      - **Fewer requests.** Wait about 100 ms after the last key press before asking, and cache short prefixes at the edge.
+        There are only 676 two-letter prefixes in English.
+      - **Typing order is not arrival order.** The browser must ignore an answer that belongs to an older key press.
+  - h: The inverted index, and why it is fast
+    md: |
+      The index maps each **term** to a sorted list of document ids. For "wireless headphones", the engine intersects two sorted lists.
+      It uses skip data to jump over ids that cannot match, and never opens most documents.
+
+      Text is changed into terms by an **analyzer**: lower case, remove accents, reduce "running" to "run". Use the matching analysis at index
+      time and at query time. If they differ, documents exist and can never be found.
+
+      Scoring usually starts with **BM25**. A rare word counts more than a common one. A second mention adds less than the first.
+      A match in a short field counts more than one in a long field.
+
+      Typos are handled with a small edit distance, usually 1 or 2, and only for longer words. For `cat`, a distance of 1
+      matches `car`, `hat` and `can`, which is noise.
+  - h: Shard by document, then fight the tail
+    md: |
+      If you shard by term, one machine owns every request for "phone". So engines shard by **document**. Each query then goes to all shards.
+      That makes the slowest shard your latency.
+
+      1. **Fewer, larger shards.** Elastic's guidance is that 10 to 50 GB per shard works well for many cases. A thousand tiny shards make each query a
+         thousand small queries.
+      2. **Hedge.** If a shard has not answered by its 95th percentile, ask its replica too, and use the first answer.
+      3. **Partial results.** After a deadline, answer with 39 of 40 shards, and record it.
+      4. **Route when you can.** If each user searches only one tenant's data, send a tenant's documents and queries to one shard.
+
+      Then rank in stages. Each shard returns cheap top matches. A learned model or an embedding model reorders only the best few
+      hundred. Business signals such as stock and margin come last, and with limits.
+    reveal:
+      q: Why is page 1,000 of the results so expensive?
+      a: |
+        With 10 results per page, results 9,991 to 10,000 could all be on one shard. So **each** shard must return its best 10,000, and the service must
+        merge all of them. With 40 shards, that is 400,000 entries for 10 results. Use a cursor that says "after this score and id"
+        instead of an offset, or limit how deep people can go.
+  - h: Freshness, permissions and rebuilding
+    md: |
+      The index is a copy. Feed it from the database's change stream, not with a second write in the request handler, because that write can fail
+      alone. Carry a **version** on each document, so a late old event cannot overwrite a newer one.
+
+      **Permissions** must be part of the query. If you fetch 10 results and then remove the 8 that the user may not see, the page is empty,
+      and the result count leaks that secret documents exist.
+
+      Analyzer changes need a full rebuild. Build a second index beside the first, let it catch up, compare quality, then move an **alias**
+      from old to new in one step. Keep the old index until you trust the new one.
+
+      Finally, say how you know that results are *good*. Collect 200 real queries with judged results, measure NDCG at 10, and watch the
+      share of searches with no result or no click.
+real:
+  name: Facebook's typeahead
+  md: |
+    In a 2010 engineering post, *The Life of a Typeahead Query*, Facebook described its search box. The team found that spending more
+    than **100 ms** to retrieve a result makes the typeahead "stutter". The box had to rank friends, pages and apps
+    together after each key press. Before launch, they changed the old search box to send a hidden query on **every keystroke**.
+    That gave them real load and real latency, before any user could see the new system.
+numbers:
+  - { n: "100 ms", what: "above this, Facebook's team saw the typeahead stutter (2010)" }
+  - { n: "63%", what: "searches that hit a 1-in-100 slow shard, when all 100 shards must answer" }
+  - { n: "10–50 GB", what: "shard size that works well for many cases, in Elastic's guidance" }
+  - { n: "shards × (from + size)", what: "entries to merge for one page with offset paging" }
+say: |
+  "I would split this into two systems. Autocomplete is a precomputed prefix to top-ten map, in memory, updated hourly with a small
+  trending overlay, and it can fail silently. Search is an inverted index sharded by document. A query goes to all shards, so the
+  slowest one sets the latency. I keep shards few and large, hedge to replicas and accept partial results after a deadline. BM25 finds
+  candidates and a model reranks the best few hundred. The index is fed by change events with versions, and permissions are a filter inside
+  the query. I rebuild behind an alias, and I judge changes on a fixed set of real queries."
+traps:
+  - "Walking the subtree of a trie on each key press. The first letter is the most common request and the most expensive walk."
+  - "Filtering by permission after fetching the page. Pages come back half empty, and counts leak."
+  - "Adding shards to make queries faster. Beyond a point, more fan-out makes the tail worse."
+  - "Writing to the database and the index in the same handler. One day only one of the writes succeeds."
+  - "Saying \"use vector search\" for everything. Exact part numbers and names need term matching."
+cards:
+  - { q: "Why store the top 10 at each prefix, instead of sorting at read time?", a: "Short prefixes have a huge subtree and the most traffic. Precomputing turns the walk into one lookup." }
+  - { q: "Why shard a search index by document, not by term?", a: "Popular terms would overload one node, and multi-word queries would move large lists between nodes." }
+  - { q: "How does fan-out change tail latency?", a: "P(any shard slow) = 1 − (1 − p)^n. With p = 1% and 100 shards, that is 63%." }
+  - { q: "Why is deep offset paging expensive?", a: "Every shard must return from + size entries, because all of them could be on one shard." }
+  - { q: "Where must permission filters run?", a: "Inside the query, so that ranking, page size and counts include only visible documents." }
+  - { q: "How do you change an analyzer without downtime?", a: "Build a new index, backfill, replay changes, compare quality, then switch the alias in one step." }
+  - { q: "What two effects does BM25 add to counting words?", a: "Repeated mentions add less and less, and matches in short fields count more. Rare terms also weigh more." }
+links:
+  - { t: "Facebook: The Life of a Typeahead Query", u: "https://engineering.fb.com/2010/05/17/web/the-life-of-a-typeahead-query/" }
+  - { t: "Elastic: Size your shards", u: "https://www.elastic.co/docs/deploy-manage/production-guidance/optimize-performance/size-shards" }
+games:
+  - id: search-symptoms
+    type: match
+    title: Diagnose the search complaint
+    level: 4
+    prompt: "Match each complaint to the most likely cause. Two causes are not used."
+    pairs:
+      - { l: "Page 1 takes 40 ms. Page 900 takes 6 seconds and a lot of memory", r: "Each shard returns every result up to the requested offset" }
+      - { l: "A document is in the index, but no query for any word in it finds it", r: "Index-time and query-time analysis produce different terms" }
+      - { l: "A user with few permissions sees two results on a page of ten", r: "Access rules are applied after the page is fetched" }
+      - { l: "A price went from $10 to $12, and minutes later search shows $10 again", r: "A late change event was applied without a version check" }
+      - { l: "Every shard has a good median and p99, but most searches are slow", r: "Each query waits for the slowest of very many shards" }
+      - { l: "Last year's festival is still the first suggestion for `f`", r: "Popularity counts never decay" }
+    decoys: ["The Bloom filter has too many false positives", "The vector index has too few dimensions"]
+    why: "Each symptom points to one stage: merging, analysis, filtering, ingestion, fan-out or aggregation. Naming the stage first is how you stay calm in a debugging round."
+  - id: tail-budget
+    type: estimate
+    title: What a hedged request buys you
+    level: 5
+    prompt: |
+      A query must wait for all **40 shards**. The product owner accepts that at most **5 percent of searches** are slow. Each shard has two replicas.
+      You **hedge**: if the first replica is late, you ask the second, so a shard is slow only when **both** replicas are slow. Assume that replicas are slow independently.
+
+      What is the largest **percentage** of slow answers that a single replica may have?
+    calc: "Math.sqrt(1-Math.pow(1-0.05,1/40))*100"
+    answer: 3.58
+    unit: percent
+    within: 1.15
+    steps:
+      - "All 40 shards must be fast, with a probability of at least 0.95: `(1 − s)^40 = 0.95`."
+      - "So one shard may be slow with `s = 1 − 0.95^(1/40) = 0.00128`, or 0.128 percent. The shortcut `0.05 / 40` gives almost the same."
+      - "With hedging, a shard is slow only if both replicas are: `s = p × p`."
+      - "`p = √0.00128 = 0.0358`, or 3.58 percent."
+    why: "Without hedging, each server must hold the limit at p99.87. With it, p96.4 is enough, which ordinary servers can reach. Say the weak point too: replicas are **not** independent when the query itself is expensive, or when both are overloaded."
+    hint: "First find how often one *shard* may be slow. Then ask what must happen for a hedged shard to be slow."
+  - id: stale-suggestions
+    type: bug
+    title: Suggestions for something she already deleted
+    level: 4
+    lang: typescript
+    prompt: |
+      On slow mobile networks, the box sometimes shows suggestions for "wir" after the shopper has typed "wireless m". The author added a
+      sequence number to prevent this, but it does not work. Which line is wrong?
+    code: |
+      let seq = 0
+
+      async function onInput(text: string) {
+        seq += 1
+        const res = await fetch(`/suggest?q=${encodeURIComponent(text)}`)
+        const mine = seq
+        const items: string[] = await res.json()
+        if (mine !== seq) return
+        render(items)
+      }
+    bug: "  const mine = seq"
+    fix: |
+      Remember the number **before** the first `await`:
+      ```ts
+      const mine = ++seq
+      const res = await fetch(...)
+      ```
+      Also cancel the older request with an `AbortController`, so that it does not use the slow network.
+    why: |
+      While `fetch` waits, newer key presses raise `seq`. The old call then wakes up and copies the *newest* number, so the check passes and the
+      old answer is shown. Values that identify a request must be captured synchronously, when the request starts.
+    hint: "What is the value of `seq` when an old request finally gets its response?"
+  - id: rebuild-index
+    type: order
+    title: Change the analyzer with no downtime
+    level: 4
+    prompt: "You must add accent handling to a live index of 50 million documents that receives constant updates. Order the steps. Test only on complete data."
+    items:
+      - "Create index v2 with the new analyzer, while alias `products` still points to v1"
+      - "Record the current position in the change stream"
+      - "Bulk-load a database snapshot, taken after that position, into v2"
+      - "Replay changes into v2 from the recorded position, ignoring older versions, until it has caught up"
+      - "Run the judged query set on both indexes, and compare quality and latency"
+      - "Move the alias from v1 to v2 in one atomic operation"
+      - "Stop feeding v1 and delete it, after the rollback period"
+    why: "If you record the position *before* the snapshot, some changes are replayed twice, which versions make harmless. If you record it after, changes made in between are lost for ever. v1 keeps receiving changes until the end, so that rollback is one alias move."
+    hint: "Which mistake is safe: replaying a change twice, or missing it?"
+  - id: fuzzy-suggest
+    type: code
+    title: Suggest even when the typing is wrong
+    level: 5
+    fn: suggest
+    prompt: |
+      Write `suggest(typed, catalog, k)`. Each catalog entry is `[text, score]`, with unique texts.
+
+      The distance of an entry is the smallest edit distance between `typed` and **any prefix** of its text, including the empty prefix. An edit inserts,
+      deletes or replaces one character. Keep an entry if its distance is at most 1. If `typed` has fewer than 3 characters, keep only distance 0.
+
+      Order by distance, then higher score, then text alphabetically. Return the first `k` texts.
+    starter: |
+      function suggest(typed, catalog, k) {
+        return catalog
+          .filter(([text]) => text.startsWith(typed))
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, k)
+          .map(([text]) => text)
+      }
+    tests:
+      - { in: ["head", [["headphones", 50], ["heater", 90], ["headband", 70], ["lamp", 99]], 3], out: ["headband", "headphones", "heater"] }
+      - { in: ["hed", [["headphones", 50], ["hedge", 5], ["lamp", 99]], 5], out: ["hedge", "headphones"] }
+      - { in: ["he", [["heater", 1], ["hat", 100]], 5], out: ["heater"] }
+      - { in: ["wirl", [["wireless mouse", 10], ["wire", 40], ["whirlpool", 20], ["wall", 90]], 10], out: ["wire", "whirlpool", "wireless mouse"] }
+      - { in: ["cat", [["at", 5], ["ca", 5], ["cats", 1], ["dog", 9]], 10], out: ["cats", "at", "ca"] }
+      - { in: ["", [["b", 1], ["a", 1], ["c", 2]], 2], out: ["c", "a"] }
+      - { in: ["phone", [], 3], out: [] }
+      - { in: ["hpone", [["phone", 9], ["hone", 3], ["phones", 8]], 5], out: ["hone"] }
+    solution: |
+      function suggest(typed, catalog, k) {
+        const max = typed.length < 3 ? 0 : 1
+        const distance = text => {
+          let row = Array.from({ length: text.length + 1 }, (_, j) => j)
+          for (let i = 1; i <= typed.length; i++) {
+            const next = [i]
+            for (let j = 1; j <= text.length; j++)
+              next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (typed[i - 1] === text[j - 1] ? 0 : 1))
+            row = next
+          }
+          return Math.min(...row)
+        }
+        return catalog
+          .map(([text, score]) => ({ text, score, d: distance(text) }))
+          .filter(x => x.d <= max)
+          .sort((a, b) => a.d - b.d || b.score - a.score || (a.text < b.text ? -1 : 1))
+          .slice(0, k)
+          .map(x => x.text)
+      }
+    python: |
+      def suggest(typed, catalog, k):
+          limit = 0 if len(typed) < 3 else 1
+          def distance(text):
+              row = list(range(len(text) + 1))
+              for i, c in enumerate(typed, 1):
+                  nxt = [i]
+                  for j, d in enumerate(text, 1):
+                      nxt.append(min(row[j] + 1, nxt[j - 1] + 1, row[j - 1] + (c != d)))
+                  row = nxt
+              return min(row)
+          found = [(distance(t), -s, t) for t, s in catalog]
+          return [t for d, _, t in sorted(x for x in found if x[0] <= limit)[:k]]
+    hints:
+      - "Start with the normal edit-distance table, with `typed` as rows and the text as columns."
+      - "The last row holds the distance between all of `typed` and each prefix of the text. You already have what you need."
+      - "The answer for one entry is the minimum of the last row, not its last cell."
+    complexity: "O(C × m × n) for C entries, with m typed characters and texts of length n"
+    say: "The last row of the edit-distance table gives the distance to every prefix, so I take its minimum. That is the whole trick. This scans the catalog, which is fine for thousands of entries. For millions, I would walk a trie and carry one table row per node, and stop as soon as the row's minimum is above the limit. Then whole subtrees are skipped."
+    why: "Comparing with the whole text would punish long suggestions for letters that the user has not typed yet. Taking the minimum of the last row removes that penalty. Swapped letters, as in `hpone`, cost two edits here. Damerau's variant counts a swap as one."
+  - id: explain-relevance
+    type: explain
+    title: "\"Just make the search smarter with AI\""
+    level: 5
+    audience: "A retail client's head of e-commerce, who has seen a vector search demo"
+    seconds: 90
+    prompt: "She says: \"Our search is terrible. A vendor says vector search will fix it. Can we switch next week?\" Answer out loud."
+    rubric:
+      - "Asks for, or names, specific failing searches before agreeing to a solution"
+      - "Explains one thing that meaning-based search does well, and one that it does badly, with a shopping example"
+      - "Proposes a measurement on real queries before and after"
+      - "Offers a small first step with a time limit"
+      - "Uses no unexplained technical terms"
+    model: |
+      "Maybe, and we can find out quickly. First, could your team send me the hundred searches that lose you the most sales? Bad searches come in kinds.
+      If people type 'something warm for the garden', a system that understands meaning helps a lot. If they type a part number,
+      such as 'HX-4410', it can be worse, because it finds things that are *similar*, and they want exactly that one. Others fail because the
+      product data is wrong, and no search engine can fix that. So this is my suggestion. This week we score today's results on those hundred searches. Next week
+      we test both kinds of search together on the same list. If the score rises, we give it to five percent of visitors and watch
+      sales. You will decide with numbers from your own shop, not from a demo."
+    why: "You turned a tool request into a measured decision without saying no. Hybrid search is often the result, but the client should see why."

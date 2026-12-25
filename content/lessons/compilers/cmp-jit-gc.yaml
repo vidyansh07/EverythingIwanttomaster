@@ -1,0 +1,347 @@
+id: cmp-jit-gc
+track: compilers
+title: JITs, garbage collectors and V8
+minutes: 35
+hook: |
+  A Node service passes every benchmark at 4 ms. After each deploy the first thousand requests take 25 ms. Every few minutes one unlucky
+  request takes 180 ms. Every nine hours a pod is killed for using too much memory. **Nobody wrote slow code.** All three
+  come from the machinery under the code: a compiler that is still learning, and a cleaner that needs the
+  room to itself for a moment.
+predict:
+  q: |
+    `function area(b) { return b.w * b.h }` has been called 100,000 times, always with objects made the same way. Then
+    someone passes `{ h: 2, w: 3 }`, with the same two fields in the other order. Why might a JavaScript engine care?
+  a: |
+    The engine learned *where* `w` and `h` sit in memory for the objects it has seen, and may have compiled code that reads those exact
+    places. An object built in another order has another layout. The fast code checks the layout, the check fails, and the engine must go the
+    slow way or throw that code away.
+layers:
+  child: |
+    A new cook reads the recipe at each step. After fifty pancakes, the cook works from memory and is very fast. If you suddenly ask for
+    a waffle, the cook has to open the book again. Meanwhile someone clears the dirty plates. If they clear everything at once,
+    cooking stops for a minute.
+  client: |
+    Your service gets faster in the first minutes after a restart, because the system learns which parts are used most. It also cleans its own memory,
+    which can cause short pauses. We warm up new servers before customers reach them, and watch how much memory remains *after* cleaning, because that
+    shows a leak hours before it hurts anyone.
+  engineer: |
+    A JIT compiles hot code speculatively from type feedback, and guards each assumption with a check that falls back to the interpreter.
+    A tracing collector frees what is unreachable from the roots. Its cost follows the live data for copying and marking, and its frequency follows the allocation rate
+    divided by the free space.
+diagram:
+  caption: "V8: code climbs through tiers, and falls back when a guess was wrong"
+  nodes:
+    - { id: src, label: JavaScript, x: 0, y: 1, kind: actor }
+    - { id: ign, label: Ignition, sub: bytecode interpreter, x: 1, y: 1, kind: compute }
+    - { id: spark, label: Sparkplug, sub: "baseline, no guesses", x: 2, y: 1, kind: compute }
+    - { id: mag, label: Maglev, sub: quick optimiser, x: 3, y: 1, kind: compute }
+    - { id: turbo, label: TurboFan, sub: full optimiser, x: 4, y: 1, kind: compute }
+    - { id: fb, label: Type feedback, sub: shapes seen per site, x: 2, y: 0, kind: store }
+    - { id: deopt, label: Deoptimise, x: 2, y: 3, kind: queue }
+  edges:
+    - { from: src, to: ign, label: parse }
+    - { from: ign, to: spark, label: warm }
+    - { from: spark, to: mag, label: hot }
+    - { from: mag, to: turbo, label: very hot }
+    - { from: ign, to: fb, label: records }
+    - { from: fb, to: mag, label: guides }
+    - { from: turbo, to: deopt, label: a guard failed, dashed: true }
+    - { from: deopt, to: ign, dashed: true }
+  steps:
+    - { focus: [src, ign], say: "Every function starts in the **Ignition** interpreter. Start-up is quick because little is compiled." }
+    - { focus: [ign, fb], say: "While it runs, each operation records what it saw: small integers here, objects of this shape there." }
+    - { focus: [spark], say: "**Sparkplug** translates bytecode straight to machine code, with no optimisation. It removes the interpreter's overhead." }
+    - { focus: [fb, mag, turbo], say: "**Maglev**, then **TurboFan**, use the feedback to guess types and remove checks. Better code costs more compile time." }
+    - { focus: [turbo, deopt, ign], say: "Each guess has a guard. If one fails, V8 rebuilds the interpreter's state and continues there. The answer is still right, only slower." }
+sections:
+  - h: Why a JIT can beat an ahead-of-time compiler
+    md: |
+      A **just-in-time** compiler works while the program runs. That costs time and memory, but it knows things no static compiler can: which branch
+      is taken, which class really arrives, which function is called a million times.
+
+      It turns this into **speculation**. Feedback says that `a + b` has always been two small integers, so it emits one machine add with a check. A static
+      JavaScript compiler would have to support strings, floats, `null` and objects with `valueOf` in the same place.
+
+      Tiers exist because compiling is an investment. Nobody should spend 5 ms optimising a function that runs once.
+  - h: Shapes and inline caches
+    md: |
+      A JavaScript object looks like a dictionary. V8 gives objects that were built the same way a shared **hidden class** (V8 calls it a *map*), which
+      stores "`w` is at offset 12". Each property access has an **inline cache** that remembers the shapes it met.
+
+      | State | Shapes seen here | Cost of access |
+      |---|---|---|
+      | Monomorphic | 1 | One check, one load |
+      | Polymorphic | 2 to 4 | A few checks |
+      | Megamorphic | More than 4 | A lookup in a shared table, and little chance to inline |
+
+      Two habits follow. Set all fields in the constructor, in one order. Do not `delete` fields from hot objects, because it can turn them into slow
+      dictionaries.
+  - h: Garbage collection by cost
+    md: |
+      "Garbage" means **unreachable from the roots**: globals, stacks and registers. It does not mean "unused". A forgotten listener keeps its data
+      reachable forever, so a garbage-collected program can still leak.
+
+      | Collector | Work is proportional to | Weak point |
+      |---|---|---|
+      | Reference counting | Each pointer write | Misses cycles; the counts cost CPU |
+      | Mark-sweep | Live objects, plus a heap sweep | Leaves holes (fragmentation) |
+      | Copying | **Live** objects only | Needs spare space to copy into |
+      | Generational | Mostly the live *young* objects | Needs a barrier on pointer writes |
+
+      Generational collection rests on one observation: most objects die young. V8 allocates in a small young space and copies out the few survivors. Dead
+      objects cost nothing to collect. An object that survives twice moves to the old generation.
+    reveal:
+      q: The young collection does not scan the old generation. How does it avoid freeing a young object that only an old object points to?
+      a: |
+        With a **write barrier**: a few extra instructions on each pointer store. If an old object starts to point at a young one, its location is
+        recorded in a *remembered set*, and those locations are treated as extra roots.
+  - h: Pauses, throughput, memory. Choose two
+    md: |
+      **Stop-the-world** collectors are efficient and cause pauses. **Concurrent** collectors, such as Go's or Java's ZGC, mark while the program runs. They
+      pay with barriers and extra CPU. If the program allocates faster than the collector frees, it must be slowed down or stopped.
+
+      The strongest tool is boring: **allocate less**. The second strongest is more free memory, because collection frequency is about
+      `allocation rate ÷ free space`.
+
+      So "which collector is best?" has no answer without a workload. A nightly batch job wants throughput and does not care about a one-second pause. A trading screen or an
+      API with a strict p99 wants short pauses, and gladly pays 10 percent more CPU for them.
+
+      In a container, tell the runtime about its limit. Memory outside the managed heap (buffers, thread stacks, compiled code) also counts toward
+      the limit, and this is why a pod dies while the heap graph looks healthy.
+  - h: Where Python stands
+    md: |
+      CPython frees most objects at once by reference counting, and uses a tracing collector only for cycles. It specialises hot bytecode while it
+      runs. Python 3.15, released in October 2026, still marks its JIT as experimental, and the project's release pages report a gain of 7 to 8 percent on x86-64 Linux
+      as a geometric mean. Heavy numeric Python is fast because NumPy or PyTorch leaves Python, not because of the JIT.
+real:
+  name: Discord's two-minute spikes
+  md: |
+    Discord's Read States service tracks what each user has read. The Go version kept millions of entries in a large in-memory cache. Go
+    forces a collection at least every two minutes, and each one had to scan the **live** cache, although little of it was garbage. Latency
+    spiked every two minutes. In 2020 the team described rewriting the service in Rust, which frees an entry the moment it is evicted, and the spikes
+    were gone. They ran an old Go version even then, and Go's collector has improved a lot since. The lesson is not "Go is slow". It is that **a
+    huge live heap is a tracing collector's worst case**.
+numbers:
+  - { n: "4", what: "shapes a V8 inline cache handles before it becomes megamorphic" }
+  - { n: "2 minutes", what: "longest time Go waits before it forces a collection" }
+  - { n: "7-8%", what: "speed-up from CPython's experimental JIT on x86-64 Linux (Python 3.15 release pages, 2026)" }
+  - { n: allocation rate ÷ free space, what: roughly how often a collection runs }
+say: |
+  "V8 starts in an interpreter, records the types it sees, and compiles hot functions with guesses based on them. Each guess has a guard, and
+  if one fails it deoptimises back to the interpreter. So I keep object shapes stable in hot paths and warm up new servers. For
+  memory, a tracing collector's cost follows the live data, and its frequency follows allocation rate over free space. If I see pauses, I first cut
+  allocation. If memory after a full collection keeps rising, that is a leak: something is still reachable. And if the
+  process grows while the heap is flat, I look outside the heap, at buffers."
+traps:
+  - "Saying \"JavaScript has a garbage collector, so it cannot leak\". Reachable is not the same as useful."
+  - "Judging a leak from the top of the sawtooth. Look at the level **after** each full collection."
+  - "Raising the memory limit as the fix for a leak. It changes when the crash comes, not whether."
+  - "Benchmarking a JIT without a warm-up, or with a single shape that production never has."
+cards:
+  - { q: "What is a deoptimisation?", a: "A guard on a guess fails, so the engine leaves the optimised code and continues in a lower tier with the same state." }
+  - { q: "What is a hidden class?", a: "A shared description of an object's layout: which property is at which offset." }
+  - { q: "Why are short-lived objects cheap in a generational collector?", a: "A copying young collection touches only survivors. Dead objects cost nothing." }
+  - { q: "What does a write barrier protect?", a: "Pointers created outside the collector's view, such as old-to-young, so that a live object is not freed." }
+  - { q: "Heap is flat, but process memory climbs. Where do you look?", a: "Outside the managed heap: buffers, native libraries, thread stacks, fragmentation." }
+  - { q: "Which measurement shows a leak?", a: "Heap size after each full collection, over time. A rising floor is a leak." }
+  - { q: "What are a collector's three competing goals?", a: "Short pauses, high throughput and low memory use." }
+links:
+  - { t: "Discord: Why Discord is switching from Go to Rust", u: "https://discord.com/blog/why-discord-is-switching-from-go-to-rust" }
+  - { t: "V8 blog: Maglev, V8's fastest optimizing JIT", u: "https://v8.dev/blog/maglev" }
+  - { t: "V8 blog: Trash talk, the Orinoco garbage collector", u: "https://v8.dev/blog/trash-talk" }
+games:
+  - id: which-machinery
+    type: sort
+    title: Four kinds of slow
+    level: 4
+    prompt: "Each line is a symptom from a Node or JVM service. What is the most likely cause?"
+    buckets: [JIT warm-up, Types or shapes changed, Too much allocation, Memory leak]
+    items:
+      - { t: "Heap after each full collection today: 210, 265, 318, 371 MB", b: 3, why: "The floor rises. Something new stays reachable all the time." }
+      - { t: "Heap swings from 200 to 900 MB and always returns to 200. The profile shows 30% of CPU in young collections", b: 2, why: "The floor is flat, so nothing leaks. The program just creates objects too fast." }
+      - { t: "The first 2,000 requests after each deploy are 5 times slower, then all is well until the next deploy", b: 0, why: "Hot functions are still in low tiers. Send synthetic traffic before the server joins the pool." }
+      - { t: "One hot function became 6 times slower the day a new partner began to send ids as strings and not as numbers", b: 1, why: "The optimised code assumed numbers. Its guard failed, and the site now has mixed feedback." }
+      - { t: "Pods are killed every 9 hours at quiet times and at busy times. Restarting always helps for 9 hours", b: 3, why: "Steady growth that a restart resets is the signature of a leak." }
+      - { t: "A command-line tool that runs for 300 ms reaches 10% of the speed measured in a long benchmark", b: 0, why: "The process ends before the optimiser has paid for itself." }
+      - { t: "A helper is quick in its own test. In production it receives objects from 12 different factories and is slow", b: 1, why: "Twelve shapes make the property access megamorphic." }
+      - { t: "Replacing a chain of `map`, `filter` and `map` on large arrays with one loop removed most short pauses", b: 2, why: "Each step built a temporary array. Fewer temporaries mean fewer collections." }
+    why: "Ask three questions. Does it go away with time? That is warm-up. Did the kind of data change? That is shapes. Does the floor after a full collection rise? If yes, a leak. If no, allocation."
+  - id: inline-cache-trace
+    type: trace
+    title: One property access, five callers
+    level: 4
+    prompt: "Follow the inline cache for `p.x` as different objects arrive."
+    setup: |
+      ```js
+      function getX(p) { return p.x }
+      ```
+      The engine keeps up to **4** shapes for this access. Objects have the same shape only if the same fields were added in the same order.
+    steps:
+      - { q: "`getX({x:1, y:2})` and then `getX({x:7, y:9})`. What state is the cache in?", a: ["Monomorphic"], options: ["Monomorphic", "Polymorphic", "Megamorphic"], why: "The values differ and the shape does not." }
+      - { q: "`getX({y:2, x:1})`. How many shapes has the cache seen now?", a: ["2", "two"], why: "Same fields, different order, so `x` sits at a different offset." }
+      - { q: "`getX({x:1})`, then `getX({x:1, y:2, z:3})`. What state is it in?", a: ["Polymorphic"], options: ["Monomorphic", "Polymorphic", "Megamorphic"], why: "Four shapes, which is the limit but still within it." }
+      - { q: "`getX({x:1, name:'a'})`. What state is it in?", a: ["Megamorphic"], options: ["Monomorphic", "Polymorphic", "Megamorphic"], why: "The fifth shape. The access now uses a general lookup, and the optimiser gets little useful feedback." }
+      - { q: "From now on only `{x, y}` objects arrive, a million of them. Does the cache return to monomorphic by itself?", a: ["No"], options: ["Yes", "No"], why: "It does not count which shapes are rare. One odd group of callers during start-up can keep a hot site slow long afterwards." }
+      - { q: "Suppose the optimiser had compiled `getX` earlier, for one shape only, and then `getX('hello')` arrived. What does the call return?", a: ["undefined"], why: "The guard fails, the engine leaves the optimised code, and the slow path finds no property `x` on a string. A failed guess changes the speed and never the answer." }
+    why: "The practical fix is to normalise objects at the edge: build them in one factory, with every field, in one order. Do this only on paths that a profile shows to be hot."
+  - id: copying-collector
+    type: code
+    title: Write Cheney's copying collector
+    level: 5
+    prompt: |
+      Write `cheney(heap, roots)`. `heap` maps an object id to the list of ids it points to. `roots` is a list of ids. Copy every live object to a new space and return
+      it as an array of `[id, refs]` in the order of copying, with each ref rewritten to the **new index** of its target.
+
+      Cheney's method needs no stack. Copy the root objects first, in order. Then move a scan position through the new space. For the object there, copy each target that has not
+      been copied yet to the end, and rewrite the refs. Stop when the scan position reaches the end.
+
+      `cheney({a:["b"], b:["a"], c:["a"]}, ["a"])` gives `[["a",[1]],["b",[0]]]`. `c` is garbage: it points to live data, but nothing points to it.
+    fn: cheney
+    starter: |
+      function cheney(heap, roots) {
+        return Object.entries(heap)
+      }
+    tests:
+      - { in: [{ a: ["b"], b: ["a"], c: ["a"] }, ["a"]], out: [["a", [1]], ["b", [0]]] }
+      - { in: [{ a: [], b: [] }, []], out: [] }
+      - { in: [{ a: ["a"] }, ["a"]], out: [["a", [0]]] }
+      - { in: [{ x: ["y"], y: ["x"], r: [] }, ["r"]], out: [["r", []]] }
+      - { in: [{ a: ["c", "c"], b: ["c"], c: [] }, ["b", "a"]], out: [["b", [2]], ["a", [2, 2]], ["c", []]] }
+      - { in: [{ a: ["b"], b: [] }, ["a", "a"]], out: [["a", [1]], ["b", []]] }
+      - { in: [{ a: ["b", "c"], b: ["d"], c: ["d", "a"], d: ["e"], e: [], f: ["g"], g: ["f"] }, ["a"]], out: [["a", [1, 2]], ["b", [3]], ["c", [3, 0]], ["d", [4]], ["e", []]] }
+    solution: |
+      function cheney(heap, roots) {
+        const forward = new Map(), to = []
+        const copy = id => {
+          if (!forward.has(id)) { forward.set(id, to.length); to.push([id, heap[id]]) }
+          return forward.get(id)
+        }
+        roots.forEach(copy)
+        for (let scan = 0; scan < to.length; scan++) to[scan] = [to[scan][0], to[scan][1].map(copy)]
+        return to
+      }
+    python: |
+      def cheney(heap, roots):
+          forward, to = {}, []
+
+          def copy(obj):
+              if obj not in forward:
+                  forward[obj] = len(to)
+                  to.append([obj, heap[obj]])
+              return forward[obj]
+
+          for r in roots:
+              copy(r)
+          scan = 0
+          while scan < len(to):
+              to[scan][1] = [copy(t) for t in to[scan][1]]
+              scan += 1
+          return to
+    hints:
+      - "Keep a map from old id to new index. In a real collector this is a *forwarding pointer* left in the old object."
+      - "The new space is also the queue: everything between the scan position and the end still has old pointers."
+      - "Set the forwarding entry when you copy, before you scan. Otherwise cycles never end."
+    complexity: "O(live objects + their pointers) time. Garbage is never touched"
+    say: |
+      "This is a breadth-first search in which the output space is the queue. I copy the roots, then scan the copies from left to right. For each pointer I
+      copy the target if it has no forwarding address, and rewrite the pointer. Cycles are safe because the address is set at the moment of
+      copying. The cost depends only on live objects, which is why young generations use this method: almost everything there is dead."
+    why: "Two facts to remember: cost is proportional to survivors, and the survivors end up side by side, so the next allocation is just moving a pointer."
+  - id: per-request-listener
+    type: bug
+    title: Memory grows with every request
+    level: 4
+    lang: javascript
+    prompt: "Heap snapshots of this server show thousands of `rows` arrays from requests that finished long ago. Which line keeps them alive?"
+    code: |
+      const rates = new EventEmitter()
+      rates.setMaxListeners(0)
+
+      app.get('/report/:id', async (req, res) => {
+        const rows = await loadRows(req.params.id)
+        const onRate = rate => { rows.rate = rate }
+        rates.on('rate', onRate)
+        const html = await render(rows)
+        res.send(html)
+      })
+    bug: "  rates.on('rate', onRate)"
+    fix: |
+      Remove the listener when the request ends, also on failure:
+      ```js
+      rates.on('rate', onRate)
+      try { res.send(await render(rows)) } finally { rates.off('rate', onRate) }
+      ```
+      It is better still to keep one listener for the whole module that stores the latest rate, and to read it where it is needed.
+    why: |
+      `rates` lives as long as the process, so it is a root in practice. It holds `onRate`, the closure holds `rows`, and so each request leaves an array behind that can never be collected.
+      `setMaxListeners(0)` does not cause the leak, but it switched off Node's warning about it.
+    hint: "Follow the references from something that lives forever to `rows`."
+  - id: young-space
+    type: estimate
+    title: Buy back time with a bigger young space
+    level: 4
+    prompt: |
+      A service allocates **600 MB per second**. A young collection runs each time the **16 MB** young space fills up, and takes **1.5 ms**, because it copies about the same few live objects each time.
+      You enlarge the young space to **64 MB**. How many milliseconds of pause per second do you save?
+    calc: "600/16*1.5 - 600/64*1.5"
+    answer: 42.2
+    unit: ms per second
+    within: 1.2
+    steps:
+      - "Before: `600 ÷ 16 = 37.5` collections a second, `× 1.5 ms ≈ 56 ms`."
+      - "After: `600 ÷ 64 ≈ 9.4` collections a second, `× 1.5 ms ≈ 14 ms`."
+      - "Saved: about `42 ms` in every second, or 4 percent of a core."
+    why: "The pause does not grow with the size of the space, because copying costs only what survives. That is the reason the change works. If objects live longer, more of them survive and the gain shrinks. In Node the setting is `--max-semi-space-size`."
+  - id: killed-every-nine-hours
+    type: sim
+    title: "Incident: killed every nine hours"
+    level: 5
+    role: Engineer on call for a client's Node service
+    prompt: "An image service on Kubernetes restarts every nine hours with exit code 137. The client's team has already raised the memory limit twice."
+    meters:
+      - { id: trust, label: Client trust, start: 50 }
+      - { id: calm, label: Service stability, start: 35 }
+    start: a
+    nodes:
+      a:
+        text: "Exit code 137 means that the kernel killed the process at its memory limit, now 2 GB. The team lead says: \"The JavaScript heap is only 120 MB. It cannot be us.\" What do you check?"
+        choices:
+          - { t: "Compare `heapUsed`, `external` and `rss` from `process.memoryUsage()` over a few hours", to: b, fx: { trust: 10 }, say: "`heapUsed` is flat at 120 MB. `external` climbs by 200 MB an hour, and `rss` climbs with it." }
+          - { t: "Raise the limit to 4 GB to stop the restarts while you think", to: a2, fx: { calm: 10, trust: -10 }, say: "It now dies every nineteen hours. This time one of the kills lands in the client's product launch." }
+          - { t: "Set `--max-old-space-size=1500`, so that V8 stays under the limit", to: a2, fx: { trust: -5 }, say: "The heap was never near 1.5 GB. The flag limits something that is not growing." }
+      a2:
+        text: "The restarts continue. The lead says: \"We have already tried making numbers bigger.\" You still do not know *which* memory grows."
+        choices:
+          - { t: "Break the memory down: heap, external and total", to: b, fx: { trust: 5 }, say: "The heap is flat at 120 MB. `external` climbs by 200 MB an hour." }
+          - { t: "Restart the pods every six hours with a cron job, and close the ticket", to: hidden, fx: { calm: 15, trust: -20 }, say: "The alerts stop. So does the investigation." }
+      b:
+        text: "`external` is memory that lives outside the V8 heap but is **owned** by small JavaScript objects, mostly Buffers. So who still holds Buffers?"
+        choices:
+          - { t: "Take two heap snapshots an hour apart, and look at which Buffers are new and what retains them", to: c, fx: { trust: 10 }, say: "14,000 new Buffers of 32 bytes each. All are held by one `Map` called `thumbCache`." }
+          - { t: "Call `global.gc()` every minute to force the Buffers out", to: gc, fx: { calm: -10 }, say: "Latency gets worse and the memory does not fall. The collector is right: the Buffers are still reachable." }
+          - { t: "Report a leak in the native image library, since the memory is outside the heap", to: blame, fx: { trust: -10, calm: -5 }, say: "The maintainers ask for a small program that shows it. You try for a day and cannot build one." }
+      gc:
+        text: "Forced collection changed nothing, and that is information: every one of those Buffers is still referenced."
+        choices:
+          - { t: "Find the holder with two heap snapshots", to: c, fx: { trust: 5 }, say: "14,000 Buffers of 32 bytes, all held by a `Map` called `thumbCache`." }
+          - { t: "Force it every ten seconds", to: hidden, fx: { calm: -20, trust: -15 }, say: "Now the service is slow **and** it still dies." }
+      blame:
+        text: "A day has gone. The library is clean when it is tested alone, so something in this service holds on to its output."
+        choices:
+          - { t: "Compare two heap snapshots, and follow the retainers", to: c, fx: { trust: 5 }, say: "14,000 Buffers of 32 bytes, all held by a `Map` called `thumbCache`." }
+          - { t: "Replace the library with another one", to: hidden, fx: { trust: -20, calm: -10 }, say: "Two weeks of work, and the same graph." }
+      c:
+        text: "One hour added 14,000 × 32 bytes, less than half a megabyte. Yet memory grew by 200 MB. The code is `thumbCache.set(id, file.subarray(0, 32))`. Where do the 200 MB come from?"
+        choices:
+          - { t: "`subarray` is a view, so each 32-byte entry keeps the whole file's memory alive. Store a copy: `Buffer.from(file.subarray(0, 32))`", to: d, fx: { trust: 15, calm: 35 }, say: "Memory is flat within the hour." }
+          - { t: "The Map has no size limit. Keep only the newest 5,000 entries", to: part, fx: { calm: 15 }, say: "The growth stops at about 70 MB. That is stable, and it is 70 MB held for 160 KB of useful data." }
+      d:
+        text: "Flat for 24 hours. The client wants to close the incident. What do you add before you leave?"
+        choices:
+          - { t: "A size limit on the cache, an alert on `external` as well as heap, and the limit back at 512 MB", to: win, fx: { trust: 15, calm: 10 }, say: "Now the next leak of this kind raises an alert in hours." }
+          - { t: "Nothing. The graph is flat and the cause is fixed", to: part2, fx: { trust: -5 }, say: "The fix is real. But the Map still grows by one entry per image, and nobody would see it." }
+      win: { text: "You split the memory into parts, followed the references, and fixed the owner. Then you made the next leak visible.", end: win }
+      part: { text: "The service survives, because you limited the count and not the cause. Each entry still holds a whole file to keep 32 bytes.", end: partial }
+      part2: { text: "The main leak is gone, but the cache has no limit and nobody watches the number that revealed the problem.", end: partial }
+      hidden: { text: "The cause is still there, now hidden behind a workaround. It comes back with the next growth in traffic.", end: fail }
+    why: "Break the number down before you change it. Total memory is heap plus everything else. A tiny view that pins a huge buffer is the classic case in which the heap looks innocent."

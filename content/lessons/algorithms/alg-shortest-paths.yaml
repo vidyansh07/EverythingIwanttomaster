@@ -1,0 +1,444 @@
+id: alg-shortest-paths
+track: algorithms
+title: Dijkstra, Bellman-Ford and A*
+minutes: 45
+hook: |
+  A delivery company's planner uses Dijkstra's algorithm, and it is always right. Then the product team adds a small rebate for driving past a partner's charging station.
+  One road now has a cost of **−2**. Nothing crashes. No test fails. For three weeks, some drivers get routes that are not the cheapest, and nobody can say why.
+  The algorithm made one promise, and one negative number broke it.
+predict:
+  q: |
+    A road has a cost of −2, so Dijkstra may be wrong. A colleague says: "Add 2 to **every** road. Then no cost is negative, and the cheapest route stays the same."
+    Is that right?
+  a: |
+    No. A route with 10 roads gets 20 extra, and a route with 3 roads gets only 6. The change punishes routes with many roads, so a different route can win.
+    A safe change must add the same total to every route between the same two places. There is a way to do that, and it is also the idea behind A*.
+layers:
+  child: |
+    Water runs down many streets at the same speed. The first drop that reaches your house came by the shortest way. No other drop can arrive earlier, because all of them are still on the road.
+  client: |
+    To find the best route we explore outwards from the start, always from the cheapest place reached so far. If we also have an honest guess of the distance that remains, we look mainly in the
+    right direction. That gives the same best route after much less work.
+  engineer: |
+    Dijkstra settles nodes in order of distance, which is valid only if edge costs are not negative. Bellman-Ford relaxes all edges V − 1 times, so it accepts negative costs and detects
+    negative cycles. A* is Dijkstra on costs that are shifted by a potential, and it is exact when that potential never overestimates.
+diagram:
+  caption: The direct road to A looks good until B is settled
+  nodes:
+    - { id: s, label: S, sub: start, x: 0, y: 1, kind: actor }
+    - { id: a, label: A, sub: "6, then 5", x: 2, y: 0, kind: service }
+    - { id: b, label: B, sub: "2", x: 2, y: 2, kind: service }
+    - { id: t, label: T, sub: "10, then 6", x: 4, y: 1, kind: external }
+  edges:
+    - { from: s, to: a, label: "6" }
+    - { from: s, to: b, label: "2" }
+    - { from: b, to: a, label: "3" }
+    - { from: a, to: t, label: "1" }
+    - { from: b, to: t, label: "8" }
+  steps:
+    - { focus: [s, a, b], say: "Start at S. We know a route to A with cost 6 and a route to B with cost 2. Neither is final yet." }
+    - { focus: [b], say: "Take the cheapest open node, B. Its cost 2 is now **final**: any other route to B must first leave S by a more expensive road." }
+    - { focus: [b, a, t], say: "Relax the roads out of B. A improves from 6 to 5. T gets its first value, 10. The old entry (6, A) is still in the heap." }
+    - { focus: [a, t], say: "Take A with cost 5. T improves from 10 to 6." }
+    - { focus: [a], say: "The entry (6, A) is popped next, or T with the same cost. The A entry is out of date, because 6 is more than 5, so we skip it." }
+    - { focus: [t], say: "T is popped with cost 6. **Now** it is final, not when it was first seen at 10." }
+sections:
+  - h: What Dijkstra promises
+    md: |
+      Keep the open nodes in a min-heap, ordered by the best cost known. Pop the cheapest node. Its cost is final. *Relax* each edge that leaves it: check whether this route to the neighbour is cheaper than the known one.
+
+      ```python
+      def dijkstra(graph, source):
+          dist = {source: 0}
+          heap = [(0, source)]
+          while heap:
+              d, u = heappop(heap)
+              if d > dist[u]:
+                  continue                       # an old, worse copy
+              for v, w in graph[u]:
+                  if d + w < dist.get(v, inf):
+                      dist[v] = d + w
+                      heappush(heap, (d + w, v))
+          return dist
+      ```
+
+      Interviewers ask *why* the popped cost is final. Say this: suppose a cheaper route to `u` exists. It must leave the settled area through some open node `x`. But `x` costs at least as much as `u`, or it would have been popped first,
+      and the rest of the route from `x` cannot be **less than zero**. So the route is not cheaper. The proof uses the no-negative-cost rule exactly once.
+
+      Python's `heapq` cannot change the priority of an entry, so we push a second copy and skip old ones. The heap can hold E entries. The time is `O(E log V)`.
+      On a dense graph, where E is close to V², a plain array scan costs `O(V²)` and beats the heap.
+    reveal:
+      q: "Can you stop as soon as the target is **pushed**?"
+      a: |
+        No. The first push gives one route, not the best one. In the diagram, T is first pushed at 10 and its answer is 6. Stop when the target is **popped**.
+  - h: When a cost can be negative
+    md: |
+      **Bellman-Ford** makes no promise about order. It relaxes every edge, V − 1 times. After round `i`, each node's value is at most the cost of the best route with `i` edges. A cheapest route without a
+      cycle has at most V − 1 edges, so the values are then final. The time is `O(V × E)`.
+
+      If an edge still improves in one more round, a **negative cycle** can be reached: a loop that pays you each time you drive it. No cheapest route then exists for any node behind that loop.
+      Other nodes are still fine, so "there is a negative cycle" is not a complete answer.
+
+      Currency trading is the classic example. Give each exchange the cost `−log(rate)`. Multiplying rates becomes adding costs, and a loop that ends with more money than it started with is a negative cycle.
+
+      It also works without a global map. In the routing protocol RIP, each router tells its neighbours its distances, and each one relaxes. The price is slow bad news: after a link fails, two routers can raise each
+      other's numbers step by step. RIP therefore defines infinity as **16** hops.
+  - h: "A* moves the goal posts, legally"
+    md: |
+      Dijkstra explores a circle around the start. A* pops by `cost so far + h(v)`, where `h(v)` is a guess of the cost that remains.
+
+      That is Dijkstra with changed costs: `w'(u, v) = w(u, v) − h(u) + h(v)`. Add this along any route from `s` to `t`. All the middle terms cancel, and every route changes by the same amount, `h(t) − h(s)`. So the best route stays best.
+      This is the legal version of "add 2 to every road".
+
+      | Property of `h` | Meaning | What you get |
+      |---|---|---|
+      | **Admissible** | Never more than the true remaining cost | Correct, if closed nodes may be opened again |
+      | **Consistent** | `h(u) ≤ w(u, v) + h(v)` on every edge, and `h(target) = 0` | Changed costs are not negative, so each node is settled once |
+      | Neither | It can overestimate | Fast, but the route may be wrong |
+
+      With `h = 0` you have Dijkstra. With a perfect `h` you walk straight to the goal.
+  - h: Same loop, different question
+    md: |
+      | The question says | Change |
+      |---|---|
+      | Fuel, tickets or time windows | Put the resource in the node: `(city, fuel)` |
+      | Make the worst link as good as possible | Combine with `max` instead of `+` |
+      | At most `k` edges | `k` rounds of Bellman-Ford, each reading a copy of the last |
+      | Travel time depends on departure | Dijkstra works if leaving later never means arriving earlier |
+      | All pairs, V up to about 400 | Floyd-Warshall, `O(V³)`, three short loops |
+      | All pairs, sparse, some negative costs | Johnson: one Bellman-Ford gives potentials, then Dijkstra from each node |
+
+      Every change must keep the promise that extending a route never makes it better. If you can say that sentence about your new cost, Dijkstra is safe.
+
+      One modern fact for a curious interviewer: Dijkstra outputs nodes in sorted order, so people long believed that sorting time was a natural limit on sparse graphs. In 2025 Duan, Mao, Mao, Shu and Yin gave an algorithm for directed graphs in
+      `O(m log^(2/3) n)`. It does not settle nodes one by one in sorted order. It is a theoretical result, so the heap is still what you write.
+real:
+  name: Continental road networks
+  md: |
+    A widely used benchmark is the road network of Western Europe, with 18.0 million junctions and 42.5 million directed roads. In the survey *Route Planning in Transportation Networks* (Bast, Delling and others, 2015), Dijkstra
+    looks at about 9 million junctions for an average query and needs more than 2 seconds. **Contraction hierarchies** spend about 5 minutes beforehand to add shortcuts that jump over unimportant junctions. A query then searches from both ends, only
+    towards more important junctions. It looks at about 280 of them and takes about 0.1 milliseconds. The answer is exact in both cases. The price is preparation: when traffic changes the costs, part of that work must be done again.
+numbers:
+  - { n: "O(E log V)", what: "Dijkstra with a binary heap; O(V²) with a plain array on dense graphs" }
+  - { n: "O(V × E)", what: "Bellman-Ford" }
+  - { n: "9 million → 280", what: "junctions examined per query, Dijkstra and contraction hierarchies, in the 2015 survey" }
+  - { n: "16", what: "the number that means unreachable in RIP" }
+say: |
+  "The costs are not negative, so I use Dijkstra. When I pop a node its cost is final, because any other route would have to go through an open node that already costs at least as much. My heap may hold old copies, so I skip an entry that is worse than
+  the known distance. That gives E log V. If costs could be negative I would switch to Bellman-Ford, which also tells me about negative cycles. If this is one source and one target on a map, I would add a lower bound such as straight-line distance
+  divided by the highest speed. That is A*, and it stays exact because the guess never overestimates. For millions of queries on the same map I would precompute shortcuts."
+traps:
+  - "Stopping when the target is first seen. It is final only when it is popped."
+  - "Adding a constant to every edge to remove negative costs. It changes which route wins."
+  - "Using a heuristic in kilometres when the edges are in minutes. The units must match, and the guess must be a lower bound."
+  - "Marking only the city as visited when fuel or remaining stops also decide what you can do next."
+  - "Using plain Dijkstra for \"at most k flights\". A cheap route with too many flights hides a more expensive one that is allowed."
+cards:
+  - { q: "Where does the proof of Dijkstra use the rule \"no negative costs\"?", a: "The rest of a route after an open node cannot be less than zero, so no later route can beat the popped node." }
+  - { q: "What is true after round i of Bellman-Ford?", a: "Each node's value is at most the cost of the best route that uses at most i edges." }
+  - { q: "How do you detect a negative cycle, and which nodes does it spoil?", a: "An edge still improves after V − 1 rounds. It spoils every node that can be reached from that cycle." }
+  - { q: "Admissible or consistent: what is the difference?", a: "Admissible: never above the true remaining cost. Consistent: h(u) ≤ w(u,v) + h(v) on every edge, so a closed node never needs to be opened again." }
+  - { q: "Why does A* keep the best route?", a: "It is Dijkstra on w − h(u) + h(v). The middle terms cancel, so every route from s to t changes by the same amount." }
+  - { q: "How do you find a profitable currency loop?", a: "Use the cost −log(rate) and look for a negative cycle." }
+  - { q: "When does an array beat a heap in Dijkstra?", a: "On dense graphs. O(V²) is less than O(E log V) when E is close to V²." }
+links:
+  - { t: "Route Planning in Transportation Networks (survey)", u: "https://arxiv.org/abs/1504.05140" }
+  - { t: "Breaking the Sorting Barrier for Directed Single-Source Shortest Paths (2025)", u: "https://arxiv.org/abs/2504.17033" }
+  - { t: "RFC 2453: RIP version 2", u: "https://www.rfc-editor.org/rfc/rfc2453" }
+games:
+  - id: rebate-trace
+    type: trace
+    title: The rebate that broke the planner
+    level: 4
+    prompt: "Run Dijkstra by hand with a heap that keeps old copies. Then add one negative road and see what goes wrong."
+    setup: |
+      Directed roads: `S→A 5`, `S→B 2`, `B→A 1`, `A→C 4`, `B→C 9`.
+
+      S has been popped. The heap holds `(2, B)` and `(5, A)`. An improvement pushes a new copy. Old copies stay in the heap until they are popped.
+    steps:
+      - { q: "Pop B and relax its roads. How many entries does the heap hold now?", a: ["3"], why: "`(5, A)` stays, and `(3, A)` and `(11, C)` are pushed. A is in the heap twice." }
+      - { q: "Pop the next entry and relax. What is the best known cost of C?", a: ["7"], why: "`(3, A)` is popped, and 3 + 4 = 7 is better than 11." }
+      - { q: "What must the code do with the entry popped after that?", a: ["Skip it, because 5 is more than the known cost of A"], options: ["Skip it, because 5 is more than the known cost of A", "Relax A's roads again with cost 5", "Set the cost of A back to 5", "Report C as final with cost 11"], why: "It is `(5, A)`, an old copy. Relaxing it again would not change results here, but it wastes time, and on large graphs the waste is large." }
+      - { q: "Now the product team adds `S→E 4` and `E→B −3`. The code never opens a popped node again. What cost does it report for B?", a: ["2"], why: "B is popped at 2, before E is popped at 4. The promise \"popped means final\" no longer holds." }
+      - { q: "What is the true cheapest cost of C on the new map?", a: ["6"], why: "S→E→B costs 1, then A costs 2, then C costs 6. The error at B spreads to everything behind it. The code still says 7." }
+      - { q: "Someone adds 3 to every road, so that no cost is negative, and runs Dijkstra again. Which route to B does it choose?", a: ["S→B"], options: ["S→B", "S→E→B", "S→A→B", "Both cost the same"], why: "S→B becomes 5. S→E→B becomes 7 + 0 = 7. The true best route has two roads, so it pays the extra 3 twice and loses." }
+      - { q: "Which potential h makes every changed cost `w − h(u) + h(v)` non-negative?", a: ["h(v) = −(true cheapest cost from S to v)"], options: ["h(v) = −(true cheapest cost from S to v)", "h(v) = +(true cheapest cost from S to v)", "h(v) = 3 for every node", "h(v) = the number of roads from S to v"], why: "With d for the true cost, the changed cost is w + d(u) − d(v). It is never negative, because d(v) ≤ d(u) + w. Johnson's algorithm uses this idea: one Bellman-Ford run finds suitable numbers. A constant h changes nothing." }
+    why: "Old copies are harmless if you skip them. A negative edge is not harmless, because it lets a later route beat a settled node. Potentials repair the costs without changing the winner."
+  - id: honest-guess
+    type: choice
+    title: Which guesses keep A* exact?
+    level: 5
+    prompt: |
+      A* looks for the **fastest** route to target `t` in a road network with one-way streets. Edge costs are travel times in hours. No road allows more than 130 km/h. The code never opens a closed node again.
+      `time(x, y)` is the true fastest time from x to y. It has been computed in advance for a landmark junction `L` that every junction can reach.
+
+      Which heuristics `h(v)` always give the fastest route? Select all that apply.
+    options:
+      - { t: "Straight-line distance from v to t in km, divided by 130", ok: true, why: "No car can be faster than the straight line at the highest legal speed. It is a lower bound, and the triangle inequality makes it consistent." }
+      - { t: "Straight-line distance from v to t in km, divided by the average speed of 60", why: "On a motorway the true time is shorter than this guess. The guess overestimates, so A* may avoid the motorway." }
+      - { t: "`time(v, L) − time(t, L)`", ok: true, why: "Going from v to L through t takes at least time(v, L), so time(v, L) ≤ time(v, t) + time(t, L). Move one term and you have a lower bound. It is consistent for the same reason. This is the landmark method, called ALT." }
+      - { t: "`time(t, L) − time(v, L)`", why: "The triangle inequality turns this into a bound on time(**t, v**), the opposite direction. With one-way streets that says nothing about the way from v to t." }
+      - { t: "The larger of two heuristics that are each consistent", ok: true, why: "For each edge, both inequalities hold, so the maximum also satisfies it. This is how several landmarks are combined." }
+      - { t: "The sum of two heuristics that are each consistent", why: "Each one may be close to the true value. Together they can be nearly twice the true cost." }
+    why: "Test each guess with one question: can it ever be more than the true remaining cost? Then check units and direction. Many real errors come from direction, because maps look symmetric and roads are not."
+    hint: "Write the triangle inequality for v, t and L, and be careful about the direction of each trip."
+  - id: too-many-stops
+    type: bug
+    title: The cheap ticket with too many stops
+    level: 4
+    lang: python
+    prompt: |
+      The function returns the lowest price from `src` to `dst` with at most `stops` stops between them. The test asks for 0 to 2 with `stops = 0`. With the flights listed as `0→2 €500`, `1→2 €100`, `0→1 €100` it returns 500, which is right.
+      Then the airline feed is sorted by price. The same flights arrive as `0→1`, `1→2`, `0→2`, and it returns 200. Which line is at fault?
+    code: |
+      def cheapest(n, flights, src, dst, stops):
+          INF = float("inf")
+          best = [INF] * n
+          best[src] = 0
+          for _ in range(stops + 1):
+              after = best[:]
+              for u, v, price in flights:
+                  after[v] = min(after[v], after[u] + price)
+              best = after
+          return -1 if best[dst] == INF else best[dst]
+    bug: "            after[v] = min(after[v], after[u] + price)"
+    fix: |
+      Read the city you leave from the **previous** round:
+      ```python
+      after[v] = min(after[v], best[u] + price)
+      ```
+    why: |
+      One round must add at most one flight. In the first round, `0→1` sets `after[1] = 100`. Then `1→2` reads that new value, so two flights are used in one round. The copy was made for this reason and then not used.
+      Without a limit on stops, reading fresh values is harmless and even faster. That is why this error survives copy and paste from a normal Bellman-Ford. The order of the list decides whether you see the error: it needs `0→1` before `1→2`.
+    hint: "How many flights can one round of the outer loop add to a route?"
+  - id: meet-in-the-middle
+    type: fill
+    title: Search from both ends, and stop at the right time
+    level: 5
+    prompt: |
+      Bidirectional Dijkstra searches forwards from `s` and backwards from `t`. Costs are not negative. Complete it so that it is exact and stops **as early as the two heap tops allow**.
+    lang: python
+    text: |
+      def shortest(out_edges, in_edges, s, t):
+          graph = [out_edges, ___1___]
+          dist = [{s: 0}, {t: 0}]
+          heap = [[(0, s)], [(0, t)]]
+          best = 0 if s == t else inf
+          while heap[0] and heap[1]:
+              top = [heap[0][0][0], heap[1][0][0]]
+              if ___2___ >= best:
+                  break
+              side = 0 if top[0] <= top[1] else 1
+              d, u = heappop(heap[side])
+              if d > dist[side][u]:
+                  ___3___
+              for v, w in graph[side][u]:
+                  if d + w < dist[side].get(v, inf):
+                      dist[side][v] = d + w
+                      heappush(heap[side], (d + w, v))
+                      best = min(best, d + w + dist[___4___].get(v, inf))
+          return best
+    blanks: [[in_edges], ["top[0] + top[1]"], [continue], ["1 - side"]]
+    bank: [out_edges, "max(top[0], top[1])", "2 * max(top[0], top[1])", break, side]
+    why: |
+      The backward search must walk roads in reverse, so it needs the incoming edges. The tempting error is to stop when both searches first meet. That meeting node need not be on the best route. A route that is not found yet must still cross
+      both frontiers, so it costs at least `top[0] + top[1]`. When this sum reaches `best`, nothing better is left. `max(top[0], top[1])` is also safe, but it stops later than necessary. `2 * max(...)` can stop too early.
+    hint: "A route that you have not found yet has an unsettled node on each side. What is the least it can cost?"
+  - id: spoiled-distances
+    type: code
+    title: Distances when some loops pay you
+    level: 4
+    prompt: |
+      `edges` holds directed edges `[u, v, cost]` between nodes `0` to `n − 1`. Costs are integers and may be negative. Return one entry for each node:
+
+      - the lowest cost of a route from `source`, if there is one,
+      - `null` if the node cannot be reached,
+      - `"-inf"` if the cost can be made as low as you like.
+
+      A negative cycle that cannot be reached from `source` must not spoil anything. A single negative cycle must not spoil nodes that it cannot reach.
+    fn: trueDistances
+    starter: |
+      // n: number, edges: [from, to, cost][], source: number
+      function trueDistances(n, edges, source) {
+        return new Array(n).fill(null)
+      }
+    tests:
+      - {"in": [4, [[0, 1, 4], [0, 2, 5], [2, 1, -3], [1, 3, 2]], 0], "out": [0, 2, 5, 4]}
+      - {"in": [3, [[0, 1, 1], [1, 2, -1], [2, 1, -1]], 0], "out": [0, "-inf", "-inf"]}
+      - {"in": [5, [[0, 1, 2], [2, 3, -5], [3, 2, 1], [2, 1, 1], [1, 4, 1]], 0], "out": [0, 2, null, null, 3]}
+      - {"in": [1, [], 0], "out": [0]}
+      - {"in": [1, [[0, 0, -1]], 0], "out": ["-inf"]}
+      - {"in": [3, [[0, 1, 3], [1, 0, -3], [1, 2, 4]], 0], "out": [0, 3, 7]}
+      - {"in": [6, [[0, 1, 1], [1, 2, 1], [2, 1, -2], [2, 3, 10], [3, 4, 10], [0, 5, 7]], 0], "out": [0, "-inf", "-inf", "-inf", "-inf", 7]}
+      - {"in": [5, [[3, 4, 1], [2, 3, 1], [1, 2, 1], [0, 1, 1]], 0], "out": [0, 1, 2, 3, 4]}
+      - {"in": [8, [[6, 7, 1], [4, 5, 2], [5, 4, -3], [0, 1, 5], [1, 2, -2], [2, 3, 4], [0, 3, 9], [3, 6, -6], [5, 7, 1], [1, 6, 3]], 0], "out": [0, 5, 3, 7, null, null, 1, 2]}
+    solution: |
+      function trueDistances(n, edges, source) {
+        const dist = new Array(n).fill(Infinity)
+        dist[source] = 0
+        for (let round = 1; round < n; round++) {
+          let changed = false
+          for (const [u, v, w] of edges) {
+            if (dist[u] + w < dist[v]) {
+              dist[v] = dist[u] + w
+              changed = true
+            }
+          }
+          if (!changed) break
+        }
+        // Anything that still improves is fed by a negative cycle. Let -Infinity flow onwards.
+        for (let round = 0; round < n; round++) {
+          let changed = false
+          for (const [u, v, w] of edges) {
+            if (dist[v] !== -Infinity && dist[u] + w < dist[v]) {
+              dist[v] = -Infinity
+              changed = true
+            }
+          }
+          if (!changed) break
+        }
+        return dist.map(d => d === Infinity ? null : d === -Infinity ? '-inf' : d)
+      }
+    python: |
+      def trueDistances(n, edges, source):
+          INF = float("inf")
+          dist = [INF] * n
+          dist[source] = 0
+          for _ in range(n - 1):
+              changed = False
+              for u, v, w in edges:
+                  if dist[u] + w < dist[v]:
+                      dist[v] = dist[u] + w
+                      changed = True
+              if not changed:
+                  break
+          for _ in range(n):
+              changed = False
+              for u, v, w in edges:
+                  if dist[v] != -INF and dist[u] + w < dist[v]:
+                      dist[v] = -INF
+                      changed = True
+              if not changed:
+                  break
+          return [None if d == INF else "-inf" if d == -INF else d for d in dist]
+    hints:
+      - "First run normal Bellman-Ford: V − 1 rounds over all edges, starting with 0 at the source and Infinity everywhere else."
+      - "After that, an edge that still improves can only do so because of a negative cycle. What should the value of its end node become?"
+      - "Set that node to −Infinity and keep relaxing. `−Infinity + cost` is still −Infinity, so the mark spreads by itself to everything behind the cycle."
+      - "`Infinity + cost < Infinity` is false, so unreachable cycles never start."
+    complexity: "O(V × E) time, O(V) space"
+    say: |
+      "I run Bellman-Ford for V minus one rounds. After that, values are final unless a negative cycle feeds them. Any edge that still improves marks its end as minus infinity, and I keep relaxing so the mark flows to every node behind the cycle.
+      Unreachable nodes stay at infinity, and infinity plus a cost is never smaller, so an unreachable cycle has no effect. Total time is V times E."
+    why: "Many candidates return only \"negative cycle: yes or no\". The useful answer says which nodes are affected. A payment loop in one corner of the graph should not stop the whole report."
+  - id: fuel-stops
+    type: code
+    title: The cheapest trip with a small tank
+    level: 5
+    prompt: |
+      `prices[c]` is the price of one unit of fuel in city `c`. `roads[i] = [a, b, fuel]` is a two-way road that uses `fuel` whole units, at least 1. The tank holds at most `capacity` units and is **empty** at the start.
+      In a city you may buy any whole number of units that fits. Return the least money needed to get from `from` to `to`, or `-1` if it is impossible.
+
+      There are up to 1,000 cities and 10,000 roads, and `capacity` is at most 100. The best trip may visit a city only to buy cheap fuel, and may pass through a city twice.
+    fn: cheapestTrip
+    starter: |
+      // prices: number[], roads: [a, b, fuel][], capacity: number, from: number, to: number
+      function cheapestTrip(prices, roads, capacity, from, to) {
+        return -1
+      }
+    tests:
+      - {"in": [[2, 9, 1], [[0, 1, 3], [1, 2, 3]], 6, 0, 2], "out": 12}
+      - {"in": [[5, 1, 9], [[0, 1, 2], [1, 2, 4]], 4, 0, 2], "out": 14}
+      - {"in": [[5, 1, 9], [[0, 1, 2], [1, 2, 4]], 3, 0, 2], "out": -1}
+      - {"in": [[7], [], 5, 0, 0], "out": 0}
+      - {"in": [[3, 3], [], 5, 0, 1], "out": -1}
+      - {"in": [[10, 1, 10, 10], [[0, 3, 6], [0, 1, 1], [1, 3, 6]], 6, 0, 3], "out": 16}
+      - {"in": [[9, 1, 8, 4], [[0, 1, 2], [1, 2, 3], [2, 3, 4], [0, 3, 8]], 8, 0, 3], "out": 25}
+      - {"in": [[8, 2, 9, 1, 7, 3], [[0, 1, 2], [1, 2, 3], [2, 3, 3], [3, 4, 4], [4, 5, 2], [0, 4, 7], [1, 3, 5]], 7, 0, 5], "out": 32}
+      - {"in": [[6, 4, 9, 2, 8, 3, 7, 5, 1, 9], [[0, 1, 3], [1, 2, 4], [2, 3, 2], [3, 4, 5], [4, 5, 3], [5, 6, 4], [6, 7, 2], [7, 8, 3], [8, 9, 5], [0, 5, 9], [2, 7, 8], [3, 8, 9], [1, 6, 10], [4, 9, 12]], 10, 0, 9], "out": 65}
+    solution: |
+      function cheapestTrip(prices, roads, capacity, from, to) {
+        const next = prices.map(() => [])
+        for (const [a, b, fuel] of roads) {
+          next[a].push([b, fuel])
+          next[b].push([a, fuel])
+        }
+        const heap = []                                 // [cost, city, fuel], cheapest at the top
+        const push = item => {
+          let i = heap.push(item) - 1
+          while (i > 0) {
+            const up = (i - 1) >> 1
+            if (heap[up][0] <= heap[i][0]) break
+            ;[heap[up], heap[i]] = [heap[i], heap[up]]
+            i = up
+          }
+        }
+        const pop = () => {
+          const top = heap[0], last = heap.pop()
+          if (heap.length) {
+            heap[0] = last
+            for (let i = 0; ;) {
+              let c = 2 * i + 1
+              if (c >= heap.length) break
+              if (c + 1 < heap.length && heap[c + 1][0] < heap[c][0]) c++
+              if (heap[i][0] <= heap[c][0]) break
+              ;[heap[i], heap[c]] = [heap[c], heap[i]]
+              i = c
+            }
+          }
+          return top
+        }
+
+        const best = prices.map(() => new Array(capacity + 1).fill(Infinity))
+        const relax = (cost, city, fuel) => {
+          if (cost < best[city][fuel]) {
+            best[city][fuel] = cost
+            push([cost, city, fuel])
+          }
+        }
+        relax(0, from, 0)
+        while (heap.length) {
+          const [cost, city, fuel] = pop()
+          if (city === to) return cost
+          if (cost > best[city][fuel]) continue         // an old, worse copy
+          if (fuel < capacity) relax(cost + prices[city], city, fuel + 1)
+          for (const [other, need] of next[city]) {
+            if (need <= fuel) relax(cost, other, fuel - need)
+          }
+        }
+        return -1
+      }
+    python: |
+      import heapq
+
+      def cheapestTrip(prices, roads, capacity, source, target):
+          nxt = [[] for _ in prices]
+          for a, b, fuel in roads:
+              nxt[a].append((b, fuel))
+              nxt[b].append((a, fuel))
+          best = {(source, 0): 0}
+          heap = [(0, source, 0)]                       # cost, city, fuel in the tank
+          while heap:
+              cost, city, fuel = heapq.heappop(heap)
+              if city == target:
+                  return cost
+              if cost > best[city, fuel]:
+                  continue                              # an old, worse copy
+              moves = [(cost, other, fuel - need) for other, need in nxt[city] if need <= fuel]
+              if fuel < capacity:
+                  moves.append((cost + prices[city], city, fuel + 1))
+              for c, v, f in moves:
+                  if c < best.get((v, f), float("inf")):
+                      best[v, f] = c
+                      heapq.heappush(heap, (c, v, f))
+          return -1
+    hints:
+      - "Two drivers stand in the same city and have paid the same. One has a full tank. Are they in the same situation?"
+      - "A node is `(city, fuel in the tank)`. The cost of a route is the money paid, not the distance."
+      - "There are two kinds of moves: buy **one** unit for `prices[city]`, or drive a road for free and lose fuel. Buying one unit at a time covers every purchase."
+      - "All costs are zero or more, so Dijkstra works. Return when the target city is popped with any amount of fuel."
+    complexity: "O(C × (V + E) × log(C × V)) time and O(C × (V + E)) heap space, with C = capacity"
+    say: |
+      "Money is the cost I minimise, and fuel decides what I can do next, so my node is city plus fuel. From a node I can buy one unit or drive any road that the tank allows. Buying costs money, and driving costs nothing but fuel. No cost is negative, so
+      Dijkstra applies, and I stop when the target is popped. With 1,000 cities and a tank of 100, that is about 100,000 nodes."
+    why: "The wrong answers minimise distance first and buy fuel later, or remember only the best cost per city. Both throw away the route that makes a detour to a cheap station. Buying one unit at a time turns a complex choice into simple edges."

@@ -1,0 +1,405 @@
+id: fs-realtime
+track: full-stack
+title: WebSockets, SSE and collaborative editing
+minutes: 40
+hook: |
+  Two people edit the same contract. Both laptops say "Saved". One of them walks through a tunnel for nine seconds.
+  When she comes back, her screen shows clause 7 and his does not. Nobody saw an error. **The socket worked. The product
+  lost a clause**, because a socket delivers bytes while it is open and promises nothing about the nine seconds when it was not.
+predict:
+  q: |
+    A chat page loads the last 50 messages from the API, and then opens a WebSocket for new ones. Users report that a message is
+    sometimes missing until they refresh. Every server is healthy. Where did the message go?
+  a: |
+    It arrived **between the two steps**: after the history query ran, and before the socket subscribed. It was too new for the
+    history and too early for the live stream. The fix is to subscribe first and hold events in a buffer, then load the history, then
+    replay the buffered events that are newer than the history.
+layers:
+  child: |
+    Imagine you and a friend draw on one big sheet of paper from two houses. A helper carries every pencil mark between you.
+    If you fall asleep, the helper must remember which marks you missed. Otherwise your two drawings stop matching.
+  client: |
+    Your team will see each other's changes in well under a second. The harder part is what happens when a laptop sleeps or the
+    wifi drops. We number every change, so a returning screen asks for exactly what it missed. No work disappears silently.
+  engineer: |
+    Treat the connection as a disposable cache of a durable, ordered log. Each event has a sequence number, clients resume from
+    the last one they applied, and each connection has a bounded buffer. Convergence comes from a merge rule: server-ordered
+    last-writer-wins per property, operational transform, or a CRDT.
+diagram:
+  caption: One writer per document, many disposable connections
+  nodes:
+    - { id: ana, label: Ana's browser, x: 0, y: 0, kind: actor }
+    - { id: ben, label: Ben's browser, x: 0, y: 2, kind: actor }
+    - { id: gw1, label: Gateway 1, sub: holds sockets, x: 1, y: 0, kind: service }
+    - { id: gw2, label: Gateway 2, sub: holds sockets, x: 1, y: 2, kind: service }
+    - { id: doc, label: Document process, sub: one owner per doc, x: 2, y: 1, kind: compute }
+    - { id: log, label: Change log, sub: "seq 1, 2, 3...", x: 3, y: 1, kind: store }
+    - { id: snap, label: Snapshots, sub: state at seq N, x: 4, y: 1, kind: store }
+  edges:
+    - { from: ana, to: gw1, label: edit }
+    - { from: ben, to: gw2, label: WebSocket }
+    - { from: gw1, to: doc, label: route by doc id }
+    - { from: doc, to: gw2, label: ordered changes }
+    - { from: doc, to: log, label: append }
+    - { from: log, to: snap, label: compact, dashed: true }
+  steps:
+    - { focus: [ana, gw1], say: "Ana types. Her browser shows the change **at once** and keeps it in a list of unacknowledged edits." }
+    - { focus: [gw1, doc], say: "The gateway holds the socket but no document state. It routes the edit to the one process that owns this document." }
+    - { focus: [doc, log], say: "The owner gives the edit the next sequence number and appends it to a durable log. Only then does it acknowledge." }
+    - { focus: [doc, gw2, ben], say: "Every other gateway gets the change with its number. Ben's browser applies it in that order." }
+    - { focus: [ben, log], say: "Ben's wifi drops. On return he sends the last number he applied. The missing changes come from the log, not from anyone's memory." }
+    - { focus: [log, snap], say: "Snapshots keep this cheap. A new reader loads the state at N and replays only what came after." }
+sections:
+  - h: Choose the transport by who needs to talk
+    md: |
+      | | Polling | SSE | WebSocket |
+      |---|---|---|---|
+      | Direction | Client asks | Server to client | Both ways |
+      | Protocol | Plain HTTP | Plain HTTP, `text/event-stream` | HTTP upgrade (`101`), then its own frames |
+      | Reconnect | Every poll is one | Built in, sends `Last-Event-ID` | You write it |
+      | Payload | Anything | UTF-8 text | Text or binary |
+      | Good for | A job status every 10 s | Token streams, notifications, progress | Cursors, games, shared editing |
+
+      **Server-Sent Events (SSE)** is one HTTP response that never ends. Uploads still go through ordinary POST requests, so
+      your auth, rate limits and logs keep working. This is why most LLM APIs stream tokens with it.
+
+      Choose a **WebSocket** when the client also sends small messages often. You then own things that HTTP gave you for free:
+      reconnecting, heartbeats, authentication after the first handshake, and matching replies to requests.
+
+      Two traps. Over HTTP/1.1, browsers allow about six connections per host, so six tabs with SSE streams can freeze the
+      site. HTTP/2 removes this limit in practice. And a WebSocket handshake is **not** protected by CORS, so the server must check
+      the `Origin` header itself when it uses cookies.
+  - h: "The gap: resume is the real feature"
+    md: |
+      TCP delivers in order, but only within one connection. When it breaks, the server does not know which of its last bytes were
+      processed. So give each event a sequence number per document and store it before you send it.
+
+      ```text
+      client -> resume doc=42 last_seq=1187
+      server -> 1188, 1189, 1190 ... then live
+      server -> "too old, load a snapshot" if 1187 is no longer in the log
+      ```
+
+      Delivery is now **at least once**, and the client makes it effectively once by ignoring any `seq` it has already applied. If it
+      receives 1191 after 1189, it knows there is a gap and asks again. Without numbers, a gap is invisible.
+
+      A dead connection also hides. A sleeping laptop sends no close packet, so TCP may take many minutes to notice. Send a ping
+      every 20 to 30 seconds. This also stops load balancers from closing idle connections.
+    reveal:
+      q: Redis Pub/Sub carries events between gateways. Why is it not enough on its own for resume?
+      a: |
+        Pub/Sub keeps nothing. If a gateway is disconnected for one second, those messages are gone, and no error is raised. Use it
+        as a wake-up signal over a durable log (a table, Redis Streams, Kafka), and let the sequence number reveal the gap.
+  - h: One slow phone can sink a server
+    md: |
+      A room has 500 people, and one is on a train. You write to all of them. Her TCP window fills, so her bytes wait in your
+      process. If you await each send in turn, 499 people wait for her. If you queue without a limit, memory grows until the
+      server dies and all its users leave together.
+
+      Give every connection a **bounded queue** and its own writer task. When the queue is full, decide by data type:
+
+      - **State that is replaced** (cursor position, price): keep only the newest value.
+      - **Events that must not be lost** (an edit, a message): close the connection and let it resume from the log.
+
+      Then the crowd returns. After a deploy, every client on that server reconnects in the same second. Use exponential backoff
+      with **full jitter** (a random wait between zero and the current limit), and drain old servers slowly.
+  - h: "Making copies agree: three merge rules"
+    md: |
+      | Rule | How it works | Cost |
+      |---|---|---|
+      | **Last writer wins per property** | A server orders writes. The latest value for `shape.color` stays | Two edits to one property lose one. Bad for long text |
+      | **Operational transform (OT)** | Shift the position in each edit to allow for edits it did not see | Hard to get right. Normally one server sets the order |
+      | **CRDT** | Each character has a permanent id. Merging gives the same result in any order | Metadata and deleted markers. Offline and peer-to-peer work |
+
+      Start from the data, not from the algorithm. Independent fields need only the first rule. Shared paragraphs need OT or a
+      CRDT such as Yjs.
+
+      All three guarantee that copies **converge**. None guarantees that the result is what people meant. Two people can each fix
+      the same sentence, and the merge may contain both fixes. Rules such as "a seat has one owner" still need a transaction on
+      the server.
+real:
+  name: Figma's multiplayer editing
+  md: |
+    Evan Wallace's 2019 post explains why Figma did not use a full CRDT. Its design is *inspired* by CRDTs, but a central server
+    sets the order, so it can drop much of the overhead. Each open document has its own server process, and clients connect over
+    WebSockets. The server keeps the latest value for each property of each object. Two people who change different
+    properties never conflict.
+
+    Two details are worth repeating. A client **ignores incoming values for a property while its own change to that property is
+    unacknowledged**, which prevents flicker. And an object's parent is stored as a property on the child, so the server can
+    reject a move that would create a cycle. The accepted cost: two simultaneous edits to one text value keep only one of them.
+numbers:
+  - { n: about 6, what: "HTTP/1.1 connections a browser opens to one host, shared by all tabs" }
+  - { n: 2 to 14 bytes, what: "WebSocket frame header size in RFC 6455" }
+  - { n: n × (n − 1), what: "messages when each of n people sends one update to all the others" }
+  - { n: 20 to 30 s, what: "a common heartbeat interval, below typical 60 s idle timeouts" }
+say: |
+  "First I ask who needs to talk. If only the server pushes, like token streaming, I use SSE, because it is plain HTTP and it
+  reconnects by itself. If clients also send often, I use WebSockets. In both cases I treat the connection as disposable. Each change
+  gets a sequence number in a durable log, and a returning client sends the last number it applied. Each connection gets a bounded queue,
+  so one slow phone cannot use all the memory. For merging, I look at the data. Independent fields can use last writer wins per
+  property with a server ordering the writes, which is close to what Figma describes. Shared text needs OT or a CRDT. And I
+  would test it by cutting the network for ten seconds in the middle of an edit."
+traps:
+  - "Saying \"WebSockets are reliable because they use TCP\". TCP's promise ends when the connection does."
+  - "Choosing a CRDT for a form with twelve independent fields. Last writer wins per field is enough, and far simpler."
+  - "Loading history first and subscribing second. The gap between them loses messages under load."
+  - "Reconnecting after a fixed three seconds, which turns one deploy into a synchronised wave of clients."
+cards:
+  - { q: "When is SSE a better choice than a WebSocket?", a: "When data flows mostly from server to client: tokens, progress, notifications. It is plain HTTP with built-in reconnect." }
+  - { q: "How does an SSE client resume?", a: "The browser reconnects and sends the last event id in the `Last-Event-ID` header. The server must still store and replay the events." }
+  - { q: "How do you join a live stream without a gap?", a: "Subscribe and buffer, load the snapshot at sequence S, then replay buffered events greater than S." }
+  - { q: "A client's send queue is full. What do you do?", a: "For replaceable state, keep the newest value. For events that must not be lost, disconnect and let it resume." }
+  - { q: "Why does Figma's client ignore some incoming values?", a: "Its own unacknowledged change to that property will be ordered later, so showing the older value would flicker." }
+  - { q: "What does a CRDT not guarantee?", a: "That the merged result makes sense to people, or that rules such as \"one owner per seat\" hold." }
+links:
+  - { t: "How Figma's multiplayer technology works", u: "https://www.figma.com/blog/how-figmas-multiplayer-technology-works/" }
+  - { t: "HTML standard: server-sent events", u: "https://html.spec.whatwg.org/multipage/server-sent-events.html" }
+  - { t: "RFC 6455: The WebSocket Protocol", u: "https://www.rfc-editor.org/rfc/rfc6455" }
+games:
+  - id: join-without-gap
+    type: order
+    title: Join a live document without losing an edit
+    level: 4
+    prompt: |
+      A browser opens a document that ten people are editing now. The gateway must show it the full state and lose no edit. All
+      frames go down one socket, in the order written. Put the gateway's steps in order.
+    items:
+      - "Check that this user may read the document"
+      - "Subscribe to the document's live changes, and hold them in a buffer"
+      - "Read the snapshot, which says it includes everything up to sequence S"
+      - "Send the snapshot and S to the browser"
+      - "Send the buffered changes with a sequence number greater than S"
+      - "Stop buffering, and forward each new change as it arrives"
+    why: |
+      Subscribing must come before reading. If the read comes first, a change made between the two is in neither. Subscribing first creates an
+      overlap instead of a gap, and the sequence number S removes the duplicates. **Prefer overlap to a gap: you can delete a
+      duplicate, but you cannot detect something that you never received.**
+    hint: "Which is easier to repair: receiving a change twice, or not receiving it?"
+  - id: figma-trace
+    type: trace
+    title: Two people, one rectangle
+    level: 5
+    prompt: "Follow last-writer-wins per property with optimistic clients. The server's order decides everything."
+    setup: |
+      A rectangle has `color: red` and `width: 10`. The rules:
+
+      - A client shows its own change immediately and marks it *pending* until the server acknowledges it.
+      - While a property is pending, the client ignores incoming values for that property only.
+      - The server applies changes in arrival order and broadcasts each one.
+      - After a disconnect, a client loads the server's state, then reapplies and resends its pending changes.
+    steps:
+      - q: "Ana sets `color: blue`. Ben sets `color: green` at the same moment. Ben's change reaches the server first and is broadcast. Ana's is still pending. What colour does Ana's screen show when Ben's change arrives?"
+        a: [blue]
+        options: [blue, green, red]
+        why: "Ana's colour is pending, so she ignores `green`. Her own change will be ordered after Ben's, so showing green now would only cause a flicker."
+      - q: "Now Ana's change reaches the server. Ben's change was already acknowledged. What does Ben's screen show at the end?"
+        a: [blue]
+        options: [green, blue, "green, until he refreshes"]
+        why: "Ben has nothing pending on `color`, so he applies the broadcast. The server's order was green, then blue. Both screens agree on blue."
+      - q: "Ana sets `color: black` while Ben sets `width: 50`. Both are pending when they cross on the network. What is the final state?"
+        a: ["black, 50"]
+        options: ["black, 10", "blue, 50", "black, 50", "It depends on arrival order"]
+        why: "These are different properties, so there is no conflict and arrival order does not matter. This is why properties, not objects, are the unit of merging."
+      - q: "Ana goes offline and sets `color: pink`. An hour later Ben sets `color: white`. Ten minutes after that, Ana reconnects. What is the final colour?"
+        a: [pink]
+        options: [pink, white, black]
+        why: "Ana loads `white`, reapplies her pending `pink`, and sends it. The server receives it last, so it wins, although Ana made that choice before Ben made his. Here \"last\" means last to **arrive**."
+      - q: "The rectangle has a `label` property that holds one string, `Total`. Ana changes it to `Total cost` while Ben changes it to `Grand Total`. What can the final label be?"
+        a: ["One of the two edits, whole"]
+        options: ["Grand Total cost", "One of the two edits, whole", "Total, because the edits conflict"]
+        why: "The whole string is one value, so one edit replaces the other. To merge characters you need OT or a text CRDT for this property."
+    why: "The rule is simple enough to explain in one minute, and its weak point is clear: a single property that people edit together, such as text. Naming that weak point is what the interviewer wants."
+  - id: slow-reader
+    type: bug
+    title: The gateway that dies every Friday
+    level: 4
+    lang: python
+    prompt: |
+      The team designed this hub to disconnect slow clients. Still, gateways run out of memory during busy events, and the "slow client"
+      metric is always zero. Which line is at fault?
+    code: |
+      class Hub:
+          def __init__(self):
+              self.queues = {}
+
+          async def attach(self, ws):
+              queue = asyncio.Queue()
+              self.queues[ws] = queue
+              try:
+                  while True:
+                      await ws.send(await queue.get())
+              finally:
+                  self.queues.pop(ws, None)
+
+          def publish(self, frame):
+              for ws, queue in list(self.queues.items()):
+                  try:
+                      queue.put_nowait(frame)
+                  except asyncio.QueueFull:
+                      metrics.increment("slow_client")
+                      self.queues.pop(ws, None)
+                      ws.transport.abort()
+    bug: "        queue = asyncio.Queue()"
+    fix: |
+      Give the queue a limit, so that the existing `QueueFull` branch can run:
+      ```python
+      queue = asyncio.Queue(maxsize=256)
+      ```
+      The client then reconnects and resumes from its last sequence number.
+    why: |
+      `asyncio.Queue()` has no limit by default, so `put_nowait` never raises `QueueFull`. The protection exists but can never run.
+      A client on a train blocks at `ws.send`, and its queue grows with every frame. The metric that was always zero was the clue:
+      **a safety branch that has never run is not known to work.**
+    hint: "When does `put_nowait` raise `QueueFull`?"
+  - id: cursor-storm
+    type: estimate
+    title: The cost of 200 live cursors
+    level: 4
+    prompt: |
+      A document has 200 people. Each moves their cursor all the time and sends **10 positions a second**. The server batches: it sends each
+      person **20 frames a second**, holding all the new positions of the **other 199**. A position is **24 bytes**. Each frame adds
+      **60 bytes** of headers. How much does the server send, in megabits per second?
+    calc: "(200*199*10*24 + 200*20*60)*8/1e6"
+    answer: 78.3
+    unit: Mbps
+    within: 1.3
+    steps:
+      - "Positions to deliver: `200 × 199 × 10 = 398,000` a second."
+      - "Payload: `398,000 × 24 = 9.55 MB/s`."
+      - "Headers: `200 × 20 = 4,000` frames a second, and `4,000 × 60 = 0.24 MB/s`."
+      - "Total: `9.79 MB/s × 8 = 78 Mbps`, for one document."
+    why: |
+      Without batching, each position has its own header: `398,000 × 84 × 8 = 267 Mbps`. Batching saves 71 percent, but the payload still
+      grows with the **square** of the room. The next step is to send fewer positions: only cursors in the reader's view, fewer updates in big
+      rooms, and names instead of cursors above some size.
+  - id: text-crdt
+    type: code
+    title: Build the text from a CRDT's operations
+    level: 5
+    fn: readText
+    prompt: |
+      In a sequence CRDT, every character has a permanent id `[counter, site]`, and it remembers the character it was typed after. Return the
+      visible text for a set of operations that may arrive **in any order, and more than once**.
+
+      - `["ins", id, parentId, ch]` inserts `ch` after `parentId`. A `null` parent means the start of the document.
+      - `["del", id]` deletes a character. It is hidden, but text typed after it stays.
+
+      Read depth first: a character, then everything typed after it. When several characters share a parent, the **higher counter
+      comes first**. If counters are equal, the higher site letter comes first. Hide any character whose parent has not arrived yet.
+    starter: |
+      function readText(ops) {
+        // ops: [["ins", [1, "A"], null, "h"], ["del", [1, "A"]], ...]
+        return ops.filter(o => o[0] === "ins").map(o => o[3]).join("");
+      }
+    tests:
+      - { in: [[]], out: "" }
+      - { in: [[["ins", [1, A], null, h], ["ins", [2, A], [1, A], i]]], out: hi }
+      - { in: [[["ins", [3, A], [2, A], t], ["ins", [1, A], null, c], ["ins", [2, A], [1, A], a]]], out: cat }
+      - { in: [[["ins", [1, A], null, c], ["ins", [2, A], [1, A], t], ["ins", [3, B], [1, A], a]]], out: cat }
+      - { in: [[["ins", [1, A], null, c], ["ins", [2, A], [1, A], a], ["ins", [3, A], [2, A], t], ["ins", [1, B], null, d], ["ins", [2, B], [1, B], o], ["ins", [3, B], [2, B], g]]], out: dogcat }
+      - { in: [[["del", [2, A]], ["ins", [1, A], null, x], ["ins", [2, A], [1, A], y], ["ins", [3, A], [2, A], z]]], out: xz }
+      - { in: [[["ins", [1, A], null, a], ["ins", [1, A], null, a], ["ins", [2, B], [1, A], b], ["ins", [2, B], [1, A], b]]], out: ab }
+      - { in: [[["ins", [1, A], null, a], ["ins", [9, B], [8, B], z]]], out: a }
+      - { in: [[["ins", [2, A], [1, A], "2"], ["ins", [10, A], [1, A], "X"], ["ins", [1, A], null, "1"], ["ins", [2, B], [1, A], "3"]]], out: "1X32" }
+      - { in: [[["ins", [6, B], [5, A], "!"], ["ins", [5, A], [4, A], o], ["ins", [2, A], [1, A], e], ["ins", [4, A], [3, A], l], ["del", [1, A]], ["ins", [7, B], [1, A], J], ["ins", [1, A], null, H], ["ins", [3, A], [2, A], l], ["del", [6, B]], ["ins", [8, A], [5, A], "?"]]], out: "Jello?" }
+    solution: |
+      function readText(ops) {
+        const key = id => id ? id.join(":") : "start";
+        const kids = new Map(), seen = new Set(), dead = new Set();
+        for (const [type, id, parent, ch] of ops) {
+          const k = key(id);
+          if (type === "del") { dead.add(k); continue; }
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const p = key(parent);
+          if (!kids.has(p)) kids.set(p, []);
+          kids.get(p).push({ id, k, ch });
+        }
+        const order = (a, b) => a.id[0] - b.id[0] || (a.id[1] < b.id[1] ? -1 : 1);
+        const stack = [], push = k => stack.push(...(kids.get(k) || []).sort(order));
+        push("start");
+        let out = "";
+        while (stack.length) {
+          const n = stack.pop();
+          if (!dead.has(n.k)) out += n.ch;
+          push(n.k);
+        }
+        return out;
+      }
+    python: |
+      def readText(ops):
+          kids, seen, dead = {}, set(), set()
+          for op in ops:
+              cid = tuple(op[1])
+              if op[0] == "del":
+                  dead.add(cid)
+              elif cid not in seen:
+                  seen.add(cid)
+                  parent = tuple(op[2]) if op[2] else None
+                  kids.setdefault(parent, []).append((cid, op[3]))
+          stack = sorted(kids.get(None, []))
+          out = []
+          while stack:
+              cid, ch = stack.pop()              # highest id first
+              if cid not in dead:
+                  out.append(ch)
+              stack.extend(sorted(kids.get(cid, [])))
+          return "".join(out)
+    hints:
+      - "Do not build text while reading operations. First collect them: children by parent, and a set of deleted ids."
+      - "A delete can arrive before its insert. A set of deleted ids makes the order irrelevant."
+      - "Walk from the start with a stack. Push children in ascending order, so that the highest id is popped first."
+    complexity: "O(n log n) time for sorting siblings, O(n) space"
+    say: "Inserts form a tree, because each character points to the one it was typed after. The sibling order is fixed by the ids, so any replica with the same set of operations reads the same text. Duplicates do nothing, and deletes are markers, because someone may have typed after the deleted character."
+    why: |
+      Order and duplicates do not matter because the result depends only on the **set** of operations. The deleted character must stay in the
+      tree, since others may hang from it. This is why CRDT documents grow with their history, and why real libraries work hard to compress it.
+  - id: tokens-all-at-once
+    type: sim
+    title: "Client call: \"your AI is frozen\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "Your assistant streams answers with SSE. At one bank's office, users wait 25 seconds and then the whole answer appears at once. Their CIO is on the call."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: evidence, label: Evidence, start: 10 }
+    start: a
+    nodes:
+      a:
+        text: "The CIO says: \"It is fast in your demo and frozen here. Is our network too slow for AI?\" What do you say?"
+        choices:
+          - { t: "\"I don't think it is speed. The full answer arrives, so something holds it. Can one user help me test for ten minutes?\"", to: b, fx: { trust: 15, evidence: 10 }, say: "You used the symptom as evidence, and asked for one small thing. They find a user." }
+          - { t: "\"We will move to WebSockets this sprint. That will fix the streaming.\"", to: ws, fx: { trust: 5 }, say: "It sounds decisive. You have promised a rebuild before finding the cause." }
+          - { t: "\"Our service is healthy, so please ask your network team to look.\"", to: a2, fx: { trust: -20 }, say: "It may be true. You have given them a job and no evidence." }
+      a2:
+        text: "The network lead joins, annoyed. \"Look for what? Traffic to you is allowed, and we see no errors.\""
+        choices:
+          - { t: "\"Fair point. Let me narrow it down first. Can we run one test from a desk there?\"", to: b, fx: { trust: 10, evidence: 5 }, say: "You take the work back. The tone improves." }
+          - { t: "\"Please exclude our domain from every security control.\"", to: lost, fx: { trust: -40 }, say: "A bank will not do this without a precise reason." }
+      ws:
+        text: "Two weeks later the WebSocket build is ready. At the bank, the handshake fails: their proxy does not pass the upgrade. Now nothing loads there."
+        choices:
+          - { t: "Roll back to SSE, admit you skipped the diagnosis, and ask for one test", to: b, fx: { trust: -10, evidence: 5 }, say: "It costs you some pride and two weeks. Now you look at the real path." }
+          - { t: "Ask the bank to allow WebSocket upgrades on its proxy", to: late, fx: { trust: -25 }, say: "Their change board meets monthly." }
+      b:
+        text: "From the bank's desk you run `curl -N` against a test endpoint that sends one line a second for ten seconds. All ten lines arrive together at second 10. From home, they arrive one by one. What next?"
+        choices:
+          - { t: "Look at the certificate the bank's laptop receives, and compare the response headers with yours", to: c, fx: { evidence: 40 }, say: "The certificate is signed by the bank's own authority. A proxy opens the traffic, scans the whole response, and then releases it." }
+          - { t: "Disable buffering in your own nginx, and ask them to retry", to: b2, fx: { evidence: 10 }, say: "A good setting to have, but streaming already works from home through the same nginx. Nothing changes." }
+      b2:
+        text: "Still frozen. Your nginx was not the cause, since home users share it. What differs between the two paths?"
+        choices:
+          - { t: "The office network. Check who signs the certificate that the laptop sees", to: c, fx: { evidence: 35 }, say: "It is the bank's own authority. Their proxy reads and holds the response." }
+          - { t: "The model. Switch the bank to a faster one", to: late, fx: { trust: -20 }, say: "Answers now appear after 12 seconds instead of 25, still all at once, and quality drops." }
+      c:
+        text: "You know the cause: their inspection proxy waits for the complete response before it scans. What do you propose to the CIO?"
+        choices:
+          - { t: "\"One exact change: allow streaming for this hostname and content type. Here is the test. Until then we send the answer in short parts, by polling.\"", to: win, fx: { trust: 30 }, say: "Security has a narrow request and a test to repeat. Users see progress today." }
+          - { t: "\"Your proxy is the problem. We will wait for you to fix it.\"", to: late, fx: { trust: -25 }, say: "Correct, and unhelpful. Users still have a frozen screen." }
+      win: { text: "Short polled responses are complete, so the proxy releases each one. Two weeks later the exception is approved and streaming returns. You also add the one-line-a-second test to your onboarding checklist.", end: win }
+      late: { text: "The product works in the end, but the pilot lost weeks. The ten-minute test would have shown the cause on day one.", end: partial }
+      lost: { text: "The security team marks you as a risk. The pilot is paused.", end: fail }
+    why: |
+      Streaming only works if **every hop** passes bytes on as they arrive. Compare a path that works with one that does not, and the
+      difference between them is where the cause is. Then ask for one narrow change, and give users something that works now.

@@ -1,0 +1,379 @@
+id: dsa-binary-search
+track: dsa
+title: Binary search on answers
+minutes: 40
+hook: |
+  A client asks: "What is the smallest number of workers that finishes tonight's import before 6 a.m.?" Nobody can give you a formula.
+  But for any *proposed* number, you can work out whether it finishes. If 40 workers are enough, 41 are too. That one fact
+  turns a planning question into about ten yes-or-no checks.
+predict:
+  q: |
+    The answer is a whole number between 1 and 1,000,000,000. You can only ask "is x enough?", and if x is enough, everything
+    larger is as well. How many questions do you need, at most? What if each question costs a pass over 100,000 items?
+  a: |
+    About 30, because `2^30` is just over a billion. The total is `30 × 100,000 = 3 million` steps. Making the range a thousand
+    times larger adds only ten more questions.
+layers:
+  child: |
+    Think of a number from 1 to 100. If I ask "is it bigger than 50?", I throw away half of the numbers. I need only seven questions.
+    It works because "bigger" never changes its mind: if 50 is too small, so is 49.
+  client: |
+    You give us a deadline, and we find the cheapest set-up that meets it. We test a middle option, drop the half that cannot
+    be right, and repeat. Ten tests cover a thousand options, so we do not have to try each one.
+  engineer: |
+    Binary search finds the boundary of a monotone predicate, not a value in an array. If `ok(x)` is false and then true as x grows, you
+    can minimise x with O(log range) evaluations. "Minimise the maximum" and "maximise the minimum" are the usual signals, because fixing
+    the bound turns an optimisation into a feasibility check, often a greedy one.
+diagram:
+  caption: Search the space of answers, not the data
+  nodes:
+    - { id: range, label: "Range lo..hi", sub: contains the answer, x: 0, y: 1, kind: store }
+    - { id: mid, label: Try the middle, x: 1, y: 1, kind: compute }
+    - { id: ok, label: "ok(mid)?", sub: one pass over data, x: 2, y: 1, kind: service }
+    - { id: yes, label: hi = mid, sub: keep mid, x: 3, y: 0, kind: compute }
+    - { id: no, label: lo = mid + 1, sub: drop mid, x: 3, y: 2, kind: compute }
+    - { id: done, label: "lo == hi", sub: the first true, x: 4, y: 1, kind: actor }
+  edges:
+    - { from: range, to: mid }
+    - { from: mid, to: ok }
+    - { from: ok, to: yes, label: "yes" }
+    - { from: ok, to: no, label: "no" }
+    - { from: yes, to: done }
+    - { from: no, to: done }
+  steps:
+    - { focus: [range], say: "Invariant: **the smallest workable value is always inside `lo..hi`**. Choose the first bounds so that this is true." }
+    - { focus: [mid, ok], say: "Test the middle value. This is where the real algorithm lives, often a greedy pass." }
+    - { focus: [ok, "yes"], say: "It works. The answer is `mid` or something smaller, so **keep** `mid`." }
+    - { focus: [ok, "no"], say: "It fails. By monotonicity, everything up to `mid` fails as well. Drop `mid`." }
+    - { focus: [done], say: "Each round removes at least one value, so the loop ends with a single candidate, and the invariant says it is the answer." }
+sections:
+  - h: One template, one invariant
+    md: |
+      Most binary search errors come from mixing two templates. Learn one:
+
+      ```python
+      def first_true(lo, hi, ok):      # the answer is known to be in lo..hi
+          while lo < hi:
+              mid = lo + (hi - lo) // 2
+              if ok(mid):
+                  hi = mid              # mid could be the answer
+              else:
+                  lo = mid + 1          # mid cannot be the answer
+          return lo
+      ```
+
+      Three checks prove it. The answer **stays inside** the range in both branches. The range **shrinks** each time, because `mid < hi`.
+      The loop **ends** with one value. If no value may work, set `hi` to one past the largest candidate and treat that result as "none".
+
+      Searching a sorted array for `target` is the same thing with `ok(i) = a[i] >= target`.
+    reveal:
+      q: "You want the **last** true value instead, so you write `if ok(mid): lo = mid else: hi = mid - 1`. What must change about `mid`, and why?"
+      a: |
+        Round up: `mid = lo + (hi − lo + 1) // 2`. With `lo = 4, hi = 5`, rounding down gives `mid = 4`. If it works, `lo` stays 4 and the
+        loop never ends. The rule is: `mid` must differ from the end that you assign without a ±1.
+  - h: Recognise a search on answers
+    md: |
+      Look for these signs:
+
+      - "Minimise the **maximum**" or "maximise the **minimum**".
+      - "The smallest capacity, speed or time so that..."
+      - "The k-th smallest" among values that you can count but not list.
+      - A direct solution is hard, but checking a given answer is one easy pass.
+
+      | Problem | Search over | Check |
+      |---|---|---|
+      | Split an array into k parts with the smallest largest sum | the largest sum | Fill greedily, count the parts |
+      | Place k servers as far apart as possible | the smallest distance | Place each at the first legal spot |
+      | Finish a job in the least time with mixed workers | the time | Add up what each worker finishes |
+      | k-th smallest pair difference | the difference | Count pairs with two pointers |
+  - h: Prove that the check is monotone
+    md: |
+      Say it in one sentence: "Any plan that works for x also works for x + 1, because ...". If you cannot finish the sentence, stop.
+
+      A larger limit accepts the same split, so splitting is monotone. But "throughput at batch size b is above T" may rise and then fall. "The build at
+      commit c is broken" is not monotone if someone broke it, fixed it and broke it again. `git bisect` then still finds *a* change from good to bad,
+      but maybe not the one you wanted.
+
+      Greedy checks need their own small proof. When you fill parts up to a limit, closing a part early never helps, because the next part
+      would then start with more work.
+  - h: Bounds, cost and precision
+    md: |
+      **Choose bounds from the problem.** To split an array, `lo` is the largest single item, not 0 or 1, and `hi` is the whole sum.
+      With `lo` too small, the greedy check may meet an item that fits nowhere and never finish.
+
+      **Cost** is `log(range) × cost of one check`. Loose bounds cost a few extra rounds and little else. A slow check costs much more, so spend your time there.
+
+      **Large numbers.** `lo + hi` can overflow a 32-bit integer. In JavaScript, integers above `2^53` are no longer exact, and `>> 1` cuts to 32 bits. Use
+      `lo + Math.floor((hi - lo) / 2)`.
+
+      **Real-valued answers.** Do not loop until `lo == hi`. Run a fixed number of rounds: 60 halvings shrink any practical range below what a double can show.
+  - h: The k-th smallest without listing
+    md: |
+      With `n = 10,000` items there are 50 million pairs. To find the k-th smallest difference, search for the smallest `x` such that **at least k** pairs have
+      a difference of at most `x`. Counting them takes one pass with two pointers over the sorted array.
+
+      Must the result be a real difference, and not just some number in between? Yes. The count jumps only at values that exist, and
+      you return the *first* x where the count reaches k. So x is one of the jumps. Interviewers like this question, so have the sentence ready.
+real:
+  name: The bug that lived in Java's library
+  md: |
+    In June 2006 Joshua Bloch, who wrote the binary search in Java's standard library, published a post with the title *Nearly All Binary Searches and Mergesorts are
+    Broken*. The line was `int mid = (low + high) / 2`. When an array has `2^30` elements or more, `low + high` can pass `2^31 − 1`, become negative, and
+    make `mid` a negative index. He had based the code on Jon Bentley's *Programming Pearls*, a book that contains a proof of the algorithm. The proof
+    treated integers as unlimited. The fixes are `low + (high − low) / 2`, or `(low + high) >>> 1` in Java.
+numbers:
+  - { n: "30 checks", what: cover a range of one billion integers }
+  - { n: "60 rounds", what: enough halvings for any practical floating-point search }
+  - { n: "2^53", what: "JavaScript integers are exact below this, about 9 × 10^15" }
+say: |
+  "I am asked to minimise the largest batch, so I search on the answer. For a proposed limit L, I fill batches greedily and count
+  them. If L works, any larger limit works with the same split, so the check is monotone. The smallest possible limit is the largest
+  single item, and the largest is the total. I look for the first true value: if the middle works, I keep it as the upper end, otherwise I move the
+  lower end past it. Each check is linear, and there are log of the sum of them, so for 100,000 items it is a few million steps."
+traps:
+  - "Writing `lo = mid` with a midpoint that rounds down. The loop never ends when two values are left."
+  - "Setting `lo = 0` when the check assumes that every single item fits."
+  - "Never saying why the check is monotone. It is the whole argument, and interviewers wait for it."
+  - "Using `>> 1` in JavaScript when the range goes above 2^31."
+cards:
+  - { q: "What does binary search really find?", a: "The boundary of a monotone yes/no condition." }
+  - { q: "Which phrases suggest binary search on the answer?", a: "Minimise the maximum, maximise the minimum, smallest capacity so that, k-th smallest of something you can count." }
+  - { q: "When must mid round up?", a: "When a branch sets lo = mid. Otherwise the loop can stall with two values left." }
+  - { q: "Lower bound when you split an array to minimise the largest sum?", a: "The largest single element, because it must fit in some part." }
+  - { q: "Why is the k-th smallest found by counting always a real value?", a: "The count of values ≤ x changes only at existing values, and you return the first x where it reaches k." }
+  - { q: "How do you end a binary search on real numbers?", a: "Run a fixed number of rounds, such as 60." }
+links:
+  - { t: "Nearly All Binary Searches and Mergesorts are Broken (Google Research)", u: "https://research.google/blog/extra-extra-read-all-about-it-nearly-all-binary-searches-and-mergesorts-are-broken/" }
+  - { t: "Python bisect module", u: "https://docs.python.org/3/library/bisect.html" }
+games:
+  - id: is-it-monotone
+    type: sort
+    title: Can you binary search it?
+    level: 5
+    prompt: "For each yes/no question about x, decide how the answer behaves as x grows. Only the first two kinds can be searched."
+    buckets: ["No, then yes", "Yes, then no", Not monotone in general]
+    items:
+      - { t: "Can the import finish by 06:00 with x identical workers, if tasks never slow each other down?", b: 0, why: "Extra workers can stay idle, so any plan for x also works for x + 1." }
+      - { t: "Can k servers be placed so that every two are at least x metres apart?", b: 1, why: "A placement that keeps x metres also keeps x − 1. Large x eventually fails." }
+      - { t: "Is there a run of exactly x readings with a sum of at least S, if readings may be negative?", b: 2, why: "One more reading can raise or lower the best sum. With only positive readings it would be no, then yes." }
+      - { t: "Can both sites reach each other using only links with latency of at most x ms?", b: 0, why: "Raising x only adds links. This is the minimax path problem." }
+      - { t: "Is throughput above T at batch size x, when throughput rises, peaks and then falls?", b: 2, why: "It is no, then yes, then no. Find the peak first, then search one side." }
+      - { t: "Is the first x% of a file, sent in order, small enough to arrive in 2 seconds?", b: 1, why: "More data never arrives sooner over the same link." }
+      - { t: "Does commit x fail the test, if the fault was added, reverted, and added again?", b: 2, why: "Bisecting finds one of the good-to-bad changes, but you cannot tell which one." }
+      - { t: "Do at least k pairs differ by x or less?", b: 0, why: "Every pair counted for x is counted for x + 1." }
+    why: "The sentence to finish is \"a plan for x also works for x + 1, because...\". If one step can both help and hurt, the search has no single boundary to find."
+  - id: split-trace
+    type: trace
+    title: Split the queue three ways
+    level: 4
+    prompt: "Run binary search on the answer by hand. A new batch starts only when the next task would pass the limit."
+    setup: |
+      Tasks in fixed order: `9, 3, 8, 4, 6, 5`. Split them into **at most 3** consecutive batches, and make the largest batch total as small as possible.
+      Use `mid = floor((lo + hi) / 2)`. If mid works, `hi = mid`, otherwise `lo = mid + 1`.
+    steps:
+      - { q: "Start with `lo` as the smallest limit under which every single task fits, and `hi` as the limit that puts everything in one batch. Write `lo,hi`.", a: ["9,35", "9, 35"], why: "The largest task is 9 and everything together is 35." }
+      - { q: "The first mid is 22. How many batches does the greedy pass need?", a: ["2"], why: "`9+3+8 = 20`, and adding 4 would pass 22. Then `4+6+5 = 15`. It works, so `hi = 22`." }
+      - { q: "Next mid is 15. How many batches?", a: ["3"], why: "`9+3`, `8+4`, `6+5`. It works, so `hi = 15`." }
+      - { q: "Next mid is 12. Does it work?", a: ["Yes, with 3 batches"], options: ["Yes, with 3 batches", "No, it needs 4 batches", "No, a task does not fit"], why: "The same split has totals 12, 12 and 11. So `hi = 12`." }
+      - { q: "Next mid is 10. How many batches does the greedy pass need?", a: ["5"], why: "`9`, `3`, `8`, `4+6`, `5`. That is more than 3, so `lo = 11`." }
+      - { q: "Mid is 11 and needs 4 batches. What is the final answer?", a: ["12"], why: "`lo` becomes 12 and meets `hi`. The loop ends." }
+    why: "Five checks were enough for 27 possible limits. Mid 22 already worked, but stopping there would give a legal split and not the best one."
+  - id: last-true-bug
+    type: bug
+    title: The loop that hangs in production
+    level: 4
+    lang: python
+    prompt: |
+      This finds the highest request rate that passes a load check. `ok(lo)` is known to be true, and once a rate fails, all higher rates fail.
+      It returns quickly for many inputs and hangs for others. Which single line do you change?
+    code: |
+      def highest_ok(lo, hi, ok):
+          while lo < hi:
+              mid = lo + (hi - lo) // 2
+              if ok(mid):
+                  lo = mid
+              else:
+                  hi = mid - 1
+          return lo
+    bug: "        mid = lo + (hi - lo) // 2"
+    fix: |
+      ```python
+      mid = lo + (hi - lo + 1) // 2
+      ```
+      Now `mid > lo` whenever `lo < hi`, so `lo = mid` always makes progress.
+    why: |
+      With `lo = 7, hi = 8` and `ok(7)` true, `mid` is 7 and `lo` stays 7 for ever. Changing `lo = mid` to `mid + 1` stops the hang, but it can step past the
+      answer, because `mid` might be the highest rate that works. The updates are right for a last-true search. The rounding is not.
+    hint: "Write out one round with `lo = 7, hi = 8` when `ok(7)` is true."
+  - id: throttled-workers
+    type: code
+    title: GPUs that slow down as they heat up
+    level: 5
+    prompt: |
+      Worker `i` runs its 1st batch in `costs[i]` seconds, its 2nd in `2 × costs[i]`, its 3rd in `3 × costs[i]`, and so on, because it heats up.
+      All workers run in parallel and any worker may take any batch. Return the **fewest whole seconds** in which `batches` batches can be finished.
+      `costs` holds up to 10,000 integers from 1 to 10^6. `batches` is from 1 to 100,000.
+      The answer can reach about `5 × 10^15`, so take care with number tricks.
+    fn: minFinish
+    starter: |
+      // costs: number[], batches: number
+      function minFinish(costs, batches) {
+        return 0
+      }
+    tests: 
+      - {"in": [[2, 1, 1], 4], "out": 3}
+      - {"in": [[3], 4], "out": 30}
+      - {"in": [[1], 1], "out": 1}
+      - {"in": [[5, 5], 3], "out": 15}
+      - {"in": [[3, 2, 2, 4], 10], "out": 12}
+      - {"in": [[1, 1000000], 5], "out": 15}
+      - {"in": [[1000000], 100000], "out": 5000050000000000}
+      - {"in": [[23, 18, 32, 12, 35, 3, 15, 35, 25, 11, 36, 3], 300], "out": 4352}
+    solution: |
+      function minFinish(costs, batches) {
+        const doneBy = (time) => {
+          let total = 0
+          for (const c of costs) {
+            const units = Math.floor(time / c)                       // need x(x+1)/2 <= units
+            let x = Math.floor((Math.sqrt(8 * units + 1) - 1) / 2)
+            while (x * (x + 1) / 2 > units) x--                       // guard against rounding
+            while ((x + 1) * (x + 2) / 2 <= units) x++
+            total += x
+            if (total >= batches) return true
+          }
+          return false
+        }
+        let lo = 1
+        let hi = Math.min(...costs) * batches * (batches + 1) / 2     // the fastest worker does it all
+        while (lo < hi) {
+          const mid = lo + Math.floor((hi - lo) / 2)
+          if (doneBy(mid)) hi = mid
+          else lo = mid + 1
+        }
+        return lo
+      }
+    python: |
+      from math import isqrt
+
+      def minFinish(costs, batches):
+          def done_by(time):
+              return sum((isqrt(8 * (time // c) + 1) - 1) // 2 for c in costs) >= batches
+
+          lo, hi = 1, min(costs) * batches * (batches + 1) // 2
+          while lo < hi:
+              mid = (lo + hi) // 2
+              if done_by(mid):
+                  hi = mid
+              else:
+                  lo = mid + 1
+          return lo
+    hints:
+      - "Suppose somebody gives you a time limit T. How many batches can one worker finish by then?"
+      - "`x` batches cost `c × (1 + 2 + ... + x) = c × x(x+1)/2`."
+      - "Is \"finished by T\" monotone in T? What is a safe upper bound?"
+      - "`(lo + hi) >> 1` cuts numbers to 32 bits in JavaScript."
+    complexity: "O(w · log(answer)) time with w workers, O(1) extra memory"
+    say: |
+      "Choosing who takes each batch is hard to plan directly, but checking a time limit is easy, because the workers become independent. By time T, a worker with cost c finishes the
+      largest x with c times x times x plus one over two at most T. I solve that with a square root and correct it by one in case of rounding. More time never
+      reduces the count, so I search for the first time that reaches the target. A heap simulation also works, in batches times log workers."
+    why: "Fixing the time makes the workers independent, and that is why the check is easy. The heap version is fine for 100,000 batches and hopeless for 10^12. Mention both and say which limit decides."
+  - id: kth-latency-gap
+    type: code
+    title: The k-th smallest gap
+    level: 5
+    prompt: |
+      Given up to 10,000 integer timestamps in **any order**, look at the absolute difference of each pair of positions. Return the `k`-th smallest difference
+      (`k` starts at 1, and duplicates count separately). There can be 50 million pairs, so do not build the list.
+    fn: kthGap
+    starter: |
+      // values: number[] (length >= 2), k: from 1 to n(n-1)/2
+      function kthGap(values, k) {
+        return 0
+      }
+    tests: 
+      - {"in": [[1, 3, 1], 1], "out": 0}
+      - {"in": [[1, 1, 1], 2], "out": 0}
+      - {"in": [[1, 6, 1], 3], "out": 5}
+      - {"in": [[9, 1, 5, 3], 4], "out": 4}
+      - {"in": [[0, 1000000], 1], "out": 1000000}
+      - {"in": [[40, 12, 33, 12, 78, 55], 7], "out": 23}
+      - {"in": [[776, 540, 305, 658, 884, 93, 712, 865, 267, 530, 375, 930, 171, 364, 790, 228, 545, 554, 797, 514, 337, 651, 228, 627, 830, 807, 776, 873, 199, 825], 200], "out": 244}
+    solution: |
+      function kthGap(values, k) {
+        const a = [...values].sort((x, y) => x - y)
+        const pairsWithin = (gap) => {
+          let left = 0, count = 0
+          for (let right = 0; right < a.length; right++) {
+            while (a[right] - a[left] > gap) left++
+            count += right - left
+          }
+          return count
+        }
+        let lo = 0, hi = a[a.length - 1] - a[0]
+        while (lo < hi) {
+          const mid = lo + Math.floor((hi - lo) / 2)
+          if (pairsWithin(mid) >= k) hi = mid
+          else lo = mid + 1
+        }
+        return lo
+      }
+    python: |
+      def kthGap(values, k):
+          a = sorted(values)
+
+          def pairs_within(gap):
+              left = count = 0
+              for right, x in enumerate(a):
+                  while x - a[left] > gap:
+                      left += 1
+                  count += right - left
+              return count
+
+          lo, hi = 0, a[-1] - a[0]
+          while lo < hi:
+              mid = (lo + hi) // 2
+              if pairs_within(mid) >= k:
+                  hi = mid
+              else:
+                  lo = mid + 1
+          return lo
+    hints:
+      - "Reverse the question: for a given gap g, how many pairs differ by at most g?"
+      - "After sorting, that count takes one pass. For each right end, how many left ends are close enough?"
+      - "You want the smallest g whose count is **at least** k. Try `[1, 1, 1]` with k = 2."
+    complexity: "O(n log n + n log(range)) time, O(n) memory for the sorted copy"
+    say: |
+      "I cannot list 50 million pairs cheaply, but I can count the pairs within a gap g in linear time: sort, then slide a left pointer. That count never falls as g grows, so I search for
+      the smallest g with at least k pairs. The result is a real difference, because the count only changes at real differences and I take the first
+      point where it reaches k."
+    why: "This joins three patterns: sorting, two pointers and a search on the answer. Testing \"exactly k\" is the common mistake, because with duplicates the count can jump past k."
+  - id: place-the-servers
+    type: fill
+    title: Maximise the smallest distance
+    level: 4
+    prompt: |
+      Place `k ≥ 2` servers on some of the rack positions in `spots` (at least `k` different integers, in any order) so that the **smallest** distance between two servers is as **large** as possible.
+      Fill in the search. Note that this one looks for the last value that works.
+    lang: python
+    text: |
+      def widest_spacing(spots, k):
+          spots = ___1___(spots)
+          lo, hi = 1, spots[-1] - spots[0]
+          while lo < hi:
+              gap = lo + (hi - lo + ___2___) // 2
+              placed, last = 1, spots[0]
+              for s in spots[1:]:
+                  if s - last >= gap:
+                      placed += 1
+                      last = ___3___
+              if placed >= k:
+                  lo = ___4___
+              else:
+                  hi = ___5___
+          return lo
+    blanks: [[sorted], ["1"], [s], [gap], ["gap - 1", "gap-1"]]
+    bank: [set, "0", "last + gap", "gap + 1", k]
+    why: |
+      Any placement with gap g is also legal for g − 1, so the check goes from yes to no. You keep a gap that works (`lo = gap`), so the midpoint must round up, or the loop hangs with two values left.
+      `last` is the real position `s`. Using `last + gap` would measure the next distance from a place where no server stands. Starting at the first spot is safe, because moving the first server left never hurts the others.

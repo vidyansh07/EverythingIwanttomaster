@@ -1,0 +1,361 @@
+id: fde-integration
+track: fde
+title: Integrating with legacy, on-premises and awkward data
+minutes: 40
+hook: |
+  Day 1 at a manufacturer. The orders you need sit in a 20-year-old database in a locked room. The network team allows **no inbound
+  connections**. The one person who understands the tables retires in March. The export has order numbers such as `00731`,
+  which arrived in your system as `731`, and 4 percent of rows are missing with no error in any log. **Your model has not run
+  once, and the project is already in danger.**
+predict:
+  q: |
+    The client's firewall blocks everything that comes in from the internet, and policy says that this will not change. Your service runs in
+    your cloud. How can the two systems still exchange data all day?
+  a: |
+    Let **their side make the call**. A small agent inside their network opens an outbound HTTPS connection to your
+    service, sends new rows, and asks for work. Most firewalls allow outbound port 443, often through a proxy. A connection that was opened from
+    the inside carries traffic in both directions, so nothing has to come in.
+layers:
+  child: |
+    Grandma keeps old letters in a locked chest, and nobody else may open it. So she reads each letter to you through the window. You write
+    it down, count the letters, and ask her for the count too. If you have 48 and she has 50, you know that two are missing.
+  client: |
+    We do not replace your old system and we do not slow it down. We read a copy, send the data out over a connection that your
+    side opens, and prove every day that our count and our totals equal yours. When a row looks wrong, we put it aside
+    and show you. We never guess.
+  engineer: |
+    Read from a replica or export, push through an outbound-only agent with a durable buffer and a resumable cursor, land raw bytes
+    unchanged, then validate into typed tables with a quarantine. Make writes idempotent. Reconcile counts and control totals against
+    the source, because the dangerous failures are silent.
+diagram:
+  caption: Outbound only, raw first, reconcile last
+  nodes:
+    - { id: erp, label: Old ERP database, sub: do not touch, x: 0, y: 0, kind: store }
+    - { id: rep, label: Read replica, x: 0, y: 2, kind: store }
+    - { id: agent, label: Connector agent, sub: cursor + disk buffer, x: 1, y: 2, kind: compute }
+    - { id: proxy, label: Client's proxy, sub: outbound 443 only, x: 2, y: 2, kind: external }
+    - { id: raw, label: Raw landing, sub: exact bytes, x: 3, y: 2, kind: store }
+    - { id: valid, label: Typed tables, x: 4, y: 1, kind: store }
+    - { id: quar, label: Quarantine, sub: with the reason, x: 4, y: 3, kind: queue }
+    - { id: rec, label: Reconcile, sub: counts and totals, x: 2, y: 0, kind: service }
+  edges:
+    - { from: erp, to: rep, label: replicate }
+    - { from: rep, to: agent, label: read changes }
+    - { from: agent, to: proxy, label: opens connection }
+    - { from: proxy, to: raw, label: HTTPS }
+    - { from: raw, to: valid, label: parse }
+    - { from: raw, to: quar, label: cannot parse }
+    - { from: erp, to: rec, label: "count, sum" }
+    - { from: valid, to: rec, label: "count, sum", dashed: true }
+  steps:
+    - { focus: [erp, rep], say: "Leave the primary alone. A heavy query at 09:00 can stop a factory, and then your project is over." }
+    - { focus: [rep, agent], say: "A small agent **inside** their network reads changes. It remembers its position in a cursor." }
+    - { focus: [agent, proxy, raw], say: "The agent opens an outbound HTTPS connection. If the link is down, rows wait in its disk buffer." }
+    - { focus: [raw], say: "Store the exact bytes first. When you find a parsing mistake in week 6, you can replay without asking the client again." }
+    - { focus: [valid, quar], say: "Rows that parse become typed records. Rows that do not are set aside **with a reason**, and the others continue." }
+    - { focus: [erp, valid, rec], say: "Every day, compare counts and sums on both sides. This step catches the failures that raise no error." }
+sections:
+  - h: Choose the way in
+    md: |
+      Ask three questions first: *who owns this system, what may never happen to it, and how fresh must the data be?* Then take the
+      simplest door that meets the freshness need.
+
+      | Door | Good when | It fails by |
+      |---|---|---|
+      | Scheduled file export | A day old is fine | Half-written files, formats that change silently |
+      | Existing API | It is documented and supported | Rate limits, missing fields |
+      | Read replica with a cursor | Minutes old is fine | Missed deletes, missed rows on equal timestamps |
+      | Change data capture (read the database log) | Seconds matter, and deletes matter | Needs database rights. A stopped reader can fill the disk on PostgreSQL |
+      | Screen automation | There is no other door | Any change to a screen |
+
+      A nightly CSV that arrives next week often beats streaming that needs two months of approvals. Say so, and name what would make
+      you upgrade.
+
+      Ask early about **deletes**. A query on `updated_at` never returns a row that is gone. Many old systems only mark rows as cancelled, which is
+      fine. If yours really deletes, compare the full list of ids each night, or read the database log.
+  - h: Getting through the network
+    md: |
+      Start this in week 1, because approvals take longer than code. Send the network team one precise request: source, destination
+      host name, port 443, direction **outbound**, protocol, data class, owner.
+
+      Then expect the **corporate proxy**. Many companies decrypt outbound TLS to inspect it. Their proxy presents a
+      certificate that is signed by the company's own authority, and your client library rejects it: `unable to get local issuer
+      certificate`. The fix is to add the company's root certificate to your agent's trust store, or to ask for an
+      exception for your host. The fix is **never** `verify=False`. That accepts a certificate from anybody, and it tends to stay for years.
+
+      Proxies also close quiet connections, so long requests and streams need heartbeats and reconnection.
+
+      In an **air-gapped** site nothing goes out at all. You bring signed images and models in on approved media, and
+      logs come out only through a review.
+  - h: Data that lies quietly
+    md: |
+      A crash is a kind failure. The costly ones look like success:
+
+      - **Types.** `00731` read as a number becomes `731` and no longer joins. Identifiers are text, always.
+      - **Encoding.** `José` becomes `JosÃ©` when UTF-8 bytes are read as Windows-1252.
+      - **Magic values.** `9999-12-31` means "no end date". Customer `99999` is a test account that is part of last year's revenue.
+      - **Time.** `2026-03-29 01:30` never happened in London, because clocks jumped from 01:00 to 02:00.
+      - **Meaning.** `status = 7` means "closed", except before 2014. Only a person can tell you that.
+      - **Truncation.** The export stops at a size limit and reports no error.
+
+      Write what you learn in a **data contract**: field, type, meaning, allowed values, owner. Get the owner to correct it. Then keep the
+      strange words of the old system at the border. One adapter translates `KUNNR` to `customer_id`, and the rest of your code never sees it.
+    reveal:
+      q: "Your import ran with no errors. What evidence would convince the client's finance controller that nothing was lost?"
+      a: |
+        Three independent checks per day: the **row count**, a **control total** (the sum of amounts), and a list of ids that exist on only one side. Compute
+        the source side with a query that *their* team owns. Two mistakes can cancel out in one check, but hardly in three.
+  - h: Writing back
+    md: |
+      Reading is a small risk. Writing into the system that runs the factory is a large one. Move in this order: propose changes in a
+      report, then write into a **staging table** that their own job imports, and only then use their supported API.
+
+      Do not insert into core tables directly. You would skip rules that live in the application, such as credit checks, number ranges
+      and audit records. Give every write an **idempotency key**, so that a retry after a timeout does not create a
+      second order. Use a separate account with the smallest rights, so their logs show exactly what you did.
+real:
+  name: Public Health England and the 65,536-row spreadsheet
+  md: |
+    In early October 2020, Public Health England found that **15,841** positive COVID-19 cases, from 25 September to 2 October, were missing from the
+    reported daily figures. Officially it was a "technical issue": some files had exceeded the maximum file size.
+
+    Press reports explained it. Laboratories sent results as CSV files. An automatic step loaded them into templates in the old
+    Excel **.XLS** format, which holds 65,536 rows. Each test used several rows, so a template could hold about 1,400 cases, according to the
+    BBC. The rows after that were dropped. Contact tracing for those people started late.
+
+    The first fix was to split the data into smaller files. The lesson is larger. Nothing crashed, and one comparison of *rows sent* with
+    *rows loaded* would have raised the alarm on the first day.
+numbers:
+  - { n: "15,841", what: "COVID-19 cases missing from English daily figures, 25 September to 2 October 2020" }
+  - { n: "65,536", what: "rows in an old .XLS sheet (2^16). The newer .XLSX format holds 1,048,576" }
+  - { n: port 443 outbound, what: "the one network rule to ask for first" }
+  - { n: 3 checks, what: "row count, control total, ids on one side only" }
+say: |
+  "First I ask who owns the system, what must never happen to it, and how fresh the data must be. If their firewall allows nothing in, I put
+  a small agent inside their network. It reads from a replica and pushes out over HTTPS, with a disk buffer and a cursor, so it
+  can resume. I land the raw bytes unchanged, then parse. Bad rows go to quarantine with a reason, and good rows continue. I
+  worry most about silent loss, so every day I compare row counts and control totals with a query that the client's team owns. For
+  write-back I start with a staging table that their job imports, with idempotency keys, never direct inserts into core tables."
+traps:
+  - "Proposing Kafka and change data capture when a nightly file meets the need. Ask about freshness first."
+  - "Turning off TLS verification to get past the proxy. Security-minded interviewers stop there."
+  - "Assuming that an import without errors is a complete import."
+  - "Forgetting deletes. A query on `updated_at` never sees a row that is gone."
+  - "Promising a date before the network and access requests have been approved."
+cards:
+  - { q: "The client allows no inbound traffic. How do you connect?", a: "An agent inside their network opens an outbound HTTPS connection to you. Data flows both ways over it." }
+  - { q: "TLS fails with an unknown issuer, only inside the client's network. Likely cause?", a: "A corporate proxy decrypts traffic and re-signs it with the company's own certificate authority. Add that root to the trust store." }
+  - { q: "Why store raw bytes before parsing?", a: "You can replay after you fix a parsing mistake, without asking the client for the data again." }
+  - { q: "Name three checks that prove an import is complete.", a: "Row count, control total such as the sum of amounts, and ids that exist on only one side." }
+  - { q: "What does polling on `updated_at` miss?", a: "Hard deletes, and rows that share a timestamp at a page boundary if the cursor holds only the time." }
+  - { q: "Why not insert directly into a legacy system's core tables?", a: "You skip rules that live in the application, such as credit checks, number ranges and audit records." }
+  - { q: "Why does an idempotency key matter for write-back?", a: "After a timeout you do not know whether the write happened. The key makes a retry safe." }
+links:
+  - { t: "UK government: PHE statement on delayed reporting of COVID-19 cases", u: "https://www.gov.uk/government/news/phe-statement-on-delayed-reporting-of-covid-19-cases" }
+  - { t: "The Register: Excel and England's missing cases", u: "https://www.theregister.com/2020/10/05/excel_england_coronavirus_contact_error/" }
+games:
+  - id: what-prints
+    type: output
+    title: One name, one order number, two mistakes
+    level: 3
+    lang: python
+    prompt: "The export is UTF-8. The import reads it as Windows-1252 and converts the order number. What does this print?"
+    code: |
+      raw = "Zoé;00731".encode("utf-8")
+      name, order = raw.decode("cp1252").split(";")
+      print(len(name))
+      print(int(order) == int("731"))
+      print(str(int(order)) == order)
+    answer: |-
+      4
+      True
+      False
+    why: "`é` is two bytes in UTF-8, and Windows-1252 turns each byte into its own character, so a three-letter name now has four. As numbers the orders are equal. As text, `731` no longer equals `00731`, so a join on the original id finds nothing. No line raised an error."
+  - id: lost-page
+    type: bug
+    title: The sync that loses rows after a price update
+    level: 5
+    lang: python
+    prompt: |
+      This job copies orders from a replica in pages. It works for weeks. Then a nightly job in the ERP gives **5,000 orders the same
+      `updated_at`**, and about 4,000 of the changes never arrive. No error appears. Which line loses them?
+    code: |
+      def sync_page(conn, warehouse, cursor):
+          rows = conn.execute(
+              "SELECT id, updated_at, total FROM orders "
+              "WHERE updated_at > %(ts)s "
+              "ORDER BY updated_at, id "
+              "LIMIT 1000",
+              {"ts": cursor["ts"], "id": cursor["id"]},
+          ).fetchall()
+          for row in rows:
+              warehouse.upsert("orders", key=row["id"], values=row)
+          if rows:
+              last = rows[-1]
+              cursor = {"ts": last["updated_at"], "id": last["id"]}
+              warehouse.save_cursor("orders", cursor)
+          return cursor, len(rows)
+    bug: "        \"WHERE updated_at > %(ts)s \""
+    fix: |
+      Compare both parts of the cursor, in the same order as the sort:
+      ```sql
+      WHERE (updated_at, id) > (%(ts)s, %(id)s)
+      ```
+      An index on `(updated_at, id)` keeps each page fast.
+    why: |
+      The first page returns 1,000 of the 5,000 equal timestamps. The cursor saves that timestamp, and the next page asks for rows that are
+      strictly **later**, so the other 4,000 are skipped. The id was sorted and saved, but never used in the filter. A daily row-count check would not find
+      this, because the rows exist with old values. A control total on `total` would.
+    hint: "Page 1 ends in the middle of a group of equal timestamps. What does page 2 ask for?"
+  - id: tls-detective
+    type: trace
+    title: The connector works in your office and fails in theirs
+    level: 4
+    prompt: "Follow the evidence, one layer at a time. Each answer rules out a layer."
+    setup: |
+      The agent runs on a server in the client's network. The server has no proxy settings. From that server you run:
+
+      ```text
+      $ dig +short ingest.vendor.example      -> 203.0.113.20   (correct)
+      $ nc -vz ingest.vendor.example 443      -> succeeded
+      $ curl https://ingest.vendor.example/health
+        curl: (60) SSL certificate problem: unable to get local issuer certificate
+      $ openssl s_client -connect ingest.vendor.example:443
+        issuer=O = Client Manufacturing, CN = Client TLS Inspection CA
+      ```
+
+      From your office, the same certificate check shows a public certificate authority.
+    steps:
+      - { q: "Which layer is the first one that fails?", a: ["TLS"], options: ["DNS", "TCP", "TLS", "HTTP"], why: "The name resolves and the TCP connection opens. The certificate check fails, before any HTTP is sent." }
+      - { q: "Who issued the certificate that the agent received?", a: ["The client's inspection device"], options: ["Your public certificate authority", "The client's inspection device", "An expired copy of your server", "The agent itself"], why: "The issuer is the client's own inspection authority. A device on the path decrypts the traffic and re-signs it." }
+      - { q: "What is the correct change on the agent?", a: ["Trust the client's root certificate"], options: ["Set verify to false", "Trust the client's root certificate", "Switch to plain HTTP", "Pin your own server's certificate"], why: "The client controls this device and its authority. Pinning would keep failing, because the agent never sees your certificate. Turning verification off would accept anyone." }
+      - { q: "Health checks now pass. A streamed answer that is silent for 90 seconds is cut off at 60 seconds each time, but not from your office. What do you suspect?", a: ["An idle timeout on the path"], options: ["Wrong credentials", "An idle timeout on the path", "A slow disk on the server", "A DNS cache"], why: "A constant cut-off time points to a configured limit, and only this network has it." }
+      - { q: "Which fix is under your control and needs no firewall change?", a: ["Send a heartbeat every 15 seconds"], options: ["Raise the client's proxy timeout", "Send a heartbeat every 15 seconds", "Buy a faster network link", "Retry the same request forever"], why: "A small message keeps the connection active. Retrying repeats the same silence and the same cut." }
+    why: "Go up the layers: name, connection, certificate, request, time. Bring this evidence to the network team and you get an answer in an hour, not in a week."
+  - id: reconcile
+    type: code
+    title: Reconcile a legacy export with your copy
+    level: 4
+    prompt: |
+      Prove that an import is complete. `source` rows are `[id, amountText]` from an old accounting system. `target` rows are `[id, cents]`
+      from your database, where `cents` is a whole number.
+
+      - Ids are text. Remove spaces around them, but **keep leading zeros**.
+      - `amountText` can be `"1,234.50"`, `"1234.5"`, `"70"`, `"45.00-"` (minus at the end) or `"(45.00)"` (brackets mean minus). It has at most two decimals.
+
+      Return `{ missing, extra, changed }`: ids only in the source, ids only in the target, and ids where the amounts differ. Sort each list as text.
+      Ids are unique on each side after cleaning. Do not use floating point for money.
+    fn: reconcile
+    starter: |
+      function reconcile(source, target) {
+        // source: [id, amountText][]   target: [id, cents][]
+        return { missing: [], extra: [], changed: [] }
+      }
+    tests:
+      - { in: [[["00731", "1,234.50"]], [["00731", 123450]]], out: { missing: [], extra: [], changed: [] } }
+      - { in: [[["00731", "10.00"]], [["731", 1000]]], out: { missing: ["00731"], extra: ["731"], changed: [] } }
+      - { in: [[[" A1 ", "1234.5"], ["A2", "70"]], [["A1", 123450], ["A2", 70]]], out: { missing: [], extra: [], changed: ["A2"] } }
+      - { in: [[["B1", "45.00-"], ["B2", "(45.00)"], ["B3", "45.00-"]], [["B1", -4500], ["B2", -4500], ["B3", 4500]]], out: { missing: [], extra: [], changed: ["B3"] } }
+      - { in: [[["C1", "1.15"], ["C2", "8.29"], ["C3", "0.05"]], [["C1", 115], ["C2", 829], ["C3", 5]]], out: { missing: [], extra: [], changed: [] } }
+      - { in: [[], [["Z", 1], ["Y", 1]]], out: { missing: [], extra: ["Y", "Z"], changed: [] } }
+      - { in: [[["9", "1.00"], ["10", "2.00"], ["11", "0.00-"]], [["11", 0]]], out: { missing: ["10", "9"], extra: [], changed: [] } }
+      - { in: [[["K1", "(1,000,000.07)"], ["K2", "1,000,000.07"], ["K3", " 12.3 "]], [["K1", -100000007], ["K2", 100000070], ["K4", 0], ["K3", 1230]]], out: { missing: [], extra: ["K4"], changed: ["K2"] } }
+    solution: |
+      function toCents(text) {
+        const s = text.trim()
+        const negative = s.startsWith('(') || s.endsWith('-') || s.startsWith('-')
+        const [whole, part = ''] = s.replace(/[^0-9.]/g, '').split('.')
+        const cents = Number(whole || '0') * 100 + Number(part.padEnd(2, '0'))
+        return negative && cents !== 0 ? -cents : cents
+      }
+      function reconcile(source, target) {
+        const src = new Map(source.map(([id, amount]) => [id.trim(), toCents(amount)]))
+        const dst = new Map(target.map(([id, cents]) => [id.trim(), cents]))
+        const missing = [], extra = [], changed = []
+        for (const [id, cents] of src) {
+          if (!dst.has(id)) missing.push(id)
+          else if (dst.get(id) !== cents) changed.push(id)
+        }
+        for (const id of dst.keys()) if (!src.has(id)) extra.push(id)
+        return { missing: missing.sort(), extra: extra.sort(), changed: changed.sort() }
+      }
+    python: |
+      import re
+
+      def to_cents(text):
+          s = text.strip()
+          negative = s.startswith(("(", "-")) or s.endswith("-")
+          whole, _, part = re.sub(r"[^0-9.]", "", s).partition(".")
+          cents = int(whole or 0) * 100 + int(part.ljust(2, "0"))
+          return -cents if negative else cents
+
+      def reconcile(source, target):
+          src = {i.strip(): to_cents(a) for i, a in source}
+          dst = {i.strip(): c for i, c in target}
+          return {
+              "missing": sorted(src.keys() - dst.keys()),
+              "extra": sorted(dst.keys() - src.keys()),
+              "changed": sorted(i for i in src.keys() & dst.keys() if src[i] != dst[i]),
+          }
+    hints:
+      - "Write a helper that turns one amount into whole cents. Decide the sign first, then drop everything except digits and the point."
+      - "`\"1234.5\"` means 50 cents. Pad the decimal part to two digits on the right."
+      - "Put both sides into maps by cleaned id. Two passes give all three lists."
+      - "In JavaScript, `1.15 * 100` is `114.99999999999999`. Work with the text, not with a float."
+    complexity: "O(n log n) for sorting the results, O(n) space"
+    say: "I normalise both sides first: ids stay text, and amounts become whole cents, because floats lose cents. Then it is three set questions: only in the source, only in the target, and in both with different values. Test two is the classic failure, where a lost leading zero shows up as one missing row and one extra row. If I see equal numbers of both, I suspect the id format before I suspect lost data."
+    why: "A shape of equal counts in `missing` and `extra` means the keys were changed, not that rows were lost. A row count alone would have looked perfect."
+  - id: backfill-nights
+    type: estimate
+    title: How many nights will the backfill take?
+    level: 4
+    prompt: |
+      You must load **240 million** historic rows through the client's API. A page holds **500 rows**. The API owner allows **4 requests a second**,
+      only from 20:00 to 06:00. About **10 percent** of requests fail and must be sent again. How many nights do you need?
+    calc: "240e6/500*1.1/4/3600/10"
+    answer: 3.67
+    unit: nights
+    within: 1.2
+    steps:
+      - "Pages: `240,000,000 ÷ 500 = 480,000`."
+      - "With repeats: `480,000 × 1.1 = 528,000` requests."
+      - "Time: `528,000 ÷ 4 = 132,000` seconds, about 36.7 hours."
+      - "At 10 hours a night: about 3.7, so plan for **four nights** and book five."
+    why: "Now the design question: rows change while you copy. Start capturing changes **before** the backfill begins, then apply them on top with upserts, so that an old page never overwrites a newer version. Also ask whether anyone needs all 240 million rows. Two years may be enough."
+  - id: factory-link
+    type: design
+    title: Connect a factory that allows nothing in
+    level: 5
+    prompt: |
+      Orders live in an old ERP in a factory. Your service runs in your cloud. The database administrator allows **no new jobs and no new software on the primary**.
+      A read replica exists. The security team allows **no inbound connections**, not even through a VPN.
+    budget: 11
+    unit: complexity points
+    needs:
+      - New and changed orders arrive within 15 minutes
+      - The primary database gets no extra work
+      - Nothing enters the client's network from outside
+      - No data is lost when the link is down for 8 hours
+      - The client can check daily that nothing is missing
+      - One bad row does not stop the others
+    parts:
+      - { id: agent, name: Outbound-only agent, cost: 3, note: "Runs inside, opens HTTPS to your cloud" }
+      - { id: vpn, name: Site-to-site VPN, cost: 4, note: Your cloud calls into their network }
+      - { id: replica, name: Incremental reads from the replica, cost: 1, note: "Cursor on (updated_at, id)" }
+      - { id: cdc, name: Log capture on the primary, cost: 5, note: "Seconds of delay, sees deletes" }
+      - { id: nightly, name: Nightly full export, cost: 1, note: From the replica }
+      - { id: buffer, name: Disk buffer with resume, cost: 2, note: In the agent }
+      - { id: kafka, name: Three-node Kafka cluster on site, cost: 6, note: Durable and fast }
+      - { id: recon, name: Daily counts and control totals, cost: 2, note: Source side is run by their team }
+      - { id: quarantine, name: Quarantine with reasons, cost: 2, note: Reviewed each morning }
+      - { id: robot, name: Screen robot on the ERP client, cost: 3, note: Reads what a clerk would see }
+    checks:
+      - { label: Data is at most 15 minutes old, any: [replica, cdc], why: "A nightly export is up to a day old." }
+      - { label: The primary is left alone, none: [cdc, robot], why: "Log capture needs setup on the primary, and the robot works through the application that uses it. Both break the administrator's rule." }
+      - { label: Nothing comes in, all: [agent], none: [vpn], why: "With the VPN your cloud calls in. The agent turns the direction around." }
+      - { label: Survives 8 hours without a link, any: [buffer, kafka], why: "Rows must wait somewhere durable on the client's side, and continue in order." }
+      - { label: Completeness is proven, all: [recon], why: "Silent loss is the expensive failure." }
+      - { label: A bad row does not block, all: [quarantine], why: "Without it, one strange date stops all orders behind it." }
+    model: [agent, replica, buffer, recon, quarantine]
+    why: "Ten points. Kafka on site would add 6 for a job that a file on disk can do, and the client would have to run it after you leave. Name the known gap: cursor reads miss hard deletes, so ask whether the ERP deletes orders or only marks them as cancelled."
+    hint: "Who opens the connection? And who will look after each part in two years?"

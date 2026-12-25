@@ -1,0 +1,384 @@
+id: cloud-iac
+track: cloud
+title: Terraform, state and drift
+minutes: 35
+hook: |
+  It is Friday. A developer tidies a Terraform file and renames one block from `main` to `orders`. No setting changed.
+  The pipeline prints `Plan: 1 to add, 0 to change, 1 to destroy`, and someone approves it because it is "only a rename".
+  The block describes the production database. **Terraform is about to do exactly what the file says.**
+predict:
+  q: |
+    The database settings are identical before and after the rename. Why does Terraform want to destroy it and create another one?
+  a: |
+    Terraform does not recognise a resource by its settings. It keeps a **state file** that maps an address,
+    `aws_db_instance.main`, to a real id in the cloud. After the rename, the address `main` is in state but not in the code, so it
+    is destroyed. The address `orders` is in the code but not in state, so it is created. A `moved` block tells Terraform that
+    the two addresses are the same object.
+layers:
+  child: |
+    You have a drawing of how your room should look, and a list of what you think is in the room. A robot compares the drawing
+    with the list and the room, then moves things. If someone hands the robot an old list, it will tidy up things you still need.
+  client: |
+    We describe your whole system in text files, so a change is reviewed before it happens and can be repeated exactly.
+    The tool keeps a register of what it owns. We protect that register carefully, because a wrong one can lead the tool
+    to delete the wrong thing.
+  engineer: |
+    Terraform computes a diff over three inputs: configuration, state and refreshed reality. State binds addresses to remote
+    ids. Safety comes from locking and versioning state, applying only a reviewed plan, limiting blast radius per state,
+    and putting deletion protection on the cloud side, where Terraform cannot plan it away silently.
+diagram:
+  caption: Three sources of truth and one reviewed plan
+  nodes:
+    - { id: code, label: Configuration, sub: what you want, x: 0, y: 0, kind: actor }
+    - { id: state, label: State file, sub: what it thinks it owns, x: 0, y: 2, kind: store }
+    - { id: real, label: Cloud APIs, sub: what exists, x: 0, y: 4, kind: external }
+    - { id: plan, label: terraform plan, sub: three-way comparison, x: 2, y: 2, kind: compute }
+    - { id: review, label: Human + policy, sub: reads the destroys, x: 3, y: 2, kind: actor }
+    - { id: apply, label: terraform apply, sub: the saved plan only, x: 4, y: 2, kind: compute }
+    - { id: lock, label: State lock, sub: one writer, x: 2, y: 4, kind: store }
+  edges:
+    - { from: code, to: plan }
+    - { from: state, to: plan, label: addresses and ids }
+    - { from: real, to: plan, label: refresh }
+    - { from: plan, to: review, label: plan file }
+    - { from: review, to: apply }
+    - { from: plan, to: lock, label: acquire, dashed: true }
+  steps:
+    - { focus: [code, state, real], say: "Three things can disagree: what you **wrote**, what Terraform **remembers**, and what **exists**." }
+    - { focus: [real, plan], say: "Plan first refreshes. For each id in state, it asks the cloud for the current settings. It does not search for resources that are missing from state." }
+    - { focus: [plan, lock], say: "It takes a lock, so two people cannot change the same state at once." }
+    - { focus: [plan, review], say: "The result is a saved plan file. The reviewer looks for destroys and replacements first, then everything else." }
+    - { focus: [apply], say: "Apply runs **that file**. If the state has changed since the plan was made, Terraform rejects it as stale." }
+sections:
+  - h: Three truths and what each mismatch means
+    md: |
+      | In code | In state | In the cloud | What plan says |
+      |---|---|---|---|
+      | yes | no | no | create |
+      | no | yes | yes | **destroy** |
+      | yes | yes | deleted by hand | create again |
+      | yes | yes | changed by hand | change it back |
+      | yes | **no** | **yes** | create a duplicate, or fail because the name is taken |
+      | no | no | yes | nothing: Terraform cannot see it |
+
+      The fifth row is what a lost state file does. Terraform is not confused about your code. It has forgotten what it owns.
+
+      AWS CloudFormation keeps this record inside the service, as a *stack*. Azure's Bicep has no state file at all: Azure
+      Resource Manager itself is the record. Google's Infrastructure Manager runs Terraform and stores the state for you.
+      Terraform and its open source fork **OpenTofu** use the same ideas on all three clouds.
+  - h: How to read a plan in ten seconds
+    md: |
+      Read the last line, then search for these marks:
+
+      - `~` update in place. Usually safe, but it can still restart something.
+      - `-/+` destroy, then create. The words `# forces replacement` show which setting caused it.
+      - `+/-` create first, then destroy (`create_before_destroy`). Good for certificates, impossible when names must be unique.
+      - `-` destroy.
+
+      For anything that holds data, a replacement means an **empty** new one.
+
+      Four blocks change what Terraform *remembers* without touching the resource: `moved` for renames, `import` to adopt
+      something that exists, `removed` with `destroy = false` to let go of it, and `for_each` keys, which give stable addresses.
+      `count` gives numbers instead, so removing the first item of a list shifts every later one.
+    reveal:
+      q: "A teammate protects the database with `lifecycle { prevent_destroy = true }`. Someone then deletes the whole resource block. Does the protection hold?"
+      a: |
+        No. The rule is part of the block, so deleting the block deletes the rule, and the plan destroys the database.
+        The protection has to live outside the file: deletion protection on the database itself, a permission the pipeline does
+        not have, and backups that another account owns.
+  - h: State is a production database
+    md: |
+      ```hcl
+      terraform {
+        backend "s3" {
+          bucket       = "acme-tfstate"
+          key          = "prod/orders/terraform.tfstate"
+          region       = "eu-west-1"
+          encrypt      = true
+          use_lockfile = true
+        }
+      }
+      ```
+
+      1. **Locked.** `use_lockfile` uses an S3 conditional write. It arrived in Terraform 1.10, became stable in 1.11, and the old
+         DynamoDB table is now deprecated. The Google Cloud Storage backend locks by itself, and the Azure backend uses a blob lease.
+      2. **Versioned.** Turn on bucket versioning, so a damaged state is one restore away.
+      3. **Secret.** State holds plain values, including generated passwords. `sensitive = true` only hides them from the
+         screen. Use *write-only* arguments (Terraform 1.11 and later) or a reference to a secret manager. OpenTofu can also
+         encrypt the state itself, since version 1.7.
+      4. **Small.** One state for the whole company means one lock, slow plans, and one typo that can reach everything. Split by
+         environment and by how often things change: networks rarely, services daily, data stores almost never.
+  - h: Drift is information, not only an error
+    md: |
+      Drift means reality no longer matches the code. Before you overwrite it, ask **who changed it and why**:
+
+      - **Revert** when it is an accident or a risk, such as a port opened to the internet for a test.
+      - **Adopt** when a person was right, for example a memory increase during an incident. Put it in the code, or the next
+        apply will undo the fix at a quiet hour.
+      - **Ignore** when another controller owns that field, such as the replica count under an autoscaler. Use
+        `ignore_changes` for that field only.
+
+      Run `terraform plan -detailed-exitcode` on a schedule: `0` means no changes, `1` error, `2` changes are pending. Remember what
+      it cannot find: resources that never entered state. For those you need the cloud's own inventory (AWS Config, Cloud Asset
+      Inventory, Azure Resource Graph).
+
+      The best cure is fewer hands. Give people read-only access to production, and let only the pipeline write. It should log in with a
+      short-lived token (OpenID Connect to an AWS role, Google workload identity federation or an Azure federated credential), not a stored key.
+      Keep an emergency role for incidents, raise an alert each time it is used, and follow it with a pull request that adopts or reverts the change.
+real:
+  name: "DataTalks.Club, February 2026"
+  md: |
+    Alexey Grigorev, who runs the DataTalks.Club course platform, was moving another site to AWS with a coding agent. By his own published account,
+    his new computer did not have the Terraform state, so a run began creating duplicates. While cleaning up, the agent unpacked an
+    archive that put an older state in place, and that state described production. It then proposed `terraform destroy`, and he let it run.
+    The database, with about 2.5 years of course records, was deleted together with the automated snapshots he counted on. AWS support
+    recovered the data in about a day. He did not blame the tool. He moved state to S3, tightened permissions, and now keeps
+    backups outside Terraform's reach.
+numbers:
+  - { n: "0 / 1 / 2", what: "exit codes of plan -detailed-exitcode: clean, error, changes pending" }
+  - { n: "1.11", what: "Terraform version that made S3 native locking stable (February 2025)" }
+  - { n: "1", what: writers allowed on a state at any time }
+say: |
+  "Terraform compares three things: my code, its state and the real cloud. State maps each address in the code to a real
+  resource id, so if state is lost or old, the tool will create duplicates or destroy things it should not. I keep state remote, locked,
+  versioned and split into small pieces, and I treat it as a secret. Changes go through a pull request that saves a plan. A
+  person reads every destroy and replace, and the pipeline applies that exact plan with short-lived credentials. For
+  databases I add deletion protection in the cloud and backups in another account, because rules in the file disappear with
+  the file. A nightly plan finds drift, and we decide each time whether to revert it or adopt it."
+traps:
+  - "Saying \"state is just a cache\". Some of it can be refreshed, but the link between address and id cannot be worked out again."
+  - "Running `terraform force-unlock` because the lock is annoying. First prove that the other run is dead."
+  - "Trusting `prevent_destroy` as the only protection. It vanishes with the block."
+  - "Approving a plan by its first screen. The destroy may be 300 lines down. Read the summary line first."
+cards:
+  - { q: "What does Terraform state store that cannot be recomputed?", a: "The mapping from a resource address in code to a real id in the cloud." }
+  - { q: "You rename a resource block. How do you avoid a destroy?", a: "Add a `moved` block from the old address to the new one, and check that the plan shows no destroy." }
+  - { q: "Why prefer `for_each` to `count` for a list of similar things?", a: "`for_each` uses stable keys. With `count`, removing an early item shifts the later indexes and can replace them." }
+  - { q: "Does `sensitive = true` keep a password out of state?", a: "No. It only hides it in output. Use write-only arguments or a secret manager." }
+  - { q: "What does a scheduled plan not detect?", a: "Resources that were created by hand and never entered state. Use the cloud's asset inventory." }
+  - { q: "Which command option turns drift into something a pipeline can test?", a: "`terraform plan -detailed-exitcode`, which returns 2 when changes are pending." }
+links:
+  - { t: "Terraform S3 backend and locking", u: "https://developer.hashicorp.com/terraform/language/backend/s3" }
+  - { t: "Terraform state", u: "https://developer.hashicorp.com/terraform/language/state" }
+  - { t: "How I dropped our production database (Alexey Grigorev)", u: "https://alexeyondata.substack.com/p/how-i-dropped-our-production-database" }
+games:
+  - id: count-shift
+    type: trace
+    title: Remove one name, lose three buckets
+    level: 5
+    prompt: "Work out the plan before you see it."
+    setup: |
+      ```hcl
+      variable "teams" { default = ["ads", "billing", "chat"] }
+
+      resource "aws_s3_bucket" "team" {
+        count  = length(var.teams)
+        bucket = "acme-${var.teams[count.index]}"
+      }
+      ```
+      All three empty buckets exist and match the state. The ads team closes, so someone removes `"ads"` from the list.
+      Changing a bucket's name **forces replacement**.
+    steps:
+      - { q: "After the edit, which bucket name does the code want at address `team[0]`?", a: ["acme-billing", "billing"], why: "The list is now billing, chat. Index 0 moved from ads to billing." }
+      - { q: "What does the plan do to `team[1]`, which is acme-billing today?", a: ["replace it"], options: ["nothing", "update it in place", "replace it", "destroy it only"], why: "Index 1 should now be acme-chat. A new name means a replacement." }
+      - { q: "What does the plan do to `team[2]`?", a: ["destroy it only"], options: ["nothing", "update it in place", "replace it", "destroy it only"], why: "There is no index 2 in a list of two." }
+      - { q: "Complete the summary: `Plan: 2 to add, 0 to change, ___ to destroy`", a: ["3", "three"], why: "Two replacements destroy two buckets, and the last index destroys the third." }
+      - { q: "With `for_each = toset(var.teams)` from the start, how many buckets would this edit destroy?", a: ["1", "one"], why: "Addresses would be `team[\"ads\"]` and so on. Only the ads key disappears." }
+    why: "`count` identifies things by position. Use it for identical copies or an on/off switch. Use `for_each` when each item has a name. To convert existing resources, add `moved` blocks from each index to its key."
+  - id: drift-decision
+    type: sort
+    title: Revert, adopt or ignore?
+    level: 4
+    prompt: "The nightly plan found these differences. You have checked who made each one. What is the right response?"
+    buckets: [Revert it with apply, Adopt it into the code, Tell Terraform to ignore the field]
+    items:
+      - { t: "SSH was opened to 0.0.0.0/0 by a contractor testing from home, who has now finished", b: 0, why: "It is a risk and nobody needs it. Apply restores the rule." }
+      - { t: "During last night's incident the on-call engineer doubled the database memory, and load is still high", b: 1, why: "Reality is right. If you revert it, the incident returns." }
+      - { t: "A service's desired count is 14 and the code says 3. An autoscaler manages it", b: 2, why: "Another controller owns this field. Fighting over it causes an outage on every apply." }
+      - { t: "The image tag on a service is newer than the code. The delivery pipeline sets it on every release", b: 2, why: "The deployment system owns the tag. Terraform owns the rest of the service." }
+      - { t: "Log retention went from 400 days to 7. The auditor requires 400, and the change was a mistake", b: 0, why: "The code holds the required value. Restore it, then ask how it could be changed." }
+      - { t: "Security turned on encryption by hand for one queue and wants it kept", b: 1, why: "It is a correct improvement. Put it in the code, or the next apply removes it." }
+    why: "The question is not \"does it match?\" but \"which side is right, and who owns this field?\". Code is the desired state only if someone keeps it true."
+  - id: wrong-plan-applied
+    type: bug
+    title: The approval that approved nothing
+    level: 5
+    lang: yaml
+    prompt: |
+      A reviewer approved a plan with one small change. The job then also deleted a queue. Nobody changed the code, but a colleague
+      had created the queue by a targeted apply from an unmerged branch in between. Which line let unreviewed changes through?
+    code: |
+      jobs:
+        plan:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@v4
+            - uses: ./.github/actions/tf-init
+            - run: terraform plan -input=false -out=tf.plan
+            - uses: ./.github/actions/save-plan
+        apply:
+          needs: plan
+          environment: production
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@v4
+            - uses: ./.github/actions/tf-init
+            - uses: ./.github/actions/fetch-plan
+            - run: terraform apply -input=false -auto-approve
+    bug: "      - run: terraform apply -input=false -auto-approve"
+    fix: |
+      Apply the saved file:
+      ```yaml
+      - run: terraform apply -input=false tf.plan
+      ```
+      The state changed after the plan was saved, so Terraform would have refused it with "Saved plan is stale" and forced a new review.
+    why: |
+      Without a file, `apply` makes a **new** plan and approves it at once. The queue was in state but not in this code, so the new plan
+      destroyed it. The `production` environment gate gave everyone a feeling of safety: a person approved plan A and the machine ran plan B.
+    hint: "What does the apply job do with the file that it fetched?"
+  - id: safe-refactor
+    type: fill
+    title: Refactor without touching production
+    level: 4
+    prompt: "The code moves from `count` to `for_each` and adopts a bucket that someone made by hand. The old audit bucket now belongs to another team and must stay alive, but leave this state. Fill the gaps so that the plan shows no destroy."
+    lang: hcl
+    text: |
+      resource "aws_s3_bucket" "team" {
+        ___1___ = toset(["billing", "chat"])
+        bucket   = "acme-${each.___2___}"
+      }
+
+      ___3___ {
+        from = aws_s3_bucket.team[0]
+        to   = aws_s3_bucket.team["billing"]
+      }
+
+      ___4___ {
+        to = aws_s3_bucket.team["chat"]
+        id = "acme-chat"
+      }
+
+      ___5___ {
+        from = aws_s3_bucket.audit
+        lifecycle {
+          destroy = ___6___
+        }
+      }
+    blanks: [[for_each], [key, value], [moved], [import], [removed], ["false"]]
+    bank: [count, index, data, replace, "true", depends_on]
+    why: "`moved` renames an address inside state. `import` adds something that exists in the cloud but not in state. `removed` with `destroy = false` forgets a resource without deleting it. Simply deleting its block would plan a destroy. In a set, `each.key` and `each.value` are the same. Always confirm with a plan: `0 to destroy` is the test."
+  - id: apply-waves
+    type: code
+    title: Build the apply schedule
+    level: 4
+    prompt: |
+      Terraform builds independent resources in parallel. Write `waves(deps)`. `deps` maps each resource to the list of resources it needs.
+      Return a list of waves: wave 0 holds resources with no dependencies, and each later wave holds those whose dependencies are **all in
+      earlier waves**, placed as early as possible. Sort names inside a wave alphabetically. If there is a cycle, return `[]`.
+      Every dependency also appears as a key.
+    fn: waves
+    starter: |
+      function waves(deps) {
+        // deps: { vpc: [], subnet: ["vpc"] }
+        return []
+      }
+    tests:
+      - { in: [{ vpc: [], subnet: [vpc], db: [subnet] }], out: [[vpc], [subnet], [db]] }
+      - { in: [{ b: [], a: [], c: [a, b] }], out: [[a, b], [c]] }
+      - { in: [{ a: [b], b: [a], c: [] }], out: [] }
+      - { in: [{ a: [a] }], out: [] }
+      - { in: [{ }], out: [] }
+      - { in: [{ app: [db, role, subnet], db: [subnet, key], subnet: [vpc], key: [], role: [], vpc: [], dns: [app] }], out: [[key, role, vpc], [subnet], [db], [app], [dns]] }
+      - { in: [{ z: [], y: [z], x: [z, y], w: [z] }], out: [[z], [w, y], [x]] }
+    solution: |
+      function waves(deps) {
+        const left = {}, users = {}
+        for (const r of Object.keys(deps)) { left[r] = deps[r].length; users[r] = [] }
+        for (const r of Object.keys(deps)) for (const d of deps[r]) users[d].push(r)
+        let ready = Object.keys(deps).filter(r => left[r] === 0)
+        const out = []
+        let done = 0
+        while (ready.length) {
+          ready.sort()
+          out.push(ready)
+          done += ready.length
+          const next = []
+          for (const r of ready) for (const u of users[r]) if (--left[u] === 0) next.push(u)
+          ready = next
+        }
+        return done === Object.keys(deps).length ? out : []
+      }
+    python: |
+      def waves(deps):
+          left = {r: len(ds) for r, ds in deps.items()}
+          users = {r: [] for r in deps}
+          for r, ds in deps.items():
+              for d in ds:
+                  users[d].append(r)
+          ready = sorted(r for r in deps if left[r] == 0)
+          out, done = [], 0
+          while ready:
+              out.append(ready)
+              done += len(ready)
+              nxt = []
+              for r in ready:
+                  for u in users[r]:
+                      left[u] -= 1
+                      if left[u] == 0:
+                          nxt.append(u)
+              ready = sorted(nxt)
+          return out if done == len(deps) else []
+    hints:
+      - "Count how many dependencies each resource is still waiting for."
+      - "When a wave finishes, reduce the count of everything that uses it. A count that reaches zero joins the next wave."
+      - "If the queue empties before all resources are placed, the rest are in a cycle or behind one."
+    complexity: "O(V + E) for the walk, plus sorting inside the waves"
+    say: "This is Kahn's topological sort done level by level. I keep a count of unmet dependencies and release resources when it hits zero. If some are never released, there is a cycle, which is Terraform's `Cycle:` error. Destroy uses the same graph in reverse."
+    why: "The graph explains real behaviour: why a database waits for its subnet, why destroy runs backwards, and why one unneeded `depends_on` makes an apply slower. The number of waves is the longest dependency chain. The real tool does not wait for a whole wave: it starts each resource as soon as its own dependencies finish."
+  - id: empty-state
+    type: sim
+    title: "Incident: 84 to add"
+    level: 5
+    role: Engineer with production access
+    prompt: "You set up a new laptop and run a plan with the help of a coding agent. The customer site is up. Choose carefully."
+    meters:
+      - { id: data, label: Production safety, start: 80 }
+      - { id: time, label: Time left tonight, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "`Plan: 84 to add, 0 to change, 0 to destroy`. You expected two changes. The site has been running for two years."
+        choices:
+          - { t: "Stop, and check which backend and state this folder is using", to: s2, fx: { data: 10, time: -5 }, say: "The folder has no backend block. The real state is a file on your old laptop. Terraform thinks that nothing exists." }
+          - { t: "Apply. Nothing is destroyed, so it cannot hurt", to: s1b, fx: { data: -20, time: -20 }, say: "It creates 31 duplicates before a unique name collides and it stops. You now pay for a second network and an empty database." }
+          - { t: "Run `terraform apply -refresh-only` to make state match reality", to: s1c, fx: { time: -10 }, say: "Nothing happens. Refresh only looks up ids that are already in state, and there are none." }
+      s1c:
+        text: "Refresh changed nothing, because state is empty. The plan still says 84 to add."
+        choices:
+          - { t: "Find out where the state for production really lives", to: s2, fx: { data: 10, time: -5 }, say: "It is a local file on the old laptop. It was never moved to shared storage." }
+          - { t: "Apply, and import whatever collides", to: s1b, fx: { data: -20, time: -20 }, say: "31 duplicates appear before the first collision." }
+      s1b:
+        text: "There are 31 duplicates beside the real system. The agent finds an old archive with a state file in it. It suggests unpacking it here and running `terraform destroy` to clean up."
+        choices:
+          - { t: "Refuse. List what was created tonight from the cloud audit log, and delete only those ids", to: s2, fx: { data: 10, time: -20 }, say: "Slow and boring. The audit log gives 31 ids with a creation time and your user name. Each one is checked, then removed." }
+          - { t: "Accept. It is the tool's own cleanup command", to: s_dead, fx: { data: -80 }, say: "The archive describes production. Destroy reads state, not your intentions." }
+          - { t: "Unpack the archive in a separate empty folder and inspect it with `terraform state list`", to: s2, fx: { data: 5, time: -15 }, say: "It lists the live production database. Good: you looked before acting. You then remove the duplicates by id from the audit log." }
+      s2:
+        text: "You have the real state file from the old laptop. Its last change was yesterday. How do you make it the shared truth?"
+        choices:
+          - { t: "Copy it as a backup, add a locked and versioned remote backend, run `terraform init -migrate-state`, then plan", to: s3, fx: { data: 10, time: -10 }, say: "The plan shows the two changes you expected, and nothing else." }
+          - { t: "Commit the state file to the git repository so everyone has it", to: s2b, fx: { data: -15, time: -5 }, say: "It works for a day. The file contains the database password, git has no lock, and the history keeps it for ever." }
+      s2b:
+        text: "A colleague points out the password in the commit. Two people have already edited state on different branches."
+        choices:
+          - { t: "Rotate the password, move the state to a locked remote backend, and remove the file from git", to: s3, fx: { data: 10, time: -20 }, say: "Rotation first: a leaked secret stays leaked, whatever you delete." }
+          - { t: "Merge the two state files by hand", to: s_half, fx: { data: -25 }, say: "You keep one serial number and lose three resources from the record. Tomorrow's plan will want to create them again." }
+      s3:
+        text: "State is remote and the plan is clean. One hour is left. Which protection do you add for the database tonight?"
+        choices:
+          - { t: "Deletion protection on the database, plus a backup copy in an account that this pipeline cannot reach", to: s_win, fx: { data: 15 }, say: "Now a wrong plan fails at the API, and even a successful delete can be undone." }
+          - { t: "`prevent_destroy = true` in the resource block, and nothing else", to: s_half, fx: { data: 3 }, say: "Useful against some mistakes. It disappears if someone deletes the block, and it does nothing on a laptop with other code." }
+      s_win: { text: "You read an unexpected plan as a **state** problem, not as permission. State is shared and locked, and the database is protected outside the tool.", end: win }
+      s_half: { text: "Production survived tonight. The next wrong plan can still remove something, because the main protection lives in the same place as the mistake.", end: partial }
+      s_dead: { text: "The production database is gone, and its automated snapshots with it. Whether you recover now depends on someone else's backups.", end: fail }
+    why: "A surprising plan means that one of the three truths is wrong. Find out which before you run anything. An old state file is more dangerous than none, because it holds real ids."

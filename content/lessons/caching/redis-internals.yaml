@@ -1,0 +1,290 @@
+id: redis-internals
+track: caching
+title: "Redis inside: event loop, encodings and memory"
+minutes: 40
+hook: |
+  A developer wants to count some keys and types `KEYS session:*` on the production Redis. It holds 40 million keys.
+  For several seconds, **every** login, cart and page view in the company waits. CPU use is one core out of sixteen. The server is not
+  overloaded. It is doing exactly one thing at a time, and somebody gave it a very long thing.
+predict:
+  q: |
+    You store one million short strings under one million keys. Then you store the same data as 10,000 hashes of 100 fields each.
+    The data is identical. How much memory do you save, and where did it go?
+  a: |
+    On Redis 7.0, measured for this lesson, the first form took about **104 MB** and the second about **16 MB**. The values are 10 bytes each,
+    so most of the 104 MB is bookkeeping: a table entry, an object header, a string header and allocator rounding for every key. A small hash packs
+    its fields in one block of memory and pays that price once.
+layers:
+  child: |
+    One very fast shopkeeper serves everybody, one at a time. Most people ask for one sweet, so the queue moves quickly. Then someone asks
+    the shopkeeper to count every sweet in the shop. Everybody behind them has to wait.
+  client: |
+    Redis keeps your busiest data in memory and answers most requests in well under a thousandth of a second. It handles requests one after
+    another, which keeps it simple and correct. The risk is a single heavy request that makes all the others wait. We block those requests
+    and watch for them.
+  engineer: |
+    Commands run on one thread over an event loop, so each command is atomic and each slow command blocks all clients. I/O threads can parse and write
+    sockets, but execution stays serial. Small collections use compact encodings that trade O(n) scans over tiny arrays for memory and cache locality,
+    and they convert one way when they pass a threshold.
+diagram:
+  caption: One turn of the event loop
+  nodes:
+    - { id: a, label: Client A, sub: GET, x: 0, y: 0, kind: actor }
+    - { id: b, label: Client B, sub: KEYS *, x: 0, y: 1, kind: actor }
+    - { id: c, label: Client C, sub: GET, x: 0, y: 2, kind: actor }
+    - { id: poll, label: epoll, sub: "which sockets are ready?", x: 1, y: 1, kind: service }
+    - { id: io, label: I/O threads, sub: read and parse, x: 2, y: 0, kind: compute }
+    - { id: exec, label: Main thread, sub: runs one command, x: 3, y: 1, kind: compute }
+    - { id: mem, label: Data in memory, x: 4, y: 1, kind: store }
+    - { id: out, label: Before sleeping, sub: "AOF, replies, expiry", x: 2, y: 2, kind: compute }
+  edges:
+    - { from: a, to: poll }
+    - { from: b, to: poll }
+    - { from: c, to: poll }
+    - { from: poll, to: io }
+    - { from: io, to: exec, label: parsed commands }
+    - { from: exec, to: mem }
+    - { from: exec, to: out }
+    - { from: out, to: poll, label: next turn, dashed: true }
+  steps:
+    - { focus: [a, b, c, poll], say: "The loop asks the operating system which sockets have data. One thread can watch thousands of connections this way." }
+    - { focus: [io], say: "Reading bytes and parsing them can be shared among **I/O threads**, if you switch them on. By default there is only one thread." }
+    - { focus: [exec, mem], say: "Commands touch the data **one at a time** on the main thread. No locks are needed, and every command is atomic." }
+    - { focus: [b, exec], say: "Client B's `KEYS *` walks the whole keyspace. A and C wait, although their work takes a microsecond." }
+    - { focus: [out, poll], say: "Before it sleeps again, the loop writes the append-only file buffer, sends replies and does a slice of expiry work." }
+sections:
+  - h: Why one thread is fast enough
+    md: |
+      A `GET` takes about a microsecond of CPU. Most of the cost of serving it is the network: reading the socket, parsing, writing the reply. So the design
+      runs commands on **one thread** and avoids locks completely.
+
+      You get two results. Every command is **atomic**: `INCR` needs no lock. And latency is shared: *one slow command delays everybody*. This is head-of-line blocking.
+
+      Since version 6, optional **I/O threads** take over socket work. Redis 8 has a reworked version, and Valkey, the open-source fork, went further in the same direction. In all of them, commands on the data still
+      run serially. So "Redis is single-threaded" is a useful half-truth. Background threads also free memory (`UNLINK`) and sync files, and a child process writes snapshots.
+
+      | Looks harmless | Cost | Use instead |
+      |---|---|---|
+      | `KEYS pattern` | O(all keys) | `SCAN` in small steps |
+      | `DEL` of a 5-million-member set | O(members) | `UNLINK` |
+      | `HGETALL` on a huge hash | O(fields) + a big reply | `HSCAN`, or `HMGET` for named fields |
+      | A long Lua script | Its whole run time | Smaller steps |
+  - h: The network is usually the slow part
+    md: |
+      If your application makes 80 calls one after another over a link with a 0.5 ms round trip, it waits 40 ms, while Redis is busy for perhaps 0.1 ms.
+      **Pipelining** sends many commands without waiting for each reply. Replies come back in the same order.
+
+      Two warnings. A pipeline is not atomic: other clients' commands can run between yours, unless you use `MULTI`. And `MULTI`/`EXEC` is not a database transaction: if
+      one command fails while running, the others still apply. **There is no rollback.**
+
+      The rule "replies come back in order" has a dark side. The client matches replies to requests by position only. If a client abandons a request after sending it and
+      puts the connection back in the pool, the next user of that connection reads **someone else's reply**.
+  - h: Encodings change under your feet
+    md: |
+      The same type has several shapes in memory. `OBJECT ENCODING key` shows the current one. These are the defaults in the Redis 8 configuration file:
+
+      | Type | Small shape | Limit for staying small | Large shape |
+      |---|---|---|---|
+      | Hash | listpack | 512 fields, each at most 64 bytes | hashtable |
+      | Sorted set | listpack | 128 members, 64 bytes | skiplist + hashtable |
+      | Set of integers | intset | 512 members | hashtable |
+      | Set of strings | listpack (since 7.2) | 128 members, 64 bytes | hashtable |
+      | String | int, embstr | up to 44 bytes for embstr | raw |
+
+      A **listpack** is one block of memory with entries side by side. Finding a field means scanning it, but a scan over a few hundred bytes that sit together is quick.
+
+      Conversion is **one way** for normal use. One value of 65 bytes converts the whole hash, and removing it does not convert it back. This is how a small product change ("let us store the
+      full address") can multiply memory across 20 million keys.
+    reveal:
+      q: "Why does a sorted set need a skiplist *and* a hashtable?"
+      a: |
+        They answer different questions. The skiplist is ordered by score, so ranges and ranks take O(log n). The hashtable maps member to score, so `ZSCORE` takes O(1), and an
+        update can find the old score before it moves the member in the skiplist.
+  - h: Expiry and eviction are different things
+    md: |
+      **Expiry** removes keys whose TTL (time to live) has passed. It happens in two ways: when somebody touches the key (lazy), and through a background cycle that samples keys that have a TTL
+      and repeats while it keeps finding many expired ones (active). So an expired key can use memory for a while, but clients never see it.
+
+      **Eviction** removes *live* keys because `maxmemory` is reached. The default policy is `noeviction`: writes fail with an out-of-memory error and reads continue. For a pure cache, choose
+      `allkeys-lru` or `allkeys-lfu`. LRU means least recently used, and LFU means least frequently used. Redis samples a few keys (5 by default) and evicts the best candidate, so both are approximate.
+
+      The `volatile-*` policies evict only keys that **have** a TTL. That protects the wrong keys if your cache has no TTLs and your sessions do.
+  - h: Reading the memory numbers
+    md: |
+      `used_memory` is what Redis asked the allocator for. `used_memory_rss` is what the operating system gave the process. After you delete half the data, the first falls and the
+      second may not, because the remaining objects are spread over partly full pages. The ratio of the two shows fragmentation. `activedefrag` can compact memory while the server runs.
+
+      Leave headroom. Snapshots copy pages while they run, and replica buffers, client buffers and fragmentation all come on top of your data. A `maxmemory` equal to the machine's memory is an
+      appointment with the operating system's out-of-memory killer.
+real:
+  name: "ChatGPT, March 2023: the reply that belonged to someone else"
+  md: |
+    On 20 March 2023, OpenAI took ChatGPT offline after some users saw the titles of other people's conversations. OpenAI's report traced it to a bug in the asyncio version of the open-source client
+    library **redis-py**. Connections came from a shared pool. If a request was cancelled after it was sent but before its reply was read, the unread reply stayed on the connection, and the next request on that
+    connection could receive it. A server change that morning caused a jump in cancelled requests. The report also said that payment-related details of about 1.2 percent of the ChatGPT Plus
+    subscribers who were active in a nine-hour window may have been visible to others. Redis itself did nothing wrong. Order was the only link between request and reply, and the client broke the order.
+numbers:
+  - { n: ~104 vs ~16 bytes, what: "memory per item as separate keys or packed in hashes of 100, in our Redis 7.0 test" }
+  - { n: "512 / 64", what: "default limits for a compact hash: fields, and bytes per item" }
+  - { n: "128 / 64", what: "default limits for a compact sorted set: members, and bytes per item" }
+  - { n: "5", what: "keys sampled per eviction by default" }
+say: |
+  "Redis runs commands one at a time on a single thread, driven by an event loop. That makes every command atomic without locks, and it means one slow command delays every client. So I avoid KEYS and other
+  commands that walk large collections, I delete big keys with UNLINK, and I pipeline calls, because the round trip usually costs more than the work. Memory depends on encoding: small hashes and sorted sets are stored as one packed block and
+  convert to real tables after a size limit, so one long field can multiply memory. For a cache I set maxmemory below the machine's memory and choose an allkeys eviction policy, because the default is to refuse writes. I watch the slow log, the latency of
+  forks and the fragmentation ratio."
+traps:
+  - "\"Redis is single-threaded, so it uses one thread.\" It uses background threads and child processes. Command execution is what is serial."
+  - "\"MULTI gives me transactions with rollback.\" It gives isolation. A command that fails at run time does not undo the others."
+  - "Choosing `volatile-lru` when the cache keys have no TTL. Redis can then evict only the keys you wanted to keep."
+  - "Setting maxmemory to all of the machine's memory and forgetting snapshots, buffers and fragmentation."
+cards:
+  - { q: "Why does one slow Redis command hurt every client?", a: "Commands run one after another on one thread, so everything behind it waits." }
+  - { q: "What do I/O threads speed up, and what stays serial?", a: "Socket reads, parsing and writes can run in parallel. Running commands on the data stays serial." }
+  - { q: "What converts a compact hash to a hashtable by default?", a: "More than 512 fields, or any field or value longer than 64 bytes. It does not convert back when you delete." }
+  - { q: "Expiry or eviction: what is the difference?", a: "Expiry removes keys whose TTL passed. Eviction removes live keys because maxmemory was reached." }
+  - { q: "What does the default policy, noeviction, do at the memory limit?", a: "Writes that need memory fail with an error. Reads continue." }
+  - { q: "Is a pipeline atomic?", a: "No. It only saves round trips. Other clients' commands can run in between." }
+  - { q: "Memory in use fell but RSS did not. Why?", a: "Fragmentation: the remaining objects keep partly full pages in use." }
+links:
+  - { t: "OpenAI: March 20 ChatGPT outage", u: "https://openai.com/index/march-20-chatgpt-outage" }
+  - { t: "Redis 8.6 default configuration file", u: "https://github.com/redis/redis/blob/8.6/redis.conf" }
+games:
+  - id: keys-vs-scan
+    type: output
+    title: The same work, in one piece or in slices
+    level: 4
+    lang: python
+    prompt: |
+      A one-thread server runs commands in order of arrival. Counting all keys costs 500 ms in total. `KEYS` does it in one command. `SCAN` does it in 50 slices of 10 ms, and the
+      client needs 1 ms to send the next slice. A small `GET` costs 1 ms and arrives every 20 ms. What are the two worst `GET` latencies?
+    code: |
+      import heapq
+
+      def worst_get(slices, cost):
+          queue = [(t, "GET", 1) for t in range(5, 1000, 20)]
+          queue.append((0, "SCAN", cost))
+          heapq.heapify(queue)
+          clock = worst = 0
+          left = slices - 1
+          while queue:
+              arrived, name, need = heapq.heappop(queue)
+              clock = max(clock, arrived) + need
+              if name == "GET":
+                  worst = max(worst, clock - arrived)
+              elif left:
+                  left -= 1
+                  heapq.heappush(queue, (clock + 1, "SCAN", cost))
+          return worst
+
+      print(worst_get(1, 500), worst_get(50, 10))
+    answer: "496 10"
+    why: |
+      With `KEYS`, the `GET` that arrives at 5 ms waits until 500 and finishes at 501: 496 ms. With `SCAN`, a `GET` waits at most for the rest of one slice (9 ms here) and then its own 1 ms. The total work is
+      the same. What changed is the **longest piece that nobody can interrupt**.
+    hint: "Which GET arrives first after the long command starts? When can it run?"
+  - id: latency-causes
+    type: match
+    title: Who is making Redis slow?
+    level: 5
+    prompt: "Six on-call findings. Match each one to its cause."
+    pairs:
+      - { l: "No slow commands, but once an hour all clients pause for 200 ms. `latest_fork_usec` is high", r: "Creating a snapshot child copies a large page table" }
+      - { l: "Memory tripled after a release. `OBJECT ENCODING` changed from listpack to hashtable", r: "A new field is longer than 64 bytes" }
+      - { l: "Writes fail with an OOM error. Reads work", r: "maxmemory is reached and the policy is noeviction" }
+      - { l: "Half the data was deleted. `used_memory` fell, and the process size did not", r: "Live objects are scattered over partly full pages" }
+      - { l: "One `DEL` in the slow log took 900 ms", r: "The key held millions of members, freed on the main thread" }
+      - { l: "Requests take 45 ms. The Redis CPU is at 4% and the slow log is empty", r: "The application makes about 80 calls one after another" }
+    decoys: ["Too few I/O threads"]
+    why: "Two questions separate them. *Is Redis busy?* If not, look at round trips. *Is the pause in a command?* If not, look at forks, disks and memory. More I/O threads help only when socket work fills a core."
+  - id: pipeline-math
+    type: estimate
+    title: Ten connections, one thread
+    level: 5
+    prompt: |
+      You must load 20 million small keys. Over one connection, with pipelines of 200 commands and a wait after each batch, it takes 250 seconds: 50 s of waiting for the network and 200 s of Redis work (10 microseconds per `SET`).
+      A colleague says: "Use 10 parallel connections, and it takes 25 seconds." I/O threads are off. About how many **seconds** does it really take?
+    calc: "20e6*0.00001"
+    answer: 200
+    unit: seconds
+    within: 1.1
+    steps:
+      - "Waiting: while one connection waits, the others have work ready. The 50 s of waiting almost disappears."
+      - "Work: every command still runs on one thread. `20,000,000 × 10 µs = 200 s`, however many clients there are."
+      - "So the gain is 250 to 200 seconds, not 250 to 25."
+      - "For comparison, one command at a time on one connection: `20,000,000 × 0.51 ms`, almost 3 hours."
+    why: "Pipelining and more clients remove waiting. They do not remove work. When the server's thread is full, the ways forward are fewer and larger commands (`HSET` with many fields, `MSET`), I/O threads for the parsing share, or more shards."
+    hint: "Which part of the 250 seconds can be done by two clients at the same time?"
+  - id: still-compact
+    type: sort
+    title: Packed block or real table?
+    level: 4
+    prompt: "Default limits, Redis 8: hash 512 fields and 64 bytes per item; sorted set 128 members and 64 bytes; set of integers 512; set of strings 128 and 64 bytes. Which shape does each key have now?"
+    buckets: ["Compact (listpack or intset)", "Large (table or skiplist)"]
+    items:
+      - { t: "A hash with 300 fields. Every value has 20 bytes", b: 0, why: "Both limits are respected." }
+      - { t: "A hash with 3 fields. One value has 70 bytes", b: 1, why: "One item over 64 bytes converts the whole hash." }
+      - { t: "A hash that grew to 600 short fields. Then 590 were deleted", b: 1, why: "It converted at field 513, and deletes do not convert it back." }
+      - { t: "A sorted set with 129 short members", b: 1, why: "The sorted set limit is 128, not 512." }
+      - { t: "A set with the integers 1 to 500", b: 0, why: "An intset holds up to 512 integers." }
+      - { t: "A set with 400 integers. Then the member `guest` is added", b: 1, why: "It can no longer be an intset, and 401 members are too many for a listpack set." }
+      - { t: "A hash with 512 fields. Every value has exactly 64 bytes", b: 0, why: "The limits are inclusive: exactly at the limit still counts as small." }
+      - { t: "A set with 100 short strings", b: 0, why: "Since 7.2, small string sets use a listpack too." }
+    why: "Test memory with production-sized values. The limits are per key and conversion is one way, so one outlier or one busy day leaves a key large until it is rewritten."
+  - id: vanishing-jobs
+    type: choice
+    title: The jobs that vanish at noon
+    level: 5
+    prompt: |
+      One Redis holds a page cache and a job queue. The cache library writes keys **without a TTL**, and you cannot change it. Each job's payload has a 7-day TTL, for clean-up. The policy is `allkeys-lru`.
+      Every day at the noon peak, some queued jobs fail with "payload not found". What do you change?
+    options:
+      - { t: "Switch the policy to `volatile-lru`, so that only keys meant to expire can be evicted", why: "In this system only the *jobs* have a TTL. You would make them the only keys that can be evicted." }
+      - { t: "Switch the policy to `noeviction`, so that nothing is ever thrown away", why: "The cache never expires, so it fills the memory. Then new jobs are refused too, and the site cannot enqueue." }
+      - { t: "Switch the policy to `allkeys-lfu`, because it chooses victims better", why: "A waiting job's payload is written once and not read again, so it looks like the least useful key in the server." }
+      - { t: "Move the queue to its own Redis with `noeviction`, and leave the cache with an allkeys policy", ok: true, why: "The two have opposite needs: a cache must lose data under pressure, and a queue must not. The policy applies to a whole instance." }
+      - { t: "Remove the 7-day TTL from the payloads and keep everything else", why: "The TTL is not the cause. `allkeys-lru` evicts keys with or without one." }
+    why: "The eviction policy belongs to the instance, not to a key. If two uses need different behaviour when memory is full, they need different instances."
+  - id: poisoned-pool
+    type: bug
+    title: The user who saw someone else's data
+    level: 5
+    lang: python
+    prompt: |
+      This small async client works for months. Then a deploy adds a 50 ms timeout (`asyncio.wait_for`) around some calls. Within an hour, a few users see
+      other users' data. Which line makes that possible?
+    code: |
+      class RedisPool:
+          def __init__(self, free: asyncio.Queue):
+              self.free = free
+
+          async def call(self, *args):
+              conn = await self.free.get()
+              try:
+                  conn.writer.write(encode_command(args))
+                  await conn.writer.drain()
+                  return await read_reply(conn.reader)
+              finally:
+                  self.free.put_nowait(conn)
+    bug: "            self.free.put_nowait(conn)"
+    fix: |
+      Return the connection only if its reply was read completely. Otherwise close it and replace it:
+      ```python
+      healthy = False
+      try:
+          conn.writer.write(encode_command(args))
+          await conn.writer.drain()
+          reply = await read_reply(conn.reader)
+          healthy = True
+          return reply
+      finally:
+          if healthy:
+              self.free.put_nowait(conn)
+          else:
+              self.replace(conn)
+      ```
+      `replace` closes this connection and starts a task that adds a new one to the pool.
+    why: |
+      A timeout cancels the coroutine while it waits in `read_reply`. The `finally` block still runs and returns a connection with one reply on its way. The next caller sends `GET user:7` and reads the
+      reply to the cancelled `GET user:3`. From then on, every reply on that connection is one step behind. ChatGPT's incident in March 2023 had this form.
+    hint: "Redis replies carry no request id. What is still in the socket after a call is cancelled?"

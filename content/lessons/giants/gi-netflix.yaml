@@ -1,0 +1,290 @@
+id: gi-netflix
+track: giants
+title: "Netflix: control plane, CDN and resilience"
+minutes: 35
+hook: |
+  You press Play. In the next second, services in Amazon's cloud check your plan, pick the video files for your TV, and choose a server. Then the cloud steps aside.
+  The film itself comes from a box that Netflix placed **inside your internet provider's building**, and that box received the file last night while you slept.
+  Now imagine a boxing match with 65 million streams. Last night, the file did not exist.
+predict:
+  q: |
+    An ordinary CDN fills itself when a user asks for something that it does not have. Netflix sends files to its servers **before** anyone asks. What must be true about a business for the second way to work?
+  a: |
+    You must know the catalogue and predict demand. Netflix has thousands of titles, not billions of pages, and tomorrow's viewing looks much like today's. So it can copy the right files at 4 a.m., when networks are quiet.
+    A photo-sharing site cannot do that. Neither can live sport.
+layers:
+  child: |
+    A big kitchen far away decides the menu. But the meals are already in a fridge in your street, because the kitchen knew what you like and sent them at night. You only ask the kitchen which fridge to open.
+  client: |
+    The part that thinks and the part that delivers are separate. The thinking part runs in a public cloud and can move between regions. The delivery part is made of servers close to viewers, filled at night. A problem in one does not always stop the other.
+  engineer: |
+    The control plane on AWS handles sign-in, personalisation, rights and steering. The data plane is Open Connect, a purpose-built CDN with proactive, popularity-driven fill. Overload is handled with adaptive concurrency limits and priority shedding. Loss of a region is handled by moving traffic to other active regions.
+diagram:
+  caption: Ask the cloud once, then stream from a box nearby
+  nodes:
+    - { id: tv, label: TV app, x: 0, y: 1, kind: actor }
+    - { id: play, label: Playback services, sub: AWS regions, x: 2, y: 0, kind: service }
+    - { id: steer, label: Steering, sub: picks servers, x: 3, y: 0, kind: service }
+    - { id: isp, label: Box inside the ISP, sub: most popular files, x: 1, y: 2, kind: store }
+    - { id: ixp, label: Box at an exchange, sub: larger catalogue, x: 3, y: 2, kind: store }
+    - { id: origin, label: Encoded files, sub: object storage, x: 4, y: 1, kind: store }
+  edges:
+    - { from: tv, to: play, label: Play }
+    - { from: play, to: steer }
+    - { from: isp, to: tv, label: video bytes }
+    - { from: isp, to: steer, label: health and routes, dashed: true }
+    - { from: origin, to: ixp, label: night fill, dashed: true }
+    - { from: ixp, to: isp, label: night fill, dashed: true }
+  steps:
+    - { focus: [origin, ixp, isp], say: "During quiet hours, new and popular files are copied outward. Boxes also copy from each other, so each file crosses an expensive link once." }
+    - { focus: [isp, steer], say: "Each box reports its health, the files it holds, and the networks it can reach." }
+    - { focus: [tv, play], say: "You press Play. The cloud checks rights and picks files that your device can play." }
+    - { focus: [play, steer], say: "Steering returns a **ranked list** of addresses, not only one." }
+    - { focus: [isp, tv], say: "The app streams from the best box. If it slows down, the app moves to the next address on its list, without asking the cloud." }
+sections:
+  - h: Two planes that fail separately
+    md: |
+      | | Control plane | Data plane |
+      |---|---|---|
+      | Where | AWS regions | Open Connect servers in ISPs and exchange points |
+      | Work | Small, varied, personal | Huge, simple, the same for all |
+      | Scales with | Presses of buttons | Hours watched |
+      | If it fails | You cannot start something new | The app tries the next server on its list |
+
+      This separation is the most reusable idea in the lesson. Decide in a smart, expensive place. Deliver from a simple, cheap one. And give the client **several** answers, so that it can recover without coming back.
+  - h: "Open Connect: a CDN that knows the future"
+    md: |
+      Netflix says it has more than 18,000 servers in 6,000 locations across 175 countries. ISPs host them free of charge, because it is cheaper than carrying the same bytes across their links.
+
+      Fill has rules that interviewers like to test:
+
+      - **Rank files, not titles.** One title is many files: qualities, codecs, languages. The 4K version of a film may be popular where its lowest quality is not.
+      - **Copy hot files to many servers in a site.** One server may hold the file and still have too little *network* for the crowd.
+      - **Quiet hours only.** Fill competes with viewers for the same disks and links.
+
+      On each server, the work is nearly pure copying. FreeBSD's `sendfile` moves data from disk to network without passing through the program, and the network card does the TLS encryption. In 2022, Netflix engineer Drew Gallatin showed almost **800 Gb/s** from one server.
+    reveal:
+      q: Two servers in an ISP have the same disks. One holds 100 very popular files. The other holds 10,000 rarely watched files. Which one runs out of disk speed first?
+      a: |
+        The second. Popular files are read once and then served from memory many times. Rare files need a new disk read for each viewer. So Netflix uses different hardware: flash servers for hot files, and large disk servers for the long tail.
+  - h: Overload is a priority problem
+    md: |
+      More servers take minutes to arrive. A traffic spike takes seconds. So each service needs a way to say no.
+
+      A fixed limit such as "500 requests a second" becomes wrong with every release. Netflix's open source library *concurrency-limits* limits **requests in progress** instead, and adjusts the limit by watching latency. If responses slow down, a queue is forming, so the limit goes down.
+
+      Then choose *who* is refused. The playback API receives two kinds of call. A **user-initiated** call means that somebody pressed Play. A **prefetch** call only prepares a title that somebody might play. In a 2024 post, Netflix described one limiter with two partitions: user-initiated is guaranteed 100 percent of the capacity, prefetch 0 percent. Prefetch uses only what is spare.
+      In a test with an added delay, prefetch availability fell, and user-initiated stayed at 100 percent.
+
+      One detail is easy to miss. Shedding must start **above** the CPU level that triggers autoscaling. Otherwise shedding hides the load, and new servers never come.
+  - h: Losing a whole region
+    md: |
+      Netflix runs in several AWS regions at once. When a region is sick, it does not search for the cause first. It **moves the users out**, then investigates.
+
+      The slow part is not the traffic switch. It is capacity: the receiving regions must suddenly serve much more. If traffic arrives before the servers do, one broken region becomes three.
+      So the order is fixed: scale the healthy regions, then move traffic in steps, then empty the sick region. Data must already be everywhere, because it is far too late to copy it.
+
+      Practise it. A failover that has not been used for a year is a theory. Netflix became known for chaos experiments that stop servers, and for region exercises on ordinary days.
+  - h: Live removes the best trick
+    md: |
+      For live video there is nothing to fill in advance. Each segment is new, and everybody wants it within the same two seconds.
+
+      - **Predictable names.** With fixed 2-second segments, the player can compute the next segment's name. It does not need to download a new list each time.
+      - **The request that is slightly early.** If the next segment does not exist yet, a "404 not found" could be stored and repeated by the CDN. Netflix's Live Origin **holds** that request for a moment and answers when the segment arrives.
+      - **Two pipelines.** Two regions encode the same event with aligned segments. For each segment, the origin takes a good one from either.
+real:
+  name: Region failover, from 45 minutes to 7
+  md: |
+    In 2018, Netflix engineer Amjith Ramanujam explained why region failover used to take about **45 minutes**. Starting enough servers in the healthy regions took about 35 of them. The new method took about **7 minutes**, with about 4 for capacity.
+    The team kept extra servers already started but hidden from traffic and from metrics. They came from capacity that Netflix had reserved anyway, so there was no extra infrastructure bill. The lesson: they measured each phase, and attacked the longest one.
+numbers:
+  - { n: "18,000+ in 6,000", what: "Open Connect servers and locations, by Netflix's own figure" }
+  - { n: "~800 Gb/s", what: "encrypted video from one server, shown by Netflix in 2022" }
+  - { n: "45 → 7 min", what: "region failover time, before and after hidden spare capacity (2018)" }
+  - { n: "65 million", what: "peak concurrent streams of the Paul v Tyson fight, November 2024, by Netflix's count" }
+  - { n: "2 s", what: "segment length of Netflix live streams" }
+say: |
+  "I would split Netflix into two planes. The control plane runs in several AWS regions. It checks rights, chooses files, and returns a ranked list of delivery servers. The data plane is Open Connect: servers inside ISPs, filled at night by predicted popularity, because
+  Netflix knows its catalogue. For overload, services limit requests in progress and drop prefetch before anything a person asked for. For a sick region, they first add capacity in the healthy ones, then move users in steps, and look for the cause later. Live is harder, because nothing can be
+  filled in advance. There I need predictable segment names, one request per site to the origin, and two encoding pipelines."
+traps:
+  - "Saying \"Netflix streams from AWS\". The decisions run on AWS. Almost all video bytes come from Open Connect."
+  - "Recommending your own CDN to a company of ordinary size. It pays only with huge, predictable traffic."
+  - "Moving traffic out of a sick region before the other regions have capacity."
+  - "Recommending Hystrix for new work. Netflix put it into maintenance mode in 2018. Name the pattern, not the old library."
+  - "Treating live as on-demand with shorter files. The night fill, the main trick, is gone."
+cards:
+  - { q: "Which plane is needed to **start** a film, and which one to continue watching?", a: "Start needs the control plane. Continuing mainly needs the data plane." }
+  - { q: "Why can Netflix fill its CDN in advance when most sites cannot?", a: "Its catalogue is small and known, and demand is predictable." }
+  - { q: "Why does steering return a list of servers and not one?", a: "The client can move to the next server by itself when one is slow or dead." }
+  - { q: "Why limit requests in progress instead of requests per second?", a: "It adapts when requests become slower. A fixed rate is wrong as soon as the cost of a request changes." }
+  - { q: "Where must load shedding start, compared with the autoscaling target?", a: "Above it. Otherwise shedding keeps CPU below the target, and no servers are added." }
+  - { q: "What is the slowest step in a region failover, and the fix?", a: "Adding capacity in the healthy regions. Keep spare servers started but out of traffic." }
+  - { q: "Why hold a live request that is slightly early, instead of answering 404?", a: "A cached 404 would be repeated to many viewers after the segment already exists." }
+links:
+  - { t: "Netflix: working with ISPs through Open Connect", u: "https://about.netflix.com/en/news/how-netflix-works-with-isps-around-the-globe-to-deliver-a-great-viewing-experience" }
+  - { t: "How Netflix does failovers in 7 minutes flat", u: "https://opensource.com/article/18/4/how-netflix-does-failovers-7-minutes-flat" }
+  - { t: "Serving Netflix video at 800Gb/s from a single server (EuroBSDCon 2022)", u: "https://papers.freebsd.org/2022/eurobsdcon/gallatin-the_other_freebsd_optimizations-netflix/" }
+games:
+  - id: evacuate-region
+    type: sim
+    title: "Incident: evacuate a region"
+    level: 5
+    role: Incident lead at a streaming company
+    prompt: "It is 20:10, the busiest hour. You run three active regions: East (40% of users), West (35%) and Europe (25%). Each has the data it needs. You have practised failover."
+    meters:
+      - { id: plays, label: Successful plays, start: 72 }
+      - { id: headroom, label: Spare capacity, start: 50 }
+    start: s1
+    nodes:
+      s1:
+        text: "In East, 70 percent of play requests fail. West and Europe are healthy. Nobody knows the cause. The last deploy to East was 5 hours ago. What is your first order?"
+        choices:
+          - { t: "Prepare to evacuate East, while one small team looks for the cause", to: s2, fx: { plays: 0 }, say: "Good. You have a remedy that works without knowing the cause." }
+          - { t: "Find the cause first, because moving 40 percent of users is dangerous", to: slow, fx: { plays: -15 }, say: "Twelve minutes later there are four theories. East is still failing." }
+          - { t: "Roll back the last deploy in East", to: slow, fx: { plays: -10 }, say: "The rollback takes nine minutes and changes nothing. The deploy was innocent." }
+      slow:
+        text: "20:22. Social media is full of complaints. The cause is still unknown."
+        choices:
+          - { t: "Start the evacuation now", to: s2, fx: { plays: 0 }, say: "Late, but right." }
+          - { t: "Restart all services in East", to: dead, fx: { plays: -30 }, say: "All caches in East are now empty. The databases behind them stop answering." }
+      s2:
+        text: "West and Europe run at 50 percent CPU. You have spare servers there, already started but not in traffic. Activating them takes 4 minutes. What next?"
+        choices:
+          - { t: "Activate the spare servers, wait for healthy checks, then move users in steps", to: s3, fx: { headroom: 35 }, say: "Four minutes that feel long. West now has room." }
+          - { t: "Move all East users at once now, and let autoscaling catch up", to: over, fx: { headroom: -45, plays: -20 }, say: "West jumps to 100 percent CPU in thirty seconds. Autoscaling needs several minutes." }
+          - { t: "Move users by DNS only, and activate the spares if CPU gets high", to: over, fx: { headroom: -30, plays: -10 }, say: "CPU gets high at once, and the spares are still 4 minutes away." }
+      over:
+        text: "West is overloaded and starts to refuse plays. You now have two sick regions."
+        choices:
+          - { t: "Refuse prefetch and home-page refreshes in West, stop moving users, and activate the spares", to: s3, fx: { headroom: 40, plays: 5 }, say: "Plays in West recover first. Then the capacity arrives." }
+          - { t: "Move part of West's users to Europe", to: dead, fx: { headroom: -40, plays: -30 }, say: "Europe was sized for 25 percent of the world. It fails too." }
+      s3:
+        text: "20:35. The spare servers are in traffic. 30 percent of East's users have moved and are fine. A database in West shows more latency: 9 ms instead of 4 ms, and steady."
+        choices:
+          - { t: "Continue in steps, watch that latency at each step, and shed prefetch if it climbs", to: s4, fx: { plays: 25, headroom: -10 }, say: "At 100 percent it settles at 14 ms. Plays are back to normal." }
+          - { t: "Stop at 30 percent until the latency is back at 4 ms", to: partial, fx: { plays: 5 }, say: "It will not return to 4 ms with more users. The other 70 percent of East keep failing." }
+      s4:
+        text: "20:50. East is empty. The team finds an expired internal certificate and replaces it. The peak lasts until 23:00. When do users go back to East?"
+        choices:
+          - { t: "After the peak, in steps, once East's caches are warm and test traffic succeeds", to: win, fx: { headroom: 15 }, say: "Nobody notices the return at 01:30." }
+          - { t: "Immediately, because running on two regions is risky", to: partial, fx: { plays: -15 }, say: "East's caches are cold. Plays fail again for ten minutes, at the worst time." }
+      win: { text: "Capacity first, then traffic, then the cause, then a calm return. The remedy did not depend on the diagnosis.", end: win }
+      partial: { text: "The service survived, but many users waited longer than needed. Moving in steps means reading the signals, and neither freezing nor rushing.", end: partial }
+      dead: { text: "One sick region became a global outage. The healthy part must be protected first.", end: fail }
+    why: "The dangerous moment in a failover is when the load lands on the survivors. Capacity must be there before the users are."
+  - id: survivor-capacity
+    type: estimate
+    title: How much must Europe grow?
+    level: 4
+    prompt: |
+      Traffic shares are East 40%, West 35%, Europe 25%. When East is evacuated, **60 percent** of its users go to Europe and the rest to West.
+      Europe normally runs **800** instances at **50 percent** CPU. During an emergency you accept **70 percent**. CPU grows in proportion to traffic.
+
+      How many **extra** instances must be ready in Europe?
+    calc: "800*0.5*((25 + 40*0.6)/25)/0.7 - 800"
+    answer: 320
+    unit: instances
+    within: 1.15
+    steps:
+      - "Europe's new share: `25 + 0.6 × 40 = 49`."
+      - "Growth: `49 / 25 = 1.96` times."
+      - "Work in full instances: `800 × 0.5 × 1.96 = 784`."
+      - "At 70 percent CPU: `784 / 0.7 = 1,120` instances."
+      - "Extra: `1,120 − 800 = 320`."
+    why: "The common error is `800 × 1.96 − 800 = 768`, which ignores that you may run hotter in an emergency. The other error is to divide East's users equally. Routing follows geography, so the smallest region can get the largest relative shock."
+  - id: scaling-never-comes
+    type: bug
+    title: The help that never comes
+    level: 5
+    lang: python
+    prompt: |
+      Evening traffic has grown for an hour. Most prefetch calls are refused, CPU stays flat at about **50 percent**, and the fleet does not grow. The company rule of scaling out at 60 percent is well tested and must stay.
+      Which line must change?
+    code: |
+      SCALE_OUT_TARGET = 0.60          # the autoscaler adds servers above this CPU
+      SHED_FROM = 0.50
+      STEP = 0.08
+      LEVEL = {"prefetch": 0, "browse": 1, "search": 2, "play": 3}
+
+      def admit(request, cpu):
+          """Refuse the least important work first as CPU rises."""
+          limit = SHED_FROM + STEP * LEVEL[request.kind]
+          return cpu < limit
+    bug: "SHED_FROM = 0.50"
+    fix: |
+      Start to shed only after the autoscaler has had its signal, and before latency suffers:
+      ```python
+      SHED_FROM = 0.70
+      ```
+      The limits become 70, 78, 86 and 94 percent.
+    why: |
+      Refused calls use almost no CPU. So as soon as CPU passes 50 percent, the limiter pushes it back, and it never reaches 60. The limiter works perfectly and **hides the demand** from the autoscaler.
+      Two control loops watch the same number. The slow one (add servers) must be allowed to see the problem. The fast one (refuse work) covers the minutes until the servers arrive.
+    hint: Two loops read the same CPU value. Which one reacts first, and what does the other one then see?
+  - id: cached-not-found
+    type: choice
+    title: The segment that does not exist yet
+    level: 5
+    prompt: |
+      At a live match with 2-second segments, some cities freeze for about 10 seconds at random. Logs show that a player with a fast clock asked for the next segment **150 ms before** it was published. The CDN stored the 404 for its default of 10 seconds.
+      Faulty players also ask, all the time, for segments that will *never* exist, and the origin must not receive each of those requests. What is the best fix?
+    options:
+      - { t: "The origin holds a request for the very next segment until it is published. Other 404s get a short cache time", ok: true, why: "The early request is turned into a correct answer, and each CDN site sends one request, not thousands. Requests for impossible segments are still absorbed by the cache." }
+      - { t: "Tell the CDN never to store a 404, so that each player's next try reaches the origin", why: "The freeze ends, but now every request for a missing segment goes to the origin. The question says that these arrive all the time." }
+      - { t: "Players add a random number to the URL when they retry after a 404", why: "Each retry becomes a different cache key. At a live match, that sends the whole crowd to the origin at the worst moment." }
+      - { t: "Increase segments from 2 to 10 seconds, so that a clock error of 150 ms matters less", why: "The race happens less often but still happens. All viewers are now much further behind the action." }
+    why: "At the live edge, \"not found\" often means \"not **yet**\". A cache cannot know the difference. The origin can, because it knows the publishing schedule."
+    hint: Who in this system knows that the segment is coming in 150 ms?
+  - id: live-event-design
+    type: design
+    title: Build the live final
+    level: 5
+    prompt: |
+      A platform that is good at films gets its first live final: 20 million viewers, most of them arriving in the same three minutes. Segments last 2 seconds. Choose what to build. The budget does not allow a part "just to be safe".
+    budget: 10
+    unit: engineering points
+    needs:
+      - Survive the arrival of most viewers within three minutes
+      - Each new segment reaches all sites without overloading the origin
+      - Loss of one encoding region is invisible
+      - Pressing Play still works when the cloud services are overloaded
+      - People who already watch are not affected by a cloud overload
+    parts:
+      - { id: prescale, name: Capacity added before kick-off, cost: 3, note: From a forecast of the audience }
+      - { id: auto, name: Faster autoscaling, cost: 2, note: Adds servers 3 to 5 minutes after CPU rises }
+      - { id: nightfill, name: Larger night fill, cost: 2, note: More files copied to more sites at 4 a.m. }
+      - { id: pipelines, name: Two regional encoding pipelines, cost: 3, note: Same segment numbers and cut points }
+      - { id: backup, name: Second encoder in the same region, cost: 1, note: Takes over when the first one fails }
+      - { id: coalesce, name: One origin request per site, cost: 2, note: Other viewers wait for that answer }
+      - { id: bigorigin, name: Ten times more origin servers, cost: 4, note: Each player miss may reach the origin }
+      - { id: names, name: Predictable segment names, cost: 1, note: The player calculates the next name }
+      - { id: lists, name: Fresh personal playlist, cost: 1, note: The player asks the cloud every 2 seconds }
+      - { id: priority, name: Priority shedding, cost: 1, note: Refuse artwork and prefetch before Play }
+    checks:
+      - { label: Survives the arrival, all: [prescale], why: "The crowd arrives in three minutes. Autoscaling that needs three to five minutes comes after the crowd." }
+      - { label: Origin is protected, all: [coalesce], why: "Thousands of viewers in each site want the same new segment in the same second. If their requests are merged, origin load grows with sites and not with viewers." }
+      - { label: Can lose an encoding region, all: [pipelines], why: "A second encoder in the same region disappears together with the first." }
+      - { label: Play works under overload, all: [priority], why: "Forecasts are wrong. When they are, Play must be the last thing refused." }
+      - { label: Viewers continue without the cloud, all: [names], none: [lists], why: "20 million players that ask every 2 seconds make 10 million cloud requests a second. If the cloud slows down, everybody freezes. Calculated names keep the control plane out of the stream." }
+    model: [prescale, pipelines, coalesce, names, priority]
+    why: "The model uses all 10 points. Night fill and autoscaling are good tools for films, where demand is known and rises slowly. A live final breaks both assumptions. The personal playlist is the quiet trap: it costs one point and connects every viewer to the control plane again."
+    hint: "For each part, ask when it would act: last night, three minutes too late, or now? Then multiply by 20 million."
+  - id: explain-own-cdn
+    type: explain
+    title: "\"Netflix built its own. Should we?\""
+    level: 4
+    audience: The finance director of a fitness video service with 300,000 subscribers
+    seconds: 90
+    prompt: "She says: \"Our CDN bill hurts. Netflix saved money by building its own network. Why don't we?\" Answer out loud."
+    rubric:
+      - Gives a clear recommendation in the first two sentences
+      - Explains what makes Netflix's case special, such as huge and predictable traffic that ISPs want close to them
+      - Names costs that her idea would add, such as hardware, partners and staff
+      - Offers at least one other way to reduce the bill
+      - Says what would change your mind
+    model: |
+      "I would not build one, but I do think we can cut that bill. Netflix's network works because it is a large part of internet traffic. Internet providers give its servers space for free, because it saves them money too. We are too small for that offer, so we would pay for
+      the space, the machines and a night team in every country. What we can copy is the idea. Most of our members watch the same 200 classes. If we encode those with a newer format, the files get smaller at the same quality. Then we can ask two CDN companies to compete for a yearly
+      commitment. Give me two weeks to measure how much of our traffic those 200 classes are. If our bill one day costs more than a team of ten people, I will bring this question back to you."
+    why: "Do not copy a giant's solution. Copy the reasoning. The rubric rewards a recommendation, a reason and an alternative."

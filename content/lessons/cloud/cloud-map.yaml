@@ -1,0 +1,316 @@
+id: cloud-map
+track: cloud
+title: One architecture on AWS, Google Cloud and Azure
+minutes: 40
+hook: |
+  You have shipped on AWS for three years. On Monday a bank says: "We like it. It must run in our Azure subscription, and
+  our data team is on Google Cloud." You have one hour before the architecture call. You do not need to learn 200 new
+  product names. You need about eight boxes, and the **places where the same box makes a different promise**.
+predict:
+  q: |
+    On AWS you spread servers over three zones, so you create three subnets. A colleague builds the same system on
+    Google Cloud with one subnet and says it also covers three zones. Who is wrong?
+  a: |
+    Nobody. An AWS subnet lives in **one zone**. A Google Cloud subnet covers a **whole region**, and so does an Azure
+    subnet. The word is the same but the scope is not. Most porting mistakes are scope mistakes.
+layers:
+  child: |
+    Three toy brands sell the same castle: a gate, some rooms, a treasure chest and a messenger. The bricks have different
+    names, and a few doors are in different places. If you know what each part is *for*, you can build it with any brand.
+  client: |
+    Your system has the same parts wherever it runs: a front door, the application, a database, a work queue and file
+    storage. Each cloud sells all five. What changes is how each part behaves when a building fails, and what it costs to
+    move later. We design around those two differences, not around product names.
+  engineer: |
+    Map by contract, not by name. For each component compare scope (zonal, regional, global), failure behaviour, delivery
+    semantics, identity model and data-transfer cost. The compute and SQL layers port easily. Identity, networking and
+    proprietary data models do not.
+diagram:
+  caption: One web and worker system, with the AWS, Google Cloud and Azure name on each box
+  nodes:
+    - { id: user, label: Users, x: 0, y: 1, kind: actor }
+    - { id: lb, label: HTTP load balancer, sub: ALB / Cloud LB / App Gateway, x: 1, y: 1, kind: service }
+    - { id: api, label: API containers, sub: Fargate / Cloud Run / ACA, x: 2, y: 1, kind: compute }
+    - { id: db, label: Managed Postgres, sub: RDS / Cloud SQL / Azure DB, x: 3, y: 1, kind: store }
+    - { id: iam, label: Workload identity, sub: role / svc account / managed, x: 2, y: 0, kind: external }
+    - { id: queue, label: Queue, sub: SQS / Pub/Sub / Service Bus, x: 2, y: 3, kind: queue }
+    - { id: worker, label: Workers, sub: same image as the API, x: 3, y: 3, kind: compute }
+    - { id: blob, label: Object storage, sub: S3 / GCS / Blob Storage, x: 4, y: 3, kind: store }
+  edges:
+    - { from: user, to: lb }
+    - { from: lb, to: api }
+    - { from: api, to: db, label: SQL }
+    - { from: api, to: queue, label: enqueue }
+    - { from: queue, to: worker }
+    - { from: worker, to: blob }
+    - { from: worker, to: db, dashed: true }
+    - { from: iam, to: api, label: short-lived token, dashed: true }
+  steps:
+    - { focus: [user, lb], say: "The front door. AWS ALB and Azure Application Gateway are **regional**. Google's global external Application Load Balancer gives you one anycast address for many regions. The nearest match elsewhere is CloudFront or Global Accelerator on AWS, and Front Door on Azure." }
+    - { focus: [api, db], say: "Containers and Postgres move most easily. Your image and your SQL do not care who owns the building." }
+    - { focus: [queue, worker], say: "Queues look alike but lease messages differently. This is where a port quietly starts to run jobs twice." }
+    - { focus: [worker, blob], say: "Object storage is close to identical for put and get. Redundancy is set in a different place on each cloud." }
+    - { focus: [iam, api], say: "Identity is the least portable box. The idea is shared: no stored keys, only short-lived tokens. The policy model is different on each cloud." }
+sections:
+  - h: The eight boxes
+    md: |
+      Almost every business system is made of these. Learn a row, not a column.
+
+      | Job | AWS | Google Cloud | Azure |
+      |---|---|---|---|
+      | Billing and isolation unit | Account | Project | Subscription (with resource groups) |
+      | Containers without servers | ECS on Fargate | Cloud Run | Container Apps |
+      | Kubernetes | EKS | GKE | AKS |
+      | Relational database | RDS, Aurora | Cloud SQL, AlloyDB | Azure Database for PostgreSQL |
+      | Key-value at scale | DynamoDB | Firestore, Bigtable | Cosmos DB |
+      | Queue | SQS | Pub/Sub | Service Bus |
+      | Objects | S3 | Cloud Storage | Blob Storage |
+      | Workload identity | IAM role | Service account | Managed identity |
+
+      In an interview, say the *job* first and the product second: "a regional queue with a visibility timeout, so SQS here
+      or Service Bus in your tenant". That one habit shows that you understand the design and are not reciting a menu.
+  - h: Scope is the hidden difference
+    md: |
+      Ask of every box: **what is the largest thing that can fail and take this down?**
+
+      | Box | AWS | Google Cloud | Azure |
+      |---|---|---|---|
+      | Virtual network | One region | **Global** | One region |
+      | Subnet | **One zone** | One region | One region |
+      | Postgres with zone failover | Multi-AZ | Regional availability | Zone-redundant HA |
+      | Object redundancy is chosen on | Object (storage class) | Bucket (location type) | **Storage account** |
+
+      Two results follow. First, a Google Cloud VPC lets a server in Belgium reach one in Tokyo by private address with no
+      peering. That is convenient, and it also means that one careless firewall rule can apply worldwide. Second, a subnet
+      that spans zones does **not** spread your servers for you. You still have to ask for several zones.
+
+      Zone names are another trap. On AWS and Azure, zone "a" or "1" in one account can be a different building from
+      zone "a" or "1" in another. AWS publishes stable *zone IDs* such as `use1-az1` for this. If you place a server "next to"
+      a customer's server, compare the IDs.
+    reveal:
+      q: Your standby database is in another zone, and failover takes 60 seconds. Name something else that must be true for users to recover in 60 seconds.
+      a: |
+        The app servers in the surviving zones must already have enough capacity, and their connection pools must drop dead
+        connections and reconnect. Failover moves the database. It does not repair the client's open sockets or its cached DNS.
+  - h: Queues share a shape, not a contract
+    md: |
+      All three give you at-least-once delivery by default. The lease, meaning how long a worker owns a message before
+      someone else gets it, is different:
+
+      - **SQS**: a visibility timeout from 0 seconds to 12 hours. The default is 30 seconds.
+      - **Pub/Sub**: an acknowledgement deadline from 10 to 600 seconds. The client libraries keep extending it for you.
+      - **Service Bus**: a message lock of at most 5 minutes, which the worker must renew.
+
+      Pub/Sub also works differently at its core. A **topic** copies each message to every **subscription**, and workers that share
+      one subscription split the work. It is closer to SNS plus SQS than to SQS alone.
+
+      Ordering exists everywhere, but only inside a group that you name: `MessageGroupId` in SQS FIFO, an *ordering key* in
+      Pub/Sub, a *session* in Service Bus. So keep the handler idempotent, and make the lease a setting that you review on each cloud.
+  - h: What is portable, and what that costs
+    md: |
+      Sort each dependency by **how long it would take to leave**.
+
+      1. **Days**: container images, SQL on standard Postgres, objects behind a small storage interface.
+      2. **Weeks**: queues, secrets, infrastructure code, dashboards.
+      3. **Months**: identity policies, a DynamoDB or Cosmos DB data model, a warehouse full of SQL in one dialect.
+
+      Hiding everything behind a home-made "cloud-neutral" layer looks safe. In practice you give up the best features of three
+      platforms and maintain a fourth one yourself. Put a thin interface where it is cheap, use managed services for the rest,
+      and **write down the exit cost**. A regulator or a careful CTO usually wants a tested exit plan, not a system that
+      runs in three places.
+  - h: Regions protect you only from regional failures
+    md: |
+      Some services behind your regional system are global, or have their control plane in one place. The **control plane**
+      creates and changes things. The **data plane** serves traffic with what already exists. On AWS, for example, the IAM
+      control plane for commercial regions runs in `us-east-1`, while each region keeps checking permissions with its own copy.
+
+      The rule that follows is called *static stability*: a failover should need **no control-plane call**. Create the
+      roles, capacity, certificates and DNS health checks before the bad day. The same rule applies on Google Cloud and Azure, where a
+      global configuration change can reach every region at once.
+real:
+  name: Google Cloud, 12 June 2025
+  md: |
+    Google's incident report describes a regional system that failed globally. *Service Control*, which checks quota and policy on
+    API calls, runs separately in every region. On 29 May 2025 it received new code without a feature flag and without proper error
+    handling. On 12 June a policy with unintended blank fields was written, and that data was **replicated worldwide within seconds**.
+    Each region read it, hit a null pointer and went into a crash loop. The kill switch was ready after about 25 minutes and fully
+    rolled out within 40. Large regions such as `us-central1` took longer, because restarting tasks all hit the same database with no
+    random backoff. The binaries were regional. The *data* was global.
+numbers:
+  - { n: 1 zone, what: "the scope of an AWS subnet; it is a full region on Google Cloud and Azure" }
+  - { n: 12 h / 10 min / 5 min, what: "longest single message lease in SQS, Pub/Sub and Service Bus" }
+  - { n: 1.5×, what: "server count needed to lose one of three zones without scaling (N ÷ 2 per zone)" }
+  - { n: 40 min, what: "time for Google to roll out the kill switch everywhere on 12 June 2025, in its report" }
+say: |
+  "I think in jobs, not product names. This system is a load balancer, stateless containers, managed Postgres, a queue, object
+  storage and workload identity, and every cloud sells those six. When I port it, I check four things for each box: its scope,
+  its failure behaviour, its delivery contract and its identity model. For example, an AWS subnet sits in one zone, but in Azure
+  it spans the region, and a Service Bus lock lasts at most five minutes where SQS allows twelve hours. So the containers and the
+  SQL move in days, while identity and networking are where I would spend the first week. I would also ask your team what your
+  tenant already mandates, because your landing zone decides more than my preference does."
+traps:
+  - "Listing products from memory. The interviewer wants to hear which promise changes."
+  - "Saying \"multi-cloud for resilience\". Running active-active on two clouds adds failure modes, and shared causes such as a bad deploy still hit both."
+  - "Assuming a regional subnet or a managed group is spread over zones without checking the setting."
+  - "A failover plan whose first step creates something. Creation needs the control plane, which may be the part that is down."
+cards:
+  - { q: "Which cloud has a global VPC?", a: "Google Cloud. AWS VPCs and Azure VNets belong to one region." }
+  - { q: "Where does a subnet live on each cloud?", a: "AWS: one availability zone. Google Cloud and Azure: the whole region." }
+  - { q: "What is the Azure equivalent of an AWS IAM role on a server?", a: "A managed identity. On Google Cloud it is an attached service account." }
+  - { q: "Two workers each have their own Pub/Sub subscription on one topic. Who gets a message?", a: "Both. To split the work, they must share one subscription." }
+  - { q: "What is static stability?", a: "The system keeps working through a failure with what already exists, with no control-plane call to create or change anything." }
+  - { q: "What are the hardest parts to move between clouds?", a: "Identity policies, networking and proprietary data models. Containers and standard SQL are the easiest." }
+links:
+  - { t: "Google Cloud incident report, 12 June 2025", u: "https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW" }
+  - { t: "AWS: static stability using Availability Zones", u: "https://aws.amazon.com/builders-library/static-stability-using-availability-zones/" }
+games:
+  - id: ported-assumption
+    type: match
+    title: The assumption that did not travel
+    level: 4
+    prompt: "Each team copied a habit from one cloud to another. Match the habit to what happens."
+    pairs:
+      - { l: "An AWS team creates one subnet per zone on Google Cloud", r: "Works, but adds nothing: each subnet already covers every zone in the region" }
+      - { l: "A Google Cloud team puts servers in two AWS regions and expects private routing between them", r: "No path exists until two regional networks are peered or joined by a gateway" }
+      - { l: "A worker that held SQS messages for 40 minutes moves to Service Bus and never renews", r: "The lock expires within 5 minutes and a second worker starts the same job" }
+      - { l: "A team replaces SQS with Pub/Sub and gives each of its 10 workers a subscription", r: "Every job runs 10 times, even when nothing fails" }
+      - { l: "An S3 team puts backups and scratch files in two containers of one Azure storage account, planning different redundancy", r: "Both get the same copies, because that choice sits one level above the container" }
+      - { l: "A team replaces regional AWS load balancers with Google's global one and keeps DNS failover between regions", r: "The failover layer is redundant: one address already steers users to healthy regions" }
+      - { l: "To save latency, you put your server in zone \"a\" because the customer's server, in their own AWS account, is in zone \"a\"", r: "The two may be in different buildings, because the letter is mapped per account" }
+    why: "Five of these are scope errors and two are delivery errors that run work more than once. When you port a design, ask for each box: what does it span, and who gets each message?"
+  - id: zone-loss-capacity
+    type: estimate
+    title: Survive a zone at peak
+    level: 4
+    prompt: |
+      Peak traffic is 9,000 requests a second. A load test shows that one instance saturates at 250 requests a second, and you never plan to
+      run above 70 percent of that. Instances are spread evenly over three zones. If a zone dies at peak, the remaining
+      instances must carry everything **without adding any**. How many instances do you run in total?
+    calc: "3*Math.ceil(Math.ceil(9000/(250*0.7))/2)"
+    answer: 78
+    unit: instances
+    within: 1.04
+    steps:
+      - "Safe capacity per instance: `250 × 0.7 = 175` requests a second."
+      - "Needed after the failure: `9,000 ÷ 175 = 51.4`, so 52 instances."
+      - "Two zones must hold those 52, so 26 per zone."
+      - "Three zones: `26 × 3 = 78`. In a normal hour you use about two thirds of what you pay for."
+    why: "The tempting answer is 52, which survives nothing. Relying on autoscaling is risky here, because every other customer in the failed zone asks for new servers at the same minute."
+    hint: Size the two zones that remain, not the three you have today.
+  - id: failover-step
+    type: choice
+    title: The step that fails on the bad day
+    level: 5
+    prompt: |
+      Your app runs in AWS `us-east-1`, with a standby in `us-west-2`. During a severe `us-east-1` outage you follow the runbook.
+      Which step is **most likely to be blocked by the outage itself**?
+    options:
+      - { t: "Create the IAM role that the standby's batch job needs", ok: true, why: "Creating a role is an IAM control-plane call, and for commercial regions that control plane is in us-east-1. Create it in advance." }
+      - { t: "Assume an existing role through the us-west-2 STS endpoint", why: "Regional STS endpoints and permission checks are data plane, and they run in us-west-2." }
+      - { t: "Let an existing Route 53 health check move traffic to us-west-2", why: "Health checks and DNS answers are data plane, built to continue. *Editing* a record would be the risky version of this step." }
+      - { t: "Serve reads from the replica already running in us-west-2", why: "It already exists there with its data. Serving reads needs nothing from the failed region." }
+    why: "Permission **checks** are regional. Permission **changes** are not. A sound runbook only uses things that were created before the failure, which is static stability."
+    hint: "Which step creates something, and where does that API live?"
+  - id: bank-azure
+    type: design
+    title: Rebuild it in the bank's Azure subscription
+    level: 5
+    prompt: |
+      Port your AWS system (Fargate, RDS, SQS, S3) to Azure for a bank. A two-person team will run it. Documents arrive in bursts of 500 and each takes
+      two minutes to process. One region is enough: the contract asks for survival of a zone, not of a region.
+    budget: 12
+    unit: effort points
+    needs:
+      - Keep serving when one availability zone is lost
+      - Absorb 500 documents at once without losing any
+      - The database must not be reachable from the internet
+      - No stored password or key for Azure resources
+      - Two people can operate it
+    parts:
+      - { id: aca, name: Container Apps across zones, cost: 3, note: Runs your existing images }
+      - { id: aks, name: AKS cluster, cost: 7, note: Full Kubernetes control }
+      - { id: pgha, name: Postgres with zone-redundant HA, cost: 3, note: Synchronous standby in another zone }
+      - { id: pgone, name: Postgres in one zone with backups, cost: 1, note: Restore from backup after a failure }
+      - { id: sb, name: Service Bus queue, cost: 2, note: Durable queue with dead-lettering }
+      - { id: pe, name: Private endpoints and private DNS, cost: 2, note: Private addresses for managed services }
+      - { id: mi, name: Managed identity with Entra login, cost: 1, note: Tokens issued by the platform }
+      - { id: env, name: Connection string in app settings, cost: 0, note: Quick to set up }
+      - { id: fd, name: Front Door and a second region, cost: 5, note: Survives a regional outage }
+    checks:
+      - { label: Compute can lose a zone, any: [aca, aks], why: "Either can spread replicas over zones, if you ask for it." }
+      - { label: Data can lose a zone, all: [pgha], why: "Restoring a backup means downtime and lost writes. A synchronous standby fails over by itself." }
+      - { label: A burst of 500 is safe, all: [sb], why: "Without a queue, 500 two-minute jobs hold 500 open requests. Remember to renew the message lock." }
+      - { label: No public database, all: [pe], why: "Managed databases can have a public address. Private access and matching DNS close that door." }
+      - { label: No stored secrets, all: [mi], none: [env], why: "Managed identity can log in to Postgres, Service Bus and Blob Storage. A connection string is a password in a settings page." }
+      - { label: Two people can run it, none: [aks], why: "Cluster upgrades, node pools and add-ons are a job of their own. Nothing here needs them." }
+    model: [aca, pgha, sb, pe, mi]
+    why: "That costs 11. The second region is attractive and costs 5, but nobody asked for it. Say that you left it out on purpose, and what it would cost to add."
+  - id: exit-in-ninety
+    type: sim
+    title: "Client call: leave any cloud in 90 days"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A lender's CTO reviews your design. The pilot must be live in six weeks. Protect both the relationship and the date."
+    meters:
+      - { id: trust, label: CTO trust, start: 50 }
+      - { id: date, label: Pilot on time, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "CTO: \"Our last vendor locked us in, and prices doubled. Everything here must be cloud-neutral. No managed services at all.\""
+        choices:
+          - { t: "Ask what would make them leave, how quickly they must be out, and who checks", to: s2, fx: { trust: 15 }, say: "\"Our regulator wants an exit plan we can execute in 90 days. And I want bargaining power.\" That is a much smaller demand than neutral everything." }
+          - { t: "Agree, and self-host Postgres, the queue and storage on Kubernetes", to: s1b, fx: { trust: 10, date: -35 }, say: "They are pleased today. You have just taken on the work of a platform team." }
+          - { t: "Explain that lock-in is overstated and native services are always cheaper", to: s1c, fx: { trust: -25 }, say: "They were burned last year. You told them it did not happen." }
+      s1b:
+        text: "Week 3. A failover test of the self-hosted Postgres lost two hours of writes. No feature work has started."
+        choices:
+          - { t: "Show the test result, say the plan was wrong, and reopen the requirement", to: s2, fx: { trust: 5, date: -5 }, say: "\"Thank you for telling me now. What we really need is a 90-day exit.\"" }
+          - { t: "Add an engineer and keep going", to: late, fx: { trust: -25, date: -30 }, say: "Week 6 arrives with a healthy cluster and no product." }
+      s1c:
+        text: "The CTO goes quiet. Their architect asks whether you have ever moved a live system off a cloud."
+        choices:
+          - { t: "Apologise for dismissing it, and ask what the exit must achieve", to: s2, fx: { trust: 10 }, say: "The architect answers: \"90 days, tested, on paper for the regulator.\"" }
+          - { t: "Send a price comparison after the call", to: lost, fx: { trust: -30 }, say: "The price was never the question. They pick a vendor who listened." }
+      s2:
+        text: "The need is clear: a 90-day exit that can be proved. How do you shape the design?"
+        choices:
+          - { t: "Rank each dependency by time to leave, use managed services when the exit is short, and avoid proprietary data models", to: s3, fx: { trust: 20, date: 10 }, say: "Containers and managed Postgres leave in days. You drop the proprietary key-value store, because leaving it would take months." }
+          - { t: "Run active-active on two clouds from day one", to: late, fx: { trust: 5, date: -50 }, say: "Two networks, two identity systems and cross-cloud replication, in six weeks. The date is gone." }
+          - { t: "Write a neutral wrapper library over every service of three clouds", to: s2b, fx: { date: -25 }, say: "The architect asks who will maintain it after you leave." }
+      s2b:
+        text: "The wrapper covers put and get. Dead-letter queues, IAM and streaming do not fit. Two weeks are gone."
+        choices:
+          - { t: "Keep thin interfaces for storage and queue only, and document the exit cost of the rest", to: s3, fx: { trust: 10 }, say: "Smaller, honest and finished by Friday." }
+          - { t: "Extend the wrapper until it covers everything", to: late, fx: { date: -35 }, say: "You are building a fourth cloud." }
+      s3:
+        text: "The CTO likes the ranking. \"How do I know it is true?\""
+        choices:
+          - { t: "Schedule a timed drill: restore a dump into another cloud's Postgres and run the same image against it", to: win, fx: { trust: 20, date: -5 }, say: "It takes one day and finds two problems, both fixed in a week." }
+          - { t: "Deliver a detailed exit document for the regulator", to: paper, fx: { trust: 5 }, say: "It reads well. Nobody has tried it." }
+      win: { text: "You turned \"no managed services\" into \"a 90-day exit, **tested**\". The pilot ships on time, and the drill result goes to the regulator.", end: win }
+      paper: { text: "The pilot ships. A year later the first real drill fails on a forgotten extension. An untested exit plan is a guess.", end: partial }
+      late: { text: "The design was defensible, but the pilot missed its date and the sponsor moved the budget.", end: fail }
+      lost: { text: "The CTO needed to be heard before being corrected. The deal is gone.", end: fail }
+    why: "\"Cloud-neutral\" is a solution. Find the requirement behind it (exit time and proof), then meet that at the lowest cost."
+  - id: wrong-cloud-interview
+    type: explain
+    title: "\"You know AWS. We run Azure.\""
+    level: 4
+    audience: A hiring manager at a company that runs on Azure
+    seconds: 90
+    prompt: "They ask: \"Your whole CV is AWS. How long until you are useful here?\" Answer out loud, using one real system you have built."
+    rubric:
+      - Describes a system by jobs first, and names the Azure service for at least four of them
+      - Names at least two true differences in behaviour, not only in name
+      - Says which area will take longest to learn, and why
+      - Gives a concrete first-week plan
+      - Does not claim that the clouds are all the same
+    model: |
+      "My last system was a load balancer, containers, Postgres, a queue and object storage. Here that is Application Gateway, Container
+      Apps, Azure Database for PostgreSQL, Service Bus and Blob Storage. My images and SQL would run in the first few days. Two things I would treat
+      carefully. A Service Bus lock lasts five minutes at most, so my long jobs must renew it. And a subnet here spans zones, so I check
+      zone spread on each resource instead of reading it from the subnet. Identity will take me the longest. Azure roles are assigned at a
+      scope and inherited, which is different from AWS policies. In week one I would deploy one small service through your landing zone with a managed identity
+      and no secrets, because that touches your network, your policies and your pipeline at once."
+    why: "It proves understanding with differences, admits the real gap and offers a plan. Claiming that everything maps one to one is the answer that worries a senior interviewer."

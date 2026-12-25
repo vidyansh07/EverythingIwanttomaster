@@ -1,0 +1,310 @@
+id: db-indexes
+track: databases
+title: Indexes, query plans and why a query is slow
+minutes: 45
+hook: |
+  On Monday a support screen loads in 8 milliseconds. On Tuesday it takes 14 seconds, but only for one customer. The code did not
+  change, and the index is still there. The developer adds a second index, then a third. Writes slow down and the screen is still slow.
+  **The index was never missing. The database decided not to use it, and it said why in the plan.**
+predict:
+  q: |
+    A table has 10 million rows in 100,000 pages, stored in no useful order. A query matches 20% of the rows, and there is an index on that column.
+    Would you expect the database to use the index? Think about how many pages it must visit.
+  a: |
+    Usually **no**. The index would point to 2 million rows. With 100 rows in each page, nearly every page holds a match, so it would visit
+    almost all 100,000 pages anyway, plus the index. Reading the table once in order is cheaper. An index pays when it lets
+    you *skip most pages*.
+layers:
+  child: |
+    A book's index tells you which pages mention "tiger". For a rare word it saves time. For the word "the", every page is
+    listed, so you should just read the book.
+  client: |
+    An index is a sorted lookup list that helps the system find a few records without reading everything. Each one makes saving data a
+    little slower and uses space. We look at how the slow screen really runs, then add the one list it needs.
+  engineer: |
+    The planner estimates how many rows each step returns, prices the possible plans and runs the cheapest. A slow query is
+    usually a wrong row estimate, a filter that the index cannot use for its search, or an index that finds rows but needs too many table visits.
+diagram:
+  caption: How one query is planned and run, and where it goes wrong
+  nodes:
+    - { id: sql, label: SQL query, x: 0, y: 1, kind: actor }
+    - { id: planner, label: Planner, sub: prices each plan, x: 1, y: 1, kind: compute }
+    - { id: stats, label: Statistics, sub: from ANALYZE, x: 1, y: 0, kind: store }
+    - { id: exec, label: Executor, x: 2, y: 1, kind: compute }
+    - { id: index, label: B-tree index, sub: sorted keys + row ids, x: 3, y: 0, kind: store }
+    - { id: heap, label: Table pages, sub: rows in no order, x: 3, y: 2, kind: store }
+    - { id: sort, label: Sort or join, sub: "memory, then disk", x: 2, y: 3, kind: compute }
+  edges:
+    - { from: sql, to: planner }
+    - { from: stats, to: planner, label: row estimates }
+    - { from: planner, to: exec, label: cheapest plan }
+    - { from: exec, to: index, label: seek a range }
+    - { from: index, to: heap, label: fetch each row }
+    - { from: exec, to: heap, label: or read all, dashed: true }
+    - { from: exec, to: sort }
+  steps:
+    - { focus: [sql, planner], say: "SQL says **what** you want. The planner lists ways to get it: read everything, use an index, join in different orders." }
+    - { focus: [stats, planner], say: "It prices them from a sample of the data: row counts, common values, histograms. These are estimates, and they can be old or wrong." }
+    - { focus: [exec, index], say: "With a useful index, the executor seeks to one place in the sorted keys and walks a short range." }
+    - { focus: [index, heap], say: "Each index entry points to a row in the table. These visits can be random reads. They are often the main cost." }
+    - { focus: [exec, sort], say: "If rows do not arrive in the wanted order, they must be sorted. With `LIMIT 20`, an index in the right order avoids fetching the rest." }
+sections:
+  - h: Column order decides everything
+    md: |
+      An index on `(tenant_id, status, created_at)` is a phone book sorted by tenant, then status, then time. A search can jump straight
+      to a **prefix**: a tenant, or a tenant plus a status.
+
+      The rule for ordering columns is **equality first, then sort or range**. Consider:
+
+      ```sql
+      SELECT * FROM tickets
+      WHERE tenant_id = 7 AND status = 'open'
+      ORDER BY created_at DESC LIMIT 20;
+      ```
+
+      `(tenant_id, status, created_at)` jumps to one spot, reads 20 entries and stops. With `(tenant_id, created_at, status)`, the
+      database walks one tenant's tickets by time and tests each status. That is fine if most tickets are open, and terrible if 3 in a million are.
+
+      After the first range condition, later columns can still filter entries inside the index, but they no longer narrow the part that is read.
+      One newer detail: PostgreSQL 18 (September 2025) added **skip scan**. A query that omits a leading column can jump
+      between its distinct values. It helps when that column has few values. It does not replace the right column order.
+  - h: Why the index is ignored
+    md: |
+      - **The column is wrapped.** `WHERE lower(email) = 'a@b.co'` cannot seek in an index on `email`. Index the expression, or change the condition.
+        `created_at::date = '2026-12-01'` has the same problem. Write a range from that day up to the next day.
+      - **The pattern starts with a wildcard.** `LIKE '%son'` gives no prefix to seek to. Use a trigram index.
+      - **Too many rows match.** Reading the whole table really is cheaper.
+      - **The estimate is wrong.** The planner expects 40 rows and gets 900,000, or the reverse.
+      - **A partial index does not cover the query.** The query's condition must imply the index's condition.
+    reveal:
+      q: "City and postcode are strongly related. The query filters on both. What does the planner get wrong, and how do you tell it?"
+      a: |
+        By default it multiplies the two fractions, as if they were independent, so it expects far too few rows. In PostgreSQL,
+        `CREATE STATISTICS s (dependencies) ON city, postcode FROM addresses;` followed by `ANALYZE` teaches it the relation.
+  - h: Read a plan in four looks
+    md: |
+      Run `EXPLAIN (ANALYZE, BUFFERS)`. It executes the query, so be careful with writes. Then look for:
+
+      1. **Estimated against actual rows.** Start at the deepest step where they differ by 10 times or more. Bad plans grow from there.
+      2. **`loops`.** In a nested loop, the shown time and rows are *averages for one loop*. `actual time=0.02 rows=1 loops=900000` is 18 seconds.
+      3. **`Rows Removed by Filter`.** Work that was done and thrown away. A better index would have skipped it.
+      4. **Buffers.** Page counts explain slowness better than time, because time changes with the cache.
+
+      A `Sort Method: external merge Disk` line means the sort did not fit in `work_mem` and used the disk.
+  - h: Three joins, three price tags
+    md: |
+      | Join | Good when | Goes wrong when |
+      |---|---|---|
+      | **Nested loop** | The outer side is tiny and the inner side is indexed | The planner expected 5 outer rows and got 500,000 |
+      | **Hash join** | Large sets, equality condition | The hash table does not fit in memory |
+      | **Merge join** | Both sides already arrive sorted | Both sides need a big sort first |
+
+      A sudden slowdown with no code change is often a **plan flip**: statistics crossed a line and the planner changed its join. Another
+      cause is a **prepared statement**. PostgreSQL may switch to one generic plan for all values, which is bad for the one tenant that owns 40% of the rows.
+  - h: Index-only scans, and the price of indexes
+    md: |
+      If the index holds every column that the query needs, the table visit can be skipped. `INCLUDE (title)` stores a payload column in
+      the index without making it part of the key. In PostgreSQL this works well only if vacuum has marked the table pages as visible to everyone.
+      Watch `Heap Fetches` in the plan.
+
+      Every index must be updated on inserts, and often on updates. In PostgreSQL, changing any indexed column also blocks the cheap **HOT**
+      update path, so every index on the table gets a new entry. Before adding an index, look for unused ones, and build with
+      `CREATE INDEX CONCURRENTLY` so that writes continue.
+real:
+  name: Instagram's partial index for tag search
+  md: |
+    An early post from Instagram Engineering, *Handling Growth with Postgres: 5 Tips*, describes tag autocomplete. Searching `snow%` had to
+    find over 60,000 matching tags and sort them by popularity to show a few. Most tags are used by almost nobody. The team built an index
+    holding only tags with at least 100 photos (`WHERE media_count >= 100`). The same search then touched under 1,000 rows. A smaller index stays in memory, and the query must repeat the
+    condition so that the planner knows the index applies.
+numbers:
+  - { n: 10×, what: "estimate against actual rows: past this, suspect the statistics" }
+  - { n: rows × loops, what: how to read the real row count inside a nested loop }
+  - { n: "5", what: "custom plans PostgreSQL tries before it considers a generic plan for a prepared statement" }
+  - { n: 4 MB, what: "PostgreSQL's default work_mem, for each sort or hash step" }
+say: |
+  "I start from the plan, not from a guess. I run EXPLAIN ANALYZE with buffers and find the deepest step where estimated and actual rows
+  disagree, because the bad choice starts there. Then I ask whether the index can seek or only filter: equality columns first, then the sort or
+  range column. If the condition wraps the column in a function, the index cannot help until I index the expression. If the plan is right but
+  slow, I look at table visits, and consider a covering or partial index. If it is fast for one tenant and slow for another, I suspect skew and a
+  generic plan. Every index slows writes, so I also check which ones can go."
+traps:
+  - "Creating one index for each column. The database can combine them, but one well-ordered composite index is usually far better for a fixed query."
+  - "Testing on a laptop with 1,000 rows. On a tiny table a sequential scan is correct, so the plan tells you nothing."
+  - "Reading the time of an inner step without multiplying by `loops`."
+  - "Saying \"a sequential scan is bad\". For a large share of the table it is the best plan."
+cards:
+  - { q: "Which column order for equality on a and b, and ORDER BY c LIMIT 20?", a: "Equality columns first, then c: (a, b, c). The scan stops after 20 entries." }
+  - { q: "Why does WHERE lower(email) = ... ignore an index on email?", a: "The index is sorted by email, not by lower(email). Index the expression." }
+  - { q: "In EXPLAIN ANALYZE, what does loops change?", a: "Time and rows are shown per loop. Multiply by loops for the total." }
+  - { q: "Fast for most tenants, slow for one: two causes?", a: "Skewed data, and a generic plan or old statistics that treat that tenant as average." }
+  - { q: "What does INCLUDE do in an index?", a: "It stores extra columns in the leaves, so the query may skip the table. They are not part of the sort order." }
+  - { q: "When is a sequential scan the right plan?", a: "When a large share of pages must be read anyway, or the table is very small." }
+links:
+  - { t: "PostgreSQL: Using EXPLAIN", u: "https://www.postgresql.org/docs/current/using-explain.html" }
+  - { t: "PostgreSQL: Multicolumn indexes", u: "https://www.postgresql.org/docs/current/indexes-multicolumn.html" }
+  - { t: "Use The Index, Luke", u: "https://use-the-index-luke.com/" }
+games:
+  - id: read-the-plan
+    type: choice
+    title: Eleven seconds hidden in a small number
+    level: 5
+    prompt: "This report runs every morning, twenty minutes after the nightly import. It took 1 second last week and takes 11 seconds today. What is the best first fix?"
+    lang: text
+    code: |
+      Limit (actual time=11240.1..11240.2 rows=20 loops=1)
+        -> Sort (actual time=11240.1..11240.1 rows=20 loops=1)
+             Sort Key: o.total DESC
+             -> Nested Loop (cost=.. rows=38) (actual time=0.1..10980.4 rows=702113 loops=1)
+                  -> Index Scan using customers_batch_idx on customers c
+                       (cost=.. rows=38) (actual time=0.04..310.7 rows=702113 loops=1)
+                       Index Cond: (import_batch = 512)
+                  -> Index Scan using orders_customer_idx on orders o
+                       (cost=.. rows=1) (actual time=0.015..0.015 rows=1 loops=702113)
+    options:
+      - { t: "Run ANALYZE on customers at the end of each import, then check that the join changes", ok: true, why: "The deepest wrong estimate is 38 against 702,113, for a batch that is newer than the statistics. With a true estimate the planner can price a hash join instead of 702,113 separate lookups." }
+      - { t: "Add an index on orders (customer_id, total), so that each lookup is cheaper", why: "Each lookup already takes 0.015 ms. The cost is that there are 702,113 of them. No index makes that count smaller." }
+      - { t: "Raise work_mem, because the sort step finishes at 11,240 ms", why: "The time shown on a step includes the steps below it. The sort itself added about 0.26 seconds." }
+      - { t: "Add an index on customers (import_batch, id), to speed up the outer scan", why: "The outer scan takes 0.3 seconds. Making it instant would leave more than 10 seconds." }
+      - { t: "Turn off nested loops for the whole database, so that hash joins are always chosen", why: "It might help this query and would ruin the many small lookups for which a nested loop is right. It also leaves the wrong estimate in place." }
+    why: "Work from the deepest wrong estimate upward. `0.015 ms × 702,113 ≈ 10.5 s` is where the time went, and the estimate is why this join was chosen. Batch 512 did not exist when the statistics were collected, so the planner assumed it was tiny."
+    hint: "Multiply the inner scan's time by its loops, then ask why the planner thought there would be few loops."
+  - id: seek-or-filter
+    type: sort
+    title: Seek, filter or no help?
+    level: 4
+    prompt: |
+      The only index is a B-tree on `events (tenant_id, kind, created_at)`. The table has 50,000 tenants. How well can each condition use it?
+
+      *Tight* means the scan reads only matching entries. *Loose* means it can seek to a prefix, but reads entries that it then rejects. *No useful seek* means it cannot narrow the scan. Assume no skip scan.
+    buckets: [Tight seek, Loose seek, No useful seek]
+    items:
+      - { t: "tenant_id = 7 AND kind = 'login' AND created_at > '2026-12-01'", b: 0, why: "Two equalities and then one range: a single continuous slice." }
+      - { t: "tenant_id = 7 AND kind = 'login'", b: 0, why: "A clean prefix. Every entry in the slice matches." }
+      - { t: "created_at > '2026-12-24 00:00'", b: 2, why: "Two leading columns are missing, so matching entries are spread over the whole index. With 50,000 tenants, even skip scan would need a huge number of jumps." }
+      - { t: "tenant_id = 7 AND lower(kind) = 'login'", b: 1, why: "It can seek to the tenant. The wrapped column must be tested entry by entry." }
+      - { t: "tenant_id + 0 = 7 AND kind = 'login'", b: 2, why: "The leading column is wrapped in arithmetic, so there is no value to seek to." }
+      - { t: "tenant_id = 7 AND kind >= 'l' AND created_at > '2026-12-01'", b: 1, why: "`kind` is the first range. After it, `created_at` only filters inside the slice." }
+      - { t: "tenant_id = 7", b: 0, why: "One leading column with equality is a valid prefix." }
+    why: "Equality columns narrow the slice until the first range. That range is the last condition that narrows it. Everything later is a filter."
+  - id: partial-covering
+    type: fill
+    title: Build the index for the retry queue
+    level: 4
+    prompt: |
+      Of 80 million jobs, 5,000 are waiting. The worker query runs 200 times a second. Write the smallest index that serves it without a
+      sort and, on vacuumed pages, without visiting the table. Do not block writes during the build.
+    lang: sql
+    text: |
+      -- SELECT id, payload_url FROM jobs
+      -- WHERE state = 'waiting' AND queue = $1
+      -- ORDER BY run_at LIMIT 10;
+      CREATE INDEX ___1___ jobs_waiting_idx
+        ON jobs (___2___, ___3___)
+        ___4___ (id, payload_url)
+        WHERE ___5___;
+    blanks: [[CONCURRENTLY], [queue], [run_at], [INCLUDE], ["state = 'waiting'"]]
+    bank: [UNIQUE, state, id, USING, "run_at IS NOT NULL"]
+    why: |
+      The partial condition removes 79.995 million entries, so `state` is not needed as a key. Equality on `queue` comes first, then `run_at` gives
+      the order, so the scan stops after 10 entries. `INCLUDE` carries the other two columns. A prepared `state = $2` would not match this index in a
+      generic plan, because the planner could not prove the condition.
+  - id: index-budget
+    type: design
+    title: Five queries, a limited write budget
+    level: 5
+    prompt: |
+      The `orders` table takes 9,000 inserts a second, and each index costs write capacity. Choose indexes for the four needs below.
+      A seek may read at most a few hundred entries. **Each region holds millions of open orders, and one customer has at most 300 orders.** The primary key on `id` already exists.
+    budget: 9
+    unit: write cost
+    needs:
+      - "Customer page: WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20"
+      - "Support: WHERE customer_id = ? AND status = ?"
+      - "Warehouse: WHERE region = ? AND status = 'open' ORDER BY created_at LIMIT 50. Only 2% of all orders are open"
+      - "Payment webhook: WHERE payment_ref = ?. The same reference must never be stored twice"
+    parts:
+      - { id: cust-time, name: "(customer_id, created_at)", cost: 3, note: Full index }
+      - { id: cust-status, name: "(customer_id, status)", cost: 4, note: "Full index. Changes when status changes" }
+      - { id: cust, name: "(customer_id)", cost: 3, note: Full index }
+      - { id: open-partial, name: "(region, created_at) WHERE status = 'open'", cost: 2, note: "Added when an order opens, dead when it closes" }
+      - { id: region-status, name: "(region, status, created_at)", cost: 5, note: "Full index. Changes when status changes" }
+      - { id: status-only, name: "(status)", cost: 3, note: Few distinct values }
+      - { id: pay-unique, name: "UNIQUE (payment_ref)", cost: 3, note: Enforced by the index }
+      - { id: pay-plain, name: "(payment_ref)", cost: 2, note: Speeds up the lookup only }
+      - { id: created, name: "(created_at)", cost: 2, note: Good for recent-first scans }
+    checks:
+      - { label: Customer page reads a few hundred entries, any: [cust-time, cust, cust-status], why: "Any index that starts with customer_id limits the read to one customer's 300 orders. `(customer_id, created_at)` also avoids the sort." }
+      - { label: Support lookup is a small seek, any: [cust-time, cust, cust-status], why: "At most 300 rows for one customer. Filtering status after the seek is cheap, so it needs no index of its own." }
+      - { label: Warehouse stops after 50 entries, any: [open-partial, region-status], why: "The order must come from the index. A plain `(created_at)` walk would pass over the 98% of orders that are closed, and those from other regions." }
+      - { label: A payment reference is stored once, all: [pay-unique], why: "A plain index makes the check fast. It does not stop two simultaneous webhooks from both inserting." }
+    model: [cust-time, open-partial, pay-unique]
+    why: "Three indexes cost 8. The tempting `(customer_id, status)` and `(region, status, created_at)` pair costs 9 alone, leaves nothing for uniqueness, and must be rewritten each time a status changes."
+    hint: "How many rows does one customer have? Does that query really need its own index?"
+  - id: plan-flip
+    type: sim
+    title: "Incident: one tenant is slow after lunch"
+    level: 5
+    role: Forward deployed engineer at the client's office
+    prompt: "The client's largest customer cannot load its invoices. Everyone else is fine. No deploy happened today."
+    meters:
+      - { id: trust, label: Client trust, start: 60 }
+      - { id: db, label: Database headroom, start: 45 }
+    start: s1
+    nodes:
+      s1:
+        text: "The invoice query takes 14 s for tenant 12, which owns 40% of all rows. It takes 6 ms for the others. The app uses prepared statements. The client's lead is beside you. First move?"
+        choices:
+          - { t: "Capture the real plan that the application gets, for tenant 12 and for a small tenant", to: s2, fx: { trust: 10 }, say: "You use `auto_explain` for one minute. Both tenants get the same plan, a nested loop that expects 90 rows. Tenant 12 returns 2.1 million into it." }
+          - { t: "Paste the query into psql with tenant 12's id and run EXPLAIN ANALYZE", to: s1b, fx: { trust: -5 }, say: "It takes 300 ms, with a hash join. It is fast here and slow in the app. That difference is the clue." }
+          - { t: "Add an index on tenant_id and invoice date, since this is a slow lookup", to: s1c, fx: { db: -20, trust: -15 }, say: "The build reads the whole table at peak time. When it ends, tenant 12 is still at 14 s." }
+      s1b:
+        text: "psql: 300 ms. The application: 14 s. Same SQL, same id. What explains it?"
+        choices:
+          - { t: "psql planned for the literal value. The app is using a cached generic plan", to: s2, fx: { trust: 10 }, say: "Right. `auto_explain` confirms that the app's plan shows `$1` instead of 12 and expects 90 rows." }
+          - { t: "The second run was cached in memory, so the measurement was only luck", to: s1c, fx: { trust: -10 }, say: "The plan shapes are different too. Caching does not change a nested loop into a hash join." }
+      s1c:
+        text: "Twenty minutes gone, and the client's lead asks if you have a theory. The app's query still differs from what you see by hand."
+        choices:
+          - { t: "Say that the first step was a guess, and capture the plan the app really gets", to: s2, fx: { trust: 5 }, say: "The honest reset works. The captured plan expects 90 rows and gets 2.1 million." }
+          - { t: "Restart the database to clear its state", to: fail, fx: { db: -30, trust: -40 }, say: "The restart drops all sessions, so the bad plans are gone. All customers were cut off, and at 15:10 tenant 12 is slow again." }
+      s2:
+        text: "The generic plan is priced for an average tenant. You need tenant 12 working within minutes, with little risk."
+        choices:
+          - { t: "Set plan_cache_mode = force_custom_plan for the application's role, and recycle its connections", to: s3, fx: { trust: 20, db: 20 }, say: "Each call is now planned for its own value. Tenant 12 drops to 300 ms. Planning adds about 1 ms to each query." }
+          - { t: "Raise the database instance to twice the size", to: slow, fx: { trust: -20, db: 10 }, say: "The failover takes minutes and the plan is the same. 14 s becomes 9 s." }
+          - { t: "Turn off nested loops for the entire database", to: s2b, fx: { trust: -10, db: -30 }, say: "Tenant 12 recovers. The login and search queries, which need nested loops, now run hash joins over whole tables." }
+      s2b:
+        text: "Database CPU is at 95%. Small lookups are slow for everyone."
+        choices:
+          - { t: "Undo it, and force custom plans for this role only", to: s3, fx: { db: 40, trust: 5 }, say: "The load falls at once. The narrow change fixes tenant 12 as well." }
+          - { t: "Keep it, because the largest customer pays the most", to: fail, fx: { db: -20, trust: -40 }, say: "Now every other customer has a problem, instead of one." }
+      s3:
+        text: "All tenants are fast. The client asks: \"How do we know that this will not happen again next month?\""
+        choices:
+          - { t: "Alert on latency per tenant, keep slow plans logged, and test the top ten tenants in every release", to: win, fx: { trust: 20 }, say: "They see one dashboard line for each large tenant. The average had hidden this one." }
+          - { t: "Promise that it is fixed, since the setting is permanent", to: partial, fx: { trust: -15 }, say: "The setting stops this plan. It does nothing for the next large tenant with a different problem." }
+      win: { text: "You compared the plan the app *really* got, fixed the smallest scope, and made skew visible.", end: win }
+      partial: { text: "The incident is over, but nobody would notice the next one before the customer does.", end: partial }
+      slow: { text: "More hardware ran the wrong plan a little faster. The client paid for it.", end: partial }
+      fail: { text: "The wide change hurt more customers than the original fault did.", end: fail }
+    why: "Fast by hand and slow in the app points to different plans. One slow tenant points to skew. Together they point to a generic plan."
+  - id: selectivity-pages
+    type: estimate
+    title: When does the index lose?
+    level: 4
+    prompt: |
+      A table has 20 million rows, 100 rows to a page. Matching rows are scattered at random. An index scan costs one random page read
+      for each matching row (ignore caching). A sequential scan reads every page once. A random read costs 4 times a sequential one.
+
+      At what **percentage of rows** matched do the two plans cost the same?
+    calc: "(20e6/100)/(4*20e6)*100"
+    answer: 0.25
+    unit: percent of rows
+    within: 1.3
+    steps:
+      - "Sequential scan: `20,000,000 ÷ 100 = 200,000` page reads, cost 200,000."
+      - "Index scan: matching rows × 4."
+      - "Equal when rows `= 200,000 ÷ 4 = 50,000`."
+      - "`50,000 ÷ 20,000,000 = 0.25%`."
+    why: "In this pessimistic model the index loses above a quarter of one percent. Real thresholds are higher, because of caching, bitmap scans that visit each page once, and rows stored in index order. The lesson stands: \"only 5% of rows\" is not automatically selective."

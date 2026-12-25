@@ -1,0 +1,420 @@
+id: fs-typescript
+track: full-stack
+title: TypeScript types that prevent production bugs
+minutes: 35
+hook: |
+  A payout service compiles with zero errors in strict mode. One evening a partner's API returns `amount: "1200"`, a string. The code adds a fee of 50, and
+  JavaScript gives `"120050"`. The payment goes out. TypeScript did not miss the bug. **Someone wrote `as Payout`, and that told the compiler to stop looking.**
+predict:
+  q: |
+    You write `const order = (await response.json()) as Order`. The server sends an object with no `id`. When do you find out, and where?
+  a: |
+    Not on this line. Types are erased when the code is compiled, so nothing is checked here. You find out later, wherever `order.id` is first used, often in another file.
+    An `as` is a promise **you** make to the compiler, not a check that it makes for you.
+layers:
+  child: |
+    You have boxes with labels. If the label says "eggs", you carry it carefully. But someone can put an "eggs" label on a box of stones. So when a box arrives from
+    outside, you open it and look, once, at the door.
+  client: |
+    We describe the exact shape of your data in the code, and the tools reject a change that breaks it before it ships. We also check data from partners when it
+    arrives, so a change on their side gives a clear message and not a wrong payment.
+  engineer: |
+    Model states as discriminated unions so that invalid states cannot be built, and make every `switch` exhaustive with `never`. Types are erased at run time, so parse `unknown` at each
+    boundary into a trusted type, and treat `any`, `as` and hand-written type predicates as unproven claims.
+diagram:
+  caption: Parse once at the edge, trust the type inside
+  nodes:
+    - { id: api, label: Partner API, x: 0, y: 0, kind: external }
+    - { id: form, label: User form, x: 0, y: 1, kind: actor }
+    - { id: env, label: Env variables, x: 0, y: 2, kind: external }
+    - { id: parse, label: Schema parser, sub: "unknown in, typed out", x: 1, y: 1, kind: service }
+    - { id: core, label: Domain code, sub: "unions, branded ids", x: 2, y: 1, kind: compute }
+    - { id: reject, label: Clear error, sub: path and reason, x: 1, y: 3, kind: queue }
+    - { id: db, label: PostgreSQL, x: 3, y: 1, kind: store }
+  edges:
+    - { from: api, to: parse, label: unknown }
+    - { from: form, to: parse, label: unknown }
+    - { from: env, to: parse, label: unknown }
+    - { from: parse, to: core, label: Order }
+    - { from: parse, to: reject, label: invalid, dashed: true }
+    - { from: core, to: db, label: valid states only }
+  steps:
+    - { focus: [api, form, env], say: "Everything from outside is `unknown`. The compiler has no way to see what arrives at run time." }
+    - { focus: [parse], say: "A schema checks the value at run time **and** produces the static type. One definition, so the two cannot disagree." }
+    - { focus: [parse, reject], say: "Bad data stops here, with a path such as `items[1].cents`. It does not travel three files further and fail as `undefined`." }
+    - { focus: [parse, core], say: "Inside, functions accept `Order`, not \"maybe an order\". They do not check again." }
+    - { focus: [core, db], say: "States that make no sense cannot be written as a value, so they cannot be saved." }
+sections:
+  - h: Make the bad state impossible to write
+    md: |
+      This type allows 16 combinations of present and missing, and only three make sense:
+
+      ```typescript
+      type Upload = { loading?: boolean; url?: string; error?: string; retryAt?: number }
+      ```
+
+      A **discriminated union** has one shared field with a literal value, and each state carries only its own data:
+
+      ```typescript
+      type Upload =
+        | { status: "loading" }
+        | { status: "done"; url: string }
+        | { status: "failed"; error: string; retryAt: number }
+      ```
+
+      After `if (upload.status === "done")`, the compiler knows that `url` exists. This is **narrowing**. It also removes the question "what if there is both a url and an
+      error?", because nobody can build that value.
+
+      Add an exhaustiveness check, `const unhandled: never = upload`, in the `default` branch. The day someone adds `"paused"`, the build fails in every place that must
+      handle it. That turns a hidden bug into a to-do list.
+
+      The same idea works for a sequence of steps. If only a `PaidOrder` can be shipped, write `ship(order: PaidOrder)`. The one function that returns a
+      `PaidOrder` is the one that confirmed the payment, so a caller cannot forget that step. The rule now lives in the signature, not in a comment.
+  - h: "Types end where the data begins"
+    md: |
+      TypeScript is **erased**. Node.js now runs `.ts` files by removing the types (on by default since 22.18 and 23.6), and it does no checking at all. So a type is worth as
+      much as the proof behind it:
+
+      | You write | What it means | Checked at run time? |
+      |---|---|---|
+      | `x as Order` | "Trust me" | No |
+      | `x: any` | "Stop checking, here and downstream" | No |
+      | `x: unknown` | "Prove it before you use it" | You must |
+      | `x is Order` | "This function proves it" | Only as well as you wrote it |
+      | `OrderSchema.parse(x)` | "Check it, then give me the type" | Yes |
+
+      Put a parser at each entrance: HTTP bodies, partner responses, queue messages, environment variables, `JSON.parse`, and the output of an LLM. Then derive the type from the schema,
+      for example with Zod's `z.infer`, and do not write the type a second time by hand.
+    reveal:
+      q: The partner adds a new field to its response. Should your parser reject it?
+      a: |
+        Usually not. Adding a field is a compatible change, and rejecting it causes an outage for no gain. Ignore unknown fields in **responses that you read**. Be strict in **requests
+        and config that you receive**, where an unknown field is often a typing mistake such as `timeoutMS`.
+  - h: Same shape, different meaning
+    md: |
+      TypeScript compares **structure**, not names. `UserId` and `OrgId` are both `string`, so swapping them compiles. A **brand** adds a mark that exists only for the compiler:
+
+      ```typescript
+      type UserId = string & { readonly __brand: "UserId" }
+      type OrgId = string & { readonly __brand: "OrgId" }
+      declare function removeMember(org: OrgId, user: UserId): void
+      ```
+
+      Now the wrong order fails to compile. Create brands in one place, after a check. Use them where a mix-up is expensive: ids of different tenants, cents and dollars, escaped and
+      raw HTML. Do not brand every string.
+  - h: The holes that strict mode leaves open
+    md: |
+      TypeScript 6.0 (March 2026) turned `strict` on by default, and 7.0 (July 2026) brought the compiler rewritten in Go, which Microsoft reports is 8 to 12 times faster on full builds. Neither closes
+      these holes, because the language accepts some unsound code in exchange for convenience:
+
+      1. **Reading by index.** `users[0]` has the type `User`, even for an empty array. Turn on `noUncheckedIndexedAccess`.
+      2. **Optional or undefined.** `{ timeout?: number }` also accepts `{ timeout: undefined }`. Turn on `exactOptionalPropertyTypes`.
+      3. **Method parameters.** With `on(e: Event): void`, a handler that accepts only `MouseEvent` is allowed. Written as a property, `on: (e: Event) => void`, it is an error.
+      4. **`any` spreads.** One `any` from a library removes checks from everything it touches. Lint for it.
+
+      Also prefer `satisfies` to a type annotation for config. It checks the value but keeps its precise type.
+real:
+  name: What types really catch
+  md: |
+    In *To Type or Not to Type* (ICSE 2017), Zheng Gao, Christian Bird and Earl Barr took 400 bugs that had already been fixed in public JavaScript projects. For each one, they went back to the
+    broken version, added type annotations, and asked whether the type checker would have reported the bug. The answer was **about 15 percent**, for both Flow and TypeScript 2.0.
+
+    Read this number in both directions. These bugs had survived review and testing and reached a public repository, so 15 percent is large. But 85 percent were
+    not found: wrong logic, wrong requirements, wrong assumptions about other systems. Types are one filter among several. Be careful with online claims
+    such as "types prevent 40 percent of bugs" that name no source.
+numbers:
+  - { n: about 15%, what: "public JavaScript bugs that TypeScript or Flow would have caught (Gao et al., 2017)" }
+  - { n: "0", what: "type checks left in the program after compilation" }
+  - { n: 2^4 = 16, what: "present-or-missing combinations of four optional fields; often only three or four are valid" }
+say: |
+  "I use types for two jobs. First, I make invalid states impossible to write: a discriminated union for each state, and a `never` check so that a new state breaks the build in every place that must
+  handle it. Second, I am strict at the edges. Types are erased, so an `as` on a JSON response checks nothing. I parse unknown data with a schema once, at the entrance, and derive the type from that schema.
+  Inside, the code can trust it. I use branded types where a mix-up is expensive, such as tenant ids or cents. I also turn on `noUncheckedIndexedAccess`, because strict mode does not
+  include it. And I am honest about the limits. One study of public bugs found that types would catch around 15 percent, so I still need tests."
+traps:
+  - "Saying \"TypeScript validates the API response\". Nothing is validated at run time unless you write or generate a check."
+  - "Using `as` to silence an error in the middle of the code. The error was information about a case you have not handled."
+  - "Showing off a recursive conditional type when a plain union would do. Interviewers ask who will maintain it."
+  - "Adding a `default` that returns something harmless. It hides the next new state from the compiler."
+cards:
+  - { q: "What is the difference between `any` and `unknown`?", a: "`any` switches checking off. `unknown` accepts every value but makes you prove its type before you use it." }
+  - { q: "How do you make a `switch` exhaustive?", a: "In `default`, assign the value to a variable of type `never`. An unhandled case then fails to compile." }
+  - { q: "Which common hole does `noUncheckedIndexedAccess` close?", a: "`array[i]` and `record[key]` become `T | undefined`. `strict` does not include it." }
+  - { q: "What is a branded type for?", a: "To stop two values with the same structure, such as `UserId` and `OrgId`, from being swapped." }
+  - { q: "Why is a type predicate (`x is Order`) dangerous?", a: "The compiler believes it without checking that the body really proves it." }
+  - { q: "What does `satisfies` give you that an annotation does not?", a: "It checks the value against a type but keeps the more precise inferred type." }
+links:
+  - { t: "TypeScript Handbook: Narrowing", u: "https://www.typescriptlang.org/docs/handbook/2/narrowing.html" }
+  - { t: "Announcing TypeScript 7.0", u: "https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/" }
+  - { t: "Gao, Bird, Barr: To Type or Not to Type (ICSE 2017)", u: "https://discovery-pp.ucl.ac.uk/id/eprint/10064729/1/typestudy.pdf" }
+games:
+  - id: who-catches-it
+    type: sort
+    title: Who catches this bug?
+    level: 4
+    prompt: "The project uses `strict: true` and contains no `any` and no `as` except where shown. What is the **least** you need to catch each bug?"
+    buckets: ["`strict` alone", "`strict` plus noUncheckedIndexedAccess", A check at run time]
+    items:
+      - { t: "`users[0].name`, where `users: User[]` may be empty", b: 1, why: "Without the flag, `users[0]` has the type `User`. The compiler does not know the length." }
+      - { t: "`if (user.email) { queue.push(() => user.email.trim()) }`, where `email` is optional and is cleared before the callback runs", b: 0, why: "Narrowing does not continue into the callback for a property that can change, so strict null checks reject it. Copy it to a `const` first." }
+      - { t: "`JSON.parse(text) as Config`, where `text` has no `port`", b: 2, why: "The content of `text` exists only when the program runs." }
+      - { t: "A new status is added to a union, and a function whose return type is `string` has a `switch` without that case and without a `default`", b: 0, why: "Some paths now return nothing, which does not fit `string`. The build fails." }
+      - { t: "`rates[\"EUR\"].toFixed(2)`, where `rates: Record<string, number>` has no EUR", b: 1, why: "The type claims that every string key has a number. The flag adds `undefined`." }
+      - { t: "`Number(form.quantity)` gives `NaN`, because the user typed `two`", b: 2, why: "`NaN` has the type `number`. No compiler option separates it." }
+      - { t: "`catch (e) { log(e.message) }`, when a library throws a plain string", b: 0, why: "Under `strict`, `e` is `unknown`, so you must check that it is an `Error` first." }
+    why: "The compiler knows what the code says, not what the data is. Collections read by index sit between the two: TypeScript could warn you, but it does so only if you ask."
+  - id: infer-the-type
+    type: trace
+    title: Be the type checker
+    level: 5
+    prompt: "Work out the type that TypeScript gives to each expression, in strict mode."
+    setup: |
+      ```typescript
+      type Event =
+        | { type: "paid"; cents: number }
+        | { type: "failed"; reason: string }
+
+      const conf = { port: 8080, host: "db" } satisfies Record<string, string | number>
+
+      type Kind<T> = T extends { cents: number } ? "money" : "none"
+
+      type Params<P extends string> =
+        P extends `${string}:${infer K}/${infer Rest}` ? K | Params<Rest>
+        : P extends `${string}:${infer K}` ? K
+        : never
+      ```
+    steps:
+      - q: "What is the type of `conf.port`?"
+        a: ["number"]
+        options: ["string | number", "number", "8080"]
+        why: "`satisfies` checks the object but keeps its inferred type. A plain `: Record<string, string | number>` would give `string | number`. The literal `8080` widens to `number`, because the property can change."
+      - q: "What is `keyof Event`?"
+        a: ['"type"']
+        options: ['"type"', '"type" | "cents" | "reason"', "never"]
+        why: "For a union, only keys that exist in **every** member are safe to read. This is why you must narrow before you use `cents`."
+      - q: "What is `Kind<Event>`?"
+        a: ['"money" | "none"']
+        options: ['"money"', '"none"', '"money" | "none"']
+        why: "A conditional type on a bare type parameter **distributes**: it runs once for each member of the union and joins the results."
+      - q: "Someone writes it without the parameter: `type K = Event extends { cents: number } ? \"money\" : \"none\"`. What is `K`?"
+        a: ['"none"']
+        options: ['"money"', '"none"', '"money" | "none"']
+        why: "There is no type parameter, so nothing distributes. The question is now \"does *every* event have `cents`?\", and the answer is no."
+      - q: "What is `Params<\"/orgs/:org/users/:id\">`?"
+        a: ['"org" | "id"']
+        options: ['"org"', '"org" | "id"', '"org/users/:id"', "string"]
+        why: "The first pattern matches with `K = \"org\"` and `Rest = \"users/:id\"`. The type then calls itself on `Rest`, and the second pattern gives `\"id\"`. Typed routers use this idea."
+    why: "Distribution is the part that surprises most people. If you want to ask about the union as a whole, wrap both sides in a tuple: `[T] extends [{ cents: number }]`."
+  - id: spread-undefined
+    type: bug
+    title: The timeout that disappeared
+    level: 5
+    lang: typescript
+    prompt: |
+      A partner's API became slow, and the service hung for ever: `fetchWithRetry` ran with `timeoutMs` equal to `undefined`, although a default exists. The settings page sends
+      `{ timeoutMs: undefined }` when the box is empty. Everything compiles with `strict`. Which line in this file lets the value through?
+    code: |
+      type ClientConfig = {
+        baseUrl: string
+        timeoutMs: number
+        retries: number
+      }
+
+      const defaults: ClientConfig = {
+        baseUrl: "https://api.partner.example",
+        timeoutMs: 5_000,
+        retries: 3,
+      }
+
+      export function createClient(overrides: Partial<ClientConfig>) {
+        const config: ClientConfig = { ...defaults, ...overrides }
+        return {
+          get: (path: string) =>
+            fetchWithRetry(config.baseUrl + path, config.timeoutMs, config.retries),
+        }
+      }
+    bug: "  const config: ClientConfig = { ...defaults, ...overrides }"
+    fix: |
+      Choose each value explicitly, so that `undefined` falls back to the default:
+      ```typescript
+      const config: ClientConfig = {
+        baseUrl: overrides.baseUrl ?? defaults.baseUrl,
+        timeoutMs: overrides.timeoutMs ?? defaults.timeoutMs,
+        retries: overrides.retries ?? defaults.retries,
+      }
+      ```
+      Also turn on `exactOptionalPropertyTypes`, which makes the caller's `{ timeoutMs: undefined }` a compile error.
+    why: |
+      Spread copies every key that **exists**, and `timeoutMs` exists with the value `undefined`, so it overwrites 5,000. TypeScript treats an optional property in a spread as "missing, or a
+      number", and forgets that it can be present and undefined. So the annotation `ClientConfig` is accepted, and it is false.
+    hint: "Does `{ ...{ a: 1 }, ...{ a: undefined } }` keep the 1?"
+  - id: exhaustive-and-branded
+    type: fill
+    title: Close both doors
+    level: 4
+    prompt: "Complete the code so that the compiler (1) forces a check before `input` is used, and (2) fails the build when a new payment status is not handled."
+    lang: typescript
+    text: |
+      declare const brand: unique symbol
+      type Cents = number & { readonly [brand]: "Cents" }
+
+      function toCents(input: ___1___): Cents {
+        if (typeof input !== "number" || !Number.isSafeInteger(input)) {
+          throw new TypeError("cents must be a whole number")
+        }
+        return input ___2___ Cents
+      }
+
+      type Payment =
+        | { status: "paid"; amount: Cents }
+        | { status: "failed"; reason: string }
+
+      function describe(p: Payment): string {
+        switch (p.___3___) {
+          case "paid": return `paid ${p.amount}`
+          case "failed": return `failed: ${p.reason}`
+          default: {
+            const unhandled: ___4___ = p
+            throw new Error(`unhandled: ${JSON.stringify(unhandled)}`)
+          }
+        }
+      }
+    blanks: [[unknown], [as], [status], [never]]
+    bank: [any, satisfies, amount, void, object]
+    why: |
+      `unknown` makes the `typeof` check necessary, while `any` would compile without it. `satisfies` fails, because a plain number does not have the brand. This is the one honest place for `as`: directly after
+      the check. In `default`, every known case is gone, so `p` is `never`. Add a third status and `p` is no longer `never`, so the assignment fails. The `throw` still matters, because a new status can
+      arrive at **run time** from a newer server.
+    hint: "Which type accepts every value but allows no operation on it?"
+  - id: mini-schema
+    type: code
+    title: Write the parser that `as` pretends to be
+    level: 5
+    fn: findErrors
+    prompt: |
+      Build the core of a schema library. Return the **paths of all invalid values**, in schema order. An empty list means that the value is valid. The root path is `$`.
+
+      - `{t: "string"}`, `{t: "bool"}`, `{t: "int"}`: the value must have that type. `true` is not an int.
+      - `{t: "array", of: S}`: the value must be an array. Check each item, with the path `$[0]`.
+      - `{t: "object", props: {k: S}, optional: ["k"]}`: check each property in order, with the path `$.k`. A missing key is an error at its own path, unless it is optional. `null` is **not** missing. Ignore unknown keys.
+      - `{t: "union", tag: "type", of: {name: S}}`: the value must be an object. If its tag is missing or is not a name in `of`, report the tag's path. Otherwise check the value against that schema.
+
+      If a container itself has the wrong type, report only the container's path.
+    starter: |
+      function findErrors(schema, value) {
+        // return e.g. ["$.items[1].cents"]
+        return [];
+      }
+    tests:
+      - { in: [{ t: int }, 5], out: [] }
+      - { in: [{ t: int }, true], out: ["$"] }
+      - { in: [{ t: int }, "1200"], out: ["$"] }
+      - { in: [{ t: array, of: { t: string } }, [a, 2, null, d]], out: ["$[1]", "$[2]"] }
+      - { in: [{ t: object, props: { id: { t: string }, note: { t: string } }, optional: [note] }, { id: x, extra: 1 }], out: [] }
+      - { in: [{ t: object, props: { id: { t: string }, note: { t: string } }, optional: [note] }, { note: null }], out: ["$.id", "$.note"] }
+      - { in: [{ t: object, props: { id: { t: string } } }, []], out: ["$"] }
+      - { in: [{ t: object, props: { id: { t: string } } }, null], out: ["$"] }
+      - { in: [{ t: union, tag: type, of: { paid: { t: object, props: { cents: { t: int } } }, failed: { t: object, props: { reason: { t: string } } } } }, { type: paid, reason: x }], out: ["$.cents"] }
+      - { in: [{ t: union, tag: type, of: { paid: { t: object, props: {} } } }, { type: constructor }], out: ["$.type"] }
+      - { in: [{ t: union, tag: type, of: { paid: { t: object, props: {} } } }, { type: 7 }], out: ["$.type"] }
+      - { in: [{ t: object, props: { id: { t: string }, live: { t: bool }, items: { t: array, of: { t: object, props: { sku: { t: string }, price: { t: union, tag: kind, of: { flat: { t: object, props: { cents: { t: int } } }, tier: { t: object, props: { steps: { t: array, of: { t: int } } } } } } } } } } }, { id: o1, live: 1, items: [{ sku: a, price: { kind: flat, cents: 5 } }, { sku: 9, price: { kind: tier, steps: [1, "2", 3] } }, { price: { cents: 1 } }, x] }], out: ["$.live", "$.items[1].sku", "$.items[1].price.steps[1]", "$.items[2].sku", "$.items[2].price.kind", "$.items[3]"] }
+    solution: |
+      function findErrors(schema, value) {
+        const errors = [];
+        const isObject = v => typeof v === "object" && v !== null && !Array.isArray(v);
+        const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+        const simple = {
+          string: v => typeof v === "string",
+          bool: v => typeof v === "boolean",
+          int: v => Number.isInteger(v),
+        };
+        function visit(s, v, path) {
+          if (simple[s.t]) {
+            if (!simple[s.t](v)) errors.push(path);
+          } else if (s.t === "array") {
+            if (!Array.isArray(v)) return void errors.push(path);
+            v.forEach((item, i) => visit(s.of, item, `${path}[${i}]`));
+          } else if (!isObject(v)) {
+            errors.push(path);
+          } else if (s.t === "union") {
+            const name = has(v, s.tag) ? v[s.tag] : undefined;
+            if (typeof name === "string" && has(s.of, name)) visit(s.of[name], v, path);
+            else errors.push(`${path}.${s.tag}`);
+          } else {
+            for (const [key, inner] of Object.entries(s.props)) {
+              if (has(v, key)) visit(inner, v[key], `${path}.${key}`);
+              else if (!(s.optional || []).includes(key)) errors.push(`${path}.${key}`);
+            }
+          }
+        }
+        visit(schema, value, "$");
+        return errors;
+      }
+    python: |
+      def findErrors(schema, value):
+          errors = []
+          simple = {
+              "string": lambda v: isinstance(v, str),
+              "bool": lambda v: isinstance(v, bool),
+              "int": lambda v: isinstance(v, int) and not isinstance(v, bool),
+          }
+
+          def visit(s, v, path):
+              kind = s["t"]
+              if kind in simple:
+                  if not simple[kind](v):
+                      errors.append(path)
+              elif kind == "array":
+                  if not isinstance(v, list):
+                      errors.append(path)
+                      return
+                  for i, item in enumerate(v):
+                      visit(s["of"], item, f"{path}[{i}]")
+              elif not isinstance(v, dict):
+                  errors.append(path)
+              elif kind == "union":
+                  name = v.get(s["tag"])
+                  if isinstance(name, str) and name in s["of"]:
+                      visit(s["of"][name], v, path)
+                  else:
+                      errors.append(f"{path}.{s['tag']}")
+              else:
+                  for key, inner in s["props"].items():
+                      if key in v:
+                          visit(inner, v[key], f"{path}.{key}")
+                      elif key not in s.get("optional", []):
+                          errors.append(f"{path}.{key}")
+
+          visit(schema, value, "$")
+          return errors
+    hints:
+      - "Write one recursive function `visit(schema, value, path)` that adds to a shared list of errors."
+      - "`typeof null` and `typeof []` are both `\"object\"`. Write one helper that excludes them."
+      - "The tag `constructor` exists on every JavaScript object through its prototype. Look only at the object's own keys."
+    complexity: "O(size of the value + number of schema properties visited) time, O(depth) stack"
+    say: "The schema is a tree, and I walk the value along it with one recursive function. I collect all errors with their paths, because a partner can then fix everything in one round. A real library does the same walk, and also derives the static type from the schema, so the check and the type cannot drift apart."
+    why: |
+      The dangerous cases are small: `true` for an int in Python, `null` and arrays as objects in JavaScript, and inherited keys such as `constructor`. A naive `s.of[name]` lookup would find
+      a function there and continue with nonsense. This is also why validating LLM output needs a real library, not three quick `if` statements.
+  - id: pitch-the-migration
+    type: explain
+    title: "\"Is moving to TypeScript worth it?\""
+    level: 4
+    audience: The CTO of a logistics client, who has 200,000 lines of JavaScript and a team that is tired of rewrites
+    seconds: 90
+    prompt: |
+      The CTO says: "My team wants to stop features for three months to move to TypeScript. Is it worth it?" Two of their last four incidents came from a partner changing a field, one from a missing status, and one from
+      a slow query. Answer out loud.
+    rubric:
+      - Gives a clear recommendation in the first two sentences
+      - Connects the answer to their own four incidents
+      - Says that types alone would not catch the partner's changes, and that checks at the entrance would
+      - Says what types will not fix, such as the slow query
+      - Offers a gradual path with a first step and a way to measure it, not a three-month stop
+    model: |
+      "Yes to TypeScript, no to the three-month stop. Look at your last four incidents. Two came from a partner changing a field. Types alone would not have caught those, because types disappear when the code runs. A check at the door,
+      where partner data comes in, would have. I would build that first, and it takes days, not months. The missing status is exactly what the type checker is good at: add a new status, and it lists every place that must handle it. The
+      slow query is a different problem, and TypeScript will not help. So I suggest this. In the first two weeks, we add checks to your partner connections and turn on type checking for new and changed files only. JavaScript and TypeScript can
+      live side by side. We start with billing, where mistakes cost the most. After six weeks, we compare incidents and the time spent on them. If it does not pay for itself, you stop, and you have lost nothing but the plan."
+    why: |
+      A strong answer sorts the client's **own** incidents into what types catch, what run-time checks catch, and what neither catches. That is more convincing than any general statistic, and it shows that you listened.

@@ -1,0 +1,357 @@
+id: cache-patterns
+track: caching
+title: Cache-aside, write-through, write-behind and refresh-ahead
+minutes: 35
+hook: |
+  A ticketing company moves its "tickets left" counter into Redis and lets a background job copy it to PostgreSQL every
+  30 seconds. Sales pages become ten times faster. Then a Redis node dies at 19:59 on the night of a big sale.
+  The replica was a little behind and the job had not run for 28 seconds. **Nobody can say how many tickets were really sold.**
+  The team did not pick a bad cache. They picked a pattern without asking what it could lose.
+predict:
+  q: |
+    A database can handle 5,000 reads a second. A cache in front of it answers 99 percent of 200,000 reads a second.
+    A small change drops the hit rate to 97 percent. It sounds like nothing. What happens?
+  a: |
+    At 99 percent, the database sees 1 percent of 200,000, which is **2,000** reads a second. At 97 percent it sees 3 percent:
+    **6,000**. That is over its limit, so it falls over. Watch the *miss* rate, not the hit rate. It just tripled.
+layers:
+  child: |
+    You keep your favourite toys in a small box by your bed, not in the big cupboard downstairs. You can fetch a toy only when
+    you want it, or put each new toy in both places. Or you can throw new toys in the box and tidy up later. If the box
+    gets lost before you tidy up, those toys are gone.
+  client: |
+    We keep a fast copy of your busiest data close to your users. There are a few ways to keep that copy and your main records
+    in step. Some are safest, some are fastest. For money and orders we save to the main records first. For things like view
+    counts we save to the fast copy first, and accept that a crash could lose a few seconds of counting.
+  engineer: |
+    The patterns differ in two questions: who loads the cache (application or cache layer), and when the source of truth is
+    written relative to the acknowledgement. Cache-aside loads lazily and invalidates on write. Write-through updates both
+    before acknowledging. Write-behind acknowledges after the cache write and flushes asynchronously, so its flush delay is
+    your data-loss window. Refresh-ahead reloads hot entries before they expire.
+diagram:
+  caption: Where the acknowledgement happens decides what a crash can lose
+  nodes:
+    - { id: client, label: Client, x: 0, y: 1, kind: actor }
+    - { id: app, label: Application, x: 1, y: 1, kind: service }
+    - { id: cache, label: Cache, sub: fast copy, x: 3, y: 0, kind: store }
+    - { id: queue, label: Dirty keys, sub: not yet saved, x: 4, y: 1, kind: queue }
+    - { id: db, label: Database, sub: source of truth, x: 3, y: 2, kind: store }
+  edges:
+    - { from: client, to: app }
+    - { from: app, to: cache, label: read or write }
+    - { from: app, to: db, label: read or write }
+    - { from: cache, to: queue, label: write-behind, dashed: true }
+    - { from: queue, to: db, label: flush later, dashed: true }
+  steps:
+    - { focus: [app, cache, db], say: "**Cache-aside read.** The app asks the cache. On a miss it reads the database and stores the result itself. The cache knows nothing about the database." }
+    - { focus: [app, db, cache], say: "**Cache-aside write.** The app commits to the database, then *deletes* the cache key. The next reader loads the new value." }
+    - { focus: [app, cache, db, client], say: "**Write-through.** Both the cache and the database are updated before the client hears \"saved\". Reads after writes are warm, and every write pays for both." }
+    - { focus: [client, app, cache], say: "**Write-behind.** The client hears \"saved\" as soon as the cache has the value. This is the fastest write." }
+    - { focus: [queue, db], say: "The database learns about it later. Everything in the dirty set at the moment of a crash is **lost, although it was acknowledged**." }
+sections:
+  - h: Four patterns, two questions
+    md: |
+      Do not memorise four diagrams. Ask two questions. *Who fills the cache?* And *when is the source of truth written, compared
+      with telling the user "saved"?*
+
+      | Pattern | Read miss | Write | You pay with |
+      |---|---|---|---|
+      | **Cache-aside** | App loads from the database and stores | Commit to database, delete key | A slow first read; a small race |
+      | **Write-through** | Rare for recently written data | Cache and database both, then "saved" | Slower writes; caching data nobody reads |
+      | **Write-behind** | Same as write-through | Cache, then "saved", database later | Acknowledged writes can be lost |
+      | **Refresh-ahead** | Rare: hot keys reload before expiry | Not a write pattern | Wasted reloads if you guess wrong |
+
+      A related term is **read-through**. It is cache-aside with the loading code moved into the cache library or service, so
+      each application does not repeat it. The timing is the same.
+  - h: Why cache-aside is the default
+    md: |
+      Cache-aside has one property that wins most arguments: **if the cache is down, the system still works**, only slower.
+      It also stores only what somebody asked for.
+
+      ```python
+      def get_product(pid):
+          key = f"product:{pid}"
+          if (hit := cache.get(key)) is not None:
+              return decode(hit)
+          row = db.fetch_product(pid)
+          cache.set(key, encode(row), ex=300)
+          return row
+
+      def update_product(pid, fields):
+          db.update_product(pid, fields)      # commit first
+          cache.delete(f"product:{pid}")      # then invalidate
+      ```
+
+      "Still works, only slower" hides a trap. If the database cannot carry the full read load, the cache is no longer an
+      optimisation. It is part of your capacity, and losing it is an outage. Say this in an interview, then say what you do
+      about it: replicas for the cache, a limit on concurrent database loads, and a tested cold-start plan.
+    reveal:
+      q: "On a write, why delete the key instead of storing the new value?"
+      a: |
+        Two writers can commit in one order and update the cache in the other order. The cache then holds the older value until
+        it expires. Deletes have no order problem: deleting twice gives the same result. A delete also skips the work of
+        building a value that may never be read. The price is one extra miss.
+  - h: Write-through is not a transaction
+    md: |
+      People say "write-through keeps cache and database consistent". Only if something makes the two writes one operation.
+      A plain application that writes PostgreSQL and then Redis can crash between them. This is the **dual-write problem**.
+
+      - Commit to the database first. A cache that misses an update is stale. A cache that holds a value the database rejected is *wrong*.
+      - Give every entry an expiry, even with write-through. It is the repair of last resort.
+      - Send all writes for one key through one owner, and concurrent updates have an order again.
+
+      The benefit is warm reads. A user who changes a setting and reloads gets it from the cache. The usual companion is an
+      expiry, so that values written once and never read do not fill the memory.
+  - h: Write-behind buys throughput with risk
+    md: |
+      Write-behind has two gains. The write returns quickly, and repeated writes to one key **collapse into one**. A counter
+      that changes 500 times a second needs one database write every few seconds, not 500 a second.
+
+      The rule to say aloud: *the loss window is the flush delay plus any time the flusher is broken*. If the flusher has been
+      failing for an hour, you have an hour of unsaved writes in memory. So monitor the **age of the oldest dirty key**, not only the
+      number of dirty keys.
+
+      If you need fast writes *and* no loss, put a durable log in front: append to Kafka or to a database table, acknowledge
+      after that append, and build the cache and final tables from the log. You then acknowledge a durable write, which
+      is a different promise.
+  - h: Refresh-ahead for values that must never be slow
+    md: |
+      Refresh-ahead reloads an entry before it expires, usually when a read arrives in the last part of its life:
+      "TTL is 60 seconds; if it is read after second 48, serve it and reload in the background". TTL means time to live,
+      the time until the entry expires.
+
+      It suits few, hot, slow values: a ranking that takes 8 seconds, an exchange rate from a slow partner. It does not
+      help rarely read keys, because no read arrives in the refresh window. The next reader then waits, as in cache-aside.
+
+      Patterns combine. A typical shop uses cache-aside for products, refresh-ahead for the home page, write-behind for view
+      counts, and **no cache at all** for the payment decision.
+real:
+  name: Facebook's TAO, a write-through cache for the social graph
+  md: |
+    TAO is described in a 2013 USENIX ATC paper. It serves Facebook's graph of people, posts and likes in front of sharded MySQL, and
+    the paper reports a billion reads and millions of writes a second. Before TAO, application code used memcache as a
+    look-aside cache, so every product team had to get invalidation right. TAO moved that logic into the
+    cache layer. Writes go through a **leader** cache for the shard, which writes MySQL and gives concurrent writes to one item an order. The caches that serve users are **followers**, and
+    they receive invalidations and refills asynchronously. The paper says plainly that it chooses availability and
+    efficiency over strong consistency.
+numbers:
+  - { n: 99% → 98%, what: doubles the load on your database }
+  - { n: flush delay, what: "the least you can lose with write-behind if the cache dies" }
+  - { n: 1 billion reads/s, what: "served by TAO, in Facebook's 2013 paper" }
+say: |
+  "I start with cache-aside. The app reads the cache, loads from the database on a miss, and on a write it commits first and
+  then deletes the key. It is simple, it caches only what is read, and it survives losing the cache if the database can carry
+  the load, so I check that number. I use write-through when users read their own writes at once and slightly slower writes are fine.
+  I use write-behind only for data I can afford to lose, like view counts, because the client hears 'saved' before the
+  database knows. For a few slow, hot values I refresh them before they expire, so no user waits. I choose per data type,
+  and I would never put a payment behind write-behind."
+traps:
+  - "Quoting the hit rate as if it were linear. Going from 99 to 98 percent doubles the database load."
+  - "Saying write-through makes the cache and database consistent, with no answer for a crash between the two writes."
+  - "Choosing write-behind for orders or balances because \"Redis has persistence\". Its default append-only setting can still lose about a second, and replication is asynchronous."
+  - "Describing the cache as optional when the database cannot survive without it."
+cards:
+  - { q: "Which two questions separate the caching patterns?", a: "Who fills the cache, and whether the source of truth is written before or after the user hears \"saved\"." }
+  - { q: "In cache-aside, what is the order of a write?", a: "Commit to the database, then delete the cache key." }
+  - { q: "Why delete rather than update on a write?", a: "Concurrent writers can update the cache in a different order from their commits. Deletes give the same result in any order." }
+  - { q: "What is the loss window of write-behind?", a: "The flush delay, plus any time the flusher is broken." }
+  - { q: "Hit rate falls from 99.5% to 98%. What happens to database reads?", a: "They grow 4 times: 0.5% of traffic becomes 2%." }
+  - { q: "When does refresh-ahead fail to help?", a: "On rarely read keys. No read arrives in the refresh window, so the entry expires and the next reader waits." }
+links:
+  - { t: "TAO: Facebook's Distributed Data Store for the Social Graph (ATC 2013)", u: "https://www.usenix.org/conference/atc13/technical-sessions/presentation/bronson" }
+games:
+  - id: pick-pattern
+    type: sort
+    title: One pattern per workload
+    level: 4
+    prompt: "Put each workload under the pattern that fits it best. Read the constraint in each line, not only the topic."
+    buckets: [Cache-aside, Write-through, Write-behind, Refresh-ahead]
+    items:
+      - { t: "5 million products, about 2% read on any day. Pages must still load if the cache cluster is down", b: 0, why: "Lazy loading stores only the 2 percent, and the app already knows how to go to the database." }
+      - { t: "User settings. People save, then reload at once. Writes are rare and may be a little slower", b: 1, why: "The save warms the exact value that is read next." }
+      - { t: "Player positions, 20 updates a second each. Only the latest matters, and losing 5 seconds is fine", b: 2, why: "Many writes collapse into one, and the loss is acceptable." }
+      - { t: "A partner's exchange rate that takes 3 seconds to fetch and is read all day. No user may wait for it", b: 3, why: "One hot, slow value: reload it before it expires." }
+      - { t: "Page-view counters: 30,000 increments a second into a database that can take 2,000 writes", b: 2, why: "Only collapsing the writes brings them under the database's limit." }
+      - { t: "Any of 40,000 old reports could be opened. Most never are. A slow first open is fine", b: 0, why: "Loading in advance would waste almost all the work." }
+      - { t: "The home-page ranking: 8 seconds to compute, read constantly, changes slowly", b: 3, why: "It is always hot, so there is always a read to trigger the early reload." }
+      - { t: "300 routing rules, changed twice a day through one service. The next request must find the new rule already cached", b: 1, why: "Few writes, one owner, and the next read must be warm and current." }
+    why: "Look for the phrase that decides: *mostly unread* means lazy, *reads its own write* means write-through, *loss is fine and writes repeat* means write-behind, *nobody may wait* means refresh-ahead."
+  - id: race-trace
+    type: trace
+    title: Five steps to a wrong price
+    level: 5
+    prompt: "Walk through a cache-aside race, then test three popular fixes against it."
+    setup: |
+      The database says the price is **100**. The cache is empty. The TTL is 3,600 seconds.
+
+      1. Reader R asks the cache: miss.
+      2. R reads the database and gets 100. R is then paused.
+      3. Writer W commits price 120.
+      4. W deletes the cache key.
+      5. R wakes up and runs `SET price 100 EX 3600`.
+    steps:
+      - { q: "What does the cache hold after step 5?", a: ["100"], why: "The delete arrived before the late write, so it removed nothing." }
+      - { q: "Nobody changes the price again. For how many seconds after step 5 can readers still see the wrong price?", a: ["3600", "3,600"], why: "Only the TTL ends it. This is why every key gets one, even when you invalidate." }
+      - { q: "Fix 1: R uses `SET ... NX` (store only if the key does not exist). What does the cache hold after step 5?", a: ["100"], why: "The key was just deleted, so NX succeeds. This popular fix does nothing here." }
+      - { q: "Fix 2: keep NX for readers, and in step 4 W stores 120 instead of deleting. What does the cache hold after step 5?", a: ["120"], why: "Now the key exists, so R's NX write is refused." }
+      - { q: "Fix 2 has its own race. W1 commits 120, W2 commits 130, W2 stores 130, then W1 stores 120. What does the cache hold?", a: ["120"], why: "The database says 130. Updating the cache moved the race from reader against writer to writer against writer." }
+      - q: "Fix 3: each cached value carries the row's version, and the cache refuses an older version. Which races does it close?"
+        a: [Both]
+        options: [Reader against writer only, Writer against writer only, Both, Neither]
+        why: "In both races an older version arrives last and is refused. The cache must remember the latest version through a delete, for example by storing a small marker instead of removing the key."
+    why: "The race needs a slow reader and a write in the same few milliseconds. That is rare per request and common per day at scale. Short TTLs limit the damage; versions or leases remove it."
+    hint: "In every step ask: whose write reaches the cache last, and what did that process know?"
+  - id: cold-start
+    type: estimate
+    title: How long is an empty cache dangerous?
+    level: 5
+    prompt: |
+      A service gets 50,000 reads a second. Its cache-aside cache normally holds the 900,000 keys that make up nearly all of the traffic. The database handles 4,000 queries a second, and 1,500 of those are already used by writes and reports.
+      The cache restarts **empty**. You protected the database: duplicate loads of one key are combined, and a limiter allows only as many cache loads as the database has room for. Other misses get a short "try again".
+      How many **seconds** does it take, at the least, to fill the cache again?
+    calc: "900000 / (4000 - 1500)"
+    answer: 360
+    unit: seconds
+    within: 1.2
+    steps:
+      - "Room for cache loads: `4,000 − 1,500 = 2,500` a second."
+      - "Each load fills one key: `900,000 / 2,500 = 360 s`, or 6 minutes. Dividing by 50,000 gives 18 seconds, but the visitors are not the limit. The database is."
+      - "The same number gives the lowest safe hit rate: `2,500 / 50,000` is 5 percent misses, so 95 percent."
+    why: "Without the limiter, 50,000 misses a second meet room for 2,500, the database stops, and the cache never fills. Six minutes of partial errors is the *good* case. To shorten it, fail over to a warm replica, or load the busiest keys first: a small share of the keys usually brings most of the hits."
+    hint: "Which resource sets the speed of filling: the visitors, the cache or the database?"
+  - id: flusher
+    type: bug
+    title: The flusher that forgets
+    level: 5
+    lang: python
+    prompt: |
+      This write-behind job saves view counters. Exactly one flusher runs. Counter keys have no expiry, and `upsert_many` is one transaction.
+      After some deploys, a few hundred counters stay out of date in the database until somebody views those pages again. Which line causes it?
+    code: |
+      def add_view(page_id):
+          pipe = redis.pipeline(transaction=True)
+          pipe.incr(f"views:{page_id}")
+          pipe.sadd("dirty", page_id)
+          pipe.execute()
+
+      def flush_once():
+          if not redis.exists("flushing") and redis.exists("dirty"):
+              redis.rename("dirty", "flushing")
+          pages = list(redis.smembers("flushing"))
+          if not pages:
+              return
+          redis.delete("flushing")
+          rows = [(p, int(redis.get(f"views:{p}"))) for p in pages]
+          db.upsert_many("page_views", rows)
+    bug: "    redis.delete(\"flushing\")"
+    fix: |
+      Forget the batch only after the database has it:
+      ```python
+      rows = [(p, int(redis.get(f"views:{p}"))) for p in pages]
+      db.upsert_many("page_views", rows)
+      redis.delete("flushing")
+      ```
+    why: |
+      A deploy can stop the process between the delete and the upsert. The list of unsaved pages is then gone, although the counters are
+      still in Redis. With the delete last, a restart finds `flushing` and does the batch again. That is safe, because the
+      upsert writes the current total, not an increment. The `rename` is right: views that arrive during a flush go into a new `dirty` set.
+    hint: "Imagine the process is killed after each line in turn. After which line is the work forgotten but not done?"
+  - id: write-behind-buffer
+    type: code
+    title: Build the write-behind buffer
+    level: 4
+    prompt: |
+      Implement `writeBehind(writes, delay, crashAt)`.
+
+      `writes` is a list of `[time, key, value]`, sorted by time, all before `crashAt`. The rules:
+
+      - The first write to a **clean** key at time `t` makes it dirty and schedules a flush at `t + delay`.
+      - Later writes to a dirty key replace its value. They do **not** move the flush.
+      - A flush saves the latest value, and the key is clean again. If a flush and a write have the same time, the flush happens first.
+      - At `crashAt` the cache dies. A flush at exactly `crashAt` still succeeds.
+
+      Return `{ saved, lost }`. `saved` is a list of `[flushTime, key, value]` sorted by time, then key. `lost` is the sorted list of keys that were still dirty.
+    fn: writeBehind
+    starter: |
+      function writeBehind(writes, delay, crashAt) {
+        const saved = [], lost = []
+        return { saved, lost }
+      }
+    tests:
+      - { in: [[[0, a, 1]], 5, 10], out: { saved: [[5, a, 1]], lost: [] } }
+      - { in: [[[0, a, 1], [2, a, 2], [4, a, 3]], 5, 10], out: { saved: [[5, a, 3]], lost: [] } }
+      - { in: [[[0, a, 1], [5, a, 2]], 5, 9], out: { saved: [[5, a, 1]], lost: [a] } }
+      - { in: [[[0, a, 1], [5, a, 2]], 5, 10], out: { saved: [[5, a, 1], [10, a, 2]], lost: [] } }
+      - { in: [[[1, b, 7], [1, a, 8]], 3, 4], out: { saved: [[4, a, 8], [4, b, 7]], lost: [] } }
+      - { in: [[], 3, 4], out: { saved: [], lost: [] } }
+      - { in: [[[8, z, 1], [9, c, 2]], 5, 10], out: { saved: [], lost: [c, z] } }
+      - { in: [[[0, a, 1], [1, b, 1], [3, a, 2], [6, a, 3], [7, b, 2], [11, c, 9], [12, a, 4], [14, b, 5]], 5, 15], out: { saved: [[5, a, 2], [6, b, 1], [11, a, 3], [12, b, 2]], lost: [a, b, c] } }
+    solution: |
+      function writeBehind(writes, delay, crashAt) {
+        const dirty = new Map(), saved = []
+        const flushUpTo = t => {
+          for (const [k, d] of [...dirty]) if (d.due <= t) { saved.push([d.due, k, d.value]); dirty.delete(k) }
+        }
+        for (const [t, k, v] of writes) {
+          flushUpTo(t)
+          if (dirty.has(k)) dirty.get(k).value = v
+          else dirty.set(k, { due: t + delay, value: v })
+        }
+        flushUpTo(crashAt)
+        saved.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : 1))
+        return { saved, lost: [...dirty.keys()].sort() }
+      }
+    python: |
+      def writeBehind(writes, delay, crashAt):
+          dirty, saved = {}, []
+
+          def flush_up_to(t):
+              for k in [k for k, (due, _) in dirty.items() if due <= t]:
+                  due, value = dirty.pop(k)
+                  saved.append([due, k, value])
+
+          for t, k, v in writes:
+              flush_up_to(t)
+              due = dirty[k][0] if k in dirty else t + delay
+              dirty[k] = (due, v)
+          flush_up_to(crashAt)
+          saved.sort(key=lambda s: (s[0], s[1]))
+          return {"saved": saved, "lost": sorted(dirty)}
+    hints:
+      - "Keep one map from key to `{ due, value }`. What does a second write to a dirty key change?"
+      - "Before you apply a write at time t, flush everything that is due at or before t."
+      - "The crash is one more moment: flush what is due, then whatever remains is lost."
+    complexity: "O(W × D) with this simple scan, where D is the number of dirty keys. A queue of due times makes it O(W), because due times are created in order."
+    say: "Each key is either clean or dirty with a fixed deadline. Repeated writes only replace the value, so many writes become one save. I keep the first deadline on purpose. If every write pushed it back, a busy key would never be saved, and the possible loss would have no limit."
+    why: "Not moving the deadline is the design point. It limits the loss to `delay`. A \"wait until it is quiet\" version loses the busiest keys, which are usually the ones you care about."
+  - id: marketplace
+    type: design
+    title: A marketplace on launch day
+    level: 5
+    prompt: |
+      Your one database handles 10,000 reads and 5,000 writes a second. On launch day you expect 80,000 product reads, 30,000 view-count
+      increments and 300 orders a second. Choose the parts.
+    budget: 8
+    unit: complexity points
+    needs:
+      - "80,000 product reads a second, with stock numbers at most 5 seconds old"
+      - "30,000 view-count increments a second. Losing a few seconds of views is fine"
+      - Never sell the same last item twice
+      - An order that was confirmed to the buyer is never lost
+    parts:
+      - { id: aside, name: Cache-aside for products with a 5-second TTL, cost: 2, note: "Hit rate about 95 percent on launch traffic" }
+      - { id: views, name: Write-behind for view counts, cost: 3, note: Flushes totals every 5 seconds }
+      - { id: orders, name: Write-behind for orders, cost: 1, note: "Reuses the view-count flusher; checkout gets 20 ms faster" }
+      - { id: guard, name: Conditional stock update in the database, cost: 1, note: "UPDATE ... SET stock = stock - 1 WHERE stock > 0" }
+      - { id: cachecheck, name: Check stock in the cache at checkout, cost: 1, note: Avoids a database read }
+      - { id: through, name: Write-through for products, cost: 3, note: Cache updated on every product change }
+      - { id: replicas, name: Ten read replicas, cost: 6, note: "10,000 reads a second each" }
+      - { id: bigdb, name: Database with twice the capacity, cost: 5, note: "20,000 reads and 10,000 writes a second" }
+    checks:
+      - { label: "80,000 reads a second", any: [aside, replicas], why: "At a 95 percent hit rate the database sees 4,000 reads a second. Doubling the database gives only 20,000." }
+      - { label: "30,000 view increments a second", all: [views], why: "The database takes 5,000 writes, or 10,000 if you double it. The increments must be collapsed before they reach it." }
+      - { label: No double sale, all: [guard], why: "Two buyers can both pass a check on a cached stock number that is 5 seconds old. Only the conditional update decides atomically." }
+      - { label: Confirmed orders survive a crash, none: [orders], why: "Write-behind tells the buyer \"confirmed\" while the order exists only in the cache." }
+    model: [aside, views, guard]
+    why: "Three parts, cost 6. The same technique is right for views and wrong for orders. What differs is what you promised the user."
+    hint: "300 orders a second is small. Which part solves a problem that orders do not have?"

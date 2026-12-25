@@ -1,0 +1,378 @@
+id: fnd-filesystems-io
+track: foundations
+title: File systems, fsync and io_uring
+minutes: 35
+hook: |
+  A desktop app saves the user's settings with `open("settings.json", "w")`, then `write`, then `close`. Every call succeeds. A moment later the
+  laptop loses power. After the restart, the file exists and its size is **zero bytes**. The new settings are gone, and so are the old ones.
+  The disk is fine. The file system is fine. The program asked for exactly this.
+predict:
+  q: |
+    A program calls `write()` for 1 GB on a disk that can store 500 MB a second. The call returns after 0.3 seconds.
+    Where is the data, and what happens to it if (a) the program crashes, or (b) the power fails?
+  a: |
+    It is in the **page cache**, in main memory that belongs to the kernel. (a) If only the program crashes, nothing is lost, and the kernel writes it later.
+    (b) If the power fails, everything not yet written to the disk is gone. `write` means "the kernel has it", not "the disk has it".
+layers:
+  child: |
+    You give a letter to the person at the post desk, and they say "got it". The letter is still on the desk. If you go home, it will be sent. If the
+    building burns down, it is lost. To be sure, you must ask them to put it in the van while you watch, and that takes longer.
+  client: |
+    When software says "saved", the data may still be only in memory for some seconds. For most files that is fine, and it makes everything fast. For
+    orders and payments, we wait until the disk confirms, and we never overwrite the only good copy. So a power cut costs at most the last unfinished action.
+  engineer: |
+    `write` copies into the page cache. `fsync` forces a file's data and metadata to stable storage, including a flush of the drive's cache. Journaling protects the file system's own structure, not your multi-step update.
+    Replace files with write to a temporary file, `fsync`, `rename`, then `fsync` on the directory. For high I/O rates, keep many requests in flight. `io_uring` does this with shared rings and few system calls.
+diagram:
+  caption: How far has your write really gone?
+  nodes:
+    - { id: app, label: Program, sub: own buffer, x: 0, y: 1, kind: service }
+    - { id: cache, label: Page cache, sub: "RAM, owned by kernel", x: 1, y: 1, kind: store }
+    - { id: fs, label: File system, sub: "inodes, journal", x: 2, y: 1, kind: compute }
+    - { id: dcache, label: Drive cache, sub: may be volatile, x: 3, y: 1, kind: store }
+    - { id: flash, label: Flash, sub: survives power loss, x: 4, y: 1, kind: store }
+    - { id: ring, label: io_uring rings, sub: shared memory, x: 1, y: 3, kind: queue }
+  edges:
+    - { from: app, to: cache, label: write }
+    - { from: cache, to: fs, label: write-back }
+    - { from: fs, to: dcache }
+    - { from: dcache, to: flash, label: flush }
+    - { from: app, to: ring, label: queue requests }
+    - { from: ring, to: fs, label: no call per I/O, dashed: true }
+  steps:
+    - { focus: [app], say: "Your language may keep its own buffer. In Python, `f.write()` often makes no system call at all. If the process crashes here, the data is gone." }
+    - { focus: [app, cache], say: "`write()` copies the bytes into the page cache and marks the pages **dirty**. A crash of the program is now harmless. A power cut is not." }
+    - { focus: [cache, fs], say: "The kernel writes dirty pages later. With Linux defaults, a page can wait for about 30 seconds." }
+    - { focus: [fs, dcache, flash], say: "`fsync` pushes this file through every step, and tells the drive to empty its own volatile cache. Only then does the call return." }
+    - { focus: [app, ring, fs], say: "With `io_uring`, the program puts many requests into a shared ring and collects the results from another. One system call can start hundreds of operations." }
+sections:
+  - h: A file is not its name
+    md: |
+      The **inode** holds the size, owner, permissions and the location of the blocks. A **directory** is a list that maps names to inodes. So a name is only a pointer.
+
+      - `rename` changes the list. It does not move data, so it is quick, and other programs see either the old file or the new one, never a mixture.
+      - `rm` removes a name. The data is freed only when no name is left **and** no process has the file open.
+      - `rename` does not work between two file systems. An inode belongs to one of them.
+
+      The second point causes a famous puzzle. `df` says that the disk is full, but `du` finds only a few gigabytes. A process still holds a deleted log file, and `lsof +L1` shows it.
+  - h: What each call really promises
+    md: |
+      | After this returns | Survives a program crash | Survives a power cut |
+      |---|---|---|
+      | `f.write()` in Python, not flushed | No | No |
+      | `write()` | Yes | No |
+      | `write()` with `O_DIRECT` | Yes | Not by itself: the drive may have a cache |
+      | `write()` then `fsync()` | Yes | Yes |
+      | `rename()` | Yes | Only after `fsync` on the **directory** |
+
+      `fsync` is slow because it waits for real hardware: often milliseconds on a cheap SSD, and tens of microseconds on a data-centre SSD whose capacitors protect its cache.
+      So systems that commit often put many commits behind one flush. The usual design is a write-ahead log, which has its own lesson.
+  - h: Replacing a file safely
+    md: |
+      Never write over the only good copy. Opening with `"w"` first cuts the file to zero, and that is why the settings vanished.
+
+      ```python
+      def save(path, data: bytes):
+          tmp = path + ".tmp"                 # same directory, so same file system
+          with open(tmp, "wb") as f:
+              f.write(data)
+              f.flush()                       # Python's buffer -> page cache
+              os.fsync(f.fileno())            # page cache -> disk
+          os.replace(tmp, path)               # the atomic switch
+          d = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+          try:
+              os.fsync(d)                     # make the new name durable
+          finally:
+              os.close(d)
+      ```
+
+      After a crash, the reader finds the complete old file or the complete new one.
+
+      "But my file system has a journal." In ext4's default mode, the journal protects **metadata**: names, sizes, block lists. It keeps the file system
+      consistent. It does not know that your three writes belong together.
+    reveal:
+      q: "You skip the `fsync` of the temporary file, and only call `rename`. What can go wrong?"
+      a: |
+        The new name may reach the disk before the new data. After a power cut, `settings.json` points to an empty or partial file, and the old one is gone. This hit many
+        desktop users when ext4 arrived with *delayed allocation*. In 2009 ext4 added a rule that starts writing the data when a file is renamed over an old one. It helps, but other file systems do not all promise it.
+  - h: Waiting for many disks and sockets
+    md: |
+      - **Blocking calls**: simple. One thread per operation in flight.
+      - **`epoll`**: tells you when a *socket* can be read. It does **not** help with normal files. They always count as ready, and the read then blocks if the data is not in memory.
+      - **Thread pool**: how Node.js does file I/O. Four threads by default, so four slow reads can hold up all the others.
+      - **`io_uring`** (Linux 5.1, 2019): the program and the kernel share two rings. You put requests into the *submission* queue and read results from the *completion* queue. It works for files, sockets and more.
+
+      `io_uring` is faster because it batches system calls and keeps many operations in flight. If your program does one read at a time and waits, you gain almost nothing.
+
+      It also exposed much new kernel code to attack. In June 2023 Google wrote that 60 percent of the submissions to its kernel exploit reward programme had used `io_uring`, and that it had disabled it on its production servers. Many
+      container setups block it, so check first. PostgreSQL 18 (September 2025) added asynchronous **reads**, but its default uses worker processes. `io_uring` is optional.
+  - h: Depth, not only speed
+    md: |
+      An SSD contains many chips that work in parallel. One read may take 100 µs, so one thread that reads and waits gets 10,000 reads a second, on a drive that can do a million.
+      **Reads per second = reads in flight ÷ latency.** To use the drive, keep about 100 in flight.
+
+      Cloud disks add limits that you buy: operations per second *and* bytes per second. Small random reads hit the first limit. Large scans hit the second. When a disk is slow, find out which one you reached before you pay for a bigger one.
+real:
+  name: "Eleven careful systems, sixty crash bugs"
+  md: |
+    In 2014, researchers at the University of Wisconsin-Madison published *All File Systems Are Not Created Equal* at OSDI. Their tool, ALICE, recorded the system calls of eleven widely used systems,
+    among them databases, key-value stores and version control. It then built the disk states that a crash could leave behind. They found **60 vulnerabilities**. Some lost data without a message, and many left the program unable to start.
+    A frequent cause was a wrong belief about order: a write would reach the disk before a later rename. It is true on some file systems and false on others.
+numbers:
+  - { n: "≈30 s", what: "how long a dirty page may wait before write-back, with Linux defaults" }
+  - { n: "≈100 µs", what: one random 4 KB read from an NVMe SSD }
+  - { n: depth ÷ latency, what: operations a second that you can reach }
+  - { n: 60 bugs in 11 systems, what: "crash problems found by ALICE, OSDI 2014" }
+  - { n: 4 threads, what: "default size of the pool that Node.js uses for file I/O" }
+say: |
+  "When `write` returns, the data is in the page cache. It survives a crash of my process, but not a power cut. `fsync` makes it durable, and it is expensive because it waits for the
+  drive. To replace a file safely, I write a temporary file in the same directory, `fsync` it, rename it over the old one, and `fsync` the directory. A crash then leaves the old version or the new
+  one. Journaling does not do this for me. It protects the file system's structure. For performance, I think in operations in flight. A drive with 100 microsecond reads needs about a hundred at once to reach a million a second, and
+  `io_uring` is an efficient way to keep that many going, if the environment allows it."
+traps:
+  - "Saying \"the file system is journaled, so my data is safe\". The journal protects its metadata, not your update."
+  - "Calling `fsync` in Python without `flush` first. The bytes are still inside Python."
+  - "Writing the temporary file to `/tmp`. It may be another file system, and then the atomic rename fails."
+  - "Using `epoll` or an event loop for normal files, and wondering why one cold read stops every client."
+cards:
+  - { q: "Where is the data when `write()` returns?", a: "In the kernel's page cache, in RAM." }
+  - { q: "Give the four steps to replace a file safely.", a: "Write a temporary file in the same directory, `fsync` it, `rename` it over the old one, `fsync` the directory." }
+  - { q: "Why `fsync` the directory?", a: "The name is stored in the directory. Without it, a power cut can undo the rename." }
+  - { q: "`df` says full and `du` disagrees. First suspect?", a: "A deleted file that a process still has open. Find it with `lsof +L1`." }
+  - { q: "Does `O_DIRECT` make a write durable?", a: "No. It skips the page cache, but the drive's own cache may lose the data." }
+  - { q: "What are the two rings of `io_uring`?", a: "A submission queue for requests and a completion queue for results, in memory shared with the kernel." }
+  - { q: "Reads take 100 µs and you want 500,000 a second. How many must be in flight?", a: "`500,000 × 0.0001 = 50`." }
+links:
+  - { t: "All File Systems Are Not Created Equal (OSDI 2014)", u: "https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai" }
+  - { t: "Linux manual: fsync(2)", u: "https://man7.org/linux/man-pages/man2/fsync.2.html" }
+  - { t: "Linux manual: io_uring(7)", u: "https://man7.org/linux/man-pages/man7/io_uring.7.html" }
+  - { t: "Google: what we learned from 42 Linux kernel exploits", u: "https://security.googleblog.com/2023/06/learnings-from-kctf-vrps-42-linux.html" }
+games:
+  - id: how-far
+    type: sort
+    title: How far did the write get?
+    level: 4
+    prompt: |
+      The call has **just returned**, and nothing else ran after it. Assume Linux, and a drive with a volatile cache that obeys flush commands.
+      What is the strongest promise you have, by the documented contract?
+    buckets: [Lost if the process crashes, Safe from a process crash only, Safe from a power cut]
+    items:
+      - { t: "`f.write(b\"ok\")` on a normal buffered Python file", b: 0, why: "A few bytes stay in Python's own buffer. No system call has happened." }
+      - { t: "`os.write(fd, data)`", b: 1, why: "The kernel has the bytes in the page cache." }
+      - { t: "`os.write(fd, data)` with `fd` opened with `O_DSYNC`", b: 2, why: "Each write behaves as if `fdatasync` followed it. The data is on stable storage." }
+      - { t: "A write with `O_DIRECT`, without any other flag", b: 1, why: "It skips the page cache, but the data may be in the drive's volatile cache." }
+      - { t: "A store into a file mapped with `mmap` and `MAP_SHARED`", b: 1, why: "You changed the page cache page directly. The kernel keeps it after your process dies, but it is not on the disk yet." }
+      - { t: "`os.replace(tmp, path)`, after `tmp` was fsynced", b: 1, why: "The data is safe, but the new name is not promised until you `fsync` the directory. A power cut may bring the old file back." }
+      - { t: "`os.fsync(fd)`, on a file whose name was already durable", b: 2, why: "Data, size and drive cache have all been flushed." }
+      - { t: "`f.flush()` on a buffered Python file", b: 1, why: "It moves the bytes from Python to the page cache. It does not touch the disk." }
+    why: "There are three owners of your bytes: your process, the kernel and the hardware. Each call moves them forward by one owner. Say which failure you must survive, then choose the call."
+  - id: careful-but-empty
+    type: bug
+    title: The careful save that still loses data
+    level: 5
+    lang: python
+    prompt: |
+      This code saves a small state file of about 2 KB. In power-cut tests, `state.json` is sometimes **empty** after the restart, although the author calls `fsync` twice. Which line does not do what the author believes?
+    code: |
+      def save_state(directory, state):
+          path = os.path.join(directory, "state.json")
+          tmp = path + ".tmp"
+          with open(tmp, "w", encoding="utf-8") as f:
+              json.dump(state, f)
+              os.fsync(f.fileno())
+          os.replace(tmp, path)
+          dir_fd = os.open(directory, os.O_RDONLY)
+          try:
+              os.fsync(dir_fd)
+          finally:
+              os.close(dir_fd)
+    bug: "        os.fsync(f.fileno())"
+    fix: |
+      Empty Python's buffer before you ask the kernel to flush:
+      ```python
+      json.dump(state, f)
+      f.flush()
+      os.fsync(f.fileno())
+      ```
+    why: |
+      `json.dump` writes into Python's buffer. 2 KB does not fill it, so when `fsync` runs, the kernel has **zero bytes** for this file and makes an empty file durable. The data
+      reaches the page cache only when `with` closes the file, and no `fsync` follows. Then the rename and the directory `fsync` make the new name durable. After a power cut, the good name points to an empty file.
+      The careful second `fsync` makes this *more* likely, because it protects the switch and not the data.
+    hint: At the moment of each `fsync`, who owns the 2 KB?
+  - id: reads-in-flight
+    type: estimate
+    title: Vector search from disk
+    level: 4
+    prompt: |
+      You keep a vector index on an NVMe drive, because it is too large for memory. Each search walks a graph in **40 steps, one after another**. Each step reads **4 blocks of 4 KB in parallel**. One read takes 100 µs.
+      You need 5,000 searches a second. How many reads must be in flight on average?
+    calc: "5000 * 40 * 4 * 100e-6"
+    answer: 80
+    unit: reads in flight
+    within: 1.15
+    steps:
+      - "Reads per search: `40 × 4 = 160`."
+      - "Reads per second: `5,000 × 160 = 800,000`."
+      - "In flight = rate × latency: `800,000 × 0.0001 s = 80`."
+      - "Check: one search takes `40 × 100 µs = 4 ms` with 4 reads in flight. `5,000 × 0.004 = 20` searches overlap, and `20 × 4 = 80`."
+    why: "With blocking reads you would need about 80 threads that mostly wait. With `io_uring`, a few threads can keep 80 reads going. It does not shorten one search: its 40 steps depend on each other, so 4 ms is the floor. To make one search faster, take fewer steps."
+  - id: stalled-loop
+    type: choice
+    title: One cold file stops everyone
+    level: 4
+    prompt: |
+      A server handles 8,000 connections on one thread with an `epoll` loop. It also reads small template files with normal `read()` calls inside the loop. Usually p99 latency is 3 ms. After each deploy, when the files are not yet in memory, all connections freeze
+      for up to 200 ms at a time. The team suggests adding the file descriptors to `epoll` as well. What is the best response?
+    options:
+      - { t: "It will not work: normal files never wait in `epoll`. Send file reads to a thread pool or `io_uring`", ok: true, why: "On Linux, `epoll_ctl` even refuses a normal file with `EPERM`. The blocking happens inside `read`, when the page is not in the cache, so the read must leave the loop's thread." }
+      - { t: "It will work, provided the files are opened with `O_NONBLOCK`", why: "`O_NONBLOCK` has no useful effect on normal files. The read still waits for the disk." }
+      - { t: "It will work, and level-triggered mode is needed so that no readiness event is missed", why: "There is no readiness event for normal files, in either mode." }
+      - { t: "It will not work: call `posix_fadvise` with `WILLNEED` just before each read, inside the loop", why: "The advice starts loading the pages, but the `read` right after it must still wait for them. It would help only long before the read." }
+      - { t: "It will not work: run one `epoll` loop on every CPU core, so that others continue", why: "This divides the damage. Every connection on the stalled core still freezes for 200 ms." }
+    why: "Readiness works for things that wait for someone else, such as sockets. A file is always \"ready\", even if its data is on the disk. For small templates, loading them into memory at startup is simpler still. The rule stays: nothing that may touch a disk runs on the loop's thread."
+  - id: crash-states
+    type: code
+    title: What could be on the disk after a crash?
+    level: 5
+    prompt: |
+      Build a small version of the ALICE idea. Given a list of operations and then a power cut, return everything that a file **could** contain.
+
+      - `["create", name]`: a new, empty file. The name is not in use.
+      - `["write", name, text]`: replaces the whole content, in the page cache.
+      - `["fsync", name]`: the current content of that file is durable. It says nothing about the name.
+      - `["rename", from, to]`: moves the name, and replaces `to` if it exists.
+      - `["syncdir"]`: all earlier creates and renames are durable.
+
+      After the crash, the content of a file is its last fsynced version (empty if there was none) **or any later version**. The directory is its last synced state **or its state after any later create or rename**, in order.
+      The two are independent. Write `possible(ops, name)`: a sorted list of the different contents, with `"<missing>"` if the name may be absent. The disk starts empty.
+    fn: possible
+    starter: |
+      function possible(ops, name) {
+        // names point to files; contents belong to files, not to names
+        return []
+      }
+    tests:
+      - { in: [[["create", "a"], ["write", "a", "v1"]], "a"], out: ["", "<missing>", "v1"] }
+      - { in: [[["create", "a"], ["write", "a", "v1"], ["fsync", "a"], ["syncdir"]], "a"], out: ["v1"] }
+      - { in: [[["create", "a"], ["write", "a", "old"], ["fsync", "a"], ["syncdir"], ["create", "t"], ["write", "t", "new"], ["rename", "t", "a"]], "a"], out: ["", "new", "old"] }
+      - { in: [[["create", "a"], ["write", "a", "old"], ["fsync", "a"], ["syncdir"], ["create", "t"], ["write", "t", "new"], ["fsync", "t"], ["rename", "t", "a"]], "a"], out: ["new", "old"] }
+      - { in: [[["create", "a"], ["write", "a", "old"], ["fsync", "a"], ["syncdir"], ["create", "t"], ["write", "t", "new"], ["fsync", "t"], ["rename", "t", "a"], ["syncdir"]], "a"], out: ["new"] }
+      - { in: [[["create", "a"], ["write", "a", "1"], ["fsync", "a"], ["syncdir"], ["write", "a", "2"], ["write", "a", "3"]], "a"], out: ["1", "2", "3"] }
+      - { in: [[["create", "a"], ["syncdir"], ["write", "a", "x"], ["rename", "a", "b"], ["fsync", "b"]], "a"], out: ["<missing>", "x"] }
+      - { in: [[], "a"], out: ["<missing>"] }
+      - { in: [[["create", "t"], ["write", "t", "new"], ["rename", "t", "a"], ["syncdir"], ["fsync", "a"], ["create", "t"], ["write", "t", "z"], ["rename", "t", "a"]], "a"], out: ["", "new", "z"] }
+    solution: |
+      function possible(ops, name) {
+        const files = []            // each: { versions, durable }
+        let dir = {}                // name -> index in files
+        let states = [{}]           // directory states that may be on disk
+        for (const [op, a, b] of ops) {
+          if (op === 'create') {
+            files.push({ versions: [''], durable: 0 })
+            dir = { ...dir, [a]: files.length - 1 }
+            states.push(dir)
+          } else if (op === 'write') {
+            files[dir[a]].versions.push(b)
+          } else if (op === 'fsync') {
+            const f = files[dir[a]]
+            f.durable = f.versions.length - 1
+          } else if (op === 'rename') {
+            const { [a]: moved, ...rest } = dir
+            dir = { ...rest, [b]: moved }
+            states.push(dir)
+          } else if (op === 'syncdir') {
+            states = [dir]
+          }
+        }
+        const out = new Set()
+        for (const s of states) {
+          if (!(name in s)) { out.add('<missing>'); continue }
+          const f = files[s[name]]
+          f.versions.slice(f.durable).forEach(v => out.add(v))
+        }
+        return [...out].sort()
+      }
+    python: |
+      def possible(ops, name):
+          files = []                      # each: [versions, index of durable version]
+          directory, states = {}, [{}]
+          for op, *args in ops:
+              if op == "create":
+                  files.append([[""], 0])
+                  directory = {**directory, args[0]: len(files) - 1}
+                  states.append(directory)
+              elif op == "write":
+                  files[directory[args[0]]][0].append(args[1])
+              elif op == "fsync":
+                  f = files[directory[args[0]]]
+                  f[1] = len(f[0]) - 1
+              elif op == "rename":
+                  directory = dict(directory)
+                  directory[args[1]] = directory.pop(args[0])
+                  states.append(directory)
+              elif op == "syncdir":
+                  states = [directory]
+          out = set()
+          for s in states:
+              if name not in s:
+                  out.add("<missing>")
+              else:
+                  versions, durable = files[s[name]]
+                  out.update(versions[durable:])
+          return sorted(out)
+    hints:
+      - "Keep two structures: files with a list of versions, and a directory that maps names to files."
+      - "Every create or rename produces a new directory state. `syncdir` removes all states except the current one."
+      - "At the end, look up the name in each possible directory state, and collect that file's versions from the durable one onwards."
+    complexity: "O(n × d) for n operations and d names, because each directory state is a copy"
+    say: "I separate names from contents, as a file system does. Each file has a list of versions and the index of the last durable one. Each directory change adds a possible state, and syncing the directory leaves only the last. For the answer, I look up the name in every possible state and take the versions that may have survived. It shows why the safe recipe needs both syncs."
+    why: "Compare the third and fourth tests. The only difference is one `fsync` before the rename, and it removes the empty file from the possible results. The model follows the portable contract. Real file systems, such as ext4, often keep more than this, and code that depends on that is what ALICE caught."
+  - id: disk-is-full
+    type: sim
+    title: "Incident: the disk is full, but the files are small"
+    level: 4
+    role: On-call engineer
+    prompt: "A payment API returns errors: \"No space left on device\". The volume is 200 GB."
+    meters:
+      - { id: space, label: Free space, start: 0 }
+      - { id: pay, label: Payments working, start: 40 }
+    start: s1
+    nodes:
+      s1:
+        text: "`df -h` says 200 GB used, 100 percent. `du -sh` on the same volume, as root, adds up to 45 GB. `df -i` shows many free inodes. What next?"
+        choices:
+          - { t: "Run `lsof +L1` to list open files that have no name left", to: s2, fx: { pay: -5 }, say: "The API process holds `access.log (deleted)`, 152 GB." }
+          - { t: "Delete the old log files that are still visible", to: s1b, fx: { space: 3, pay: -10 }, say: "You free 6 GB. The number falls back to zero within 20 minutes." }
+          - { t: "Double the size of the volume", to: s1c, fx: { space: 40, pay: 30 }, say: "Payments work again after 10 minutes. The new space is already shrinking, faster than any file you can see." }
+      s1b:
+        text: "`du` now says 39 GB and `df` says 200 GB. The gap did not move at all."
+        choices:
+          - { t: "Search for deleted files that are still open", to: s2, say: "Found: 152 GB in one deleted `access.log`, held by the API process." }
+          - { t: "Run a file system check on the volume, since the numbers disagree", to: down, fx: { pay: -40 }, say: "To check it, you must unmount it. Payments stop completely, and the check finds no errors." }
+      s1c:
+        text: "You have some hours. The service is up. Do you still look for the cause tonight?"
+        choices:
+          - { t: "Yes: compare `du` with `df`, and list deleted files that are open", to: s2, say: "152 GB in one deleted `access.log`, and it is growing." }
+          - { t: "No: open a ticket for Monday", to: again, fx: { space: -40, pay: -30 }, say: "The volume is full again on Sunday at 04:00." }
+      s2:
+        text: "The log was deleted, but the process still writes to it. It is process 4121, file descriptor 7. It is also processing live payments."
+        choices:
+          - { t: "Empty the file through `/proc/4121/fd/7`", to: s3, fx: { space: 75, pay: 50 }, say: "The file is cut to zero, and 152 GB are free at once. No payment is interrupted." }
+          - { t: "Kill the process with `kill -9`, so the kernel frees the file", to: s3k, fx: { space: 75, pay: -20 }, say: "The space is back. 31 payments were in progress, and somebody must now check each one." }
+          - { t: "Delete `access.log` again, with `rm -f`", to: s2, fx: { pay: -10 }, say: "There is no such name. You cannot delete it twice. Minutes pass and the disk is still full." }
+      s3:
+        text: "Service is normal. Every night at 00:00, log rotation deletes the old file, and nobody tells the process. How do you stop it for good?"
+        choices:
+          - { t: "Make rotation signal the process to reopen its log, and alert when `df` and `du` differ by much", to: win, fx: { pay: 10 }, say: "You trigger a rotation by hand and watch descriptor 7 point to the new file." }
+          - { t: "Add a nightly job that empties the descriptor through `/proc`", to: patched, say: "It works until a restart gives the log another descriptor. One night the job empties the wrong file." }
+      s3k:
+        text: "Payments are back, with 31 open cases. Log rotation still deletes the file every night without telling the process."
+        choices:
+          - { t: "Make rotation signal the process to reopen its log, and start on the 31 cases", to: scarred, say: "The cause is fixed. The cases take the support team two days." }
+          - { t: "Add a nightly restart of the API", to: again, fx: { pay: -20 }, say: "Now every night has a small outage, by design." }
+      win: { text: "You used one fact, that a file lives while someone has it open, and fixed the space, the cause and the alarm.", end: win }
+      scarred: { text: "The cause is gone, but the hard kill cost 31 uncertain payments. A gentler way existed.", end: partial }
+      patched: { text: "A clever command became a nightly risk. Fix the program that deletes the file, not the result.", end: partial }
+      again: { text: "The cause was still writing. More space or more restarts only change the time of the next call.", end: fail }
+      down: { text: "The file system was healthy. The two tools simply count different things: `du` follows names, `df` counts blocks.", end: fail }
+    why: "`du` adds up files that have a name. `df` counts blocks in use. A deleted file that is still open is in the second number only. Look at the gap between them."

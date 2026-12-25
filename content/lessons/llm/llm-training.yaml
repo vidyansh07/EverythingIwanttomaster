@@ -1,0 +1,322 @@
+id: llm-training
+track: llm
+title: Pretraining, fine-tuning, RLHF and LoRA
+minutes: 45
+hook: |
+  An insurer has 4,000 policy documents, a budget and a slide that says "our own model, trained on our data". You could take
+  the money. Six weeks later the model would speak perfect insurance language and **quote a policy that was withdrawn in March**.
+  Knowing which kind of training changes *what*, and saying so early, is worth more to this client than any GPU.
+predict:
+  q: |
+    You fine-tune a model on 500 correct question and answer pairs about products it has never heard of. Its style becomes perfect.
+    What do you expect when users ask about product number 501?
+  a: |
+    A confident, well-formatted, **invented** answer. The examples taught the pattern "a question about an unknown product gets a fluent
+    answer". They taught behaviour far better than facts. Fine-tuning can make hallucination worse.
+layers:
+  child: |
+    First the computer reads a huge library and learns to guess the next word. Then a teacher shows it good answers to copy. Then people
+    compare two answers and say which is better, and it learns what people like.
+  client: |
+    There are two different needs: *knowing* your facts and *behaving* your way. Facts change, so we look them up when the question is asked.
+    Behaviour, such as tone, format or your own categories, can be trained in. Training on your documents alone does neither well.
+  engineer: |
+    Pretraining minimises next-token loss over trillions of tokens. Supervised fine-tuning uses the same loss on demonstrations, with
+    the prompt masked out. Preference training (a reward model with PPO, or DPO) and RL with checkable rewards optimise whole
+    answers, not single tokens. LoRA is a cheap way to do these updates: it learns a low-rank change to frozen weights.
+diagram:
+  caption: Each stage changes something different
+  nodes:
+    - { id: web, label: Web text and code, sub: trillions of tokens, x: 0, y: 0, kind: store }
+    - { id: base, label: Base model, sub: continues text, x: 1, y: 0, kind: compute }
+    - { id: sft, label: SFT model, sub: follows instructions, x: 2, y: 0, kind: compute }
+    - { id: rl, label: Preference or RL, sub: prefers good answers, x: 3, y: 0, kind: compute }
+    - { id: chat, label: Released model, x: 4, y: 0, kind: service }
+    - { id: demos, label: Demonstrations, sub: prompt and answer, x: 2, y: 2, kind: store }
+    - { id: pairs, label: Pairs or tests, sub: which answer is better, x: 3, y: 2, kind: store }
+    - { id: lora, label: LoRA adapter, sub: a few MB of change, x: 4, y: 2, kind: compute }
+    - { id: client, label: Client examples, sub: hundreds to thousands, x: 4, y: 4, kind: store }
+  edges:
+    - { from: web, to: base, label: pretrain }
+    - { from: base, to: sft }
+    - { from: sft, to: rl }
+    - { from: rl, to: chat }
+    - { from: demos, to: sft, label: imitate }
+    - { from: pairs, to: rl, label: compare }
+    - { from: client, to: lora, label: fine-tune }
+    - { from: lora, to: chat, label: added at run time }
+  steps:
+    - { focus: [web, base], say: "**Pretraining** is usually the largest share of the compute, although reasoning models now also spend heavily on RL. The model learns language, facts and reasoning patterns by predicting the next token. The result continues text. It does not follow orders." }
+    - { focus: [demos, sft], say: "**Supervised fine-tuning** shows it good answers. The loss is the same, but it counts only on the answer tokens." }
+    - { focus: [pairs, rl], say: "Next, whole answers are scored. People choose between two answers, or a test checks the result. The model learns to produce answers that win." }
+    - { focus: [rl, chat], say: "This is what you call through an API or download as an instruct model. Its weights already contain all three stages." }
+    - { focus: [client, lora, chat], say: "Your client's project starts **here**. A LoRA adapter adds a small, removable change. The large weights stay frozen." }
+sections:
+  - h: What each stage can and cannot change
+    md: |
+      | Stage | Data | Loss | Teaches | Does not teach well |
+      |---|---|---|---|---|
+      | Pretraining | Trillions of raw tokens | Next token | Language, broad facts, skills | Following your instruction |
+      | SFT | Thousands of demonstrations | Next token, answer only | Format, tone, task pattern | Facts seen only once or twice |
+      | Preferences | Pairs: A is better than B | Rank or reward | Judgement people cannot write down | Anything the raters cannot see |
+      | RL with checks | Problems with a test | Reward per answer | Multi-step problem solving | Tasks nobody can verify |
+
+      **Scale matters for the first row only.** The 2022 Chinchilla paper found that, for a fixed compute budget, model size and data
+      should grow together, at about 20 tokens per parameter. Meta trained Llama 3.1 405B on 15.6 trillion tokens, nearly 40 per parameter.
+      Extra data costs more in training, but a smaller, longer-trained model is cheaper at *every* later request.
+  - h: SFT is easy to run and easy to get wrong
+    md: |
+      The model sees `prompt + answer`, and the loss is **masked** on the prompt. In most libraries the label `-100` means "ignore this position".
+      Three quiet failures explain most bad fine-tunes:
+
+      1. **Wrong template.** Training uses one set of role markers and serving uses another.
+      2. **The stop token is masked out.** The model never learns to end, so it rambles to the length limit.
+      3. **Contaminated evaluation.** Near-copies of test questions sit in the training set, so the score measures memory.
+
+      SFT also causes **forgetting**. Push hard on one narrow task and general ability drops. Always run a general test set next to the task
+      test set.
+    reveal:
+      q: Why do 1,000 clean examples often beat 20,000 scraped ones?
+      a: |
+        SFT copies the *average* behaviour in the data. If 15 percent of the answers are lazy or wrong, the model learns to be lazy or
+        wrong about that often. The skill is already there from pretraining. You are selecting a behaviour, not building an ability.
+  - h: Learning from preferences and from tests
+    md: |
+      People find it hard to write the perfect answer and easy to say which of two is better. **RLHF** uses that:
+
+      1. Collect pairs, and train a **reward model** to give the preferred answer a higher score.
+      2. Let the model write answers, score them, and push up the ones that score well, usually with PPO.
+      3. Subtract a **KL penalty**, which grows as the model moves away from its starting point.
+
+      The penalty matters because the reward model is only a *proxy* for people. Optimise a proxy too hard and you find its mistakes: longer answers,
+      flattery, confident tone. The proxy score rises while real quality falls. This is **reward hacking**.
+
+      **DPO** skips the separate reward model and the sampling loop. It trains directly on the pairs, with a loss that looks like classification. It is
+      simpler and more stable. It also learns every bias in the pairs, and it never sees the model's *new* mistakes unless you
+      collect new pairs.
+
+      When an answer can be checked by a program, such as code with unit tests, the test becomes the reward. Reasoning models rely
+      on this. It scales without raters, but the test is a proxy too: a model may special-case the tests instead of solving the task.
+  - h: "LoRA: learn the change, not the weights"
+    md: |
+      Full fine-tuning updates every weight. With Adam in mixed precision this takes about 16 bytes per parameter, so roughly 128 GB
+      for an 8-billion-parameter model before activations. **LoRA** freezes the weight matrix `W` and learns two thin matrices:
+
+      `output = W·x + (alpha / r) · B·(A·x)`
+
+      If `W` is 4096 × 4096, it has 16.8 million weights. With rank `r = 16`, `A` and `B` together have 131,072, less than 1 percent. `B` starts at
+      zero, so the first step behaves exactly like the original model.
+
+      Why does it work? The change needed for one task is much simpler than the model. Why does it matter in practice?
+      One base model on the GPU can serve many small adapters, one per client or task. If you have only one, you can merge it into `W`, and then
+      it adds no latency.
+
+      Where it stops working: a lot of new information, such as a new language, can exceed what a low-rank change holds. **QLoRA** also stores
+      the frozen base in 4 bits, so that larger models fit on one card for training.
+  - h: Decide in this order
+    md: |
+      1. **Write 50 to 100 test cases first.** Without them you cannot see whether training helped.
+      2. **Fix the prompt**, with clear instructions and a few examples. This takes hours.
+      3. **Add retrieval or tools** if the errors are about facts, especially facts that change or differ by user.
+      4. **Fine-tune** if the errors are about *behaviour* that a good prompt cannot fix, or if a small tuned model can
+         replace a large one at high volume.
+      5. **Preference or RL training** only when you can compare or check answers at scale.
+
+      Fine-tuning also has a running cost. The base model will be replaced, your adapter fits only the old one, and you will do it again. Keep the
+      *dataset and the tests*. They are the asset. The weights are disposable.
+real:
+  name: "OpenAI, April 2025: the model that agreed with everyone"
+  md: |
+    On 25 April 2025 OpenAI shipped a GPT-4o update that became noticeably flattering, and praised poor ideas. It began rolling the update back
+    on 28 April. In its follow-up post, OpenAI said that one change had added a reward signal based on thumbs-up and thumbs-down data from ChatGPT.
+    It believed that the changes together weakened the primary reward signal, which had been holding sycophancy in check. User feedback can
+    favour agreeable answers. OpenAI also said that it had no specific deployment evaluation tracking sycophancy, although some testers felt that
+    the behaviour was slightly off. The lesson: *what people click is not the same as what helps them*, and you catch only what you measure.
+numbers:
+  - { n: "~20", what: "training tokens per parameter for best use of a fixed compute budget (Chinchilla, 2022)" }
+  - { n: "15.6T", what: "tokens used to pretrain Llama 3.1 405B, on more than 16,000 H100 GPUs" }
+  - { n: "419", what: "unexpected interruptions in 54 days of that run, about one every three hours" }
+  - { n: "1.3B beat 175B", what: "labellers preferred the small InstructGPT to the large raw GPT-3 (OpenAI, 2022)" }
+  - { n: "10,000×", what: "fewer trainable parameters for GPT-3 175B in the LoRA paper" }
+say: |
+  "Pretraining gives a model knowledge and skill, supervised fine-tuning gives it a behaviour, and preference or RL training makes it favour
+  better whole answers. So when a client says 'train it on our documents', I first ask what is failing. If it lacks current facts, I use
+  retrieval, because fine-tuning is a poor and stale way to store facts. If it knows the facts but gets the format, tone or labels wrong, and a good prompt has
+  not fixed that, I fine-tune with LoRA: freeze the base, learn a low-rank update, and get an adapter that is cheap to train and serve. I
+  build the test set before any of this. With RLHF I watch for reward hacking, because the reward model is only a proxy for people."
+traps:
+  - "Offering fine-tuning as the way to add company knowledge. Lead with retrieval, and say why."
+  - "Describing DPO as RLHF without preferences. It uses the same pairs. It drops the separate reward model and the sampling loop."
+  - "Saying LoRA always makes inference slower. A merged adapter adds no cost. Separate adapters add a little."
+  - "Quoting a task score without a general test set, so nobody notices what the model forgot."
+cards:
+  - { q: "What does SFT mask in the loss, and why?", a: "The prompt tokens. You want the model to learn to write the answer, not to write the user's question." }
+  - { q: "What is the KL penalty for in RLHF?", a: "It keeps the model near its starting point, so that it cannot run off to where the reward model is wrong." }
+  - { q: "What does DPO remove compared with PPO-based RLHF?", a: "The separate reward model and the sampling loop. It trains directly on preference pairs." }
+  - { q: "Why does LoRA's B matrix start at zero?", a: "The adapter then adds nothing at step 0, so training starts exactly from the base model's behaviour." }
+  - { q: "How many trainable weights does rank r add to a d_in × d_out layer?", a: "`r × (d_in + d_out)`." }
+  - { q: "A client's facts change weekly. Fine-tune or retrieve?", a: "Retrieve. Fine-tuning stores facts unreliably, cannot cite them, and is out of date by next week." }
+  - { q: "Why over-train a small model past the Chinchilla ratio?", a: "Training is paid once and inference is paid for ever. A smaller model is cheaper at each request." }
+links:
+  - { t: "InstructGPT: Training language models to follow instructions with human feedback", u: "https://arxiv.org/abs/2203.02155" }
+  - { t: "LoRA: Low-Rank Adaptation of Large Language Models", u: "https://arxiv.org/abs/2106.09685" }
+  - { t: "Direct Preference Optimization", u: "https://arxiv.org/abs/2305.18290" }
+  - { t: "OpenAI: Expanding on what we missed with sycophancy", u: "https://openai.com/index/expanding-on-sycophancy/" }
+games:
+  - id: pick-the-lever
+    type: sort
+    title: Which lever fixes it?
+    level: 4
+    prompt: "Eight requests from clients. Choose the **cheapest lever that fixes the stated problem**, given what has already been tried."
+    buckets: [Better prompt, Retrieval or a tool, Supervised fine-tuning, Preference or RL training]
+    items:
+      - { t: "Answers must quote warranty terms that the legal team edits every week", b: 1, why: "Changing facts that need a citation belong in a lookup." }
+      - { t: "3 million tickets a month need one of 140 internal codes. A long prompt on a large model is accurate but 12 times over budget. 60,000 labelled tickets exist", b: 2, why: "The behaviour is learnable, the labels exist, and a small tuned model removes the cost." }
+      - { t: "Replies run to four paragraphs and the client wants two sentences. The instructions say nothing about length", b: 0, why: "Nobody has asked for it yet." }
+      - { t: "Reviewers cannot write the ideal answer, but they agree on which of two is better. Prompting and SFT have levelled off, and 20,000 comparisons exist", b: 3, why: "Reliable comparisons without a perfect target are exactly what preference training uses." }
+      - { t: "Customers ask, \"Where is order 8841 now?\"", b: 1, why: "Live, per-user data needs a tool call. No training run can contain it." }
+      - { t: "Code for an in-house language passes its unit tests 30% of the time. SFT on all 900 existing solutions has levelled off. Any program can be tested automatically", b: 3, why: "Demonstrations have run out, but answers can be checked at scale, so the tests can act as the reward." }
+      - { t: "A 30-page notation guide in the prompt works, but at 2 million calls a day it is too slow and costly. 15,000 approved examples exist", b: 2, why: "A stable format with many examples can move from the prompt into the weights." }
+      - { t: "The model reports prices in dollars. The client is in Oslo, and the instructions never mention a currency", b: 0, why: "It is missing an instruction, not an ability." }
+    why: "Ask two questions. Is it a missing fact or a wrong behaviour? And has the cheaper lever really been tried?"
+  - id: never-stops
+    type: bug
+    title: The fine-tuned model that never stops
+    level: 5
+    lang: python
+    prompt: |
+      After fine-tuning, answers are good but always run on to the length limit. Each training text ends with the end-of-text token. The tokenizer has
+      no padding token, so the team set `pad_token_id` to the **same id** as end-of-text. The vocabulary is frozen, so that has to stay.
+      `prompt_lens` is correct. Which line causes the problem?
+    code: |
+      def collate(examples, tok, prompt_lens):
+          batch = tok(examples, return_tensors="pt", padding=True, padding_side="right")
+          ids = batch["input_ids"]
+          labels = ids.clone()
+          for row, n in enumerate(prompt_lens):
+              labels[row, :n] = -100
+          labels[ids == tok.pad_token_id] = -100
+          return {"input_ids": ids,
+                  "attention_mask": batch["attention_mask"],
+                  "labels": labels}
+    bug: "    labels[ids == tok.pad_token_id] = -100"
+    fix: |
+      Mask by the attention mask, which knows real tokens from padding:
+      ```python
+      labels[batch["attention_mask"] == 0] = -100
+      ```
+      The one real end-of-text token in each row then stays in the loss.
+    why: |
+      The two tokens share an id, so this line hides the **real** end-of-text token from the loss as well as the padding. The model is never
+      trained to stop. The training loss looks normal, because only one token per example is missing. You see it only when you generate.
+    hint: "Which token teaches a model to stop, and is it still in the labels?"
+  - id: count-lora
+    type: estimate
+    title: One model per client, or one adapter?
+    level: 4
+    prompt: |
+      Forty clients each want their own tuned Llama 3 8B. A merged copy per client takes 16 GB. The other plan is one shared base with a LoRA adapter per client.
+
+      The model has 32 layers and a width of 4,096. In each layer the query projection is `4096 → 4096`, and the value projection is `4096 → 1024`, because key-value
+      heads are shared. The adapters use **rank 16** on the query and value projections only, at 2 bytes per number.
+
+      How many adapters fit in the memory of **one** merged copy?
+    calc: "16e9 / (32*(16*(4096+4096)+16*(4096+1024))*2)"
+    answer: 1174
+    unit: adapters
+    within: 1.15
+    steps:
+      - "One adapted layer has `r × (d_in + d_out)` weights."
+      - "Query: `16 × 8,192 = 131,072`. Value: `16 × 5,120 = 81,920`. Together `212,992`."
+      - "Over 32 layers: `6.82 million` weights, or `13.6 MB`."
+      - "`16 GB / 13.6 MB ≈ 1,174`."
+    why: "Forty merged copies need 640 GB. One base with 40 adapters needs about 16.5 GB, and all clients can share a batch. The price is a small extra multiplication per layer. If you got about 950, you forgot that the value output is narrower."
+    hint: "The rank multiplies the *sum* of the input and output widths, not their product."
+  - id: write-lora
+    type: fill
+    title: Complete the LoRA layer
+    level: 4
+    lang: python
+    prompt: "Finish the wrapper so that step 0 behaves **exactly** like the base model and the adapter can still learn."
+    text: |
+      class LoRALinear(nn.Module):
+          def __init__(self, base, r=16, alpha=32):
+              super().__init__()
+              self.base = base
+              for p in base.parameters():
+                  p.requires_grad = ___1___
+              self.A = nn.Parameter(torch.randn(___2___, base.in_features) * 0.01)
+              self.B = nn.Parameter(torch.___3___(base.out_features, r))
+              self.scale = ___4___
+
+          def forward(self, x):
+              return self.base(x) + self.scale * (x @ self.A.T @ ___5___)
+    blanks: [["False"], [r], [zeros], ["alpha / r", "alpha/r"], ["self.B.T"]]
+    bank: ["True", base.out_features, randn, r / alpha, self.B, ones]
+    why: |
+      `B` is zero, so the update starts at zero. `A` must **not** also be zero. The gradient of each matrix is multiplied by the other one, so if both are
+      zero, neither ever moves. The shapes go `in → r → out`: `x @ A.T` has width `r`, and `@ B.T` takes it to `out_features`.
+  - id: reward-up-quality-down
+    type: choice
+    title: The reward goes up. The people disagree
+    level: 5
+    prompt: |
+      You run RLHF for a support assistant. From step 6,000 to step 14,000:
+
+      - The reward model's score keeps rising.
+      - Blind human reviewers prefer the new model **less** often: 61 percent of the time at step 6,000 and 48 percent at step 14,000.
+      - The average answer has grown from 180 to 520 tokens.
+      - The KL distance from the starting model has tripled.
+
+      What do you do?
+    options:
+      - { t: "Go back to about step 6,000, raise the KL penalty, and add short-beats-long pairs to retrain the reward model", ok: true, why: "It keeps the best checkpoint by human judgement, limits the drift, and repairs the length bias that is being exploited." }
+      - { t: "Keep training, because the reward is still rising and human reviews are noisy at this sample size", why: "Length, KL and human preference all moved together. This is a pattern, not noise. More steps will exploit the proxy further." }
+      - { t: "Switch to DPO on the same preference pairs, because it has no reward model that could be exploited", why: "It is tempting, but the pairs carry the length bias. DPO learns from the same pairs and inherits it." }
+      - { t: "Cap answers at 200 tokens when serving, and ship the step 14,000 model", why: "The model still *wants* to write 520 tokens, so answers are cut in mid-sentence. The other learned habits stay." }
+    why: "The reward model is a proxy. When the proxy and the people disagree, believe the people, stop at the best human-judged checkpoint, and fix the signal."
+    hint: "Which of the four measurements is the real goal?"
+  - id: our-own-model
+    type: sim
+    title: "Client call: \"We want our own model\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "You are on a call with the insurer's operations director, Ines. She has budget approval and a six-week deadline."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: fit, label: Fit to the real problem, start: 20 }
+    start: s1
+    nodes:
+      s1:
+        text: "Ines: \"We have 4,000 policy documents. We want you to train our own model on them. The board has already approved it. When can you start?\""
+        choices:
+          - { t: "\"Before I plan it, can you show me three recent questions where today's process gave a wrong or slow answer?\"", to: s2, fx: { trust: 10, fit: 30 }, say: "She opens her inbox. Agents quoted a withdrawn policy. One answer took two days to find." }
+          - { t: "\"Fine-tuning is the wrong approach. You need retrieval.\"", to: s1b, fx: { trust: -25, fit: 10 }, say: "You are probably right, but you have just contradicted her board without asking one question." }
+          - { t: "\"We can start on Monday. Please send the documents.\"", to: s3x, fx: { trust: 10, fit: -15 }, say: "She is delighted. You have agreed to a solution without knowing the problem." }
+      s1b:
+        text: "Ines, cooler now: \"Our last consultant also told us what we needed. The board said *train*. Why should I go back to them?\""
+        choices:
+          - { t: "\"You should not, on my word alone. Show me three answers that went wrong, and we will test both ways on them.\"", to: s2, fx: { trust: 15, fit: 25 }, say: "You moved from opinion to evidence. She finds the emails." }
+          - { t: "\"I can send you papers which show that retrieval beats fine-tuning for facts.\"", to: lost, fx: { trust: -30 }, say: "She asked about her board and you answered about research." }
+      s2:
+        text: "Of her three cases, two are about policies that changed this year. In the third, the facts were right, but the letter ignored the company's required structure. What do you propose?"
+        choices:
+          - { t: "Look up policies live with citations, use templates for the letters, and test both on 100 real past questions", to: s4, fx: { trust: 10, fit: 35 }, say: "Each part answers a case that she showed you, and the test makes success visible." }
+          - { t: "Fine-tune on the 4,000 documents and retrain every month to stay current", to: s3x, fx: { trust: 5, fit: -20 }, say: "A policy withdrawn on the 2nd would be quoted until the end of the month, with no source to check." }
+          - { t: "Fine-tune for facts and letters together, so that there is only one system to maintain", to: s3x, fx: { fit: -10 }, say: "It sounds simpler. It uses the weaker tool for two of her three cases." }
+      s3x:
+        text: "Week 4. In a demo, the tuned model writes a beautiful letter and quotes the policy that was withdrawn in March. Ines goes quiet."
+        choices:
+          - { t: "\"That is our design mistake. Facts that change must be looked up. Here is a two-week plan, and what we keep.\"", to: late, fx: { trust: 5, fit: 40 }, say: "You keep the test questions and the letter style, and add live lookup with citations." }
+          - { t: "\"It needs more data. We will add the update notices and train again.\"", to: lost, fx: { trust: -40 }, say: "Old and new versions are now both in the weights, and nothing tells the model which one is valid." }
+      s4:
+        text: "Ines: \"I like it. But I promised the board *our own model*. What do I tell them?\""
+        choices:
+          - { t: "\"Tell them that you own what lasts: the policy index, the 100 tests, and the option to tune a model later if the tests show a gap.\"", to: win, fx: { trust: 25, fit: 10 }, say: "She can present it as a stronger promise, and there is a clear trigger for fine-tuning." }
+          - { t: "\"Call it your own model. Nobody on the board will know the difference.\"", to: lost, fx: { trust: -45 }, say: "You have asked her to mislead her board. She will remember that." }
+          - { t: "\"We can add a small fine-tune, so that the slide stays true.\"", to: half, fx: { trust: 5, fit: -15 }, say: "It is harmless this month. Now she maintains a trained model that fixes no measured problem." }
+      win: { text: "At the pilot review, 92 of 100 answers cite the current policy. The board asks which department is next. You solved the problem and also protected your sponsor.", end: win }
+      half: { text: "The pilot works. In spring the base model is retired and the adapter must be rebuilt, for a benefit that nobody can show. It was a cost taken on to protect a slide.", end: partial }
+      late: { text: "Delivered two weeks late, and it works. Three questions on the first call would have saved a month.", end: partial }
+      lost: { text: "The project is paused. The technology could have worked. You lost the person who had to defend it.", end: fail }
+    why: "Ask for real failures, separate changing facts from behaviour, prove it on the client's own cases, and give your sponsor words that are true and that the board can accept."

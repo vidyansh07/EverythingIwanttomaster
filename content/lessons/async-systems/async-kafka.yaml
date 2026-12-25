@@ -1,0 +1,344 @@
+id: async-kafka
+track: async-systems
+title: "Kafka: partitions, consumer groups and ordering"
+minutes: 40
+hook: |
+  A delivery company's order events are three hours behind. The team doubles the consumers from 12 to 24. **Nothing gets faster.** So
+  they double the partitions. Now it is faster, and on the same afternoon some customers get "delivered" before "on the way". Both results
+  were certain before anyone pressed the button. Both follow from one rule about partitions.
+predict:
+  q: |
+    A topic has 12 partitions and one consumer group with 24 consumers. How many consumers do useful work? And why does Kafka not share one
+    partition between two of them?
+  a: |
+    **Twelve.** In a consumer group each partition has exactly one owner, so 12 consumers sit idle. If two consumers shared a partition, they
+    could finish its records in a different order, and a single "I am at offset 500" could no longer describe the progress. Kafka
+    gives up flexible sharing to get order and very cheap bookkeeping.
+layers:
+  child: |
+    Imagine 12 long paper rolls on a wall. New lines are always added at the end. Each helper reads one roll and moves a clothes peg to show
+    where they stopped. Two helpers cannot share a roll, or they would fight over the peg. If a helper goes home, another one starts at the peg.
+  client: |
+    Every event in your business goes into a shared diary that nobody can change. Each team reads it at its own speed, and a new team can start
+    from the beginning. Events for one order stay in the right order. If a system is down for an hour, it continues where it stopped.
+  engineer: |
+    A topic is a set of append-only, replicated logs. The key picks the partition, and order exists only inside a partition. A consumer group gives each
+    partition to one member, and progress is one committed offset for each partition. So the partition is the unit of order, of parallelism and of failure, and its
+    count is hard to change once keys matter.
+diagram:
+  caption: One topic, two independent consumer groups
+  nodes:
+    - { id: prod, label: Producer, sub: hash(key) mod 3, x: 0, y: 1, kind: service }
+    - { id: p0, label: Partition 0, x: 2, y: 0, kind: queue }
+    - { id: p1, label: Partition 1, x: 2, y: 1, kind: queue }
+    - { id: p2, label: Partition 2, x: 2, y: 2, kind: queue }
+    - { id: a1, label: Billing consumer 1, sub: owns 0 and 1, x: 4, y: 0, kind: compute }
+    - { id: a2, label: Billing consumer 2, sub: owns 2, x: 4, y: 2, kind: compute }
+    - { id: off, label: Committed offsets, sub: per group and partition, x: 4, y: 4, kind: store }
+    - { id: search, label: Search group, sub: own offsets, x: 2, y: 4, kind: compute }
+  edges:
+    - { from: prod, to: p0 }
+    - { from: prod, to: p1, label: order 42 }
+    - { from: prod, to: p2 }
+    - { from: p0, to: a1 }
+    - { from: p1, to: a1 }
+    - { from: p2, to: a2 }
+    - { from: a2, to: off, label: next offset 901 }
+    - { from: p2, to: search, dashed: true }
+    - { from: search, to: off, dashed: true }
+  steps:
+    - { focus: [prod, p1], say: "The producer hashes the key. All events of order 42 go to partition 1, one after another." }
+    - { focus: [p1, a1], say: "One consumer of the billing group owns partition 1, so it sees those events in order." }
+    - { focus: [p0, p2], say: "Between partitions there is **no order**. An event in partition 2 may be read before an older one in partition 0." }
+    - { focus: [a2, off], say: "After its work, the consumer commits the **next** offset to read. Everything before it is declared finished." }
+    - { focus: [a1, a2], say: "If consumer 2 dies, the group rebalances. Consumer 1 gets partition 2 and starts at the committed offset." }
+    - { focus: [search, off], say: "The search group reads the same records with its own offsets. Reading does not remove anything." }
+sections:
+  - h: A log, not a queue
+    md: |
+      A classic queue deletes a message after the ack. Kafka **keeps** records for a set time (7 days by default) or size, whether anyone has read them or not.
+      A consumer only moves a bookmark, the **offset**.
+
+      From this come its strengths: many independent readers, replay after a bug fix, and speed, because brokers mostly append and read in sequence. Its
+      weaknesses come from the same place. You cannot ack record 7 and leave record 6 for later. A consumer that is away longer than the
+      retention time comes back to a **gap**.
+
+      Choose a classic queue for independent jobs of very different length. Choose a log when order, replay or several readers matter.
+  - h: The key is the most important design decision
+    md: |
+      For a record with a key, the default is `hash(key) mod partition count`. So choosing the key chooses three things at once:
+
+      - **What stays in order**: records with the same key.
+      - **What can run in parallel**: different partitions.
+      - **What can become hot**: one very active key cannot be split.
+
+      Use the smallest thing that needs order. "Customer" is a poor key if only events of one *order* must be ordered and one customer creates 30 percent
+      of the traffic. "Region" is worse.
+
+      **Adding partitions changes the `mod`.** New events for a key can go to a different partition while its old events still wait in the first one.
+      Kafka does not move old records. If order matters, start with spare partitions. Later, create a new topic with more partitions and move
+      producers over after consumers have finished the old one.
+    reveal:
+      q: Why does adding consumers help until 12, and then stop?
+      a: |
+        A partition has one owner in a group. With 12 partitions, consumer 13 owns nothing. To go further, make each consumer faster (batch the
+        database writes, run different keys in parallel) or add partitions and accept the key movement.
+  - h: Offsets decide between loss and repetition
+    md: |
+      A committed offset says "everything before this is done". The position of the commit gives you the same choice as with any ack.
+
+      - Commit **before** processing: a crash loses records.
+      - Commit **after** processing: a crash repeats records.
+
+      By default the client commits automatically about every 5 seconds, during `poll()`. If you process in the same loop, that is roughly at-least-once.
+      If you hand records to a **thread pool** and call `poll()` again, the client may commit records that are still running. Turn auto-commit off and
+      commit only up to the first unfinished record.
+
+      One bad record blocks its partition, because you cannot step over it silently. Copy it to an error topic and move on, and remember that later events with the
+      same key may depend on it.
+  - h: Rebalances, and the consumer that is alive but expelled
+    md: |
+      The group reassigns partitions when a member joins, leaves or seems dead. There are **two** tests of life:
+
+      | Test | Default | Catches |
+      |---|---|---|
+      | Heartbeat, `session.timeout.ms` | 45 s | a dead process or a cut network |
+      | Time between polls, `max.poll.interval.ms` | 5 min | a live process that is stuck or too slow |
+
+      The second one causes the classic incident. A slow database makes each record take 0.8 seconds. One poll returns up to 500 records. `500 × 0.8 = 400 s`, which is
+      more than 300. The consumer is expelled, its uncommitted records go to a neighbour, and the neighbour is expelled too. Every machine is busy, and
+      the offset does not move. Fetch fewer records per poll, or make each one faster. Adding members only adds more rebalances.
+
+      Kafka 4.0 (March 2025) made a new group protocol generally available, selected with `group.protocol=consumer`. The broker coordinates
+      it step by step, so members keep the partitions that do not move. It makes rebalances cheaper. It does not excuse a slow poll loop.
+  - h: Durability, and queues on top of Kafka
+    md: |
+      Each partition has a leader and followers. `acks=all` means that all replicas **currently in sync** have the record. If the others have
+      fallen behind, "all" can mean one. The usual safe set is three replicas, `acks=all` and `min.insync.replicas=2`: with only one replica in
+      sync, the write is refused instead of stored in one place.
+
+      **Share groups** give queue behaviour. Several consumers read the same partition and acknowledge records one by one, with a delivery limit. They became
+      production-ready in Kafka 4.2 (February 2026), and 4.4 (October 2026) added a dead-letter topic. The price is order: records of one key can be
+      processed out of sequence. Use them for independent jobs, not for account histories.
+real:
+  name: LinkedIn, where Kafka was built
+  md: |
+    LinkedIn built Kafka because every system there needed data from every other system, and direct links between them could not be maintained. In a 2019 engineering post
+    it reported more than 100 clusters with over 4,000 brokers, 100,000 topics, 7 million partitions and more than 7 trillion messages a day. Divide the last two and you get
+    about one million messages per partition per day, or some 12 a second. Most partitions are quiet. At that size the number of partitions is
+    itself a load, because each one needs metadata, files and replication. So "just add partitions" is not free either.
+numbers:
+  - { n: 1 owner, what: "consumers per partition inside a classic consumer group" }
+  - { n: 5 min, what: "default `max.poll.interval.ms`, the time allowed between polls" }
+  - { n: "500", what: "default `max.poll.records`, the largest number of records returned by one poll" }
+  - { n: 7 days, what: "default log retention on a broker" }
+  - { n: "3 / 2 / all", what: "replicas, min.insync.replicas and acks for data you cannot lose" }
+say: |
+  "I think of Kafka as a set of append-only logs. The key decides the partition, and order exists only inside a partition, so I key by the smallest thing
+  that needs order, for example the order id. A consumer group gives each partition to one member, so the partition count is my maximum parallelism, and consumers beyond
+  that sit idle. I commit offsets after processing, so a crash repeats work, and my handler is idempotent. I size partitions for the peak plus catch-up time, because adding them later moves
+  keys and can break order. When lag grows I first ask whether it is one partition or all of them. One means a hot key or a poison record. All
+  means slow processing, often with rebalances because the poll loop passes five minutes."
+traps:
+  - "Saying \"Kafka guarantees ordering\". It guarantees order inside one partition."
+  - "Adding consumers beyond the number of partitions, or partitions to a topic that depends on key order, as a quick fix."
+  - "Processing in a thread pool with auto-commit on. The offset moves past records that are not finished, and a crash loses them."
+  - "Treating `acks=all` as enough. Without `min.insync.replicas=2`, one replica can be all there is."
+  - "Resetting the offset to latest to make the lag graph look good. The lag is gone because the data was skipped."
+cards:
+  - { q: "Where does Kafka guarantee order?", a: "Only inside one partition. Records with the same key share a partition while the partition count stays the same." }
+  - { q: "What limits the parallelism of a classic consumer group?", a: "The number of partitions. Each partition has one owner in the group." }
+  - { q: "What exactly does a committed offset mean?", a: "The next record to read. Everything before it is declared finished." }
+  - { q: "Why can adding partitions break ordering?", a: "hash(key) mod count changes, so new events of a key may go to another partition while old ones still wait." }
+  - { q: "A consumer sends heartbeats but is still removed from the group. Why?", a: "It did not call poll() within max.poll.interval.ms. Heartbeats run in a separate thread." }
+  - { q: "One partition lags and the others do not. What are two likely causes?", a: "A hot key, or a poison record that fails again and again." }
+  - { q: "What do you give up with share groups?", a: "Order inside the partition. In return you get acks per record and more consumers than partitions." }
+links:
+  - { t: "Kafka 4.2.0 release announcement (share groups production-ready)", u: "https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement" }
+  - { t: "How LinkedIn customizes Apache Kafka for 7 trillion messages per day", u: "https://engineering.linkedin.com/blog/2019/apache-kafka-trillion-messages" }
+  - { t: "KIP-932: Queues for Kafka", u: "https://cwiki.apache.org/confluence/spaces/KAFKA/pages/255070434/KIP-932+Queues+for+Kafka" }
+games:
+  - id: grow-partitions
+    type: output
+    title: The afternoon the partitions grew
+    level: 4
+    lang: python
+    prompt: "This small model sends events for two accounts, grows the topic from 4 to 6 partitions, and then lets consumers catch up, one record per partition in each round. What does it print?"
+    code: |
+      logs = [[] for _ in range(6)]
+
+      def send(partitions, key, event):
+          logs[key % partitions].append((key, event))
+
+      send(4, 7, "open")
+      send(4, 3, "open")
+      send(4, 7, "pay")
+      send(6, 7, "close")      # the topic now has 6 partitions
+      send(6, 3, "pay")
+
+      seen = []
+      while any(logs):
+          for log in logs:
+              if log:
+                  seen.append(log.pop(0))
+
+      print(*[event for key, event in seen if key == 7])
+      print(*[event for key, event in seen if key == 3])
+    answer: |-
+      close open pay
+      open pay
+    why: "`7 % 4` is 3 but `7 % 6` is 1, so account 7 is closed before it is opened. Account 3 keeps its order only by luck, because `3 % 4` and `3 % 6` are both 3. This is why the damage in production looks random: some keys move and others do not."
+    hint: Work out the partition for key 7 before and after the change.
+  - id: safe-commit
+    type: code
+    title: How far may I commit?
+    level: 5
+    prompt: |
+      Your consumer processes the records of **one partition** in a thread pool, so records finish out of order. After each record finishes, you want to know which offset is safe to commit.
+
+      Write `commitPositions(start, finished)`. `start` is the first offset you fetched. `finished` lists offsets in the order in which they were completed. After each completion, return the largest
+      position `p` for which **every** offset from `start` to `p - 1` is finished.
+
+      Offsets can be repeated, and offsets below `start` can appear, because retries deliver old work again. Both must be harmless. Aim for O(n) in total.
+    fn: commitPositions
+    starter: |
+      function commitPositions(start, finished) {
+        // This version commits past unfinished records
+        return finished.map(offset => offset + 1)
+      }
+    tests:
+      - { in: [100, [100, 101, 102]], out: [101, 102, 103] }
+      - { in: [100, [102, 101, 100]], out: [100, 100, 103] }
+      - { in: [5, [7, 5, 9, 6, 8]], out: [5, 6, 6, 8, 10] }
+      - { in: [0, []], out: [] }
+      - { in: [50, [49, 50, 50, 52, 51]], out: [50, 51, 51, 51, 53] }
+      - { in: [0, [1, 2, 3, 4, 5]], out: [0, 0, 0, 0, 0] }
+      - { in: [10, [12, 12, 11, 14, 10, 3, 13, 16, 15]], out: [10, 10, 10, 10, 13, 13, 15, 15, 17] }
+      - { in: [0, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]], out: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16] }
+    solution: |
+      function commitPositions(start, finished) {
+        const done = new Set()
+        let next = start
+        return finished.map(offset => {
+          if (offset >= next) done.add(offset)
+          while (done.delete(next)) next++
+          return next
+        })
+      }
+    python: |
+      def commitPositions(start, finished):
+          done, nxt, out = set(), start, []
+          for offset in finished:
+              if offset >= nxt:
+                  done.add(offset)
+              while nxt in done:
+                  done.remove(nxt)
+                  nxt += 1
+              out.append(nxt)
+          return out
+    hints:
+      - "Keep one number: the first offset that is not finished."
+      - "Store offsets that finished early in a set. When the missing one arrives, move forward through the set."
+      - "Remove each offset from the set as you pass it. Then every offset is added and removed at most once."
+    complexity: "O(n) time in total, because each offset enters and leaves the set once. Space is the number of finished records that wait behind a gap."
+    say: |
+      "A Kafka commit covers everything before it, so I may commit only the contiguous finished prefix. I keep the first unfinished offset and a set of early finishers. When the gap closes I move forward through the set. One
+      stuck record holds the commit back and the set grows, so in production I limit how many records are in flight and give each one a deadline."
+    why: "This is what makes parallel processing inside a partition safe. The weak point is the head of the line: a single slow record stops the commit, and a crash then repeats everything after it."
+  - id: size-the-topic
+    type: estimate
+    title: How many partitions on day one?
+    level: 4
+    prompt: |
+      Peak traffic is 60,000 events a second. A consumer handles its partition one record at a time, at 2 ms per record. The business wants this: after a **30-minute** consumer outage at peak, the group must be
+      fully caught up within **60 minutes**, while peak traffic continues.
+
+      What is the smallest number of partitions, with one consumer for each? Ignore broker limits and uneven keys.
+    calc: "(60000 + 60000*30/60) / (1/0.002)"
+    answer: 180
+    unit: partitions
+    within: 1.1
+    steps:
+      - "One consumer: `1 / 0.002 = 500` records a second."
+      - "New traffic alone: `60,000 / 500 = 120` partitions. With that number, the backlog never shrinks."
+      - "Backlog: `60,000 × 1,800 s = 108 million`. Spread over 3,600 s it is `30,000` a second extra."
+      - "`(60,000 + 30,000) / 500 = 180` partitions."
+    why: "120 is the tempting answer. It is enough only if nothing ever goes wrong. Because adding partitions later moves keys, size for recovery and growth, then add room for uneven keys. Making each record cheaper, for example with batched writes, is often better than more partitions."
+  - id: lag-symptoms
+    type: match
+    title: Read the lag graph
+    level: 4
+    prompt: "Match each symptom to its cause."
+    pairs:
+      - { l: "The group has 30 members and 18 of them never receive a record", r: "The topic has only 12 partitions" }
+      - { l: "One partition's offset has been frozen for an hour, and the same stack trace repeats every few seconds", r: "A record that always fails is blocking the line" }
+      - { l: "One partition's lag climbs. Its consumer moves forward at normal speed with no errors", r: "One key produces far more traffic than the others" }
+      - { l: "Processes stay healthy, but members are removed and rejoin every few minutes, on all partitions", r: "Each batch takes longer than the time allowed between polls" }
+      - { l: "A consumer returns after 9 days and its first record is two days newer than its last commit", r: "Retention deleted records that it had not read" }
+      - { l: "The producer got success with acks=all, and the record was gone after a broker failure", r: "Only the leader was in sync, and min.insync.replicas was 1" }
+      - { l: "After a deploy that added threads, records in flight during a crash are never processed", r: "Offsets were auto-committed before the work was finished" }
+    decoys: ["The consumer used a different group id than before"]
+    why: "Ask first: one partition or all of them? Then: is the offset frozen or only slow? A frozen offset with a repeated error is a poison record. Slow but steady progress on one partition is a hot key."
+  - id: treadmill
+    type: sim
+    title: Everyone is busy and nothing moves
+    level: 5
+    role: On-call engineer for order processing
+    prompt: "14:10. Order events are 40 minutes behind and getting worse. 12 partitions, 12 consumers, all healthy and all busy."
+    meters:
+      - { id: progress, label: Offset progress, start: 5 }
+      - { id: trust, label: Customer trust, start: 65 }
+    start: s1
+    nodes:
+      s1:
+        text: "Lag is growing on **all 12** partitions at the same speed. What do you check first?"
+        choices:
+          - { t: "The consumer group log, for members that leave and rejoin", to: s2, fx: { trust: -3 }, say: "Every member has been removed and has rejoined about every five to six minutes since 13:20. Committed offsets have hardly moved." }
+          - { t: "Which customer has the most events, since it could be a hot key", to: s1b, fx: { trust: -10 }, say: "The keys are even. A hot key would also hurt one partition, not all twelve." }
+          - { t: "Start 12 more consumers", to: s1b, fx: { progress: -5, trust: -15 }, say: "They join, which causes another rebalance, and then own nothing. 12 partitions feed 12 consumers." }
+      s1b:
+        text: "14:20. The lag is now 50 minutes. The new information: rows are being written all the time, but committed offsets are flat."
+        choices:
+          - { t: "Compare the time for one batch with the time allowed between polls", to: s2, fx: { trust: 0 }, say: "A batch of 500 now takes about 400 seconds. The limit is 300. The consumers are removed before they can commit." }
+          - { t: "Reset the group to the latest offset, so new orders flow at once", to: skipped, fx: { progress: 60, trust: -50 }, say: "The lag graph drops to zero. So do 50 minutes of orders." }
+      s2:
+        text: "Now it is clear: work is done, the member is expelled before it commits, and the next owner does the same work again. A new index was built on the orders database at 13:15, and each record went from 0.1 to 0.8 seconds. What is the fastest safe step?"
+        choices:
+          - { t: "Lower `max.poll.records` from 500 to 100 and restart the consumers", to: s3, fx: { progress: 35, trust: 5 }, say: "A batch now takes 80 seconds and commits. The offsets move for the first time in an hour, but slower than new orders arrive." }
+          - { t: "Raise `max.poll.interval.ms` to one hour", to: s3b, fx: { progress: 25, trust: -5 }, say: "Rebalances stop and offsets move. But a consumer that is truly stuck would now hold its partition for an hour." }
+          - { t: "Raise `session.timeout.ms` from 45 seconds to 10 minutes", to: s2c, fx: { trust: -15 }, say: "Nothing changes. Heartbeats were never the problem. They come from another thread and they are fine." }
+      s2c:
+        text: "14:35. That was the wrong timer. The members are expelled because they do not **poll**, not because they seem dead."
+        choices:
+          - { t: "Lower `max.poll.records` to 100 and restart", to: s3, fx: { progress: 35 }, say: "Batches finish in 80 seconds. Commits succeed and the offsets move." }
+          - { t: "Roll back the last consumer deploy", to: skipped2, fx: { trust: -35 }, say: "The last deploy was nine days ago. Twenty minutes later nothing has changed, and the delay passes the promised limit." }
+      s3b:
+        text: "It works for now. A colleague points at partition 4: its consumer hangs on a dead connection, and nobody will take over for an hour."
+        choices:
+          - { t: "Set the limit back to 5 minutes and lower `max.poll.records` to 100", to: s3, fx: { progress: 10, trust: 3 }, say: "Partition 4 moves to a healthy member. Slow and stuck can be told apart again." }
+          - { t: "Restart that one consumer by hand and keep the setting", to: partial, fx: { trust: -10 }, say: "It works tonight. The next silent hang at 3 a.m. will cost an hour." }
+      s3:
+        text: "Progress is real but too slow: 0.8 seconds per record, and the backlog is over an hour. The new index causes the slow writes. What now?"
+        choices:
+          - { t: "Drop the new index with the database team, then watch lag against a target time", to: win, fx: { progress: 45, trust: 15 }, say: "Records are back to 0.1 seconds. You publish an expected catch-up time, and you meet it." }
+          - { t: "Double the partitions to 24 and add 12 consumers", to: disorder, fx: { progress: 20, trust: -30 }, say: "Twice as many writers now fight over the slow table. Some orders are \"delivered\" before they are \"packed\"." }
+      win: { text: "You stopped the loop first, and then fixed the cause. The key was to see that *busy* and *making progress* are different graphs. Afterwards you add an alert for \"offset not moving while records arrive\".", end: win }
+      partial: { text: "Orders flow, but you replaced a loud failure with a quiet one. The one-hour limit will hide the next stuck consumer.", end: partial }
+      disorder: { text: "The database was the limit, so parallel work did not help. The new partition count moved keys and broke the order of events.", end: fail }
+      skipped: { text: "The graph is green because the orders were skipped. Until someone resets the offsets back, 50 minutes of customers are waiting for nothing.", end: fail }
+      skipped2: { text: "A rollback is a good reflex when a deploy lines up with the start of the trouble. Nothing did here, except the index at 13:15.", end: fail }
+    why: "Lag on all partitions, plus rejoins, plus flat offsets means that the poll loop is too slow. Make batches fit the limit, then remove the cause. Session timeout and poll interval answer two different questions: is it alive, and is it making progress?"
+  - id: order-and-speed
+    type: choice
+    title: Twice the speed, same order
+    level: 5
+    prompt: |
+      Ledger events must be processed in order **per account**. Peak is 8,000 events a second. Each needs a 10 ms call to another service, which can handle the load. No account has more than 20 events a second. The topic is keyed by account and has
+      40 partitions, and the platform team will not change this. The group has 40 consumers and reaches 4,000 events a second. What do you do?
+    options:
+      - { t: "In each consumer, run several lanes chosen by hash of the account, and commit only up to the first unfinished offset", ok: true, why: "One account always uses one lane, so its order holds. Four lanes per consumer give 16,000 a second. The commit rule means that a crash repeats work and never skips it." }
+      - { t: "Send the records of each poll to a pool of four threads, and let auto-commit save the progress", why: "Two events of one account can run in two threads at once, which breaks order. Auto-commit can also move past unfinished work." }
+      - { t: "Switch the consumers to a share group with 160 members, because share groups allow more consumers than partitions", why: "It gives the speed. But share groups hand records of the same partition to different members, so account order is lost." }
+      - { t: "Add 40 more consumers to the group, so that every partition is served by two of them", why: "A partition has one owner in a classic group. The 40 new consumers would stay idle." }
+      - { t: "Produce without a key, so that records spread evenly over the 40 partitions", why: "The load was not uneven. This destroys the account order and gains nothing." }
+    why: "Order is needed per account, and the partition is a coarser unit than that. So there is unused parallelism *inside* each partition. You can use it if you keep one lane per account and commit only the finished prefix."

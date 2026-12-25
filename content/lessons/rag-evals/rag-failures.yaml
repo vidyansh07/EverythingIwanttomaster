@@ -1,0 +1,393 @@
+id: rag-failures
+track: rag-evals
+title: Why RAG fails, and how to diagnose it
+minutes: 45
+hook: |
+  An employee asks the HR assistant about parental leave. It answers "20 weeks", with a link to the policy. The link works. The policy
+  says 20 weeks. But it is the 2022 policy, and the current one says 16. The team spends three days improving the prompt, then tries a bigger model. Both
+  versions still say 20 weeks. **The model did exactly what it was asked. Nobody had looked at what it was shown.**
+predict:
+  q: |
+    An answer is wrong. You may run only one experiment to learn whether the fault is in *search* or in the *model*.
+    What do you do?
+  a: |
+    Put the correct passage into the prompt by hand, alone, and ask again. If the answer becomes right, the model can do the job and something
+    before it failed: the search, the cut-off, or a competing passage. If the answer is still wrong, better search will not help. This is called
+    the **oracle context** test, and it divides the problem in two for the price of one call.
+layers:
+  child: |
+    A friend gives a wrong answer after looking in a book. Maybe the book was not in the library. Maybe your friend took the wrong book. Maybe it was the right
+    book, and a page was missing. Or your friend read the right page and misunderstood it. You cannot help until you know which one happened.
+  client: |
+    When the assistant is wrong, there are only a few possible causes: the document was missing or out of date, the search did not find it, or the
+    assistant misread it. Each has a different repair and a different owner. We record what it saw for every answer, so we can tell you
+    which one it was, usually in minutes.
+  engineer: |
+    Attribute each failure to the first stage that lost or corrupted the evidence. Use counterfactuals: oracle context isolates generation,
+    removing passages isolates distractors, and gold-passage rank isolates retrieval. Track faithfulness and correctness separately, and measure
+    abstention as a trade-off, not as a virtue.
+diagram:
+  caption: Four checks, five causes
+  nodes:
+    - { id: wrong, label: Wrong answer, sub: open its trace, x: 0, y: 1, kind: actor }
+    - { id: exists, label: "In the documents?", x: 1, y: 1, kind: store }
+    - { id: found, label: "In candidates?", x: 2, y: 1, kind: service }
+    - { id: sent, label: "In the prompt?", x: 3, y: 1, kind: service }
+    - { id: alone, label: "Right if alone?", sub: oracle context, x: 4, y: 1, kind: compute }
+    - { id: gap, label: Content gap, x: 1, y: 2, kind: external }
+    - { id: miss, label: Search miss, x: 2, y: 2, kind: external }
+    - { id: cut, label: Assembly loss, x: 3, y: 2, kind: external }
+    - { id: read, label: Model misread it, x: 4, y: 2, kind: external }
+    - { id: rival, label: Rival passage, x: 4, y: 0, kind: external }
+  edges:
+    - { from: wrong, to: exists }
+    - { from: exists, to: found, label: "yes" }
+    - { from: found, to: sent, label: "yes" }
+    - { from: sent, to: alone, label: "yes" }
+    - { from: exists, to: gap, label: "no" }
+    - { from: found, to: miss, label: "no" }
+    - { from: sent, to: cut, label: "no" }
+    - { from: alone, to: read, label: "no" }
+    - { from: alone, to: rival, label: "yes" }
+  steps:
+    - { focus: [wrong], say: "Start with the stored trace: the question, the search query, the candidate ids and the exact prompt." }
+    - { focus: [exists, gap], say: "Is the true answer in the documents at all, and readable after parsing? If not, no search can find it. The repair belongs to the content owner or the parser." }
+    - { focus: [found, miss], say: "Is the right passage among the candidates? If not, look at the query, the chunks, the filters and the search method." }
+    - { focus: [sent, cut], say: "It was found. Did it reach the prompt? Rerankers, duplicate removal and token limits all drop passages silently." }
+    - { focus: [alone, read], say: "Give the model **only** the right passage. Still wrong? Then it misread the evidence, or the task needs a calculation." }
+    - { focus: [alone, rival], say: "Right when alone, wrong in company? Another passage, often an old version, won the argument." }
+sections:
+  - h: Find the first stage that lost the evidence
+    md: |
+      The previous lesson called RAG a funnel. Diagnosis walks down that funnel with **one failed question** and stops at the first loss.
+
+      | First loss | Typical signs | Repair |
+      |---|---|---|
+      | Not in the documents | Experts say "we never wrote that down" | Content, or decline to answer |
+      | Damaged when parsed | Numbers in the wrong column | Parser |
+      | Not among candidates | Codes, short follow-ups, other vocabulary | Query rewriting, hybrid search, chunk context |
+      | Dropped before the prompt | Good rank, absent from the prompt | Reranker, limits, duplicate rule |
+      | In the prompt, answer wrong | See the next section | Version filter, prompt, model, or a tool |
+
+      Fix the first loss only. A question often has several faults, and the later ones are invisible until the first is repaired. Then walk
+      down again.
+
+      A 2024 study of three real RAG systems, *Seven Failure Points*, reached a similar map, and a sober conclusion: a RAG system can only be validated
+      properly in operation. So build the trace before you need it.
+  - h: When the evidence was there and the answer is still wrong
+    md: |
+      Three experiments separate the causes. Run each several times, because one success can be luck.
+
+      1. **Oracle.** Send only the correct passage. Still wrong means misreading, or a task that text alone cannot solve, such as adding 40 amounts.
+      2. **Remove one.** Send everything except the suspect passage. If the answer becomes right, you have found a rival: an old version, a draft, a
+         policy for another country.
+      3. **Closed book.** Send no passages. If the wrong answer is the same, the model used its memory and ignored the evidence.
+
+      The last test also catches the opposite case. If the model is *right* without any passage, then your test question does not test retrieval at all.
+    reveal:
+      q: "The oracle test passes, and removing single passages never helps. What is left?"
+      a: |
+        The total. Many weakly related passages can bury the right one, although none of them is the rival. Test with the top 5 instead of the top 40.
+        If that repairs it, your cut-off is too generous, and the reranker needs a minimum score instead of a fixed count.
+  - h: Faithful is not the same as correct
+    md: |
+      **Faithful** means that the passages support the answer. **Correct** means that it is true. You need both, and one can fail alone.
+
+      | | Correct | Wrong |
+      |---|---|---|
+      | **Supported by the passages** | Good | The *source* is wrong or old |
+      | **Not supported** | Luck: the model remembered it | Invented |
+
+      A faithfulness score alone gives the HR answer from the start of this lesson full marks. The policy did say 20 weeks. A correctness score alone misses the lucky answer, which will fail
+      as soon as the fact changes.
+
+      The dangerous form is the **misgrounded** citation: a real source that does not support the claim. Checking that the cited id exists will not catch it. You must
+      check the claim against the text.
+  - h: Declining is a trade-off with a price
+    md: |
+      "Say you do not know if the passages do not contain the answer" seems free. It is not. Push harder, and the assistant also refuses questions
+      that it could answer. So measure two rates: **wrong answers on unanswerable questions**, and **refusals on answerable ones**.
+
+      Google researchers looked at this in a paper presented at ICLR 2025. They labelled whether the retrieved context was *sufficient* to answer. Large
+      models such as Gemini, GPT and Claude answered well with sufficient context, but often gave a wrong answer instead of declining when it was not sufficient. A
+      few related passages seem to make a model more confident, not more careful.
+
+      Choose the balance from costs. If a wrong answer costs fifteen times as much as a handover to a person, decline early.
+  - h: Some questions were never search questions
+    md: |
+      Check the question before you repair the pipeline.
+
+      - **Counts and lists.** "How many contracts renew in May?" gets a count of the retrieved passages. Send it to a database.
+      - **False premise.** "Why did we end the bonus scheme?" The scheme still exists. Search finds bonus documents, and the model explains an event that never happened.
+      - **Ambiguity.** "What is the limit?" may mean travel, credit or storage. Ask, or state the assumption.
+      - **Absence.** "Is there any rule against X?" A failed search is not proof that no rule exists.
+
+      No amount of tuning repairs these. Recognise them and route them.
+real:
+  name: "Legal research tools that promised no hallucinations"
+  md: |
+    Some legal research vendors said that retrieval let them "avoid" hallucinations. Researchers from Stanford and Yale tested leading products with
+    prepared legal questions, and published the study in a peer-reviewed journal in 2025. The tools from LexisNexis and Thomson Reuters gave hallucinated
+    answers to **between 17 and 33 percent** of the questions. That was better than GPT-4 alone, and far from zero.
+
+    The study's definition is useful: an answer is a hallucination if it is *incorrect*, or if it is **misgrounded**, meaning that it claims support from a
+    source that does not give it. The causes will be familiar: text that seems similar but applies to another place or time, and missing the
+    authority that is binding. Thomson Reuters replied that one of its products had been used outside its purpose, and LexisNexis said that its own data showed a lower rate.
+numbers:
+  - { n: "17-33%", what: "hallucinated answers from RAG-based legal tools in the 2025 peer-reviewed study (tested in 2024)" }
+  - { n: "4 checks", what: "exists, found, sent, right when alone: enough to name the stage" }
+  - { n: "2 rates", what: "wrong answers on unanswerable questions, and refusals on answerable ones" }
+say: |
+  "I do not start with the prompt. I open the trace for one failed question and ask four things. Is the answer in the documents? Was the right passage
+  among the candidates? Did it reach the prompt? And does the model answer correctly if I give it only that passage? The first 'no' names the stage. If it
+  is right alone but wrong in the full prompt, another passage is winning, and that is usually an old version. I do this for thirty to fifty failures and count
+  the causes, because one spectacular failure is a bad guide to priorities. I also keep faithful and correct apart. An answer
+  can quote a real source perfectly and still be wrong, because the source is out of date."
+traps:
+  - "Changing the prompt first, because it is the easiest thing to change. Most of the time you have not yet seen what the model was shown."
+  - "Reporting a high faithfulness score as accuracy. It says nothing about whether the source was right."
+  - "Repairing the failure that the client sent you, and not checking how common it is."
+  - "Treating \"I do not know\" as always safe. Refusing an answerable question is an error too, and users stop asking."
+cards:
+  - { q: "What is the oracle context test?", a: "Give the model only the correct passage. If it now answers correctly, the fault is before the model or in the other passages." }
+  - { q: "The answer is right with the correct passage alone and wrong with the full prompt. Cause?", a: "A rival passage, such as an old version, or too much weakly related text." }
+  - { q: "What is a misgrounded answer?", a: "It cites a real source that does not support the claim." }
+  - { q: "How can an answer be faithful and wrong?", a: "The passages support it, but the source itself is outdated, wrong or about another case." }
+  - { q: "What does the closed-book test show?", a: "Whether the model answers from memory. If it is right without passages, the question does not test retrieval." }
+  - { q: "Which two rates describe declining?", a: "Wrong answers on unanswerable questions, and refusals on answerable questions." }
+  - { q: "Why repair the first loss before later ones?", a: "Later faults are hidden until the evidence reaches that stage, and fixes after the loss have no effect on that question." }
+links:
+  - { t: "Barnett et al. (2024): Seven Failure Points in a RAG System", u: "https://arxiv.org/abs/2401.05856" }
+  - { t: "Magesh et al.: Hallucination-Free? Legal research tools", u: "https://arxiv.org/abs/2405.20362" }
+  - { t: "Joren et al. (ICLR 2025): Sufficient Context", u: "https://arxiv.org/abs/2411.06037" }
+games:
+  - id: symptom-to-cause
+    type: match
+    title: Six complaints, six causes
+    level: 4
+    prompt: "Match each complaint with the cause that explains **all** of it. Two causes are left over."
+    pairs:
+      - { l: "Questions with codes such as E-4471 fail. The same problem described in words works", r: "The first stage uses only embeddings" }
+      - { l: "\"How many contracts renew in May?\" gives 12. The true number is 340", r: "A counting question was sent to top-k search" }
+      - { l: "Prices are real prices from the document, but for the wrong product", r: "Tables were flattened when parsed" }
+      - { l: "\"And for contractors?\" fails. \"What is the notice period for contractors?\" works", r: "The search query ignores the conversation" }
+      - { l: "Answers quote last year's rule word for word, with a working link", r: "Replaced versions are still searchable" }
+      - { l: "The assistant quotes the general rule correctly, and never mentions the exception written directly below it", r: "The chunk ends between two related paragraphs" }
+    decoys: ["The embedding vectors have too few dimensions", "The model's temperature is too high"]
+    why: "Each complaint contains a **contrast**: codes against words, full question against follow-up, right number against wrong row. The contrast points to the stage. Ask the client for a similar case that works."
+  - id: five-traces
+    type: trace
+    title: Read five traces
+    level: 5
+    prompt: "The first stage returns 150 candidates and the reranker keeps 10. For each question you ran the checks. Name the cause."
+    setup: |
+      ```text
+      Question  In documents?  Rank in search  In prompt?  Right passage alone  Full prompt
+      Q1        yes            412             no          right                wrong
+      Q2        yes            3               yes         right                wrong, cites a 2022 file
+      Q3        yes            5               yes         wrong                wrong
+      Q4        no             -               no          -                    confident answer
+      Q5        yes            611             no          right                right
+      ```
+      Q3 asks for the total of 38 amounts in one table.
+    steps:
+      - { q: "What is the cause for Q1?", a: ["Search miss"], options: ["Search miss", "Rival passage", "Model misreads the evidence", "Content gap"], why: "The passage exists, and the model can use it. It was at rank 412, outside the 150 candidates." }
+      - { q: "What is the cause for Q2?", a: ["Rival passage"], options: ["Search miss", "Rival passage", "Model misreads the evidence", "Content gap"], why: "Right alone and wrong in company. The citation names the rival: a 2022 file. Filter by version." }
+      - { q: "Q3 is wrong even with the right passage alone. What is the best repair?", a: ["Let code add the amounts"], options: ["Let code add the amounts", "Add keyword search", "Send more passages", "Rerank with a stronger model"], why: "The evidence was perfect, so search is not the problem. Adding 38 numbers is a job for code." }
+      - { q: "Q4 has two faults. One is the missing document. What is the other?", a: ["It did not decline"], options: ["It did not decline", "The chunks are too large", "The reranker dropped it", "The question was ambiguous"], why: "Even with a content gap, the correct behaviour is to say that the documents do not cover this." }
+      - { q: "Q5 is right. What should you write next to it?", a: ["Correct without evidence"], options: ["Correct without evidence", "Pass, nothing to do", "Rival passage", "Assembly loss"], why: "The passage was never sent, so the model answered from memory. When the fact changes, this answer will be wrong, and your score counts it as a success of retrieval." }
+      - { q: "You increase the candidates from 150 to 300. How many of these five get a new passage in the prompt that they needed?", a: ["0"], options: ["0", "1", "2", "3"], why: "Q1 needs 412 and Q5 needs 611. Q4 has no passage at all. Measure the ranks before you pay for a bigger number." }
+    why: "Four cheap checks give five different repairs. \"Improve the prompt\" helps with at most one of them."
+  - id: first-loss
+    type: code
+    title: Count where the evidence is lost
+    level: 4
+    prompt: |
+      Write `firstLoss(cases, stages)`, which turns evaluated questions into a list of priorities. `stages` holds the stage names in order, such as
+      `["index", "search", "rerank", "prompt"]`. A case is `{ gold, seen, ok }`:
+
+      - `gold`: the passage ids that are needed. Empty if the documents cannot answer the question.
+      - `seen`: for each stage, the ids that were present after it.
+      - `ok`: whether the final answer was accepted.
+
+      Give each case at most one label, and return an object with the count for each label that occurs.
+
+      1. `gold` is empty: label `"should_decline"` if `ok` is false, otherwise no label.
+      2. Wrong answer: the **first** stage at which any gold id is missing. If none is missing, `"generation"`.
+      3. Accepted answer: `"lucky"` if any gold id is missing after the **last** stage, otherwise no label.
+    fn: firstLoss
+    starter: |
+      function firstLoss(cases, stages) {
+        const counts = {}
+        for (const c of cases) {
+          // decide on one label, or none
+        }
+        return counts
+      }
+    tests:
+      - in: [[{ gold: [a], seen: { index: [a, b], search: [b], prompt: [b] }, ok: false }], [index, search, prompt]]
+        out: { search: 1 }
+      - in: [[{ gold: [a, c], seen: { index: [a, b, c], search: [a, c], prompt: [a] }, ok: false }], [index, search, prompt]]
+        out: { prompt: 1 }
+      - in: [[{ gold: [a], seen: { index: [a], search: [a], prompt: [a] }, ok: false }, { gold: [a], seen: { index: [a], search: [a], prompt: [a] }, ok: true }], [index, search, prompt]]
+        out: { generation: 1 }
+      - in: [[{ gold: [a], seen: { index: [a], search: [], prompt: [] }, ok: true }], [index, search, prompt]]
+        out: { lucky: 1 }
+      - in: [[{ gold: [], seen: { index: [x], search: [x], prompt: [x] }, ok: false }, { gold: [], seen: { index: [x], search: [x], prompt: [x] }, ok: true }], [index, search, prompt]]
+        out: { should_decline: 1 }
+      - in: [[], [index, search]]
+        out: {}
+      - in:
+          - - { gold: [p1], seen: { index: [], search: [], rerank: [], prompt: [] }, ok: false }
+            - { gold: [p2], seen: { index: [p2], search: [p2, p9], rerank: [p9], prompt: [p9] }, ok: false }
+            - { gold: [p3, p4], seen: { index: [p3, p4], search: [p3], rerank: [p3], prompt: [p3] }, ok: false }
+            - { gold: [p5], seen: { index: [p5], search: [p5], rerank: [p5], prompt: [p5] }, ok: false }
+            - { gold: [p6], seen: { index: [p6], search: [p7], rerank: [p7], prompt: [p7] }, ok: false }
+            - { gold: [p8], seen: { index: [p8], search: [p1], rerank: [p1], prompt: [p1] }, ok: true }
+          - [index, search, rerank, prompt]
+        out: { index: 1, rerank: 1, search: 2, generation: 1, lucky: 1 }
+    solution: |
+      function firstLoss(cases, stages) {
+        const counts = {}
+        const last = stages[stages.length - 1]
+        for (const { gold, seen, ok } of cases) {
+          const lostAt = s => gold.some(id => !seen[s].includes(id))
+          let label = null
+          if (!gold.length) label = ok ? null : 'should_decline'
+          else if (!ok) label = stages.find(lostAt) ?? 'generation'
+          else if (lostAt(last)) label = 'lucky'
+          if (label) counts[label] = (counts[label] ?? 0) + 1
+        }
+        return counts
+      }
+    python: |
+      def firstLoss(cases, stages):
+          counts = {}
+          for c in cases:
+              def lost_at(s):
+                  return any(g not in c["seen"][s] for g in c["gold"])
+              label = None
+              if not c["gold"]:
+                  label = None if c["ok"] else "should_decline"
+              elif not c["ok"]:
+                  label = next((s for s in stages if lost_at(s)), "generation")
+              elif lost_at(stages[-1]):
+                  label = "lucky"
+              if label:
+                  counts[label] = counts.get(label, 0) + 1
+          return counts
+    hints:
+      - "Write a small helper that says whether a stage has lost any gold id."
+      - "Handle the case with no gold passages first. Otherwise nothing is ever missing, and it looks like a generation fault."
+      - "For a wrong answer, stop at the first stage with a loss. Later stages cannot have it either."
+    complexity: "O(cases × stages × gold × passages seen). Use sets for `seen` if the lists are long"
+    say: "I give each failure one label: the first stage that lost the evidence. That makes the counts add up and tells me where the next week of work belongs. I also count two cases that a plain accuracy number hides. 'Lucky' means that the answer was accepted although the evidence never arrived. 'Should decline' means that the documents could not answer, and the assistant answered anyway."
+    why: "Fifty failures and this function replace the argument about whether to change the model. If 30 of 50 say `search`, the discussion is over."
+  - id: silent-drop
+    type: bug
+    title: Found, ranked second, never sent
+    level: 5
+    lang: python
+    prompt: |
+      Since last week, some answers miss a needed passage. The reranker puts it second, but it is absent from the prompt. The log shows 2,100 of 6,000 tokens used.
+      The only change last week: each chunk now starts with its full section path. Which line drops the passage?
+    code: |
+      def assemble(ranked, limit=6000):
+          seen, parts, used = set(), [], 0
+          for hit in ranked:
+              text = f"{hit.path}\n{hit.text}"
+              key = sha256(text[:120].encode()).hexdigest()
+              if key in seen:
+                  continue
+              cost = count_tokens(text)
+              if used + cost > limit:
+                  break
+              seen.add(key)
+              parts.append(f"[{hit.id}] {text}")
+              used += cost
+          return "\n\n".join(parts)
+    bug: "        key = sha256(text[:120].encode()).hexdigest()"
+    fix: |
+      Compare the content, not the beginning:
+      ```python
+      key = sha256(hit.text.encode()).hexdigest()
+      ```
+      Also log every dropped id with the reason. Then this takes one minute to find.
+    why: |
+      The key uses the first 120 characters. A path such as "Employee handbook 2026 > Benefits > Leave > Parental leave > Conditions for part-time staff..." can be longer
+      than that. So two *different* chunks from one section look identical, and only the first is kept. The rule was safe as long as chunks started
+      with their own words. The token limit is innocent, because only 2,100 of 6,000 were used.
+    hint: "What do the first 120 characters of two chunks from the same long section contain now?"
+  - id: decline-or-answer
+    type: choice
+    title: Two settings, one Monday launch
+    level: 5
+    prompt: |
+      You tested 1,000 real support questions. A wrong answer costs the client about $60. A declined question goes to a person and costs $4.
+
+      | Setting | Right | Wrong | Declined |
+      |---|---|---|---|
+      | Bold | 800 | 200 | 0 |
+      | Careful | 700 | 40 | 260 |
+
+      The third choice is to let people answer everything, for $4 a question. What do you launch on Monday?
+    options:
+      - { t: "Careful, because the total cost of its errors and handovers is the lowest of the three", ok: true, why: "`40 × $60 + 260 × $4 = $3,440`. Bold costs `200 × $60 = $12,000`. People for everything cost $4,000." }
+      - { t: "Bold, because it answers 800 of 1,000 correctly, and no other setting reaches that", why: "It has the most right answers and by far the highest cost: $12,000 for each 1,000 questions, against $3,440." }
+      - { t: "People for everything, because a rate of 40 wrong answers in 1,000 is still too high to launch", why: "It costs $4,000, more than Careful at $3,440. This comparison also gives people a perfect record, which is generous to them." }
+      - { t: "Careful, but stricter still, so that the number of wrong answers falls to zero before launch", why: "Each question that you decline costs $4, including right ones. At zero answers you are back at $4,000. The aim is the lowest cost, not zero errors." }
+    why: "Accuracy says Bold, fear says people, and the costs say Careful. The margin over people is only $560, so state it honestly: the launch is worth it if the $60 estimate is right. Above about $74 per wrong answer, people are cheaper."
+  - id: parental-leave
+    type: sim
+    title: "Client escalation: \"Your assistant lied\""
+    level: 5
+    role: Engineer responsible for the HR assistant
+    prompt: "The head of HR sends a screenshot. The assistant told an employee \"20 weeks\" of parental leave. The policy says 16."
+    meters:
+      - { id: trust, label: HR's trust, start: 45 }
+      - { id: known, label: What you know, start: 10 }
+    start: s1
+    nodes:
+      s1:
+        text: "She writes: \"This went to a pregnant employee. Fix it today.\" What is your first move?"
+        choices:
+          - { t: "Open the stored trace for exactly this answer", to: s2, fx: { known: 30, trust: 5 }, say: "The trace shows the search query, the candidates and the full prompt." }
+          - { t: "Add \"answer only from the sources\" to the prompt, and deploy", to: s1b, fx: { trust: -10 }, say: "Quick, visible, and based on a guess." }
+          - { t: "Switch to the strongest model available", to: s1b, fx: { trust: -10 }, say: "The bill triples. The answer does not change." }
+      s1b:
+        text: "You test again. It still says \"20 weeks\", with a citation. She sees the same screenshot for the second time."
+        choices:
+          - { t: "Say that the first repair was a guess, and open the trace", to: s2, fx: { known: 30, trust: 5 }, say: "\"Thank you for saying so,\" she answers. \"What did it read?\"" }
+          - { t: "Make the assistant refuse all questions about leave", to: refuse, fx: { trust: -25 }, say: "No wrong answers about leave now, and no right ones." }
+      s2:
+        text: "The prompt held two passages: \"20 weeks\" from the 2022 policy at rank 1, and \"16 weeks\" from the 2025 policy at rank 4. Both are marked as current. How do you test your theory?"
+        choices:
+          - { t: "Remove only the 2022 passage and run the question ten times", to: s3, fx: { known: 35 }, say: "\"16 weeks\", ten times out of ten. The old version was the rival." }
+          - { t: "Send 40 passages instead of 10, so that the new policy has more weight", to: s2b, fx: { known: 5, trust: -5 }, say: "More passages bring more old versions." }
+          - { t: "Ask HR to delete the 2022 file from their document system", to: s2c, fx: { known: 5 }, say: "She deletes it within minutes, and expects that to be the end." }
+      s2b:
+        text: "Still \"20 weeks\". The prompt now contains the 2019, 2021 and 2022 versions."
+        choices:
+          - { t: "Go back to 10, remove the old versions and compare", to: s3, fx: { known: 35 }, say: "\"16 weeks\", every time. Now you have proof." }
+          - { t: "Conclude that the model cannot handle dates, and start fine-tuning", to: slow, fx: { trust: -25 }, say: "Three weeks of work on the one part that was working." }
+      s2c:
+        text: "The file is gone from her system. The assistant still says \"20 weeks\", and now the link is broken too."
+        choices:
+          - { t: "Check why the deletion did not reach the index, then test without the old passage", to: s3, fx: { known: 40 }, say: "Two faults: the index never handles deletions, and old versions are marked as current." }
+          - { t: "Delete that one passage from the index by hand and reply \"fixed\"", to: again, fx: { trust: 5 }, say: "This question is right now. You did not look for the others." }
+      s3:
+        text: "Cause confirmed. A query on the index shows 214 documents with more than one version marked as current. What do you ship today?"
+        choices:
+          - { t: "A version filter and working deletions, plus 20 test questions about documents with several versions", to: s4, fx: { trust: 20, known: 10 }, say: "All 214 are covered, and the tests will catch the next case." }
+          - { t: "The hand-made repair for this policy, with the rest planned for next quarter", to: again, fx: { trust: 5 }, say: "213 similar cases stay live." }
+      s4:
+        text: "She asks: \"Can you promise that it will never be wrong again?\""
+        choices:
+          - { t: "\"No. This cause is closed for all 214 documents, and each answer now shows the policy date. Here is our measured error rate.\"", to: win, fx: { trust: 25 }, say: "She asks you to present the same page to the works council." }
+          - { t: "\"Yes. We have fixed the root cause.\"", to: promise, fx: { trust: 5 }, say: "She repeats that sentence to the board." }
+      win: { text: "Trace, test, count, repair the class, add tests. **You fixed 214 documents because of one screenshot, and promised only what you could measure.**", end: win }
+      promise: { text: "The repair is good. The promise will break with the first new kind of error.", end: partial }
+      again: { text: "Two weeks later the same thing happens with sick pay. You repaired an example and left the class.", end: fail }
+      slow: { text: "The model was innocent. The employees lived with wrong answers while you trained it.", end: fail }
+      refuse: { text: "The error is hidden, the cause is still there, and people return to asking HR by phone.", end: fail }
+    why: "Look before you change anything. Confirm the cause by removing it. Then ask how many others share it."

@@ -1,0 +1,327 @@
+id: fs-browser-pipeline
+track: full-stack
+title: What happens when you type a URL, properly
+minutes: 35
+hook: |
+  A client opens your new portal on hotel Wi-Fi. The server answers in 80 milliseconds. Your monitoring is green.
+  The client stares at a white screen for four seconds, then taps a button that does nothing for two more.
+  **Every one of those lost seconds happened after your backend finished its job.**
+predict:
+  q: |
+    A visitor is 150 ms away from your server (round trip). Nothing is cached and no connection is open.
+    DNS takes 30 ms and your server needs 80 ms. Can the first byte of HTML arrive in under 300 ms?
+  a: |
+    No. TCP needs one round trip, TLS 1.3 needs one, and the request itself needs one. That is `3 × 150 = 450` ms of
+    travel, plus 30 for DNS and 80 for the server: **560 ms**. Distance is paid several times, and faster server code
+    cannot buy it back.
+layers:
+  child: |
+    You ask a shop far away for a toy kit. First you find its address, then you agree on a secret code, then you ask.
+    The kit arrives as instructions, not as a toy. Your browser reads them, builds the parts, paints them and shows you.
+  client: |
+    A page can feel slow even when our servers are fast. The visitor's phone must connect, download, build and draw the
+    page before it can react to a tap. We measure each step on real visitors' devices and fix the one that costs the most.
+  engineer: |
+    Navigation costs DNS plus several round trips, then the HTML streams into a parser. Stylesheets block rendering.
+    Classic scripts block parsing and wait for earlier stylesheets. Style, layout, paint and compositing turn trees into
+    pixels. JavaScript shares the main thread with most of this, so long tasks delay both paint and input.
+diagram:
+  caption: From URL to pixels, and the two places where the page can stall
+  nodes:
+    - { id: url, label: URL entered, x: 0, y: 0, kind: actor }
+    - { id: cache, label: Local caches, sub: "service worker, HTTP", x: 1, y: 0, kind: store }
+    - { id: net, label: Network, sub: "DNS, TCP, TLS", x: 2, y: 0, kind: external }
+    - { id: server, label: Edge or origin, x: 3, y: 0, kind: service }
+    - { id: parser, label: HTML parser, x: 3, y: 1, kind: compute }
+    - { id: js, label: JavaScript, sub: main thread, x: 4, y: 1, kind: compute }
+    - { id: dom, label: DOM, x: 2, y: 1, kind: store }
+    - { id: cssom, label: CSSOM, sub: all CSS rules, x: 3, y: 2, kind: store }
+    - { id: layout, label: Style and layout, x: 2, y: 2, kind: compute }
+    - { id: paint, label: Paint, x: 1, y: 2, kind: compute }
+    - { id: gpu, label: Compositor, sub: own thread and GPU, x: 0, y: 2, kind: compute }
+  edges:
+    - { from: url, to: cache }
+    - { from: cache, to: net, label: miss }
+    - { from: net, to: server }
+    - { from: server, to: parser, label: HTML stream }
+    - { from: parser, to: dom }
+    - { from: parser, to: js, label: pauses for }
+    - { from: parser, to: cssom, label: finds CSS }
+    - { from: dom, to: layout }
+    - { from: cssom, to: layout, label: must be complete }
+    - { from: layout, to: paint }
+    - { from: paint, to: gpu }
+  steps:
+    - { focus: [url, cache], say: "The browser first looks locally. A service worker may answer by itself. Otherwise a fresh entry in the HTTP cache ends the trip here." }
+    - { focus: [net, server], say: "On a miss, it pays for DNS, a TCP handshake and a TLS handshake before it can send the request." }
+    - { focus: [server, parser], say: "HTML is parsed **while it streams in**. A second, light parser called the *preload scanner* looks ahead for files to download." }
+    - { focus: [parser, js], say: "A classic `<script src>` stops the parser until it has downloaded and run. This is the first stall." }
+    - { focus: [cssom, layout], say: "Nothing is painted until the CSS found in the head is complete. This is the second stall." }
+    - { focus: [dom, cssom, layout], say: "DOM and CSS rules combine. Style decides what applies, and layout computes the size and position of every box." }
+    - { focus: [paint, gpu], say: "Paint records the drawing commands. The compositor turns layers into pixels on its own thread, which is why some animations stay smooth when JavaScript is busy." }
+sections:
+  - h: Before the first byte
+    md: |
+      A **round trip** (RTT) is the time for a message to reach the server and an answer to come back. A cold HTTPS visit
+      over TCP pays: DNS lookup, one RTT for TCP, one for TLS 1.3, and one for the request and the first byte.
+
+      The HTML then does not arrive all at once. TCP starts carefully with about ten packets, roughly **14 KB**, and can
+      about double that each round trip. This is *slow start*. A 100 KB document needs about three rounds.
+
+      Three levers follow from this, and none of them is "faster code":
+
+      1. **Shorten the trip.** Terminate TLS at an edge location near the visitor.
+      2. **Remove trips.** Reuse connections. HTTP/3 over QUIC combines the transport and TLS handshakes into one RTT.
+      3. **Send useful bytes first.** Put the head and visible content early, and stream the rest.
+
+      A redirect from `example.com` to `www.example.com` can repeat the whole price, because it is a new host.
+  - h: What blocks what
+    md: |
+      | Tag | Blocks the parser? | When it runs |
+      |---|---|---|
+      | `<link rel="stylesheet">` in the head | No, but it blocks **rendering** | Applied when loaded |
+      | `<script src>` | **Yes** | After download, and after stylesheets that come before it |
+      | `<script async src>` | Not while downloading | As soon as it arrives, in any order |
+      | `<script defer src>` | No | After parsing, in document order, before `DOMContentLoaded` |
+      | `<script type="module" src>` | No | Like `defer` |
+
+      The rule people miss is in row two. A classic script may ask for computed styles, so it must **wait for earlier CSS**.
+      A slow stylesheet therefore delays the script, the script delays the parser, and the parser delays the content.
+
+      The preload scanner softens this. It reads ahead in the raw HTML and starts downloads early. It cannot see an image
+      that JavaScript will add later, or a background image named inside a CSS file.
+    reveal:
+      q: Why can moving your analytics tag from a classic script to async help the first paint, even if the file has the same size?
+      a: |
+        The download no longer stops the parser, and the script no longer waits behind CSS while holding back the DOM.
+        The cost of running it remains. If it arrives early, it still occupies the main thread for that time.
+  - h: From trees to pixels
+    md: |
+      Each visual change enters the pipeline at some stage and pays for every stage after it.
+
+      | You change | Work needed |
+      |---|---|
+      | `width`, `top`, font size, inserted text | Style, **layout**, paint, composite |
+      | `color`, `box-shadow` | Style, paint, composite |
+      | `transform`, `opacity` on its own layer | Style, composite |
+
+      The browser is lazy: it collects changes and does layout once, before the next frame. You can break this by accident.
+      If you write a style and then *read* geometry such as `offsetHeight`, the browser must do layout **now** to give a
+      correct answer. In a loop, this is *layout thrashing*: 500 items, 500 layouts, in one frame.
+
+      At 60 frames a second a frame lasts about 16.7 ms, and your code gets only part of it.
+  - h: Ready to look at, not ready to use
+    md: |
+      Server rendering sends HTML that paints early. But the buttons may do nothing until JavaScript downloads and *hydrates*
+      the page, which means it attaches event handlers to the existing HTML. The page looks finished and is not.
+
+      Google's Core Web Vitals measure three separate things on real visits:
+
+      - **LCP**, Largest Contentful Paint: when the main content appeared.
+      - **INP**, Interaction to Next Paint: how long clicks and key presses took to show a result. It is input delay, plus
+        your handlers, plus the time to present the next frame.
+      - **CLS**, Cumulative Layout Shift: how much the content jumped.
+
+      To debug LCP, split it into four parts: time to first byte, delay before the image request starts, download time, and
+      delay before it renders. The largest part names the fix. Guessing usually means compressing an image that was simply
+      *requested too late*.
+
+      For INP, find the long task. Shorten it, split it so that the browser can paint in between, or move pure computation
+      to a Web Worker. A worker has its own thread but cannot touch the DOM.
+real:
+  name: Vodafone's landing page test
+  md: |
+    In a case study published on web.dev in March 2021, Vodafone ran an A/B test on a landing page. Both versions looked and
+    worked the same. One was optimised for loading: LCP was 5.7 seconds, against 8.3 seconds for the default page, which is
+    31 percent better. The faster version made **8 percent more sales**. Note that 5.7 seconds is still far from Google's
+    "good" limit. You do not need a perfect score to earn money from speed. You need a fair test that isolates it.
+numbers:
+  - { n: "≤ 2.5 s", what: "good LCP, measured at the 75th percentile of real visits (Google)" }
+  - { n: "≤ 200 ms", what: "good INP at the 75th percentile (Google)" }
+  - { n: "≤ 0.1", what: "good CLS at the 75th percentile (Google)" }
+  - { n: "~14 KB", what: "first TCP flight with the usual initial window of 10 packets" }
+  - { n: "3 RTT + DNS", what: "cold HTTPS over TCP with TLS 1.3, until the first byte, before server time" }
+  - { n: "50 ms", what: "a main-thread task longer than this counts as a long task" }
+say: |
+  "I split it into three parts. First the network: check the service worker and HTTP cache, then DNS, TCP, TLS 1.3 and the
+  request, so about three round trips before the first byte. Then the parser: HTML streams in and builds the DOM, CSS blocks
+  rendering, and a classic script blocks the parser and also waits for earlier CSS. Then pixels: style, layout, paint and
+  composite. After that the page can look ready but not respond, because hydration and long tasks hold the main thread.
+  When a client says 'slow', I ask which part: LCP for loading or INP for interaction. I split that number into its phases on
+  real user data, and fix the largest one."
+traps:
+  - "Stopping at the HTTP response. Half of the marks are for what the browser does with it."
+  - "Saying that CSS blocks the parser. It blocks rendering, and it blocks *scripts*, which then block the parser."
+  - "Using a good laptop result as proof. Field data from real phones decides whether the page is fast."
+  - "Lazy-loading every image, including the main one. The largest visible image should load first, not last."
+cards:
+  - { q: "Why does a classic script wait for a stylesheet above it?", a: "The script may read computed styles, so the browser finishes earlier CSS before it runs the script." }
+  - { q: "defer or async: which one keeps document order?", a: "`defer`. It runs after parsing, in order. `async` runs whenever the file arrives." }
+  - { q: "What is layout thrashing?", a: "Alternating style writes and geometry reads, which forces a new layout for each read." }
+  - { q: "Name the four parts of LCP.", a: "Time to first byte, resource load delay, resource load duration, element render delay." }
+  - { q: "Which two CSS properties can usually animate without layout or paint?", a: "`transform` and `opacity`, when the element has its own compositor layer." }
+  - { q: "Why can a server-rendered page ignore a tap?", a: "The HTML is painted, but JavaScript has not hydrated it yet, or a long task holds the main thread." }
+links:
+  - { t: "HTML Standard: scripting", u: "https://html.spec.whatwg.org/multipage/scripting.html" }
+  - { t: "Chrome: inside a renderer process", u: "https://developer.chrome.com/blog/inside-browser-part3" }
+  - { t: "Vodafone case study (web.dev)", u: "https://web.dev/case-studies/vodafone" }
+games:
+  - id: cold-navigation
+    type: order
+    title: Rebuild a cold navigation with a redirect
+    level: 4
+    prompt: "A visitor types `http://bank.example` on a new phone. The browser knows from its built-in HSTS list that this site must use HTTPS. The server for `bank.example` only redirects to `https://www.bank.example`, which is another machine with another certificate. Put the events in order."
+    items:
+      - "The browser rewrites the address to `https://` before anything leaves the phone"
+      - "A resolver returns the IP address of `bank.example`"
+      - "TCP and TLS handshakes finish with `bank.example`, and its certificate is checked"
+      - "The first encrypted request for `/` is sent"
+      - "A `301` response names a different host"
+      - "A resolver returns the IP address of `www.bank.example`"
+      - "A second pair of TCP and TLS handshakes finishes"
+      - "A `200` response starts, and the browser gives the page to a renderer process"
+      - "The parser reads the first HTML and discovers the stylesheet"
+      - "The stylesheet has loaded, so layout can run and the first pixels appear"
+    why: "Each step needs the result of the one before. HSTS comes first because its purpose is to avoid sending even one unencrypted request. The redirect is the expensive part: a new host means DNS, TCP and TLS again. On a 150 ms link, the redirect wastes three round trips plus DNS before any HTML arrives."
+  - id: blocking-trace
+    type: trace
+    title: Trace the head of a page
+    level: 5
+    prompt: "Work out when each thing happens. Interviewers draw exactly this on a whiteboard."
+    hint: "Ask two questions for each script: does it stop the parser, and must it wait for the CSS?"
+    setup: |
+      The full HTML is available at time 0. Downloads all start at 0 because of the preload scanner, and do not slow each other.
+      Ignore the time for parsing, style, layout and paint. No other work is running.
+
+      ```html
+      <head>
+        <script async src="chat.js"></script>    <!-- arrives at 120 ms, runs for 30 ms -->
+        <link rel="stylesheet" href="app.css">   <!-- arrives at 300 ms -->
+        <script src="flags.js"></script>         <!-- arrives at 100 ms, runs for 50 ms -->
+        <script defer src="app.js"></script>     <!-- arrives at 200 ms, runs for 80 ms -->
+      </head>
+      <body><h1>Your balance</h1></body>
+      ```
+    steps:
+      - { q: "At what time (ms) does `chat.js` start to run?", a: ["120", "120 ms", "120ms"], why: "An async script runs as soon as it arrives. It does not wait for the stylesheet." }
+      - { q: "At what time (ms) does `flags.js` start to run?", a: ["300", "300 ms", "300ms"], why: "It arrived at 100, but a classic script waits for stylesheets that come before it. The CSS is ready at 300." }
+      - { q: "At what time (ms) does the parser reach the `<h1>`?", a: ["350", "350 ms", "350ms"], why: "The parser is stopped at `flags.js` until it finishes: 300 + 50." }
+      - { q: "At what time (ms) does `DOMContentLoaded` fire?", a: ["430", "430 ms", "430ms"], why: "Parsing ends at 350. The deferred script runs from 350 to 430. The event fires after deferred scripts." }
+      - { q: "You change `flags.js` to `defer`. What is now the earliest time (ms) at which the heading can be painted?", a: ["300", "300 ms", "300ms"], why: "The parser no longer stops, so the heading is in the DOM at once. Rendering still waits for the CSS at 300. You gained 50 ms, and now the stylesheet is the limit." }
+      - { q: "With that change made, you halve the size of `app.js`. How many ms earlier can the heading be painted?", a: ["0", "0 ms", "0ms", "none"], why: "`app.js` is deferred and was never on the path to first paint. This is the usual wasted optimisation." }
+    why: "The critical path is CSS, then the classic script, then the parser. Work that is not on this path cannot improve the first paint."
+  - id: far-visitor
+    type: estimate
+    title: Cost of being far away
+    level: 4
+    prompt: |
+      A visitor in Sydney opens a page served only from Virginia. Round trip: 200 ms. DNS: 40 ms. Server time: 100 ms.
+      Cold connection, TCP and TLS 1.3. The compressed HTML is 100 KB. TCP sends 14.6 KB in the first round and doubles each round. No packet is lost.
+      After how many milliseconds does the **last** byte of HTML arrive? Treat each flight of data as arriving all at once.
+    calc: "40 + 200*(1+1+1+2) + 100"
+    answer: 1140
+    unit: ms
+    within: 1.1
+    steps:
+      - "DNS is 40 ms. TCP and TLS 1.3 take one round trip each: `2 × 200 = 400`."
+      - "The request and the first flight of data: one round trip plus server time: `200 + 100 = 300`."
+      - "Flights carry 14.6, 29.2 and 58.4 KB. Together that is 102.2 KB, so three flights are enough. The first is already counted, so add two round trips: `400`."
+      - "Total: `40 + 400 + 300 + 400 = 1,140 ms`. Only 100 ms of it is your server."
+    why: "Making the server twice as fast saves 50 ms. If a cache 20 ms away can serve the page, the five round trips cost 100 ms instead of 1,000. Say this before you offer to rewrite the backend."
+  - id: equal-cards
+    type: bug
+    title: The loop that freezes the page
+    level: 4
+    lang: javascript
+    prompt: "With 800 cards, this function blocks the page for a second. The profiler shows hundreds of separate layouts. Which line forces the browser to do a layout on each pass?"
+    code: |
+      function equaliseHeights(cards) {
+        let tallest = 0
+        for (const card of cards) {
+          card.style.height = 'auto'
+          tallest = Math.max(tallest, card.offsetHeight)
+        }
+        for (const card of cards) {
+          card.style.height = `${tallest}px`
+        }
+      }
+    bug: "    tallest = Math.max(tallest, card.offsetHeight)"
+    fix: |
+      Do all writes, then all reads, then all writes:
+      ```js
+      for (const card of cards) card.style.height = 'auto'
+      for (const card of cards) tallest = Math.max(tallest, card.offsetHeight)
+      for (const card of cards) card.style.height = `${tallest}px`
+      ```
+      Better still, let CSS grid give the cards in a row equal heights and delete the function.
+    why: "The write makes the current layout out of date. Reading `offsetHeight` then demands a correct answer immediately. In the fixed version the first read does one layout and the other 799 reads reuse it."
+    hint: "Writes are collected and delayed. What makes the browser stop delaying?"
+  - id: lcp-breakdown
+    type: choice
+    title: Read the LCP breakdown
+    level: 5
+    prompt: |
+      Field data for a retailer's product page, 75th percentile. The main element is the product photo.
+      A React component adds the photo after the bundle has run and an API call has returned. The goal is an LCP of 2.5 seconds or less. Which single change can reach it?
+    lang: text
+    code: |
+      time to first byte      250 ms
+      resource load delay   2,100 ms
+      resource load duration  350 ms
+      element render delay    200 ms
+      LCP                   2,900 ms
+    options:
+      - { t: "Put the photo in the server's HTML as an `<img>` with `fetchpriority=\"high\"`", ok: true, why: "The photo is found by the preload scanner in the first HTML, so most of the 2,100 ms wait disappears." }
+      - { t: "Convert the photo to AVIF, which cuts its size by about half for the same quality", why: "This only touches the 350 ms download. The best case is about 2,725 ms, which still fails." }
+      - { t: "Serve the HTML from a CDN edge, which makes the first byte arrive much sooner", why: "Even a first byte at 0 ms gives 2,650 ms. The wait for the bundle and the API call is still there." }
+      - { t: "Add `loading=\"lazy\"` to the photo, so that it does not compete with the bundle", why: "Lazy loading makes the browser wait until layout shows that the image is near the screen. The load delay gets worse." }
+      - { t: "Preconnect to the image host, so the download does not wait for DNS and TLS", why: "Even if the whole 350 ms download vanished, 2,550 ms would remain." }
+    why: "The largest phase names the fix. The photo was not too big. It was requested too late. Compute the best case for each idea before you build it."
+  - id: frozen-quote
+    type: sim
+    title: "Client call: the button is broken"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "An insurer's brokers say the Calculate button is broken. The client's CTO wants a new backend. You have one week."
+    meters:
+      - { id: trust, label: Client trust, start: 50 }
+      - { id: days, label: Days left, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "The API answers in 90 ms at the 95th percentile. Brokers say that a click does nothing for two seconds. What do you do first?"
+        choices:
+          - { t: "Record a performance trace on a broker's own laptop while they click", to: s2, fx: { trust: 10, days: -10 }, say: "The trace shows one 1,900 ms task on the main thread, starting at the click. The API call is a thin line inside a long wait." }
+          - { t: "Show the CTO the 90 ms graph and explain that the backend is healthy", to: s1b, fx: { trust: -25 }, say: "The CTO says: 'So my brokers are lying?' You were right about the backend and wrong about the problem." }
+          - { t: "Add more API servers and ask the brokers to try again", to: s1b, fx: { trust: -10, days: -25 }, say: "The API now answers in 85 ms. The click still takes two seconds." }
+      s1b:
+        text: "You have spent goodwill and learned nothing about the two seconds. A broker offers to share their screen."
+        choices:
+          - { t: "Accept, and record a trace during the click", to: s2, fx: { trust: 10, days: -10 }, say: "There it is: a single 1,900 ms task on the main thread." }
+          - { t: "Decline, and propose the backend rewrite the CTO wanted", to: rewrite, fx: { trust: -20, days: -60 }, say: "You accept a project that you already have evidence against." }
+      s2:
+        text: "The click handler sets a `loading` state, then runs a premium calculation over 40,000 rate rows in JavaScript, then calls the API. The spinner never appears. Why not?"
+        choices:
+          - { t: "The calculation runs in the same task as the click, so the browser never gets a chance to paint", to: s3, fx: { trust: 10 }, say: "Correct. The state changed, but pixels need the main thread, and the calculation is holding it." }
+          - { t: "The function is not async, so marking it `async` will let the spinner appear", to: s2b, fx: { days: -15 }, say: "You ship it. Nothing changes. Code in an async function still runs on the same thread until it really waits." }
+      s2b:
+        text: "The trace looks the same: one 1,900 ms task. `async` moved nothing. What now?"
+        choices:
+          - { t: "Accept that computation needs either its own thread or pauses between pieces", to: s3, say: "Right. `async` helps with waiting, not with computing." }
+          - { t: "Put the calculation in a `Promise.resolve().then(...)`", to: late, fx: { days: -30, trust: -15 }, say: "Promise callbacks run before the browser can paint. Still frozen, and another two days are gone." }
+      s3:
+        text: "You must keep the page responsive during the calculation. The result needs all rows, and the function uses no DOM. What do you ship?"
+        choices:
+          - { t: "Move the function to a Web Worker, show progress at once, and measure INP before and after", to: s4, fx: { trust: 20, days: -20 }, say: "The click paints a spinner in under 100 ms. The work still takes about 1.9 seconds, but the page answers." }
+          - { t: "Show an animated spinner made with `transform` so it moves during the freeze", to: cosmetic, fx: { trust: -5, days: -10 }, say: "The spinner is added by the same blocked thread, so it appears after the freeze. Clever, and useless." }
+      s4:
+        text: "Brokers are happy that it reacts. The CTO asks: 'So was my backend fine?' What do you say?"
+        choices:
+          - { t: "\"Yes. The delay was on the laptops. Here is click-to-response before and after, on your brokers' machines. If you want the answer itself faster, the next step is a precomputed rate table.\"", to: win, fx: { trust: 25 }, say: "He forwards your two numbers to his board." }
+          - { t: "\"Yes, the backend was never the problem, as I said on the first day.\"", to: smug, fx: { trust: -20 }, say: "True. He remembers the tone, not the fix." }
+      win: { text: "You measured where the user was, found the thread that was busy, fixed one thing, and proved it with the client's own numbers.", end: win }
+      smug: { text: "The page is fixed and the relationship is a little worse. Being right early is not a reason to say so late.", end: partial }
+      cosmetic: { text: "The page still freezes. An animation cannot start if the thread that adds it is busy.", end: partial }
+      late: { text: "The week is over. Microtasks run before the next paint, so moving work into one changes the order, not the freeze.", end: fail }
+      rewrite: { text: "Three months later the new backend answers in 40 ms, and the click still takes two seconds.", end: fail }
+    why: "A slow click with a fast API means a busy main thread. `async` does not create a thread. Yield, or use a worker."

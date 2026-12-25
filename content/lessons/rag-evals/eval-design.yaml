@@ -1,0 +1,385 @@
+id: eval-design
+track: rag-evals
+title: "Designing evals: datasets, graders and error analysis"
+minutes: 45
+hook: |
+  A travel company tests its support agent on 500 questions that a model wrote. It scores 94 percent. A second model grades "helpfulness" from 1 to 5, and the
+  average is 4.6. In week one, the agent tells 31 customers that their refund is confirmed. No refund exists in the system. **No test asked whether
+  the money moved.** The score was accurate, and it measured the wrong thing.
+predict:
+  q: |
+    You test 200 cases. The old prompt passes 80 percent and the new one passes 83 percent. Your manager wants to announce the
+    improvement. What is the uncertainty on one of these numbers, roughly, and what would you look at before you agree?
+  a: |
+    For 80 percent on 200 cases, the 95 percent margin is about `2 × sqrt(0.8 × 0.2 / 200) = ±5.7 points`. A gain of 3 is inside the noise of one
+    score. Look at the **pairs**: which cases changed from fail to pass, and which from pass to fail? "9 fixed, 3 broken" says much more than
+    "80 against 83", and reading those 12 cases tells you if the change did what you intended.
+layers:
+  child: |
+    A teacher wants to know if you can swim. Asking "do you feel good at swimming?" is a bad test. Watching you cross the pool is a good one. First the teacher looks
+    at how children really get into trouble in the water. Then she makes a test for exactly that.
+  client: |
+    Before we improve the assistant, we agree what "good" means, using your real conversations and your best people. We turn the common mistakes into
+    tests with a clear pass or fail. Then every change gives you a number that means something, and you see which mistakes became rarer.
+  engineer: |
+    Derive metrics from error analysis of real traces, not from a generic list. Build a dataset with production-like and targeted slices, negative cases, and
+    splits by source. Use the cheapest grader that measures the outcome: code, then state checks, then a validated model judge. Report paired
+    differences with intervals.
+diagram:
+  caption: From real failures to a score that you can trust
+  nodes:
+    - { id: traces, label: Real conversations, sub: 100 varied ones, x: 0, y: 1, kind: store }
+    - { id: notes, label: Free notes, sub: first thing that broke, x: 1, y: 1, kind: actor }
+    - { id: types, label: Failure types, sub: named and counted, x: 2, y: 1, kind: compute }
+    - { id: fix, label: Fix at once, sub: obvious causes, x: 2, y: 0, kind: service }
+    - { id: data, label: Dataset, sub: dev and held-out, x: 3, y: 1, kind: store }
+    - { id: expert, label: Domain expert, sub: pass or fail + why, x: 1, y: 2, kind: actor }
+    - { id: grader, label: Graders, sub: "code, state, judge", x: 3, y: 2, kind: compute }
+    - { id: score, label: Score per type, sub: with a margin, x: 4, y: 1, kind: service }
+  edges:
+    - { from: traces, to: notes }
+    - { from: notes, to: types }
+    - { from: types, to: fix }
+    - { from: types, to: data }
+    - { from: expert, to: grader, label: checks the grader }
+    - { from: data, to: score }
+    - { from: grader, to: score }
+  steps:
+    - { focus: [traces, notes], say: "A person who knows the subject reads real conversations and writes what went wrong first. No list of categories yet." }
+    - { focus: [notes, types], say: "Similar notes become named types, and you count them. The count sets the priorities." }
+    - { focus: [types, fix], say: "Some causes are plain: a missing instruction, a broken tool. Repair them. Not each fault needs an eval." }
+    - { focus: [types, data], say: "Types that keep coming back become test cases, together with cases where the behaviour should **not** happen." }
+    - { focus: [expert, grader], say: "Each grader is compared with an expert's decisions before anyone trusts its number." }
+    - { focus: [score], say: "You get one score for each failure type, with a margin. A single average would hide which one moved." }
+sections:
+  - h: Read before you measure
+    md: |
+      An **eval** is a test for an AI system: an input, and a rule that decides whether the result is good. Most weak evals share one origin: someone chose the metrics
+      from a list ("helpfulness, coherence, faithfulness") before reading any output.
+
+      **Error analysis** turns this around.
+
+      1. Take about 100 varied traces. A trace is the complete record: input, retrieved text, tool calls, answer.
+      2. For each one, write a free note on the **first** thing that went wrong. Later errors are often consequences.
+      3. Group the notes into failure types, and count them.
+      4. Repair what is plain. Build evals for the types that are frequent or costly and keep returning.
+
+      Hamel Husain, who teaches this method, suggests starting with 100 varied traces and labelling at least the first 30 yourself. Continue until new
+      traces stop showing new types.
+
+      Do not ask a model to do the first reading. It judges what is on the page. It does not know that this airline never gives refunds in vouchers.
+  - h: A dataset is an argument about what matters
+    md: |
+      | Slice | Source | Purpose |
+      |---|---|---|
+      | Typical | Random sample of real use | An honest overall rate |
+      | Targeted | Each failure type, rare but costly cases | Enough cases to see a change |
+      | Opposite | Cases where the behaviour is wrong | Stops one-sided optimisation |
+      | Regression | Every incident so far | It must not come back |
+
+      **Opposite cases** are the ones that people forget. If you only test questions that need a search, you will build an agent that searches for "hello".
+
+      Do not wait for hundreds. Anthropic's guide to agent evals says that 20 to 50 tasks taken from real failures are a good start, because early changes have large effects.
+      Synthetic questions help to fill gaps, for example languages or rare combinations. They are cleaner and politer than real ones, so report them separately.
+
+      **Split by source, not by row.** If one support ticket produced five versions of a question, all five belong on the same side. Otherwise your "held-out" set
+      contains cousins of the examples in your prompt.
+    reveal:
+      q: "Your targeted slice is 40 percent of the dataset, but 2 percent of real use. What does the overall score mean?"
+      a: |
+        Nothing, on its own. Report each slice separately. If someone needs one number, weight each slice by its share of real use. Never compare the raw
+        average with last month's if the mix has changed.
+  - h: Use the cheapest grader that sees the outcome
+    md: |
+      | Grader | Good for | Weak point |
+      |---|---|---|
+      | **Code** | Format, exact values, forbidden words, cited ids | Rejects correct answers in another form |
+      | **State check** | Did the booking, refund or file really change? | Needs a safe test environment |
+      | **Model judge** | Tone, support by sources, missing points | Has errors and preferences of its own |
+      | **Expert** | New criteria, disputes, the answer key | Slow and expensive |
+
+      Prefer **pass or fail** to a scale from 1 to 5. Two people rarely agree on what separates a 3 from a 4, and people hide in the middle. If you want to see partial
+      progress, use several yes-or-no checks: "4 of 5 required facts present".
+
+      Give each grader one question. "Is it accurate, polite and complete?" returns a number that nobody can act on.
+  - h: Grade the result, then doubt the grader
+    md: |
+      Test what the system *achieved*, not the path. An agent that checks the booking first and the policy second is not wrong because your example did it
+      the other way round. Check the path only where the path is the requirement, such as "ask before paying".
+
+      A failing case has three possible culprits: the system, the grader, or the case. Before you believe a low score, read the failures.
+
+      - The grader wanted "30 days" and got "one month".
+      - The task never mentioned the file name that the test looks for.
+      - Two experts disagree about the right answer, so no system can pass reliably.
+
+      Labels also move. In a 2024 study by Shankar and colleagues, people changed their criteria *while* grading. They called this **criteria drift**. Seeing outputs teaches
+      you what you want. So write the criteria down after the first 30 cases, then grade those 30 again.
+  - h: How sure are you?
+    md: |
+      A score is a sample. For a pass rate `p` on `n` independent cases, the 95 percent margin is about `1.96 × sqrt(p(1 − p) / n)`.
+
+      - 100 cases near 85 percent: about ±7 points.
+      - 1,000 cases: about ±2.2 points.
+
+      Three corrections matter in practice.
+
+      1. **Related cases count for less.** Ten questions about one document are not ten independent facts. Evan Miller's 2024 paper at Anthropic found that error bars
+         that respect such groups can be more than three times wider.
+      2. **Compare in pairs.** Both versions see the same cases, so look only at those that changed. This removes the variation from easy and hard questions.
+      3. **Repeat.** Outputs vary. If an agent succeeds in 90 percent of runs, it succeeds in five of five only `0.9^5 = 59 percent` of the time. If the client needs it
+         to work *each* time, report that number.
+real:
+  name: SWE-bench, a famous test that needed testing
+  md: |
+    SWE-bench asks models to repair real GitHub issues, and grades them with unit tests. In August 2024, OpenAI had 93 developers review 1,699 of its samples. Many
+    had unclear descriptions, or tests that rejected valid solutions. They published **500** checked cases as SWE-bench Verified.
+
+    In February 2026, OpenAI stopped using that version too. It had audited 27.6 percent of the problems, those that models often failed, and reported that **at least 59.4 percent
+    of the audited ones** had flawed tests that reject correct work. It also said that scores increasingly showed whether a model had seen the public
+    solutions in training. It recommended SWE-bench Pro, and later withdrew that advice after estimating that about 30 percent of its tasks were broken.
+
+    Skilled people built and checked these sets. If theirs need auditing, yours does too. Start with the cases that everything fails.
+numbers:
+  - { n: "±7 points", what: "95 percent margin for a score near 85 percent on 100 independent cases" }
+  - { n: "20-50", what: "tasks from real failures that are enough to begin, in Anthropic's guide to agent evals" }
+  - { n: "0.9^5 = 59%", what: "chance of five successes in five runs when each run succeeds 90 percent of the time" }
+  - { n: "59.4%", what: "share of the often-failed SWE-bench Verified problems in OpenAI's 2026 audit that had flawed tests" }
+say: |
+  "I start by reading, not by choosing metrics. I take about a hundred real traces, and with someone who knows the domain I note the first thing that went wrong in each. I group
+  and count those notes. Some I repair the same day. The frequent and costly ones become evals. The dataset has a typical slice, a targeted slice, and cases
+  where the behaviour should not happen, split by source so that nothing leaks. Then I choose the cheapest grader that sees the outcome: code
+  first, then a check of the real state, for example whether the refund exists, and a model judge only for what remains. I prefer pass or fail. I compare versions case by case, with a
+  margin, and I read the failures before I believe them, because the grader is often what is broken."
+traps:
+  - "Naming metrics such as \"faithfulness\" and \"coherence\" before you have read a single output. The interviewer hears a list, not a method."
+  - "Trusting what an agent says. \"Your refund is confirmed\" is text. The refund is a row in a system."
+  - "Celebrating a gain of 2 points on 100 cases."
+  - "Tuning on the held-out set \"only once\". After that, it is a development set."
+cards:
+  - { q: "What is error analysis for AI systems?", a: "Read real traces, note the first failure in each, group the notes into types, and count. The counts decide what to repair and measure." }
+  - { q: "Why include cases where the behaviour should not happen?", a: "Otherwise you optimise one side: the agent learns to search, refuse or escalate always." }
+  - { q: "Why split a dataset by source and not by row?", a: "Versions of the same ticket or document on both sides leak answers and inflate the held-out score." }
+  - { q: "In which order do you consider graders?", a: "Code, state check, model judge, expert: the cheapest one that sees the outcome." }
+  - { q: "Why prefer pass or fail to a 1-5 scale?", a: "Neighbouring points mean different things to different people. Several yes-or-no checks show partial progress better." }
+  - { q: "An agent succeeds in 90 percent of runs. How often does it succeed five times in a row?", a: "About 59 percent, `0.9^5`." }
+  - { q: "What is criteria drift?", a: "People change their idea of good while they grade, because seeing outputs shows them what they want." }
+links:
+  - { t: "Anthropic: Demystifying evals for AI agents", u: "https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents" }
+  - { t: "Miller (2024): Adding Error Bars to Evals", u: "https://arxiv.org/abs/2411.00640" }
+  - { t: "Hamel Husain: AI evals FAQ", u: "https://hamel.dev/blog/posts/evals-faq/" }
+  - { t: "OpenAI (2026): Why we no longer evaluate SWE-bench Verified", u: "https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/" }
+games:
+  - id: case-forty-one
+    type: choice
+    title: The case that nothing passes
+    level: 5
+    prompt: |
+      Case 41 of an airline agent's suite fails in 60 of 60 runs, with three different models. The user writes: "Move my flight to Friday." The grader checks that the
+      booking date is 13 March. In every transcript the agent finds flights on Friday 13 and Friday 20 March, asks "Which Friday do you mean?", and stops. What do you do?
+    options:
+      - { t: "Repair the case: state the date in the message, and add a second case in which asking is the pass", ok: true, why: "The task did not contain the answer that the grader wanted. Now one case tests the change, and the other tests the good habit of asking." }
+      - { t: "Repair the agent: tell it to choose the nearest Friday whenever a customer does not give a full date", why: "The case would pass, and real customers would be moved to flights that they did not choose. The test would have made the product worse." }
+      - { t: "Repair the grader: accept a booking on either of the two Fridays, because both fit the message", why: "It still fails, because the agent changed no booking. And it would approve an agent that guesses." }
+      - { t: "Keep it as it is: a case that no model passes is valuable, because it shows the limit of today's models", why: "A hard case fails for different reasons and passes sometimes. 60 identical, sensible failures point to the test." }
+      - { t: "Delete it: a case with a constant result carries no information and only lowers the score", why: "The failure did carry information. Unclear dates are common in real use, and you would lose the only case about them." }
+    why: "A failure has three possible culprits: the system, the grader, or the case. Read the transcripts before you decide. When a careful person would do the same as the agent, repair the test."
+  - id: pick-the-grader
+    type: sort
+    title: Choose the cheapest grader that works
+    level: 4
+    prompt: "Each line is something that you must check. Which grader is the cheapest one that can really decide it?"
+    buckets: ["Code on the output", "Check the real state", "Model judge", "Domain expert"]
+    items:
+      - { t: "The agent said that the meeting is booked. Is it, for the right day and people?", b: 1, why: "The sentence proves nothing. Look in the calendar." }
+      - { t: "Each cited passage id is one of the ids that were sent", b: 0, why: "A comparison of two sets of ids." }
+      - { t: "5,000 summaries a night: does each claim have support in the source text?", b: 2, why: "This needs reading and comes in large numbers. Validate the judge against experts first." }
+      - { t: "The first 50 answers of a new tax assistant. Nobody has yet written down what a good one is", b: 3, why: "There is no criterion to automate. The expert creates it by grading." }
+      - { t: "The reply has the five required fields, and the total equals the sum of the lines", b: 0, why: "Structure and arithmetic belong to code. A judge would be slower and less exact." }
+      - { t: "After the run, exactly one refund exists for order 8841", b: 1, why: "\"Exactly one\" also catches the agent that retried and paid twice." }
+      - { t: "2,000 replies a day: did the reply address the complaint before offering a product?", b: 2, why: "It depends on meaning, but the criterion is clear and the answer is yes or no." }
+      - { t: "Two annotators disagree about whether the policy allows this exception", b: 3, why: "The answer key itself is in question. Only the owner of the policy can decide." }
+      - { t: "The agent removed the temporary files and left the customer's files alone", b: 1, why: "Compare the file system before and after. The agent's report may be wrong." }
+    why: "Ask two questions. Is there a clear criterion? If not, use an expert. Where does the truth live: in the text, in a system, or in the meaning? That gives code, state or judge."
+  - id: how-many-cases
+    type: estimate
+    title: How many cases for three points?
+    level: 5
+    prompt: |
+      The client wants the pass rate, expected near **85 percent**, with a 95 percent margin of **±3 points**. You write **5 questions for each document**, and results for
+      the same document are related, with a correlation of **0.3**.
+
+      Use `n = 1.96² × p(1 − p) / margin²` for independent cases, then multiply by the design effect `1 + (m − 1) × correlation`, where `m` is the number of questions per
+      document. How many questions do you need?
+    calc: "1.96*1.96*0.85*0.15/(0.03*0.03)*(1+(5-1)*0.3)"
+    answer: 1197
+    unit: questions
+    within: 1.15
+    steps:
+      - "Independent cases: `3.84 × 0.1275 / 0.0009 ≈ 544`."
+      - "Design effect: `1 + 4 × 0.3 = 2.2`."
+      - "Questions: `544 × 2.2 ≈ 1,197`, from about 240 documents."
+    why: "With one question per document, 544 would do. Writing more questions about the same documents feels productive and adds little. More *documents* is what buys certainty. If 1,197 is too expensive, offer ±5 points: it takes about 430."
+  - id: weigh-the-slices
+    type: code
+    title: One honest number from a skewed dataset
+    level: 4
+    prompt: |
+      Your dataset has many rare and difficult cases, so its raw average is not what users experience. Write `weightedRate(cases, traffic)`.
+
+      - `cases`: a list of `{ slice, pass }`. `traffic`: an object that gives each slice its share of real use.
+      - A slice's rate is its passes divided by its cases. The result is the average of the rates, weighted by traffic share, over the slices **that have cases**.
+        Divide by the total share of those slices.
+      - Ignore cases whose slice is not in `traffic`.
+      - Return `{ rate, untested }`. Round `rate` to 3 decimals, or use `null` if no slice has cases. `untested` lists the traffic slices without cases, largest share first.
+    fn: weightedRate
+    starter: |
+      function weightedRate(cases, traffic) {
+        // rate per slice, then weight by traffic
+        return { rate: null, untested: [] }
+      }
+    tests:
+      - in: [[{ slice: order, pass: true }, { slice: order, pass: true }, { slice: refund, pass: true }, { slice: refund, pass: false }], { order: 0.9, refund: 0.1 }]
+        out: { rate: 0.95, untested: [] }
+      - in: [[{ slice: a, pass: true }, { slice: b, pass: false }], { a: 0.6, b: 0.3, c: 0.1 }]
+        out: { rate: 0.667, untested: [c] }
+      - in: [[], { small: 0.2, large: 0.8 }]
+        out: { rate: null, untested: [large, small] }
+      - in: [[{ slice: a, pass: true }, { slice: ghost, pass: false }, { slice: ghost, pass: false }], { a: 1 }]
+        out: { rate: 1, untested: [] }
+      - in: [[{ slice: a, pass: false }], { a: 0.5, b: 0.5 }]
+        out: { rate: 0, untested: [b] }
+      - in:
+          - - { slice: status, pass: true }
+            - { slice: status, pass: true }
+            - { slice: fraud, pass: false }
+            - { slice: fraud, pass: false }
+            - { slice: fraud, pass: true }
+            - { slice: fraud, pass: false }
+            - { slice: fraud, pass: false }
+            - { slice: change, pass: true }
+            - { slice: change, pass: false }
+            - { slice: change, pass: true }
+            - { slice: change, pass: true }
+          - { status: 0.7, change: 0.2, fraud: 0.02, group: 0.03, visa: 0.05 }
+        out: { rate: 0.928, untested: [visa, group] }
+    solution: |
+      function weightedRate(cases, traffic) {
+        const s = new Map()
+        for (const { slice, pass } of cases) {
+          const e = s.get(slice) ?? { n: 0, ok: 0 }
+          e.n++
+          if (pass) e.ok++
+          s.set(slice, e)
+        }
+        let sum = 0, share = 0
+        const untested = []
+        for (const [name, w] of Object.entries(traffic)) {
+          const e = s.get(name)
+          if (!e) { untested.push(name); continue }
+          sum += w * e.ok / e.n
+          share += w
+        }
+        untested.sort((a, b) => traffic[b] - traffic[a])
+        return { rate: share ? Math.round(sum / share * 1000) / 1000 : null, untested }
+      }
+    python: |
+      from math import floor
+
+      def weightedRate(cases, traffic):
+          s = {}
+          for c in cases:
+              n, ok = s.get(c["slice"], (0, 0))
+              s[c["slice"]] = (n + 1, ok + (1 if c["pass"] else 0))
+          total = share = 0
+          untested = []
+          for name, w in traffic.items():
+              if name not in s:
+                  untested.append(name)
+                  continue
+              n, ok = s[name]
+              total += w * ok / n
+              share += w
+          untested.sort(key=lambda k: -traffic[k])
+          rate = floor(total / share * 1000 + 0.5) / 1000 if share else None
+          return {"rate": rate, "untested": untested}
+    hints:
+      - "First count cases and passes for each slice. Then make a second loop over the traffic object."
+      - "Keep two sums: share × rate, and share. Divide at the end."
+      - "Be careful with a rate of 0. It is a real result, not a missing one."
+    complexity: "O(c + s log s) for c cases and s slices"
+    say: "The dataset has too many hard cases on purpose, so its raw average is not the user's experience. I compute the rate for each slice and weight it by real traffic. I also return the slices that have no cases, largest first. A single number that silently leaves out 8 percent of the traffic is worse than no number."
+    why: "In the last test the raw average is 6 of 11, or 55 percent, and the weighted rate is 93 percent. Both are true. The first drives your work, because fraud passes 1 of 5. The second describes the typical user. Report them together, with the gaps."
+  - id: leaking-split
+    type: bug
+    title: 93 in the lab, 78 with real users
+    level: 5
+    lang: python
+    prompt: |
+      Each support ticket was rewritten into three to six differently worded questions. Prompt examples come only from `dev`. The held-out score is 93 percent, and
+      new real tickets reach 78. Which line explains it?
+    code: |
+      def split(cases, test_share=0.3):
+          dev, test = [], []
+          for case in cases:
+              digest = sha256(case["question"].encode()).hexdigest()
+              bucket = int(digest, 16) % 100
+              if bucket < test_share * 100:
+                  test.append(case)
+              else:
+                  dev.append(case)
+          assert not {c["id"] for c in dev} & {c["id"] for c in test}
+          return dev, test
+    bug: "        digest = sha256(case[\"question\"].encode()).hexdigest()"
+    fix: |
+      Decide by the source, so that a ticket and all its versions stay together:
+      ```python
+      digest = sha256(case["ticket_id"].encode()).hexdigest()
+      ```
+      The assertion should compare `ticket_id` too.
+    why: |
+      Each wording gets its own hash, so versions of one ticket land on both sides. The prompt then contains an example with the same facts and the same answer as a "held-out"
+      question. The assertion passes, because every row has its own id. It proves that rows are separate, not that *information* is.
+    hint: "Two questions come from the same ticket. Where can they end up?"
+  - id: refund-agent-suite
+    type: design
+    title: A test suite for the refund agent
+    level: 5
+    prompt: |
+      An airline's agent answers questions and issues refunds. It once told customers that a refund was confirmed when none existed. You have 13 days to build an eval suite that can
+      block a bad release. Tone has never caused a complaint.
+    budget: 13
+    unit: days
+    needs:
+      - Test the failures that really happen, not imagined ones
+      - "Catch \"refund confirmed\" when no refund exists, and refunds paid twice"
+      - Catch refunds that the policy does not allow
+      - Accept any reasonable order of steps that ends in the right result
+      - "Tell an agent that works every time from one that works most of the time"
+      - Settle cases where the policy is unclear
+      - Give a score that prompt tuning has not touched
+    parts:
+      - { id: traces, name: Error analysis of 100 real chats, cost: 3, note: "With the policy lead, gives the first cases" }
+      - { id: synth, name: "1,000 questions from a model", cost: 2, note: Clean and quick to produce }
+      - { id: negative, name: Must-refuse cases, cost: 1, note: Refund requests outside the policy }
+      - { id: sandbox, name: Resettable booking system, cost: 3, note: A test copy that starts clean for each run }
+      - { id: state, name: Check of refund records, cost: 1, note: Compares records after the run. Needs the test copy }
+      - { id: phrase, name: Text check for confirmations, cost: 1, note: "Looks for \"your refund is confirmed\"" }
+      - { id: path, name: Exact tool sequence check, cost: 1, note: Compares with a recorded good run }
+      - { id: trials, name: Five runs for each case, cost: 2, note: "Reports how often all five pass" }
+      - { id: owner, name: Policy lead decides disputes, cost: 2, note: Writes the answer key and its reasons }
+      - { id: tone, name: Validated tone judge, cost: 3, note: Compared with 200 human labels }
+      - { id: scale, name: Overall quality 1-5, cost: 1, note: One prompt to a strong model }
+      - { id: heldout, name: Held-out split by booking, cost: 1, note: Only opened for release decisions }
+      - { id: public, name: Public agent benchmark, cost: 1, note: Compares models on other companies' tasks }
+    checks:
+      - { label: Based on real failures, all: [traces], why: "Invented questions show what the writer imagined. This agent failed in a way that nobody imagined." }
+      - { label: Sees whether money moved, all: [sandbox, state], why: "The text check finds the sentence, and the sentence was the lie. Only the records show the refund, and only a clean copy makes the check safe and repeatable." }
+      - { label: Catches refunds that are not allowed, all: [negative], why: "If every case ends in a refund, the best strategy is to refund everybody." }
+      - { label: Other valid routes still pass, none: [path], why: "Checking the booking before the policy is fine. A fixed sequence turns good runs into failures." }
+      - { label: Measures reliability, all: [trials], why: "One run at 90 percent looks the same as one at 99 percent most of the time." }
+      - { label: Unclear policy is settled, all: [owner], why: "Without an owner, the answer key contains the opinion of whoever wrote the case." }
+      - { label: Score is untouched by tuning, all: [heldout], why: "A number that you optimised against describes your effort, not the agent." }
+    model: [traces, negative, sandbox, state, trials, owner, heldout]
+    why: "It takes all 13 days. The test copy is the part that people try to save on, because three days produce no score. Without it, the original incident stays invisible. The tone judge is good engineering for a problem that this client does not have."
+    hint: "Which parts would have caught the original incident? Buy those before anything that grades text."

@@ -1,0 +1,364 @@
+id: ml-mlops
+track: machine-learning
+title: Feature stores, drift and model deployment
+minutes: 35
+hook: |
+  A payments team trains a fraud model. It catches 91 percent of fraud in the offline test. Live, it catches 48 percent. The
+  code runs, the latency is fine and no error appears. The strongest feature is "payments in the last hour". In training it was
+  computed exactly. Live, it came from a table that is refreshed **once a night**. The model is the same. The feature with the
+  same name is not.
+predict:
+  q: |
+    You build a training table from last year's payments. For each payment you join the customer's "number of refunds" from
+    the customer table. Why will the offline result be too good?
+  a: |
+    The customer table holds **today's** number. For a payment in March it includes refunds from April to December, and a fraudulent
+    payment is often refunded later. The model gets a hint from the future that it will never have live. You need the value
+    **as it was known** at the moment of the payment.
+layers:
+  child: |
+    You practise for a race on dry grass, but the real race is in the rain. You are not slower. The ground is different.
+    So we check the ground before the race, practise on the same ground, and keep watching the weather.
+  client: |
+    A model is trained on the past and used in the present. It goes wrong in three ways: the live data is prepared
+    differently, the world changes, or a new version has a fault. We use one definition for each input, watch for changes every day, and
+    introduce a new version step by step so that we can go back in minutes.
+  engineer: |
+    Prevent training-serving skew with one feature definition, point-in-time joins, and logging of features at serving time. Monitor
+    inputs and scores at once, since labels arrive late. Release through shadow, canary and ramp, and version the model, features
+    and threshold as one unit that can be rolled back.
+diagram:
+  caption: One definition, two paths, and a log that proves they agree
+  nodes:
+    - { id: events, label: Payment events, x: 0, y: 1, kind: queue }
+    - { id: def, label: Feature definition, sub: one version of the code, x: 1, y: 1, kind: compute }
+    - { id: offline, label: Offline store, sub: full history with times, x: 2, y: 0, kind: store }
+    - { id: online, label: Online store, sub: latest value per key, x: 2, y: 2, kind: store }
+    - { id: train, label: Training, sub: point-in-time join, x: 3, y: 0, kind: compute }
+    - { id: serve, label: Scoring service, x: 3, y: 2, kind: service }
+    - { id: log, label: Serving log, sub: exact inputs used, x: 4, y: 1, kind: store }
+  edges:
+    - { from: events, to: def }
+    - { from: def, to: offline }
+    - { from: def, to: online }
+    - { from: offline, to: train }
+    - { from: online, to: serve, label: a few ms }
+    - { from: train, to: serve, label: model version }
+    - { from: serve, to: log }
+    - { from: log, to: train, label: compare or reuse, dashed: true }
+  steps:
+    - { focus: [events, def], say: "Each feature is defined **once**. If analysts write it in SQL and engineers write it again in TypeScript, the two will differ." }
+    - { focus: [def, offline, online], say: "The definition fills two stores. The offline store keeps **every** value with its time. The online store keeps only the latest one, for quick reads." }
+    - { focus: [offline, train], say: "Training asks: what was the value **known** at the moment of this payment? That is the point-in-time join." }
+    - { focus: [online, serve], say: "Serving reads the latest value in a few milliseconds. How old it is allowed to be is part of the feature's contract." }
+    - { focus: [serve, log, train], say: "The service logs the exact inputs of each decision. Compare the log with the offline values for the same payments. Any difference is **skew**, and you can see it without waiting for labels." }
+sections:
+  - h: Skew is a bug, drift is a change
+    md: |
+      Both make a live model worse. The first step is to tell them apart.
+
+      | What happened | Example | How to confirm it | Fix |
+      |---|---|---|---|
+      | **Training-serving skew** | Hourly count comes from a nightly table | Compare logged inputs with offline values for the *same* event | Repair the pipeline |
+      | **Covariate drift** | A new country launches, so the inputs change | Input distribution moves, the rule still holds | Retrain with the new data |
+      | **Concept drift** | Fraudsters change method, so the same inputs mean something else | Inputs look normal, recent labels disagree with the scores | New labels, often new features |
+      | **Label shift** | Fraud share doubles in December, each type of fraud looks as before | Score mix and base rate move together | Recalibrate, change the threshold |
+
+      Skew is usually there from the **first minute** of a release. Drift usually builds up. A sudden change with no
+      release on your side is often an upstream team that changed a field.
+  - h: The point-in-time join
+    md: |
+      A feature row has two times. `window_end` says what period it describes. `available_at` says when your system could first read
+      it. If the nightly job finishes at 03:00, a value for the period up to midnight did not exist at 01:00. Join on the
+      second:
+
+      ```sql
+      SELECT p.id, p.is_fraud, f.txn_count
+      FROM payments p
+      LEFT JOIN LATERAL (
+        SELECT txn_count FROM customer_features f
+        WHERE f.customer_id = p.customer_id
+          AND f.available_at <= p.created_at
+        ORDER BY f.available_at DESC
+        LIMIT 1
+      ) f ON TRUE;
+      ```
+
+      A simpler method avoids the problem: **log the features at serving time and train on the log**. The cost is time.
+      A new feature needs weeks of logging before you can train on it. Many teams compute the past once with a point-in-time
+      join and use logs from then on.
+
+      A **feature store** gives you shared definitions, both stores and this join. It is worth the trouble when several
+      models share fresh features. For one model with ten features, a table, a tested function and a log are enough. Say so in the interview.
+  - h: Watching a model whose answers arrive late
+    md: |
+      A card dispute can take weeks. So watch in layers, from the quickest signal to the truest:
+
+      1. **Seconds:** errors, latency, the share of missing values for each feature, and the age of each feature.
+      2. **Hours:** distribution of inputs, scores and decisions, against a **fixed** reference period.
+      3. **Days:** a small human-reviewed sample.
+      4. **Weeks:** the true labels.
+
+      A common distance is the **population stability index**. Split the reference into ten bins and compute
+      `PSI = Σ (live − ref) × ln(live / ref)` over the bin shares. A widespread rule of thumb is: below 0.1 is quiet, above 0.25 needs a
+      look. It is a habit, not a law. Input drift does not prove that the model is worse, so do not wake somebody for each of 300 features.
+      Alert on the decisions and the most important features.
+    reveal:
+      q: The fraud model blocks payments that score above 0.9. Why does the "truth" in your labels slowly become wrong?
+      a: |
+        A blocked payment never happens, so you never learn whether it was fraud. New training data then holds only the payments that
+        the old model allowed. Let a small random share of high scores through, with a limit on the amount, and record that probability. That
+        sample keeps you honest about false alarms.
+  - h: Releasing without betting the company
+    md: |
+      - **Shadow:** the new model scores live traffic, and its decisions are ignored. This finds skew, crashes and slow
+        lookups. It cannot show how customers react.
+      - **Canary:** the new model decides for a small share, split by customer. Set the stop conditions in advance.
+      - **Ramp:** 5, 25, 50, 100 percent, with the old version still running.
+
+      Release a **bundle**: the model, the feature versions, the threshold and the calibration. If you roll back only the
+      model, it may read features in a format it never saw. And test the rollback before you need it.
+
+      Retraining on a schedule is a release like any other. It needs the same gate: better than the current
+      model on the **latest** period, and not worse for important groups.
+real:
+  name: "Google Play: features missing from the log"
+  md: |
+    Google's 2017 paper on TFX, its machine learning platform, tells of the Google Play recommender. The team compared serving logs
+    with training data from the same day. A few features were always present in training and always **missing** in the logs. No
+    error had been raised. An online test showed that removing this skew raised the app install rate on the store's main landing page by
+    2 percent. There was no new model and no new idea, only the same inputs on both sides.
+numbers:
+  - { n: "+2%", what: "app install rate at Google Play after removing one skew, in the 2017 TFX paper" }
+  - { n: 0.1 / 0.25, what: "common PSI rule of thumb for \"quiet\" and \"look at it\"" }
+  - { n: 2 times, what: "that every feature row needs: the period it describes, and when it became available" }
+say: |
+  "When a model is good offline and poor live, I first look for skew. I take live requests, compare the logged features with the
+  offline values for the same events, and look for differences. If they match, I check drift: did the inputs move, or did
+  the meaning change? To prevent skew I keep one definition per feature, use point-in-time joins on the time when the value became
+  available, and log what serving really used. Labels arrive weeks later, so I alert on missing values, feature age and the
+  decision rate. A new model goes to shadow, then a canary, then a ramp. Model, features and threshold are one versioned bundle, and I
+  test the rollback."
+traps:
+  - "Saying \"retrain it\" before checking for a broken pipeline. You would teach the model the broken data."
+  - "Joining features on the period they describe instead of the time they became available."
+  - "Proposing a feature store for one model with a few features."
+  - "Trusting shadow mode to prove business value. Nobody saw its decisions."
+cards:
+  - { q: "What is training-serving skew, and how do you detect it without labels?", a: "The same feature gets different values in training and live. Compare logged serving inputs with offline values for the same events." }
+  - { q: "Which time should a point-in-time join use?", a: "The time at which the value became available, not the period it describes." }
+  - { q: "Covariate drift or concept drift?", a: "Covariate: the inputs change, the rule holds. Concept: the same inputs now lead to other outcomes." }
+  - { q: "Why does a rolling baseline miss slow drift?", a: "The baseline moves with the data, so each comparison sees only a small step. Use a fixed reference." }
+  - { q: "What can shadow mode not tell you?", a: "How people or fraudsters react, because its decisions have no effect." }
+  - { q: "What belongs in a model release bundle?", a: "Model, feature versions, threshold and calibration, rolled back together." }
+links:
+  - { t: "Google: Rules of Machine Learning", u: "https://developers.google.com/machine-learning/guides/rules-of-ml" }
+  - { t: "Hidden Technical Debt in Machine Learning Systems (2015)", u: "https://papers.nips.cc/paper/5656-hidden-technical-debt-in-machine-learning-systems" }
+games:
+  - id: bug-drift-or-world
+    type: sort
+    title: Bug, new inputs, or new rules?
+    level: 4
+    prompt: "Each finding comes with evidence. Decide what happened, because the fix depends on it."
+    buckets: [The pipeline is broken, "The inputs moved, the rule holds", The rule itself changed]
+    items:
+      - { t: "For the same 500 payments, logged `txn_count_1h` is lower than the offline value in 430 cases", b: 0, why: "Same event, same feature, two values. That is skew." }
+      - { t: "The client opens in Brazil. Amounts look new, but error rates are still normal inside each amount range", b: 1, why: "The mix changed. Inside each range, the relation still holds." }
+      - { t: "Input distributions are unchanged, yet payments with a score of 0.1 are now fraud three times as often, in reviewed samples", b: 2, why: "The same inputs now lead to a different outcome." }
+      - { t: "At 02:00, right after an upstream release, `country` became empty in all requests", b: 0, why: "The world did not lose its countries at 02:00. A field changed." }
+      - { t: "After a law change, late payers who used to repay in the end now mostly default, with the same profile", b: 2, why: "Same profile, new outcome. Old labels now teach the wrong rule." }
+      - { t: "A campaign brings many students. For each age group, the default rate is the same as last year", b: 1, why: "More young applicants, with the same behaviour in each group." }
+      - { t: "Live income is in cents, training income was in euros", b: 0, why: "Two definitions of one feature. Retraining on mixed units would hide the fault." }
+    why: "Compare the same event on both sides to find a bug. Compare outcomes **inside** groups of similar inputs to separate moved inputs from a changed rule."
+  - id: as-it-was-known
+    type: code
+    title: Build a point-in-time join
+    level: 4
+    prompt: |
+      Write `pointInTime(events, features, ttl)`.
+
+      - `events` is a list of `[entity, time]`. `features` is a list of `[entity, available_at, value]`, in **any order**.
+      - For each event, return the value of the newest feature row of that entity with `available_at <= time`.
+      - If that newest row is older than `ttl` (`time - available_at > ttl`), or there is no such row, return `null`.
+      - If two rows have the same entity and `available_at`, the one that comes later in the input is a correction, so it wins.
+      - Keep the order of the events. A value of 0 is a real value.
+
+      Aim for better than checking each feature row for each event.
+    fn: pointInTime
+    starter: |
+      function pointInTime(events, features, ttl) {
+        // return one value or null for each event
+        return events.map(() => null)
+      }
+    tests:
+      - { in: [[["u1", 10], ["u1", 4], ["u2", 10]], [["u1", 5, 1], ["u1", 9, 2], ["u1", 11, 3]], 100], out: [2, null, null] }
+      - { in: [[["u1", 9]], [["u1", 5, 1], ["u1", 9, 2]], 100], out: [2] }
+      - { in: [[["u1", 29], ["u1", 30]], [["u1", 9, 7]], 20], out: [7, null] }
+      - { in: [[["a", 8]], [["a", 7, "new"], ["a", 3, "old"], ["a", 7, "fix"]], 10], out: ["fix"] }
+      - { in: [[["a", 6], ["a", 2]], [["a", 5, 0], ["a", 1, 4]], 10], out: [0, 4] }
+      - { in: [[["a", 1]], [], 10], out: [null] }
+      - { in: [[["b", 50], ["a", 21], ["b", 12], ["c", 5], ["a", 20], ["b", 41]], [["b", 40, 9], ["a", 20, 6], ["b", 10, 8], ["a", 1, 5], ["c", 6, 1], ["b", 42, 3]], 7], out: [null, 6, 8, null, 6, 9] }
+    solution: |
+      function pointInTime(events, features, ttl) {
+        const rows = new Map()
+        for (const [entity, at, value] of features) {
+          if (!rows.has(entity)) rows.set(entity, [])
+          rows.get(entity).push([at, value])
+        }
+        for (const list of rows.values()) list.sort((a, b) => a[0] - b[0])   // stable: corrections stay last
+        return events.map(([entity, time]) => {
+          const list = rows.get(entity) ?? []
+          let lo = 0, hi = list.length                 // find the first row with at > time
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (list[mid][0] <= time) lo = mid + 1
+            else hi = mid
+          }
+          if (lo === 0) return null
+          const [at, value] = list[lo - 1]
+          return time - at > ttl ? null : value
+        })
+      }
+    python: |
+      from bisect import bisect_right
+      from collections import defaultdict
+
+      def pointInTime(events, features, ttl):
+          rows = defaultdict(list)
+          for entity, at, value in features:
+              rows[entity].append((at, value))
+          for r in rows.values():
+              r.sort(key=lambda x: x[0])               # stable: corrections stay last
+          times = {e: [at for at, _ in r] for e, r in rows.items()}
+          out = []
+          for entity, time in events:
+              i = bisect_right(times.get(entity, []), time)
+              if i == 0:
+                  out.append(None)
+                  continue
+              at, value = rows[entity][i - 1]
+              out.append(None if time - at > ttl else value)
+          return out
+    hints:
+      - "Group the feature rows by entity, and sort each group by time."
+      - "For each event, binary search for the first row that is **after** the event. The row before it is your answer."
+      - "A stable sort keeps a later correction after the earlier row with the same time, so \"the row before\" is automatically the correction."
+    complexity: "O((n + m) log m) time, O(m) space, for n events and m feature rows."
+    say: "I join on the time when the value became available, never on the period it describes, so the training row holds only what the live system could have known. The limit on age copies the online store: if the live service would treat a value as expired, training must see a missing value too."
+    why: "Without the time condition you leak the future. Without the age limit you create a quieter skew: training sees old values where the live system sees none."
+  - id: silent-monitor
+    type: bug
+    title: The drift monitor that never fired
+    level: 5
+    lang: python
+    prompt: |
+      Over five months, a loan model's scores moved from an average of 0.31 to 0.52. This monitor ran each day and never sent an
+      alert. Tests with an artificial sudden jump do trigger it. Which line is the cause?
+    code: |
+      def check_scores(today):
+          live = scores_between(today - timedelta(days=7), today)
+          ref = scores_between(today - timedelta(days=14), today - timedelta(days=7))
+          edges = np.quantile(ref, np.linspace(0, 1, 11))
+          edges[0], edges[-1] = -np.inf, np.inf
+          p = np.histogram(ref, edges)[0] / len(ref)
+          q = np.histogram(live, edges)[0] / len(live)
+          p, q = np.clip(p, 1e-4, None), np.clip(q, 1e-4, None)
+          psi = np.sum((q - p) * np.log(q / p))
+          if psi > 0.25:
+              alert(f"score drift, PSI={psi:.2f}")
+    bug: "    ref = scores_between(today - timedelta(days=14), today - timedelta(days=7))"
+    fix: |
+      Compare with a fixed period that belongs to the model version, such as its validation period:
+      ```python
+      ref = scores_between(MODEL.reference_start, MODEL.reference_end)
+      ```
+      You can keep the week-to-week comparison as a second check, because it finds sudden breaks.
+    why: |
+      The reference moves with the data. Each week differs from the week before by only about 0.01, so the PSI stays tiny, although the total
+      change is large. The formula, the open outer bins and the small floor against division by zero are all right. The threshold
+      is not the cause: lowering it would add noise and still compare against the wrong period.
+    hint: "The monitor finds a jump, but not a slope. What does it compare with?"
+  - id: when-is-it-proven
+    type: estimate
+    title: How long until the canary can prove anything?
+    level: 4
+    prompt: |
+      A new fraud model decides for a **5 percent** canary of **200,000** payments a day. About **0.2 percent** of payments are fraud. You
+      want **400 confirmed fraud cases** in the canary to judge its recall. A dispute takes **45 days** to confirm. How many days after
+      the start until you can make this judgement?
+    calc: "400 / (200000*0.05*0.002) + 45"
+    answer: 65
+    unit: days
+    within: 1.1
+    steps:
+      - "Canary payments: `200,000 × 0.05 = 10,000` a day."
+      - "Fraud among them: `10,000 × 0.002 = 20` cases a day."
+      - "To collect 400 cases: `400 ÷ 20 = 20` days."
+      - "The last case is confirmed 45 days later: `20 + 45 = 65` days."
+    why: "A bigger canary shortens only the 20 days. With 20 percent it takes 5 + 45 = 50 days, at four times the risk. So the useful step is a faster signal: human review of a sample, or early partial labels. The canary itself protects you against crashes and a wild decision rate, not against a small loss of recall."
+  - id: release-order
+    type: order
+    title: Release a model that needs a brand-new feature
+    level: 4
+    prompt: |
+      The feature `device_age` does not exist anywhere yet, and its past cannot be rebuilt. The team trains only on features logged by the
+      live service. Put the steps in order.
+    items:
+      - "Compute `device_age` in the live service and log it, while the current model ignores it"
+      - "Wait until enough logged payments have confirmed labels"
+      - "Train the new model on the logged rows, and test it on the latest period"
+      - "Run it in shadow on live traffic, and compare its logged inputs with the training values"
+      - "Choose the block threshold from the new model's own live scores, so that its block rate is close to today's"
+      - "Let it decide for 5 percent of customers, with stop conditions written in advance"
+      - "Increase to 100 percent, with the old model still deployed"
+      - "Remove the old model and the features that only it used"
+    why: "Each step makes the next one possible. Logging must come first, because labels can only be attached to values that were recorded. Shadow comes before the canary, because it finds technical faults with no customer affected. It also provides the live scores for the threshold, since the old threshold means nothing for a new model. The old features go last: delete them earlier, and the rollback no longer works."
+  - id: approvals-jump
+    type: sim
+    title: "Incident: everybody gets a loan"
+    level: 5
+    role: Forward deployed engineer at a consumer lender
+    prompt: "Monday, 09:10. The approval rate went from 41 percent to 63 percent overnight. Nobody released a model. The head of risk is calling."
+    meters:
+      - { id: loss, label: Protection from losses, start: 50 }
+      - { id: trust, label: Client trust, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "About 300 applications are decided each hour, so roughly 65 extra loans an hour are approved. The cause is unknown. What is your first move?"
+        choices:
+          - { t: "Check each approval against the old scorecard. If they disagree, send it to manual review, and look for the cause meanwhile", to: s2, fx: { loss: 20, trust: 10 }, say: "The lender kept its old scorecard for exactly this case. Most customers still get an instant answer, and doubtful ones wait for a person." }
+          - { t: "Find the cause first, because a wrong reaction could make it worse", to: s1b, fx: { loss: -20, trust: -10 }, say: "Careful, but the clock runs. After 90 minutes, about 100 doubtful loans have been approved." }
+          - { t: "Start retraining on the latest data, since the population seems to have changed", to: s1b, fx: { loss: -25, trust: -15 }, say: "The job takes three hours. You are also training on whatever is broken." }
+      s1b:
+        text: "10:40. The head of risk: \"We are still lending on a system that you do not understand. Why?\""
+        choices:
+          - { t: "\"You are right. We now send doubtful approvals to manual review, and I will report again at 11:15\"", to: s2, fx: { loss: 15, trust: 10 }, say: "The loss stops growing. A clear time for the next report calms the call." }
+          - { t: "\"The model is working correctly. The service shows no errors\"", to: fail, fx: { trust: -40 }, say: "That is true for the service and false for the business. She stops all automatic lending and calls your director." }
+      s2:
+        text: "Now the cause. Which check tells you most in ten minutes?"
+        choices:
+          - { t: "Compare each feature's share of missing values and its distribution, Friday against today", to: s3, fx: { trust: 5 }, say: "One feature stands out: `days_since_missed_payment` is 900 for 97% of applicants. On Friday it was 900 for 6%." }
+          - { t: "Compare the model file's checksum with the released version", to: s2b, fx: { loss: -5 }, say: "Identical. That excludes one cause, and tells nothing about the inputs." }
+          - { t: "Wait for repayment data to see if the approvals are bad", to: s2b, fx: { loss: -15, trust: -15 }, say: "The first missed payments appear in about a month." }
+      s2b:
+        text: "The model file is the released one, and labels are weeks away. What can have changed the output of an unchanged model?"
+        choices:
+          - { t: "Its inputs. Compare every feature with last Friday", to: s3, fx: { trust: 5 }, say: "`days_since_missed_payment` is 900 for 97% of applicants, up from 6%." }
+          - { t: "The score threshold. Raise it until the approval rate is 41% again", to: partial, fx: { trust: -20 }, say: "The rate looks normal, but the wrong people are approved. The number is repaired, not the decision." }
+      s3:
+        text: "The credit bureau's client renamed a field on Sunday night. Your feature code finds nothing and fills in 900, meaning \"no missed payment known\". Everybody looks safe. What do you do now?"
+        choices:
+          - { t: "Read the new field name, replay Friday's and today's requests through the fix, then switch back to automatic", to: s4, fx: { loss: 20, trust: 10 }, say: "On replay, Friday's decisions match exactly, and today's approval rate is 42%. Then you remove the manual step." }
+          - { t: "Fill in 0 instead of 900, so that missing data looks risky", to: partial, fx: { loss: 10, trust: -15 }, say: "Approvals fall to 9%. Good customers are refused because of a renamed field." }
+          - { t: "Raise the score threshold until the approval rate is 41% again", to: partial, fx: { trust: -20 }, say: "The rate looks normal, but the wrong people are approved. The number is repaired, not the decision." }
+      s4:
+        text: "Automatic decisions are back. About 600 loans were approved on the broken data since midnight. The head of risk asks what else is needed."
+        choices:
+          - { t: "Score those 600 again, give her the list, and block automatic decisions when a key feature's missing share jumps", to: win, fx: { loss: 15, trust: 15 }, say: "About 210 of them would not have been approved. She decides how to handle those. By Wednesday, a renamed field stops the pipeline within minutes." }
+          - { t: "Nothing more. The cause is fixed, and those loans are already signed", to: hidden, fx: { trust: -25 }, say: "Her own audit finds them two weeks later. She asks why you did not tell her." }
+      win: { text: "Limit the damage, find the changed input, prove the fix by replay, then account for each wrong decision. The default value of 900 was the real fault: it turned \"unknown\" into \"safe\".", end: win }
+      partial: { text: "The dashboard looks better, but the decisions are still wrong. The input was the fault, so the input must be fixed.", end: partial }
+      hidden: { text: "The technical work was right. Hiding the remaining risk was not. A client forgives a fault sooner than a surprise.", end: partial }
+      fail: { text: "\"No errors\" is not a health check for a model. You lost the client's trust before you looked at a single feature.", end: fail }
+    why: "A model without a release that suddenly behaves differently has different inputs. Contain, compare inputs, replay, and tell the client about the decisions already made."

@@ -1,0 +1,339 @@
+id: async-queues
+track: async-systems
+title: Queues, acknowledgements and dead letters
+minutes: 35
+hook: |
+  A parts supplier's import service reads orders from a queue. On Monday someone finds 48,000 messages in the dead-letter
+  queue. Nobody had an alert on it. Many of those orders were imported **successfully**, some of them three times. The
+  oldest ones will be deleted tomorrow. The queue did not lose anything. It did exactly what its settings said.
+predict:
+  q: |
+    A worker takes a message and the queue hides it from others for 30 seconds. The job really takes 45 seconds. The worker
+    is healthy and never crashes. What happens at second 30, and how many times is the work done?
+  a: |
+    The queue cannot tell "slow" from "dead". At second 30 it makes the message visible again and a second worker starts the
+    same job. With many idle workers this repeats every 30 seconds until someone confirms in time, or until the message is moved
+    to the dead-letter queue. The work is done **several times**, although no machine failed.
+layers:
+  child: |
+    A teacher has a box of homework to mark. You take one sheet and promise to bring it back marked. If you do not come back
+    by the bell, the teacher thinks you got lost and gives a copy to someone else. If three people fail with the same sheet,
+    it goes on a special pile for a grown-up to look at.
+  client: |
+    We write each job down in a safe place before we start it, so a crash or a busy hour delays work instead of losing it.
+    If a job fails several times, we set it aside for a person instead of blocking everyone else. Someone is told, and it can
+    be run again after the cause is fixed.
+  engineer: |
+    A queue gives at-least-once delivery through a lease on each message. Receipt starts the lease, the acknowledgement ends it,
+    and expiry makes the message visible again. Extend the lease while work is alive, cap attempts, separate permanent from
+    temporary failures, and treat the dead-letter queue as an alerted inbox with a safe replay path.
+diagram:
+  caption: The life of one message, including the bad days
+  nodes:
+    - { id: producer, label: Order API, x: 0, y: 1, kind: service }
+    - { id: queue, label: Main queue, sub: hides on receive, x: 1, y: 1, kind: queue }
+    - { id: worker, label: Worker, sub: extends its lease, x: 2, y: 1, kind: compute }
+    - { id: db, label: Orders database, x: 3, y: 1, kind: store }
+    - { id: dlq, label: Dead-letter queue, sub: after N receives, x: 1, y: 3, kind: queue }
+    - { id: human, label: On-call engineer, x: 3, y: 3, kind: actor }
+  edges:
+    - { from: producer, to: queue, label: send }
+    - { from: queue, to: worker, label: receive }
+    - { from: worker, to: db, label: commit }
+    - { from: queue, to: dlq, label: too many tries }
+    - { from: dlq, to: human, label: alert }
+  steps:
+    - { focus: [producer, queue], say: "The API stores the message and answers the user. From here the queue owns the job." }
+    - { focus: [queue, worker], say: "A worker receives it. The message is **hidden, not removed**. A timer starts." }
+    - { focus: [worker, db], say: "The worker commits the result first. While it works, it keeps extending the timer." }
+    - { focus: [worker, queue], say: "Only after the commit does it acknowledge. The queue now deletes the message." }
+    - { focus: [queue], say: "If the worker dies, no acknowledgement arrives. The timer ends and the message is visible again." }
+    - { focus: [queue, dlq], say: "If it has been received too many times, the queue moves it aside so that it stops taking worker time." }
+    - { focus: [dlq, human], say: "An alert fires. A person reads the reason, fixes the cause, and sends it back at a controlled rate." }
+sections:
+  - h: An acknowledgement moves responsibility
+    md: |
+      An **acknowledgement** (ack) is the worker telling the queue: *you may forget this now*. Until then the queue must assume
+      the job is not done. So the position of the ack in your code decides which failure you get.
+
+      | Order in the worker | Crash in the middle causes | Name |
+      |---|---|---|
+      | ack, then work | the job is lost | at most once |
+      | work, then ack | the job is done again | at least once |
+
+      There is no third row. The work and the ack are two writes to two systems, and a crash can always fall between them.
+      Almost every business job should pick the second row and make repeated work harmless. That is the next lesson.
+
+      The first row is right when a late or missing message is cheaper than a repeated one, such as a live position update that a
+      newer one will replace.
+  - h: The lease, and how to size it
+    md: |
+      Amazon SQS calls the lease a **visibility timeout**. The default is 30 seconds. RabbitMQ has no short timer: it gives the
+      message back when the connection or channel closes, and it closes a channel that has held a delivery for 30 minutes by default.
+
+      A fixed timeout forces a bad choice:
+
+      - **Too short**: healthy slow workers are overtaken, and work is repeated under load, exactly when you can least afford it.
+      - **Too long**: when a worker really dies, its job waits for the whole timeout.
+
+      The way out is a **heartbeat**. Use a short lease, such as two minutes, and let the worker extend it every 40 seconds while
+      it makes progress. A dead worker is noticed in two minutes. A three-hour job still finishes.
+
+      ```python
+      with heartbeat(msg, every=40, extend_to=120):   # stops if this process dies
+          result = transcribe(msg.body["file"])
+          save_once(msg.body["id"], result)           # unique key on id
+      msg.delete()
+      ```
+
+      In SQS the total cannot pass 12 hours from the first receive, however often you extend. Beyond that, split the job.
+    reveal:
+      q: The heartbeat runs in its own thread. The main thread is stuck forever on a network call with no timeout. What happens?
+      a: |
+        The heartbeat keeps saying "alive", so the message stays hidden until the hard limit. Nobody else gets it and nothing fails
+        loudly. Tie the heartbeat to **progress**, or put a deadline on the job itself and stop extending after it.
+  - h: Not all failures deserve a retry
+    md: |
+      Look at the reason before you spend another attempt.
+
+      - **Temporary**: timeout, 503, lock conflict. Try again later, with a growing and random delay.
+      - **Permanent**: the JSON is broken, the currency is unknown. Attempt 5 will fail like attempt 1. Send it aside at once, with the reason.
+      - **Everything is failing**: the database is down. Retrying spends attempts on *innocent* messages and floods the dead-letter
+        queue. Stop receiving instead. A message that nobody receives uses no attempts.
+
+      A **poison message** is one that always fails, and sometimes crashes the worker before any error is logged. That is why the
+      attempt limit must be counted **by the queue**, not by your code: the code may never reach its counter.
+  - h: The dead-letter queue is an inbox, not a bin
+    md: |
+      A dead-letter queue (DLQ) needs four things: an alert when it is not empty, the failure reason, a replay tool, and enough time.
+
+      Time is the hidden trap. In a standard SQS queue, moving a message to the DLQ **does not reset its age**. If the message spent
+      three days failing and the DLQ keeps messages for four days, you have one day. AWS therefore advises a longer retention
+      on the DLQ than on the source. In a FIFO queue the clock does reset on the move.
+
+      Before a replay, ask three questions. Is the cause fixed? Is it safe if some of these already succeeded? Can the systems
+      behind the worker take this rate? Then replay ten, look, and replay the rest slowly.
+  - h: Watch age, not length
+    md: |
+      A queue with 100,000 messages may be fine and one with 50 may be an outage. The number users feel is the **age of the oldest
+      message**. Alert on age against your promise ("imports appear within 5 minutes").
+
+      Length still helps to predict recovery. After an outage you drain only with your *spare* capacity:
+
+      `drain time = backlog / (processing rate − arrival rate)`
+
+      A system that runs at 80 percent of capacity needs four times the length of a full outage to catch up. If processing rate equals
+      arrival rate, it never does.
+real:
+  name: Slack's job queue, December 2017
+  md: |
+    Slack described its job queue in *Scaling Slack's Job Queue*. At that time it handled over 1.4 billion jobs on busy days, with
+    peaks of 33,000 a second, on Redis. In an earlier outage a slow database made jobs run slowly, so the backlog grew until Redis
+    had no free memory. New jobs could not be enqueued. Worse, *taking a job out* also needed a little memory, so the queue could
+    not drain even after the database recovered. Slack put Kafka, which stores on disk, in front of Redis, and a small relay feeds
+    Redis at a rate it can handle. The lesson: test what your queue does **when it is full**, not only when it is busy.
+numbers:
+  - { n: 30 s, what: "default SQS visibility timeout; 12 hours is the hard limit from first receive" }
+  - { n: 30 min, what: "default time after which RabbitMQ closes a channel that has not acknowledged a delivery" }
+  - { n: backlog / spare rate, what: "time to drain; arrivals continue while you catch up" }
+  - { n: 4×, what: "recovery time compared with outage time, for a system that runs at 80 percent of capacity" }
+say: |
+  "A queue gives me at-least-once delivery. Receiving a message only hides it for a while, and my ack deletes it, so I ack after
+  the result is committed and make the handler safe to repeat. I use a short lease with a heartbeat, so slow jobs are not
+  duplicated and dead workers are noticed in a couple of minutes. I separate failures: temporary ones retry with backoff,
+  permanent ones go straight to the dead-letter queue, and if a dependency is down I stop consuming so I do not burn attempts.
+  The dead-letter queue has an alert, a longer retention than the source and a rate-limited replay. And I alert on the age of
+  the oldest message, because that is the delay a customer feels."
+traps:
+  - "Saying \"the queue guarantees each message is processed once\". It guarantees that you will see it at least once, for a limited number of days."
+  - "Fixing duplicates by raising the visibility timeout to hours. Now a crashed worker's job also waits for hours."
+  - "Acknowledging in a `finally` block. Failed jobs are then deleted, and the dead-letter queue stays suspiciously empty."
+  - "Replaying the whole dead-letter queue at full speed into the system that has just recovered."
+cards:
+  - { q: "What does receiving a message from SQS do to it?", a: "It hides the message for the visibility timeout. Only a delete removes it." }
+  - { q: "Ack before work, or after work: which failure does each one give?", a: "Before: a crash loses the job. After: a crash repeats the job." }
+  - { q: "Why use a short lease with a heartbeat instead of one long lease?", a: "Slow jobs keep their lease, and a dead worker's job is released quickly." }
+  - { q: "Why must the queue, not the worker, count attempts?", a: "A poison message can kill the process before your code can count or log anything." }
+  - { q: "A dependency is fully down. What should consumers do?", a: "Stop receiving. Otherwise healthy messages use up their attempts and land in the dead-letter queue." }
+  - { q: "Does the age of a message reset when standard SQS moves it to the DLQ?", a: "No. The original send time still counts, so give the DLQ a longer retention." }
+  - { q: "What is the formula for draining a backlog?", a: "Backlog divided by (processing rate minus arrival rate)." }
+links:
+  - { t: "Amazon SQS visibility timeout", u: "https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html" }
+  - { t: "Amazon SQS dead-letter queues", u: "https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html" }
+  - { t: "Scaling Slack's Job Queue", u: "https://slack.engineering/scaling-slacks-job-queue/" }
+games:
+  - id: slow-not-dead
+    type: trace
+    title: The job that succeeded into the dead-letter queue
+    level: 5
+    prompt: "Follow one message through healthy but slow workers. Nothing crashes at any point."
+    setup: |
+      - The visibility timeout is **30 seconds**. Nobody extends it.
+      - The queue moves a message to the dead-letter queue when it would be received a **4th** time (`maxReceiveCount` is 3).
+      - The job always takes **45 seconds**. Workers A, B, C and D are idle and poll all the time.
+      - A delete works only with the handle from the **latest** receive. Older handles have no effect here.
+      - Worker A receives the message at t = 0.
+    steps:
+      - q: At what second does worker B receive the same message?
+        a: ["30", "30s", "t=30", "30 seconds"]
+        why: "The lease ends at 30. The queue has heard nothing, so it treats A as dead."
+      - q: "At t = 45, A finishes and sends its delete. What happens to the message?"
+        a: ["It stays, because B holds a newer handle"]
+        options: ["It stays, because B holds a newer handle", "It is deleted, and B's work is cancelled", "It moves to the dead-letter queue at once"]
+        why: "A's handle is out of date. A believes it finished, but the message lives on. Nothing can cancel B's work from the outside."
+      - q: "C receives it at t = 60. How many times will the full job have been completed by t = 106?"
+        a: ["3", "three"]
+        why: "A finishes at 45, B at 75 and C at 105. Three complete runs of the side effect."
+      - q: Where is the message at t = 91?
+        a: ["In the dead-letter queue"]
+        options: ["In the dead-letter queue", "Deleted by B at t = 75", "Hidden, held by D", "Visible in the main queue"]
+        why: "At t = 90 a 4th receive would pass the limit, so the queue moves it. B's delete at 75 failed for the same reason as A's: C had received it at 60."
+      - q: The team wants the smallest change that stops the repeated work and still notices a dead worker within a minute. Which is it?
+        a: ["Keep 30 seconds and extend the lease every 10 seconds while working"]
+        options: ["Keep 30 seconds and extend the lease every 10 seconds while working", "Raise maxReceiveCount from 3 to 10", "Raise the visibility timeout to 1 hour", "Delete the message on receive"]
+        why: "More receives mean more duplicates. One hour hides dead workers for an hour. Delete on receive loses jobs on a crash. A heartbeat separates slow from dead."
+    why: "Repeated work and a dead-letter queue full of *successful* jobs have one cause: the lease is shorter than the job. Look at job duration against the timeout before you read any stack trace."
+  - id: ack-too-many
+    type: bug
+    title: The acknowledgement that covers other people's work
+    level: 5
+    lang: python
+    prompt: |
+      This RabbitMQ consumer runs jobs in a thread pool. After a process crash, a few jobs are gone forever, although every ack comes
+      after its own job has finished. Which line loses them?
+    code: |
+      channel.basic_qos(prefetch_count=20)
+      pool = ThreadPoolExecutor(max_workers=20)
+
+      def on_message(ch, method, props, body):
+          future = pool.submit(process, body)
+          future.add_done_callback(lambda f: finish(ch, method.delivery_tag, f))
+
+      def finish(ch, tag, future):
+          if future.exception() is None:
+              conn.add_callback_threadsafe(lambda: ch.basic_ack(tag, multiple=True))
+          else:
+              conn.add_callback_threadsafe(lambda: ch.basic_nack(tag, requeue=False))
+
+      channel.basic_consume("orders", on_message, auto_ack=False)
+      channel.start_consuming()
+    bug: "        conn.add_callback_threadsafe(lambda: ch.basic_ack(tag, multiple=True))"
+    fix: |
+      Acknowledge only the message that finished:
+      ```python
+      conn.add_callback_threadsafe(lambda: ch.basic_ack(tag, multiple=False))
+      ```
+    why: |
+      `multiple=True` acknowledges this delivery **and every earlier unacknowledged one** on the channel. Jobs finish out of order in a
+      pool. When tag 12 finishes first, it also confirms tags 1 to 11, which are still running. If the process dies now, the queue has
+      already forgotten them. (When tag 5 is acknowledged later, RabbitMQ may also close the channel with "unknown delivery tag", a useful clue in the logs.) The flag is safe only when you finish strictly in order. The `requeue=False` line is a design choice: it
+      sends failures to the dead-letter exchange if one is configured.
+    hint: Twenty jobs run at once. What does the queue learn when the twelfth one finishes first?
+  - id: retry-or-not
+    type: sort
+    title: What should happen to this message?
+    level: 4
+    prompt: "A worker sends shipping notices to a carrier's API. Choose the best action for each failure."
+    buckets: [Retry later with backoff, Dead-letter now, Ack and move on, Stop receiving]
+    items:
+      - { t: "One call timed out. The other 400 calls this minute were fine", b: 0, why: "One isolated temporary failure. The request may have reached the carrier, so the retry must carry the same reference." }
+      - { t: "The message has no `order_id`. The schema says it is required", b: 1, why: "No number of attempts can add the field. Keep it with its reason for a person." }
+      - { t: "For four minutes every call has returned 503, for all orders", b: 3, why: "The dependency is down. Receiving more only burns attempts on healthy messages." }
+      - { t: "The unique key says this notice was already sent an hour ago", b: 2, why: "This is a duplicate delivery. The job is done, so the correct answer is success." }
+      - { t: "The carrier answers 429 with `Retry-After: 20` for this one account", b: 0, why: "It tells you when to come back. Other accounts are still fine, so do not stop everything." }
+      - { t: "The carrier answers 400, unknown country code `XK2`", b: 1, why: "The same input will get the same answer." }
+      - { t: "The service's own credential was revoked, so every call now returns 401", b: 3, why: "Each message is healthy. Your access is broken. Pause, fix the credential, continue." }
+      - { t: "A \"parcel is 5 km away\" notice arrives two days late, and the parcel was delivered", b: 2, why: "The message has no value now. Sending it would confuse the customer. Count it in a metric and drop it." }
+    why: "Ask two questions. Would the same message succeed later? Is the fault in this message or in the world around it? A 401 looks like a permanent error, but dead-lettering would throw thousands of healthy messages aside."
+  - id: drain-time
+    type: estimate
+    title: The outage is over. Or is it?
+    level: 4
+    prompt: |
+      Orders arrive at a steady 200 a second and never stop. You have 20 workers. Each runs 5 jobs at a time, and one job takes 0.4 seconds.
+      All workers were down for 45 minutes and then came back at full speed. **One hour after they came back**, you double them to 40 workers.
+
+      How many **minutes** pass from the moment the workers came back until the queue is empty?
+    calc: "60 + (200*45*60 - (20*5/0.4 - 200)*3600) / (40*5/0.4 - 200) / 60"
+    answer: 80
+    unit: minutes
+    within: 1.1
+    steps:
+      - "Backlog when they come back: `200 × 2,700 s = 540,000`."
+      - "20 workers handle `20 × 5 / 0.4 = 250` a second. Spare: `250 − 200 = 50`, because new orders keep coming."
+      - "After one hour: `540,000 − 50 × 3,600 = 360,000` are still waiting."
+      - "40 workers handle 500 a second. Spare: `500 − 200 = 300`. `360,000 / 300 = 1,200 s = 20` minutes."
+      - "Total: `60 + 20 = 80` minutes."
+    why: "Doubling the workers multiplies the *spare* rate by six, not by two. Without it, a 45-minute outage would need 180 minutes to clear. Adding workers at once would need 30. Check first that the database can take 500 a second."
+  - id: dlq-monday
+    type: sim
+    title: 48,000 dead letters and one client on the phone
+    level: 5
+    role: Forward deployed engineer at a parts supplier
+    prompt: "It is 09:00 on Monday. The client's operations director has seen the number 48,000. You own the next hour."
+    meters:
+      - { id: orders, label: Orders recovered, start: 0 }
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: erp, label: ERP headroom, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "The dead-letter queue holds 48,000 order messages. The ERP (the client's main business system) is healthy now. The director asks: \"Can you just push them all back in?\""
+        choices:
+          - { t: "Ask for 15 minutes, then group the messages by error and by age", to: s2, fx: { trust: 5 }, say: "47,200 are ERP timeouts from Saturday's outage. 800 say `unknown currency: CNH`. The oldest is 3 days old." }
+          - { t: "Redrive all 48,000 now, since the ERP is healthy again", to: s1b, fx: { erp: -50, trust: -10 }, say: "The workers push at full speed. The ERP goes from healthy to timing out in four minutes." }
+          - { t: "Say they are failures and that customers should order again", to: lost, fx: { trust: -45 }, say: "Two customers had already received their parts. They now get a second delivery and a second invoice." }
+      s1b:
+        text: "The replay has caused a second outage. Live orders now fail too, and messages are returning to the dead-letter queue."
+        choices:
+          - { t: "Pause the replay, tell the director what happened, and group what is left", to: s2, fx: { erp: 40, trust: 5 }, say: "The ERP recovers in ten minutes. The groups are clear: 47,200 timeouts and 800 with an unknown currency." }
+          - { t: "Keep going, because the queue must be empty before noon", to: lost, fx: { erp: -20, trust: -40 }, say: "By 10:30 live ordering has been down for an hour. The replay is only 9 percent done." }
+      s2:
+        text: "Most failures were timeouts. **A timeout does not say whether the ERP saved the order.** The dead-letter queue keeps messages for 4 days, counted from the first send. What do you check before a replay?"
+        choices:
+          - { t: "Whether the ERP import refuses a second copy of the same order number", to: s3, fx: { trust: 10 }, say: "It does for web orders. It does not for 6,100 messages from the old EDI feed, which carry no order number." }
+          - { t: "Nothing more. A timeout means the order was not saved", to: s2b, fx: { orders: 30, trust: -25 }, say: "In the first test batch of 50, the warehouse finds 11 orders that now exist twice." }
+      s2b:
+        text: "Eleven duplicates from fifty messages. The warehouse manager is now on the call as well."
+        choices:
+          - { t: "Stop, cancel the 11, and split the messages by whether they carry an order number", to: s3, fx: { trust: 5 }, say: "Small test batches make mistakes cheap. 41,100 timeouts are safe to repeat. 6,100 are not." }
+          - { t: "Continue, and let the warehouse remove duplicates by hand", to: lost, fx: { trust: -50 }, say: "They stop counting at 700 and call your manager." }
+      s3:
+        text: "You have three groups: 41,100 safe to repeat, 6,100 old-feed orders without a number, and 800 with a currency the code does not know. The oldest messages expire in under a day. What is your plan?"
+        choices:
+          - { t: "Copy everything to storage. Replay the safe group at 30 a second. Match the old feed against the ERP first. Replay the 800 after the currency fix", to: win, fx: { orders: 95, trust: 25, erp: -5 }, say: "The copy removes the deadline. The safe group is done in 23 minutes. The other two follow the same day." }
+          - { t: "Replay the safe group at 30 a second, and look at the rest later this week", to: expired, fx: { orders: 70, trust: -15 }, say: "The safe group goes well. On Tuesday evening the oldest of the others pass 4 days and are deleted." }
+      win: { text: "You asked why, checked that repeating was safe, controlled the rate and removed the deadline. Before you leave, you add an alert for a non-empty dead-letter queue. That alert would have made this a Saturday problem with 50 messages.", end: win }
+      expired: { text: "Most orders are back, but some old-feed orders are gone, and nobody can list them. The retention clock had been running since the first send.", end: partial }
+      lost: { text: "A dead-letter queue mixes orders that failed, orders that succeeded and orders you do not understand. Treating them as one group cost more than the first outage.", end: fail }
+    why: "Group by reason, prove that a repeat is safe, remove the time limit, test a small batch, then replay at a controlled rate. And always count age from the first send."
+  - id: transcription-queue
+    type: design
+    title: A queue for jobs of one minute to three hours
+    level: 5
+    prompt: "A law firm uploads recordings to be transcribed. Most take a minute, some take three hours. Workers run on cheap machines that can disappear at any time. Build the job pipeline."
+    budget: 9
+    unit: engineering days
+    needs:
+      - A job on a machine that disappears starts again within 5 minutes
+      - A three-hour job is not started twice while it is healthy
+      - A corrupt file cannot use worker time forever
+      - The firm is billed once per recording, even if a job runs again
+      - After a bug fix, failed recordings can be run again without a new outage
+    parts:
+      - { id: heartbeat, name: 2-minute lease with heartbeat, cost: 2, note: Extended only while the job makes progress }
+      - { id: longlease, name: Fixed 4-hour lease, cost: 1, note: Longer than the longest job }
+      - { id: dlq, name: Dead-letter queue and alert, cost: 2, note: "After 4 receives, with the reason" }
+      - { id: once, name: Unique result and bill per id, cost: 3, note: "One transaction, keyed by recording" }
+      - { id: replay, name: Rate-limited replay tool, cost: 1, note: "Sample first, then the rest" }
+      - { id: fifo, name: FIFO queue, cost: 3, note: Strict order and 5-minute deduplication }
+      - { id: ackfirst, name: Ack on receive, cost: 1, note: No duplicate deliveries after a slow job }
+      - { id: bigger, name: Double the workers, cost: 4, note: Shorter waiting time }
+    checks:
+      - { label: A lost machine is noticed in 5 minutes, all: [heartbeat], none: [longlease, ackfirst], why: "A 4-hour lease hides the loss for up to 4 hours. Ack on receive means the job never comes back." }
+      - { label: A corrupt file stops being retried, all: [dlq], why: "Without a limit counted by the queue, one bad file crashes workers again and again." }
+      - { label: One bill per recording, all: [once], why: "A machine can disappear after billing and before the ack. FIFO deduplication covers repeated *sends* within 5 minutes, not repeated *processing* two hours later." }
+      - { label: Failed work can be run again safely, all: [dlq, replay], why: "The messages must be kept somewhere, and the replay must not flood the workers." }
+    model: [heartbeat, dlq, once, replay]
+    why: "The four parts cost 8. FIFO is the tempting one: its name suggests once-only processing, but its deduplication window is five minutes and it works on sends. Recordings do not need an order either."
+    hint: "Which part protects you when the same job is processed twice, two hours apart?"

@@ -1,0 +1,264 @@
+id: cloud-compute
+track: cloud
+title: VMs, containers, serverless and when each fails you
+minutes: 40
+hook: |
+  An insurer's document agent runs on functions. The demo with ten files was perfect. On launch morning 2,000 files arrive. The platform scales exactly as promised,
+  each function opens its own database connection, and PostgreSQL refuses connection number 501. **Nothing hit a CPU limit.** The compute scaled and everything behind it did not.
+predict:
+  q: |
+    A function runs one request at a time and lasts 8 seconds, almost all of it waiting for a model API. At 25 requests a second, how many copies are running, and what are you paying them to do?
+  a: |
+    `25 × 8 = 200` copies. You pay 200 environments to wait. A container that handles 80 requests at once would need three.
+    **How many requests share one instance** decides the bill more than any price list.
+layers:
+  child: |
+    You can own a kitchen, rent a cooking station, or order each dish when you are hungry. Your own kitchen does anything, but you clean it. Ordering is easy, but the first dish takes time, and ordering every meal all day gets expensive.
+  client: |
+    There are three ways to run your software. Full machines give the most control and the most upkeep. Containers are the everyday middle. Functions cost almost nothing when idle and suit work that comes in bursts. We choose for each part, so you neither pay for idle machines nor hit a limit on your busiest day.
+  engineer: |
+    Pick by five constraints: run length, concurrency per instance, start-up time, state and kernel needs, and how steady the load is. Then check what the scaling will overload: connection pools, model quotas and IP addresses. Every option moves the limit to a different place.
+diagram:
+  caption: Mixing compute types so that each part can fail safely
+  nodes:
+    - { id: user, label: Upload, sub: 2000 files at 09:00, x: 0, y: 1, kind: actor }
+    - { id: fn, label: Function, sub: validate and enqueue, x: 1, y: 1, kind: compute }
+    - { id: q, label: Queue, sub: absorbs the burst, x: 2, y: 1, kind: queue }
+    - { id: job, label: Container workers, sub: 20 files each at once, x: 3, y: 1, kind: compute }
+    - { id: pool, label: Connection pooler, x: 3, y: 3, kind: service }
+    - { id: db, label: PostgreSQL, sub: 500 connections, x: 4, y: 3, kind: store }
+    - { id: ckpt, label: Object storage, sub: files and checkpoints, x: 2, y: 3, kind: store }
+    - { id: llm, label: Model API, sub: has its own quota, x: 4, y: 1, kind: external }
+  edges:
+    - { from: user, to: fn }
+    - { from: fn, to: q }
+    - { from: q, to: job, label: worker pulls }
+    - { from: job, to: llm, label: capped calls }
+    - { from: job, to: ckpt, label: save progress, dashed: true }
+    - { from: job, to: pool }
+    - { from: pool, to: db }
+  steps:
+    - { focus: [user, fn], say: "Short, bursty and stateless work: a **function** is ideal. It checks the file and leaves." }
+    - { focus: [fn, q], say: "The queue turns a spike into a backlog. From here on, *you* choose the speed." }
+    - { focus: [q, job], say: "Long work goes to **containers**, which pull messages. Each one handles 20 files at a time, because most of the time is waiting." }
+    - { focus: [job, llm], say: "The limit that matters now is the model quota. The number of workers times 20 must stay below it." }
+    - { focus: [job, ckpt], say: "Any instance can vanish. Progress is saved after each step, so a retry continues instead of starting again." }
+    - { focus: [job, pool, db], say: "The pooler shares a few real connections between many workers. Scaling out no longer breaks the database." }
+sections:
+  - h: What you give up at each level
+    md: |
+      | | Virtual machine | Container service | Function |
+      |---|---|---|---|
+      | AWS | EC2 | ECS on Fargate | Lambda |
+      | Google Cloud | Compute Engine | Cloud Run | Cloud Run functions |
+      | Azure | Virtual Machines | Container Apps | Azure Functions |
+      | You patch | OS and everything above | Your image | Your code and libraries |
+      | Shares the host kernel | No, it has its own | Depends on the platform | Hidden from you |
+      | Fits | Kernel modules, licensed software, special hardware | Most services and workers | Events, glue, rare or bursty work |
+
+      A container is **not a small virtual machine**. It is a normal process with its own view of files, processes and network, plus resource limits. Containers on one host share its kernel, so a kernel bug crosses the wall. That is why platforms that run
+      code from strangers add another layer: AWS built Firecracker, a tiny virtual machine, for Lambda and Fargate, and Google created gVisor.
+  - h: Functions fail at the edges
+    md: |
+      Functions remove idle cost and server care. They fail you in five known ways:
+
+      1. **Duration.** AWS Lambda event functions allow 30 minutes since 19 November 2026 (before that, 15). Many blog posts still say 15. An HTTP-triggered Azure Function must *answer* within 230 seconds, whatever its own timeout is. Cloud Run allows 60 minutes per request.
+      2. **Cold start.** A new copy must load your code before its first request. A large Python image with an ML library can need seconds.
+      3. **One request per copy.** A Lambda event function handles one at a time. AWS added *Lambda Web Functions* in October 2026, which share an environment between up to 128 requests, so this is now a choice you make.
+      4. **Frozen after the answer.** An event function's environment stops when the handler returns. Background threads stop with it.
+      5. **It scales faster than your database.** Lambda can add 1,000 environments every 10 seconds per function, up to the account quota, which is 1,000 by default.
+    reveal:
+      q: You raise the Lambda concurrency quota from 1,000 to 10,000 to end throttling. What may fail next?
+      a: |
+        Whatever the functions share. Usually it is database connections, then a partner API or a model quota. Throttling was protecting them. Put a queue in front and set a maximum concurrency **on purpose**, at the level the dependency can take.
+  - h: Containers fail in the middle
+    md: |
+      A container that serves many requests at once is efficient when requests **wait**, and dangerous when they **compute**.
+
+      Suppose Cloud Run sends up to 80 requests to one instance (80 is the default in the console). If your app is a single Python process and each request burns 150 ms of CPU, the instance finishes about seven a second. The rest queue *inside* your
+      process, where no dashboard shows them. CPU looks low, because one busy core out of four reads as 25 percent.
+
+      The rule: set concurrency from the work. Waiting on a model or a database: tens or hundreds per instance. Burning CPU: about one per core, with one worker process per core.
+
+      Memory fails differently from CPU. A container above its CPU limit gets **slower**. Above its memory limit it is **killed**, with exit code 137.
+  - h: Virtual machines fail slowly
+    md: |
+      VMs take minutes to appear, and their capacity is bought in lumps. The common failures are human: unpatched systems, hand-made changes that nobody can repeat, and a scaling group that adds servers five minutes after the peak.
+
+      They are still right for kernel modules, vendor appliances, licensed databases, pinned CPU cores, or steady heavy load where a committed price wins.
+
+      **Spot** capacity (AWS and Google Cloud Spot VMs, Azure Spot) is cheap because it can be taken back: about two minutes of warning on AWS and about 30 seconds on the other two. Use it for work that saves checkpoints, never for the only copy of anything.
+  - h: Choosing in one minute
+    md: |
+      Ask in this order, and stop at the first clear answer.
+
+      1. Does it need a special kernel, driver or licence? **VM.**
+      2. Is it rare or bursty, short, and triggered by an event? **Function.**
+      3. Otherwise: **container service.** Use one shared instance for many waiting requests.
+      4. Do you run dozens of services and need operators, custom scheduling or GPU sharing? Now **Kubernetes** may earn its cost.
+
+      Then ask the question that separates seniors: *when this scales ten times in a minute, what breaks behind it?*
+real:
+  name: Prime Video's monitoring service, 2023
+  md: |
+    Prime Video checks streams for frozen video and lost sync. The first version used AWS Step Functions to drive Lambda detectors, and passed video frames through S3. The team wrote that it hit a hard limit at about **5 percent of the expected load**. The workflow made several state
+    transitions for every second of every stream, and each was billed, as was each S3 call. They moved the detectors into one process on ECS, passing frames in memory, and reported a cost reduction of **over 90 percent**.
+    The lesson is not "serverless is bad". The components exchanged large data many times a second, so splitting them made the network the main cost. It was also one service, not the whole of Prime Video.
+numbers:
+  - { n: 30 min, what: "Lambda event function limit since 19 November 2026; it was 15 minutes" }
+  - { n: 60 min, what: "longest Cloud Run request timeout (default 5 minutes)" }
+  - { n: 230 s, what: "longest wait for an HTTP response from Azure Functions" }
+  - { n: "1,000", what: "default Lambda concurrency per account and region, and environments added per function every 10 seconds" }
+  - { n: 2 min / 30 s, what: "warning before spot capacity is taken: AWS / Google Cloud and Azure" }
+say: |
+  "I choose compute per component, not per company. Rare, short, event-driven work goes to functions. Most services and workers go to a managed container service. I use virtual machines when I need the kernel, a licence or special hardware.
+  Then I calculate concurrency: arrival rate times duration. If requests mostly wait on a model, I want many per instance, because paying one environment per waiting request is expensive. If they burn CPU, I want about one per core. Finally I ask what scaling will break
+  behind it. Usually it is database connections or a model quota, so I put a queue in front, cap the concurrency on purpose and use a connection pooler. And I check the current limits, because Lambda's went from 15 to 30 minutes only last month."
+traps:
+  - "Quoting \"Lambda has a 15 minute limit\" from memory. It changed in November 2026. Say which limit you mean and that you would check it."
+  - "Saying containers are as isolated as virtual machines. They share a kernel unless the platform adds a layer."
+  - "Fixing cold starts with a ping every five minutes. One warm copy does not help when 50 requests arrive together. Use minimum instances or provisioned concurrency."
+  - "Choosing Kubernetes for three services and two engineers."
+cards:
+  - { q: "How do you compute the concurrency that a service needs?", a: "Arrival rate × average duration (Little's law). 25 a second × 8 s = 200." }
+  - { q: "CPU limit or memory limit exceeded: what happens to a container?", a: "CPU: it is throttled and gets slower. Memory: it is killed (exit code 137)." }
+  - { q: "Why does background work after a Lambda response get lost?", a: "The environment is frozen when the handler returns. It may continue on the next call, or never." }
+  - { q: "How many requests per instance for CPU-heavy work?", a: "About one per core, with a worker process per core." }
+  - { q: "Why do functions exhaust a database?", a: "Each concurrent copy holds its own connection. Use a pooler and cap the concurrency." }
+  - { q: "What did Prime Video's 2023 rewrite really show?", a: "Components that exchange large data many times a second belong in one process." }
+links:
+  - { t: "AWS Lambda quotas", u: "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html" }
+  - { t: "Cloud Run: maximum concurrent requests", u: "https://docs.cloud.google.com/run/docs/about-concurrency" }
+  - { t: "Azure Functions scale and hosting", u: "https://learn.microsoft.com/en-us/azure/azure-functions/functions-scale" }
+games:
+  - id: place-the-workload
+    type: sort
+    title: Where does it run?
+    level: 3
+    prompt: "Choose the option with the **least operating work and idle cost** that still meets every stated need."
+    buckets: [Function, Managed containers, Virtual machine]
+    items:
+      - { t: "Make a thumbnail when an image is uploaded. Two seconds each, 300 a day, all at random times", b: 0, why: "Short, rare and triggered by an event." }
+      - { t: "Chat API with 400 open token streams at any hour, each mostly waiting on a model", b: 1, why: "Many waiting requests can share one instance." }
+      - { t: "A vendor's fraud engine, delivered only as a disk image with its own kernel module", b: 2, why: "You need the kernel, so you need a machine." }
+      - { t: "Partner webhook, 50 calls a day. Check the signature and put a message on a queue", b: 0, why: "Idle 99.9 percent of the time, with trivial work." }
+      - { t: "Nightly three-hour report from an existing Docker image, on ordinary CPU", b: 1, why: "Too long for a function, and nothing needs a machine. Run it as a container job." }
+      - { t: "Order gateway for a trading firm: pinned cores and a network driver that bypasses the kernel", b: 2, why: "It needs control of the cores and the network card." }
+      - { t: "Stateless REST API, 600 requests a second, day and night", b: 1, why: "Steady load keeps shared instances busy. There is no idle time for a function to save." }
+      - { t: "Multiplayer rooms over WebSocket: thousands of open connections, sessions of three hours that must not be cut", b: 1, why: "Too long for a function. Check the platform too: Fargate has no request limit, while Cloud Run closes a request after 60 minutes." }
+      - { t: "When a customer row changes, call one API to update the CRM. 200 changes a day", b: 0, why: "Event glue is what functions do best." }
+    why: "Start from the need that removes options (kernel, duration), then look at the load shape. Preference comes last."
+  - id: after-the-response
+    type: bug
+    title: The audit trail with holes
+    level: 4
+    lang: python
+    prompt: |
+      This AWS Lambda event function answers quickly and saves every order. In quiet hours, many audit events arrive minutes late or never. In busy hours nearly all of them arrive. Which line causes the loss?
+    code: |
+      pool = ThreadPoolExecutor(max_workers=4)
+      db = connect(os.environ["DB_HOST"])
+
+      def handler(event, context):
+          order = json.loads(event["body"])
+          with db.transaction():
+              db.insert("orders", order)
+          pool.submit(send_audit_event, order)
+          return {"statusCode": 201, "body": json.dumps({"id": order["id"]})}
+    bug: "    pool.submit(send_audit_event, order)"
+    fix: |
+      Make the event durable **before** you return. Write it in the same transaction, and let another worker send it (the outbox pattern):
+      ```python
+      with db.transaction():
+          db.insert("orders", order)
+          db.insert("outbox", {"type": "order_created", "payload": order})
+      ```
+    why: |
+      When the handler returns, Lambda freezes the environment, with the thread half-way through its network call. If another request comes soon, the environment wakes up and the thread continues, so busy hours look healthy.
+      In quiet hours it stays frozen until the connection has timed out, or the environment is destroyed. Creating the connection outside the handler is correct: it is reused by later calls. Cloud Run with request-based billing has the same trap.
+    hint: Why would more traffic make the problem smaller?
+  - id: paying-to-wait
+    type: estimate
+    title: What does waiting cost?
+    level: 4
+    prompt: |
+      A summary endpoint gets a steady 25 requests a second. Each one runs for 8 seconds, almost entirely waiting for a model API. It is a function with 1 GB of memory that handles one request at a time, at
+      $0.0000166667 per GB-second. Ignore the request fee. What is the compute bill for a 30-day month?
+    calc: "25*8*1*30*86400*0.0000166667"
+    answer: 8640
+    unit: dollars
+    within: 1.15
+    steps:
+      - "Copies running at any moment: `25 × 8 = 200`, each with 1 GB."
+      - "Seconds in 30 days: `30 × 86,400 = 2,592,000`."
+      - "GB-seconds: `200 × 2,592,000 = 518.4 million`."
+      - "`518.4 million × $0.0000166667 = $8,640`."
+    why: "Containers that share 80 waiting requests need three instances. On Fargate, one with 1 vCPU and 2 GB costs about $36 a month at the US East list price. The price per second is not the problem. One request per environment is. Platforms that bill only active CPU, such as Lambda Web Functions, exist for exactly this case."
+  - id: scale-wall
+    type: trace
+    title: The spike and the three walls
+    level: 5
+    prompt: "A Lambda event function meets a sudden spike. Work out which wall it hits first, second and third."
+    setup: |
+      - Traffic jumps from 0 to **2,000 requests a second** and stays there. Each request takes **2 seconds**.
+      - The function can add **1,000 environments every 10 seconds**, with the first 1,000 available at once. Start-up time is zero.
+      - The account quota has been raised to 6,000.
+      - Each environment holds one connection. PostgreSQL accepts **500**.
+    steps:
+      - { q: "How many environments does this traffic need?", a: ["4000", "4,000"], why: "2,000 × 2 seconds = 4,000 in progress. Below the quota of 6,000, so the quota is not the wall." }
+      - { q: "With the first 1,000 environments, how many requests a second can be served?", a: ["500"], why: "Each environment finishes one request every 2 seconds. The other 1,500 a second are throttled." }
+      - { q: "How many seconds after the start are 4,000 environments available?", a: ["30"], why: "1,000 at 0 s, 2,000 at 10 s, 3,000 at 20 s, 4,000 at 30 s." }
+      - { q: "At 4,000 environments, how many cannot get a database connection?", a: ["3500", "3,500"], why: "4,000 want one and 500 exist. In fact the database refuses connections from the first second." }
+      - { q: "As a quick fix you cap the function at 400 concurrent environments. How many requests a second can it serve?", a: ["200"], why: "400 ÷ 2 seconds. The database is safe and 1,800 requests a second need a queue, or a polite error." }
+      - { q: "The database time per request is only 20 ms of the 2 seconds. What lets all 4,000 environments work with the 500 connections?", a: ["A pooler in transaction mode"], options: ["A pooler in transaction mode", "Raising max_connections to 4,000", "More memory per function", "A second NAT gateway"], why: "2,000 × 0.02 = 40 connections busy on average. A pooler such as RDS Proxy or PgBouncer lends a connection only while it is used." }
+    why: "Scaling limits come in layers: rate of growth, quota, then the shared dependency. Calculating **busy** connections instead of **open** ones shows that the database was never too small."
+  - id: gil-wall
+    type: choice
+    title: "Slow at 26 percent CPU"
+    level: 5
+    prompt: |
+      A pricing API runs on Cloud Run: 4 vCPU per instance, maximum concurrency 80, at most 100 instances, 12 running. Each request does 150 ms of pure Python calculation. After launch, p95 latency went from 0.2 to 9 seconds.
+      Each instance shows about 60 requests in progress and 26 percent CPU. The container starts one Python process. What fixes it?
+    code: |
+      CMD ["uvicorn", "app:api", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+    lang: dockerfile
+    options:
+      - { t: "Run 4 worker processes and lower the maximum concurrency to about 4 to 8", ok: true, why: "Four processes use four cores, and the low limit makes the platform add instances instead of queueing inside one." }
+      - { t: "Raise the maximum number of instances from 100 to 500", why: "Only 12 are running. The ceiling is not the reason that more do not start." }
+      - { t: "Give each instance 8 vCPU so that it calculates faster", why: "One Python process with the usual global lock runs this code on one core at a time. You would see 13 percent CPU." }
+      - { t: "Change the handlers to `async def` so that they do not block", why: "Async helps while waiting. This code calculates, so it would block the event loop, and even health checks would wait." }
+      - { t: "Raise the maximum concurrency to 200 to use the free CPU", why: "The CPU is not free, it is unreachable. More requests would wait in the same line." }
+    why: "26 percent of four cores is about one full core. 60 requests in line × 150 ms = 9 seconds, exactly the p95. When latency equals *queue length × service time*, look for the hidden queue."
+    hint: "What is 100 ÷ 4? Then multiply 60 by 0.15."
+  - id: nine-oclock-agent
+    type: design
+    title: The document agent at 09:00
+    level: 5
+    prompt: |
+      A client uploads 200 case files at 09:00 each weekday, and almost nothing after that. An agent works on each file for 20 to **75 minutes**, mostly waiting on a model API. Your model contract allows 40 calls in progress at once. Build it.
+    budget: 12
+    unit: complexity points
+    needs:
+      - Confirm each upload within one second
+      - Support a single run of 75 minutes
+      - Lose at most five minutes of work if an instance dies
+      - Cost close to nothing at night
+      - Never exceed 40 model calls in progress
+    parts:
+      - { id: intake, name: Function for uploads, cost: 1, note: Validates and enqueues }
+      - { id: queue, name: Durable queue, cost: 2, note: Holds the backlog }
+      - { id: jobs, name: Container workers that scale to zero, cost: 3, note: Any run length }
+      - { id: longfn, name: Function per file, cost: 1, note: Up to 30 minutes per run on AWS }
+      - { id: vms, name: VM pool sized for 09:00, cost: 5, note: Always ready }
+      - { id: ckpt, name: Checkpoint after each agent step, cost: 2, note: Saved to object storage }
+      - { id: cap, name: Shared limit on model calls, cost: 1, note: One counter for all workers }
+      - { id: api, name: Hosted model API, cost: 2, note: Pay per token }
+      - { id: gpu, name: Own GPU nodes, cost: 7, note: Run an open model yourself }
+    checks:
+      - { label: Uploads confirm at once, all: [intake, queue], why: "Accept, store, answer. The work happens later." }
+      - { label: A 75-minute run can finish, any: [jobs, vms], none: [longfn], why: "One function run stops at 30 minutes on AWS. You could chain runs, but then you are building a workflow engine to avoid a container." }
+      - { label: A crash costs under five minutes, all: [ckpt, queue], why: "The queue delivers the file again, and the checkpoint tells the next worker where to continue." }
+      - { label: Nights are almost free, none: [vms, gpu], why: "Both sit idle for most of the day at full price." }
+      - { label: At most 40 model calls, all: [cap, api], why: "Autoscaling sees a queue of 200 and starts many workers. Without a shared limit, they turn the quota into a storm of retries." }
+    model: [intake, queue, jobs, ckpt, cap, api]
+    why: "That costs 11. The function per file is cheap and wins every demo, because demo files take ten minutes. Always design for the longest run, not for the average."

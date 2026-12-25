@@ -1,0 +1,263 @@
+id: sd-estimation
+track: system-design
+title: Back-of-envelope numbers that decide architectures
+minutes: 35
+hook: |
+  A client wants to track 500,000 delivery vans. Their team has priced a 40-node streaming platform. You ask how often each van reports. "Every five
+  minutes." That is **1,700 small writes a second**, which one ordinary database can take. Then someone says the plan is to move to every
+  second. Now it is 500,000 a second, and the cheap answer is wrong. Thirty seconds of arithmetic decided both architectures.
+predict:
+  q: |
+    A service gets 1,000 requests a second. Each request holds a database connection for 50 milliseconds. Roughly how many connections
+    are busy at any moment? What happens to that number if the database slows down to 500 milliseconds?
+  a: |
+    About **50**, because `1,000 × 0.05 = 50`. If the database becomes ten times slower, you need **500** connections for the same traffic.
+    This is Little's law: *items inside = arrival rate × time inside*. It explains why a slow dependency empties connection pools even though
+    traffic did not change.
+layers:
+  child: |
+    How much pizza for the party? You do not count every bite. Ten children, three slices each, eight slices in a pizza: about four
+    pizzas. You could be wrong by one, but you know that you do not need forty.
+  client: |
+    Before we choose technology, we do a one-page sum: how many users, how often, how much data, how long we keep it. It is accurate to
+    within a factor of two or so. That is enough to tell whether you need one server or a hundred, and where the bill will come from.
+  engineer: |
+    Reduce the problem to peak reads and writes per second, bytes per second, bytes stored and items in flight. Compare each with what one machine
+    can do. A result ten times under the limit means keep it simple. Ten times over means partition. Within a factor of three
+    means measure before you decide.
+diagram:
+  caption: From one product fact to one architectural decision
+  nodes:
+    - { id: fact, label: Product facts, sub: "users, actions, bytes", x: 0, y: 1, kind: actor }
+    - { id: avg, label: Average per second, sub: divide by 86400, x: 1, y: 1, kind: compute }
+    - { id: peak, label: Peak per second, sub: 2x to 10x average, x: 2, y: 1, kind: compute }
+    - { id: bw, label: Bandwidth, sub: rate x bytes, x: 3, y: 0, kind: compute }
+    - { id: flight, label: Work in flight, sub: rate x duration, x: 3, y: 1, kind: compute }
+    - { id: disk, label: Stored bytes, sub: rate x keep time x copies, x: 3, y: 2, kind: store }
+    - { id: dec, label: Decision, sub: "simple, split or measure", x: 4, y: 1, kind: service }
+  edges:
+    - { from: fact, to: avg }
+    - { from: avg, to: peak, label: x peak factor }
+    - { from: peak, to: bw }
+    - { from: peak, to: flight }
+    - { from: avg, to: disk, dashed: true }
+    - { from: bw, to: dec }
+    - { from: flight, to: dec }
+    - { from: disk, to: dec }
+  steps:
+    - { focus: [fact], say: "Start from things a product manager can confirm: daily users, actions per user, bytes per action, how long you keep them." }
+    - { focus: [avg], say: "A day has 86,400 seconds. Round it to 100,000. **One million a day is about 12 a second.**" }
+    - { focus: [peak], say: "People sleep, and sales start at noon. Size servers for the peak, and say which factor you assumed." }
+    - { focus: [bw, flight], say: "Peak rate gives bandwidth and work in flight. These two size network links, threads and connection pools." }
+    - { focus: [avg, disk], say: "Storage follows the **average**, not the peak. Multiply by retention and by the number of copies." }
+    - { focus: [dec], say: "Compare with one machine. Say the decision out loud: \"This fits on one primary, so I will not shard.\"" }
+sections:
+  - h: The four numbers, and the question each one answers
+    md: |
+      | Number | Formula | What it decides |
+      |---|---|---|
+      | Peak rate | daily actions / 86,400 × peak factor | How many servers, and whether to partition writes |
+      | Bandwidth | peak rate × bytes | CDN or not, compress or not |
+      | Work in flight | rate × duration | Threads, connection pools, GPU slots |
+      | Stored bytes | daily bytes × days kept × copies | Which store, and how old data is moved out |
+
+      Use round numbers. `86,400 ≈ 100,000` makes you about 15 percent low, and nobody chooses an architecture on 15 percent. Keep the units
+      visible, though. Most wrong estimates are unit mistakes: **bits against bytes** (a factor of 8), milliseconds against
+      seconds (a factor of 1,000), or average against peak.
+  - h: Rough limits worth carrying in your head
+    md: |
+      These are orders of magnitude for planning, not promises. Hardware, record size and query shape can move them by ten times.
+
+      | Thing | Rough figure |
+      |---|---|
+      | Read from memory | 100 nanoseconds |
+      | Random read from a local SSD | 100 microseconds |
+      | Round trip inside one data centre | 0.5 milliseconds |
+      | Round trip between California and Europe | 150 milliseconds |
+      | One relational primary | thousands of small write transactions a second, tens of thousands of indexed reads |
+      | One Redis node | around 100,000 simple operations a second |
+      | A 10 Gbit/s network link | 1.25 gigabytes a second at most |
+
+      The ratios matter more than the values. An SSD read is about 1,000 memory reads. One ocean crossing costs 300 round trips inside a data centre. So a
+      page that makes ten calls in sequence is fine at home and takes 1.5 seconds across an ocean. The fix there is not a faster
+      server. It is fewer round trips, or moving the data closer.
+    reveal:
+      q: One DynamoDB partition is designed for 1,000 write units a second, each up to 1 KB. Your table has plenty of spare capacity, but one customer writes 4,000 small items a second under one partition key. What happens?
+      a: |
+        That key is throttled, at least at first. DynamoDB can sometimes split a busy key range, but it cannot split one item, and it does not help when new items always land at the end of the range. A table's capacity is a total, but an estimate must also be made for the **busiest single key**. The fix is to spread the customer
+        over several keys, for example `customer#0` to `customer#7`, and read them all back when needed. Always do the sum twice: once for the whole
+        system and once for its hottest piece.
+  - h: Little's law and the cliff at 80 percent
+    md: |
+      **Items inside = arrival rate × time inside.** It holds for any stable system, whatever the distribution of arrivals. Use it for connections, threads,
+      queue length and people in a waiting room.
+
+      It also gives capacity. Eight workers that take 100 ms per job can finish `8 / 0.1 = 80` jobs a second. At 70 a second, the
+      system is 88 percent busy. That sounds efficient, but arrivals are uneven, and waiting time grows sharply near full use. In the simplest queue
+      model with one server, average time in the system is `service time / (1 − utilisation)`:
+
+      | Utilisation | Time in system, for a 100 ms job |
+      |---|---|
+      | 50% | 200 ms |
+      | 80% | 500 ms |
+      | 90% | 1,000 ms |
+      | 95% | 2,000 ms |
+
+      A pool of workers is kinder than this table, but it bends the same way. This is why people plan for 50 to 70 percent at peak. The rest
+      absorbs bursts, deploys and the loss of a machine.
+  - h: Averages lie when you fan out
+    md: |
+      Suppose 1 percent of calls to a backend are slow. If a page needs one call, 1 percent of pages are slow. If a page calls 100 backends in parallel and waits for
+      them all, the share of slow pages is `1 − 0.99^100`, which is **63 percent**. Dean and Barroso use this example in *The Tail at Scale*. So when you
+      estimate latency, count how many things you wait for, and use the tail rather than the mean.
+  - h: Turn the number into a decision
+    md: |
+      An estimate is finished when it has changed or confirmed something. Say it in three parts: assumption, result, consequence.
+
+      > "I assume one reading every five seconds from 500,000 vans. That is 100,000 writes a second. One primary will not take that, so I
+      > partition by van id. Van id is also how we read the data, so each query touches one partition."
+
+      If the result sits near a limit, do not pretend. "This is within a factor of two of one machine. I would load-test it before I
+      accept the cost of sharding." That sentence shows seniority, because it knows the error bars of its own sum.
+real:
+  name: Stack Overflow in 2016
+  md: |
+    Nick Craver published Stack Overflow's figures for 9 February 2016: 209,420,973 HTTP requests to the load balancer, of which 66,294,789 were page
+    loads. Divide by 86,400 and you get about **2,400 requests and 770 page loads a second** on average. That is one of the
+    most visited sites for programmers. The same post describes a small, fixed set of web servers that the company ran itself, with SQL Server, Redis and Elasticsearch behind them.
+    "200 million a day" sounds like a hyperscale problem. Per second, it is not.
+numbers:
+  - { n: 1M/day ≈ 12/s, what: the conversion you will use most }
+  - { n: "86,400 ≈ 10^5", what: seconds in a day }
+  - { n: L = λ × W, what: "Little's law: items inside = arrival rate × time inside" }
+  - { n: "63%", what: "pages with at least one slow call, when each waits for 100 calls that are slow 1% of the time" }
+  - { n: ÷ 8, what: gigabits to gigabytes }
+  - { n: "31.5M", what: "seconds in a year. 1 KB a second is about 32 GB a year" }
+say: |
+  "Let me see what the numbers decide. 300 million messages a day is about 3,500 a second, and I will assume a peak of three times that, so roughly 10,000 writes
+  a second. At 1 KB each that is 300 gigabytes a day, or about 100 terabytes a year before replication. The write rate is at the edge
+  of one primary, but the storage is clearly past it. So storage forces me to partition, not throughput. That matters because it lets me partition by conversation
+  and move old months to cheaper storage. My sums are good to about a factor of two, and the conclusion holds even if I am wrong by three."
+traps:
+  - "Sizing servers with the daily average. Lunch hour does not care about your average."
+  - "Sizing storage with the peak. Data accumulates at the average rate."
+  - "Mixing gigabits and gigabytes. A 10 Gbit/s link moves 1.25 GB a second, not 10."
+  - "Working to three digits. It wastes time and hides that the inputs are guesses."
+  - "Estimating the total and forgetting the hottest key, tenant or partition."
+cards:
+  - { q: "One million actions a day is how many a second?", a: "About 12 on average. Multiply by a peak factor for servers." }
+  - { q: "State Little's law and one use.", a: "Items inside = arrival rate × time inside. 1,000 requests a second × 50 ms = 50 busy connections." }
+  - { q: "Peak or average: which one sizes storage?", a: "The average. The peak sizes servers, bandwidth and pools." }
+  - { q: "Why plan for 50-70% utilisation?", a: "Waiting time rises like 1 / (1 − utilisation), and you need room for bursts and lost machines." }
+  - { q: "A page waits for 100 calls, each slow 1% of the time. How many pages are slow?", a: "About 63%: 1 − 0.99^100." }
+  - { q: "Which second estimate do people forget?", a: "The hottest single key, tenant or partition, not only the total." }
+links:
+  - { t: "The Tail at Scale (Dean and Barroso)", u: "https://www.andrew.cmu.edu/user/gaurij/18-847F-Readings/tail_at_scale.pdf" }
+  - { t: "Stack Overflow: The Architecture, 2016 Edition", u: "https://stackoverflow.blog/2016/02/17/stack-overflow-the-architecture-2016-edition/" }
+games:
+  - id: van-storage
+    type: estimate
+    title: Size the van history
+    level: 4
+    prompt: |
+      500,000 vans each send one reading every **5 seconds**, all day. A stored reading is **200 bytes**. You keep **90 days** and store
+      **3 copies**. How many terabytes is that? Use 1 TB = 10^12 bytes and ignore compression.
+    calc: "500000/5*200*86400*90*3/1e12"
+    answer: 466.56
+    unit: TB
+    within: 1.3
+    steps:
+      - "Rate: `500,000 / 5 = 100,000` readings a second."
+      - "Bytes: `100,000 × 200 B = 20 MB` a second."
+      - "Per day: `20 MB × 86,400 = 1.73 TB`."
+      - "Kept: `1.73 × 90 × 3 = 467 TB`."
+    why: "Now challenge the inputs. Repeated readings from the same van compress very well in a column format, and few people need five-second detail after a week. Keeping one point a minute after 7 days cuts the raw volume by about 85 percent. The biggest saving is usually a retention question for the client."
+  - id: pool-leak
+    type: estimate
+    title: The connection pool that ran out
+    level: 4
+    prompt: |
+      An API serves **1,800 requests a second**. Each request takes a database connection, runs **two queries of 15 ms** one after the other, then calls a
+      partner API that takes **120 ms**, and only then returns the connection. You change it to return the connection before the partner call.
+      On average, how many **fewer** connections are busy?
+    calc: "1800*0.12"
+    answer: 216
+    unit: connections
+    within: 1.15
+    steps:
+      - "Before: held for `15 + 15 + 120 = 150 ms`, so `1,800 × 0.150 = 270` busy."
+      - "After: held for `30 ms`, so `1,800 × 0.030 = 54` busy."
+      - "Difference: `270 − 54 = 216`."
+    why: "Most of the pool was waiting for a partner, not for the database. Raising the pool limit would hide this until the partner slows to 2 seconds, when you would need more than 3,600 connections. Hold scarce things for the shortest time."
+    hint: "Little's law: which duration changes?"
+  - id: one-machine-or-not
+    type: sort
+    title: One primary, more readers, or partitions?
+    level: 5
+    prompt: |
+      Assume that one primary database comfortably handles **5,000 small writes a second, 20,000 indexed reads a second and 5 TB**. Do the sum for each workload and pick the smallest
+      change that is enough. Unless stated, the other two dimensions are small.
+    buckets: [One primary is enough, Add read capacity, Partition the data]
+    items:
+      - { t: "40 million orders a day, 1 KB each, kept 30 days, peak 5× average", b: 0, why: "About 460 writes a second, 2,300 at peak, and 1.2 TB. It sounds big and is not." }
+      - { t: "10 million daily users open 100 product pages each, peak 3×, 20 GB of data", b: 1, why: "A billion reads a day is 11,600 a second, 35,000 at peak. The writes and data are small, so caches or replicas are enough." }
+      - { t: "2 million devices each report every 30 seconds", b: 2, why: "67,000 writes a second. Replicas do not help, because every replica must apply every write." }
+      - { t: "5 million documents a day, 2 KB each, kept for 5 years", b: 2, why: "Only 58 writes a second, but 10 GB a day becomes 18 TB. Storage forces the split, not speed." }
+      - { t: "1 million users make 20 reads and 1 write a day, peak 10×", b: 0, why: "About 2,300 reads and 120 writes a second at peak." }
+      - { t: "60 million users sync 12 times a day with one read each, peak 5×, 200 GB of data", b: 1, why: "8,300 reads a second on average and 42,000 at peak, with little data. Add readers." }
+      - { t: "300 million chat messages a day, peak 3×, kept 7 days, 200 bytes each", b: 2, why: "10,400 writes a second at peak is twice the write limit, although the data is only 420 GB." }
+    why: "Check all three limits every time: reads, writes and size. Replicas and caches only move reads. Writes and size need a split, or less data."
+  - id: photo-chain
+    type: trace
+    title: Follow the photos to the bill
+    level: 5
+    prompt: "Walk the chain of numbers for a photo app. Each step feeds the next. Choose the closest value."
+    setup: |
+      - 20 million daily users, each **views 50 photos** a day at 200 KB each
+      - Each user **uploads 0.2 photos** a day at 3 MB each
+      - Peak is **3×** the average. 1 KB = 1,000 bytes
+      - A web server has a 10 Gbit/s link, and you plan to use at most half of it
+      - CDN delivery costs $0.02 per GB. Storage costs $0.023 per GB per month (made-up round prices)
+    steps:
+      - { q: "Average photo views per second?", a: ["12,000"], options: ["1,200", "12,000", "120,000", "1,000,000"], why: "`20M × 50 = 1 billion` a day. Divide by 86,400: about 11,600." }
+      - { q: "Peak outgoing bandwidth?", a: ["56 Gbit/s"], options: ["7 Gbit/s", "19 Gbit/s", "56 Gbit/s", "560 Gbit/s"], why: "`11,600 × 3 × 200 KB = 6.9 GB/s`. Times 8 is about 56 Gbit/s. The answer 7 comes from forgetting bytes to bits, and 19 from forgetting the peak." }
+      - { q: "Without a CDN, how many servers do you need for bandwidth alone?", a: ["12"], options: ["2", "6", "12", "56"], why: "Each server gives 5 usable Gbit/s, and `56 / 5 = 11.2`. Six would mean links at 93 percent, with no room to lose one." }
+      - { q: "A CDN now answers 95% of the bytes. Peak bandwidth at your own servers?", a: ["2.8 Gbit/s"], options: ["0.28 Gbit/s", "2.8 Gbit/s", "28 Gbit/s", "53 Gbit/s"], why: "Only 5 percent of 56 remains. One server could carry it, and two give you safety." }
+      - { q: "New photo storage per day, one copy?", a: ["12 TB"], options: ["1.2 TB", "12 TB", "36 TB", "200 TB"], why: "`20M × 0.2 × 3 MB = 12 TB`. The peak factor does not apply, because storage grows with the average." }
+      - { q: "In the first 30 days, roughly what does CDN delivery cost?", a: ["$120,000"], options: ["$1,200", "$12,000", "$120,000", "$1.2 million"], why: "`1 billion × 200 KB = 200 TB` a day, or 6 million GB in 30 days. Storage added in that month costs at most about $8,300." }
+    why: "Servers were never the problem. Delivery is the bill, so the best engineering move is smaller images: better formats and the right size for each screen. A 30 percent cut saves about $36,000 a month."
+  - id: overloaded-workers
+    type: choice
+    title: Twenty-five percent more traffic
+    level: 4
+    prompt: |
+      Eight workers take jobs from a queue. Each job takes 100 ms. At 70 jobs a second everything is calm, and the queue is nearly empty. A campaign raises traffic by 25 percent and
+      holds it there for 10 minutes. What do you predict?
+    options:
+      - { t: "The queue grows for the whole 10 minutes, to about 4,500 jobs, and new jobs then wait almost a minute", ok: true, why: "87.5 arrive and at most 80 finish. The gap of 7.5 a second for 600 seconds is 4,500 jobs, and `4,500 / 80 = 56` seconds of waiting." }
+      - { t: "Waiting time rises by about 25 percent, because the load on the workers rises by the same proportion", why: "Waiting time is not proportional to load. Above capacity it does not settle at any value while the overload lasts." }
+      - { t: "Waits get longer and then level off, because the queue smooths the extra load across the workers", why: "A queue smooths a short burst that is followed by a quiet period. Here arrivals stay above capacity, so it never catches up." }
+      - { t: "Little changes, because the workers were 88 percent busy and still had 12 percent of headroom left", why: "12 percent of the capacity is not enough for a 25 percent rise. It covers about 80 jobs a second, and 87.5 arrive." }
+    why: "Compare the arrival rate with capacity first: `workers / job time`. Below it, waits are short but rise steeply near the limit. Above it, the backlog grows by the difference each second. It also takes time to drain: back at 70 a second, 4,500 jobs need 450 seconds."
+  - id: averaged-p99
+    type: output
+    title: The dashboard that averages p99
+    level: 4
+    lang: python
+    prompt: |
+      Server A took 10,000 requests and server B took 100. The dashboard shows the **average of the two p99 values**. The script prints that figure, then the real p99 of all requests. What does it print?
+    code: |
+      def p99(times):
+          ordered = sorted(times)
+          rank = (len(ordered) * 99 + 99) // 100   # rounded up
+          return ordered[rank - 1]
+
+      a = [20] * 9950 + [800] * 50
+      b = [20] * 80 + [800] * 20
+
+      print((p99(a) + p99(b)) // 2, p99(a + b))
+    answer: "410 20"
+    why: |
+      In A, only 0.5 percent of requests are slow, so its p99 is 20. In B, 20 percent are slow, so its p99 is 800. The average is 410, a time that no request ever took. Over all 10,100 requests, 70 are slow (0.7 percent), so the true p99 is 20.
+      Percentiles cannot be averaged, because the average ignores how many requests each server had. Combine histograms instead. And note what *both* numbers hide: one server is badly ill. Look per server as well.
+    hint: "What share of each server's requests is slow: more or less than 1 percent?"

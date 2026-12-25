@@ -1,0 +1,306 @@
+id: story-harness
+track: storytelling
+title: Telling the story of your multi-agent harness
+minutes: 35
+hook: |
+  You say, "I built a multi-agent harness with Claude." The interviewer has heard this sentence three times this week. She
+  asks, "So you wrote a prompt that starts other prompts?" You have a good answer and about ten seconds to begin it. **If you
+  answer with the number of agents, you lose her. If you answer with how you caught them being wrong, you win the round.**
+predict:
+  q: |
+    A worker agent finishes a task and reports, "Done, all tests pass." Before reading on: name three ways in which this report can
+    be false although the agent is not broken.
+  a: |
+    It ran the tests before its last edit. It ran only some of the tests, or changed a test so that it passes. Or it never ran them
+    and wrote the sentence that usually ends such a task. The words are generated text, not evidence. This is why your story needs a
+    check that runs **outside** the worker.
+layers:
+  child: |
+    You ask four friends to help paint a fence. You give each friend their own part, so nobody bumps into anybody. Then you walk along
+    the fence and look, because "I finished!" is not the same as a painted fence.
+  client: |
+    We split a large job into small, separate pieces and let several AI workers do them side by side. No piece is accepted because a
+    worker says it is finished. It must pass checks that we agreed on in advance, and a person makes the final decisions.
+  engineer: |
+    Present it as a control system. There is a contract for each task, isolated state for each worker, a deterministic gate wherever one
+    is possible, bounded retries that receive the gate's errors, and an escalation path. Then name the failure modes and the cost, and say when one
+    agent would have been better.
+diagram:
+  caption: The harness, drawn in under a minute
+  nodes:
+    - { id: you, label: You, sub: goal and decisions, x: 0, y: 1, kind: actor }
+    - { id: spec, label: Contract, sub: schema and quality bar, x: 1, y: 1, kind: store }
+    - { id: coord, label: Coordinator, sub: splits the work, x: 2, y: 1, kind: service }
+    - { id: w1, label: Worker A, sub: owns files A, x: 3, y: 0, kind: compute }
+    - { id: w2, label: Worker B, sub: owns files B, x: 3, y: 2, kind: compute }
+    - { id: gate, label: Validator script, sub: runs the answers, x: 4, y: 1, kind: service }
+    - { id: esc, label: Escalation, sub: retry budget used up, x: 4, y: 3, kind: queue }
+  edges:
+    - { from: you, to: spec }
+    - { from: spec, to: coord }
+    - { from: coord, to: w1 }
+    - { from: coord, to: w2 }
+    - { from: w1, to: gate, label: draft }
+    - { from: w2, to: gate, label: draft }
+    - { from: gate, to: esc, label: still failing, dashed: true }
+  steps:
+    - { focus: [you, spec], say: "Start here, not with the agents. I wrote down what 'correct' means, in a form that a program can check." }
+    - { focus: [coord, w1, w2], say: "The coordinator splits the work so that no two workers write the same file. That removes merge conflicts by design." }
+    - { focus: [w1, w2, gate], say: "A worker's 'done' means nothing. A script runs the output. Its error messages go back to the same worker for another try." }
+    - { focus: [gate, esc], say: "Retries are bounded. Work that still fails is marked as failed and comes to me. It never passes silently." }
+sections:
+  - h: What the interviewer doubts
+    md: |
+      "Multi-agent" is an overused word, so expect doubt. There are usually four questions behind the polite face:
+
+      | Doubt | What settles it |
+      |---|---|
+      | Did *you* do anything? | The decisions that you made: contract, split, gate, stop rule |
+      | Is it more than a demo? | A failure that happened, and what you changed |
+      | Did you need many agents? | A reason, a cost, and a case where you would use one |
+      | Can I trust the output? | What was checked, by what, and what was **not** checked |
+
+      Notice that none of the answers is a number of agents.
+  - h: The story in six moves
+    md: |
+      1. **Problem.** "I needed a large set of interview lessons with games, where one wrong answer key ruins trust."
+      2. **Why one agent was not enough.** "The items are independent, and the whole set does not fit well in one context."
+      3. **Contract.** "I fixed a schema, a style guide and one finished lesson as the quality bar."
+      4. **Isolation.** "Each worker got its own list of files and was told to leave the scripts alone. A shared repository does not enforce that, so I check the diff."
+      5. **Gate.** "A validator executes the code answers and recalculates the estimates. A script decides pass or fail, not a model."
+      6. **Limit.** "It cannot tell whether a lesson is *true* or *interesting*. For that I need sources, a reviewer and my own reading."
+
+      These moves describe the app that you are using now, so you can open the files and prove each one: `scripts/schema.mjs`,
+      `scripts/validate.mjs`, `docs/AUTHORING.md`. Read all three before you tell this story. **Claim only what you directed, checked or can
+      explain.** If an agent wrote the validator, say so, and then explain what it checks and what it misses.
+    reveal:
+      q: "The interviewer asks, \"Who wrote the validator?\" An agent did, from your requirement. What do you say?"
+      a: |
+        "An agent wrote it to my requirement that every runnable answer must be run. I can walk you through what it checks and
+        where it is blind." Then do it. A hidden fact that comes out later ends the trust. A stated fact followed by real understanding
+        builds it.
+  - h: Three failures worth telling
+    md: |
+      Pick one that you have really seen. Tell the symptom, the mechanism, and the change you made.
+
+      - **The false "done".** The worker reports success without evidence. *Change:* accept only the exit code of a command that the harness runs.
+      - **The fail-open loop.** After three attempts, the loop returns the last draft as if it had passed. *Change:* return a
+        separate "failed" state, and stop the release if any task is in it.
+      - **Agreeing agents.** A reviewer with the same model, context and instructions approves the same mistake. *Change:* give the reviewer
+        the requirement and the output but not the worker's reasoning. Use a deterministic check wherever one exists.
+
+      Each is an ordinary distributed-systems problem: unverified acknowledgement, bad error handling, correlated failure. Say
+      this. It shows that you see through the fashion to the engineering.
+  - h: Cost, and when one agent wins
+    md: |
+      Raise the cost before they do. In June 2025 Anthropic wrote that its multi-agent research system used about **15 times** the tokens of a chat,
+      while a single agent used about 4 times. The same article says that work with many dependencies between agents, or where all agents
+      need the same context, is a poor fit.
+
+      Use one agent when steps depend on each other, when two workers would edit the same code, or when the task fits in one context.
+      Use several when the items are independent, each result can be checked alone, and the wait matters.
+
+      A sentence to keep ready: *"I start with one agent and a good check. I add agents only when the work is truly parallel."*
+  - h: Translate it for the FDE role
+    md: |
+      A client will not buy your harness. They will buy the habits behind it: agree what "correct" means, limit what the system can touch,
+      check before you accept, and send the unclear cases to a person. Finish by turning it around: "For a claims
+      team, the contract is their approval rules, and the escalation queue is a person they already employ."
+real:
+  name: What Anthropic reported about its own system
+  md: |
+    In June 2025 Anthropic described the multi-agent system behind its Research feature. A lead agent with Claude Opus 4 and subagents with Claude Sonnet 4
+    beat a single Opus 4 agent by **90.2 percent on Anthropic's internal research evaluation**. The article is just as open about failures: an early version
+    started **50 subagents for simple queries**. The fixes were plain engineering: rules in the prompt for how much effort a query
+    deserves, better tool descriptions, and an evaluation that began with about 20 real queries. It is a good model for your own
+    story, because it gives a result with its scope, an embarrassing failure, and a cost.
+numbers:
+  - { n: about 15×, what: "tokens of a multi-agent system compared with chat, reported by Anthropic in June 2025" }
+  - { n: about 4×, what: "tokens of a single agent compared with chat, same article" }
+  - { n: about 20, what: "queries in the first evaluation set of that system" }
+  - { n: 30% lower, what: "average success when coding agents worked together instead of one agent doing both tasks (CooperBench, 2026)" }
+say: |
+  (Keep only what is true for you.) "I wanted a large interview trainer, and one wrong answer key would ruin it. So I began with the definition of correct: a strict
+  schema, one finished lesson as the quality bar, and a validator that actually runs the code answers. Then I split the work into
+  independent files and gave each agent its own, so two agents never needed the same file. An agent saying 'done' counts for nothing. The script decides,
+  and its errors go back to the agent. The script cannot judge whether something is true, so facts need sources and I still
+  read the result. It costs far more tokens than one agent, and I would not use it where steps depend on each other. What I
+  would bring to a client is the habit: agree what correct means, then check it outside the model."
+traps:
+  - "Opening with the number of agents. It is a cost, not an achievement."
+  - "Saying \"the agents review each other\" as if that settles quality. Similar reviewers share the same blind spots."
+  - "Claiming that you wrote what an agent wrote. Claim the decisions and the checks, and show that you understand the code."
+  - "Having no answer to \"when would you not use this?\""
+cards:
+  - { q: "What should a harness story open with?", a: "The problem and what \"correct\" means. Not the number of agents." }
+  - { q: "Why is a worker's \"all tests pass\" not evidence?", a: "It is generated text. Evidence is the exit code of a check that the harness ran itself." }
+  - { q: "What is a fail-open loop?", a: "When the retries run out, it returns the last draft as if it had passed. It should return an explicit failure." }
+  - { q: "Why can an AI reviewer miss the same mistake as the worker?", a: "Same model, same context and same instructions lead to correlated errors." }
+  - { q: "When is one agent better than several?", a: "When steps depend on each other, when everyone needs the same context, or when workers would edit the same code." }
+  - { q: "What can an automatic validator not tell you?", a: "Whether the content is true, useful or interesting. It checks only what you could write down as a rule." }
+links:
+  - { t: "How we built our multi-agent research system (Anthropic, 2025)", u: "https://www.anthropic.com/engineering/multi-agent-research-system" }
+  - { t: "CooperBench: Why Coding Agents Cannot be Your Teammates Yet (2026)", u: "https://arxiv.org/abs/2601.13295" }
+games:
+  - id: first-answer
+    type: choice
+    title: "\"Isn't that just prompts calling prompts?\""
+    level: 4
+    prompt: "All four replies are true. You have about ten seconds before the interviewer decides whether this is real engineering. Which reply is the best **first** sentence?"
+    options:
+      - { t: "\"The prompts are the easy part. The work was a gate that rejects an agent's output when its answers do not run.\"", ok: true, why: "It accepts the fair half of the challenge and moves to the part that is engineering. It also invites a question that you can answer well." }
+      - { t: "\"It runs a dozen agents in parallel, with a coordinator that assigns the work and collects all of the results.\"", why: "It describes size and shape. The doubt was about substance, and more agents can simply mean more mistakes." }
+      - { t: "\"It follows the orchestrator and worker pattern, which several of the leading AI labs have written about publicly.\"", why: "Borrowed authority. The interviewer wants to know what you decided, not who else does it." }
+      - { t: "\"It saved me weeks. I could never have produced this much material alone in the time that I had for it.\"", why: "A real benefit, but it raises the next doubt: is any of it correct?" }
+    why: "The interviewer doubts substance. The strongest evidence of substance is how the system behaves when an agent is wrong."
+  - id: honest-speedup
+    type: estimate
+    title: The speed-up you can defend
+    level: 5
+    prompt: |
+      A made-up harness produces 240 items. Planning takes 20 minutes, once. Each item needs 15 minutes of agent work including its check.
+      A quarter of the items fail the check and need 9 more minutes. Twelve workers run in parallel and stay evenly loaded.
+      When all the work is finished, **you** read every item yourself, at 1 minute each. How many **times faster** is this than one agent doing all the items, with the
+      same planning and the same reading?
+    calc: "(20 + 240*(15+0.25*9) + 240) / (20 + 240*(15+0.25*9)/12 + 240)"
+    answer: 7.27
+    unit: times faster
+    within: 1.1
+    steps:
+      - "Agent time per item: `15 + 0.25 × 9 = 17.25` minutes. For all items: `240 × 17.25 = 4,140` minutes."
+      - "One agent: `20 + 4,140 + 240 = 4,400` minutes."
+      - "Twelve workers: `20 + 4,140 ÷ 12 + 240 = 20 + 345 + 240 = 605` minutes."
+      - "`4,400 ÷ 605 ≈ 7.3` times faster, not 12."
+    why: "Your reading takes 240 of the 605 minutes and does not become shorter with more agents. This is Amdahl's law. Even with unlimited workers, the total cannot fall below 260 minutes. Saying \"seven times, because I am the bottleneck\" is a senior answer."
+    hint: "Which parts of the work do not get faster when you add workers?"
+  - id: fail-open
+    type: bug
+    title: The harness that always succeeds
+    level: 4
+    lang: python
+    prompt: |
+      This loop reported every task as accepted. Yet some published items fail when the same checker is run on them by hand. The checker itself is
+      correct and gives the same result every time. Which line is responsible?
+    code: |
+      def run_task(task, worker, checker, max_rounds=3):
+          feedback = []
+          draft = None
+          for round_no in range(1, max_rounds + 1):
+              draft = worker(task, feedback)
+              report = checker(task, draft)
+              log(task.id, round_no, report.errors)
+              if report.passed:
+                  return Result("accepted", draft, round_no)
+              feedback = report.errors
+          return Result("accepted", draft, max_rounds)
+    bug: "    return Result(\"accepted\", draft, max_rounds)"
+    fix: |
+      Reaching this line means that every round failed. Say so, and let the caller decide:
+      ```python
+      return Result("failed", draft, max_rounds)
+      ```
+      The release step must then stop on any `failed` result, or send it to a person.
+    why: |
+      The loop ends in two ways: a draft passed, or the retry budget ran out. Both return the same status, so the second case is hidden. This is called
+      failing open. It makes a strong interview story, because the harness looks healthiest exactly when it is letting errors through.
+    hint: "In how many different ways can this function finish?"
+  - id: one-task-through
+    type: trace
+    title: Follow one failing task
+    level: 4
+    prompt: "\"Walk me through what happens when an agent gets something wrong.\" Trace it, as you would at a whiteboard."
+    setup: |
+      The harness has these rules:
+      - Worker A may write only `caching/ttl.yaml`. The retry budget is **3 attempts in total**.
+      - The harness runs the validator after each attempt. The errors go back to the same worker.
+      - A task ends as `accepted` or `failed`. The release needs **every** task to be accepted.
+
+      The task contains an estimate game. The worker writes the answer 1,800, but its formula gives 18,000.
+    steps:
+      - q: "Attempt 1. The worker ends its message with \"All checks pass.\" What state is the task in now?"
+        a: ["Not accepted yet: the validator has not run"]
+        options: ["Accepted", "Failed", "Not accepted yet: the validator has not run"]
+        why: "The message is a claim. Only the validator's result changes the state."
+      - q: "The validator prints `calc gives 18000, answer says 1800`. What should the worker receive?"
+        a: ["This exact error, with the task and its draft"]
+        options: ["This exact error, with the task and its draft", "Only the word \"failed\"", "The outputs of all the other workers"]
+        why: "A precise error makes the next attempt a small correction. \"Failed\" makes it a guess, and other workers' output only fills the context."
+      - q: "Attempt 2. The worker changes the formula to give 1,800, so that both numbers agree. But 18,000 was right. What does the validator say?"
+        a: ["Pass"]
+        options: ["Pass", "Fail: the answer is wrong", "Fail: too many attempts"]
+        why: "The validator compares the formula with the answer. They now agree and are both wrong. It tests consistency, not truth."
+      - q: "Which addition is most likely to catch this?"
+        a: ["A reviewer who solves the problem from the prompt alone"]
+        options: ["A fourth attempt by the same worker", "A stricter check of the file format", "A reviewer who solves the problem from the prompt alone"]
+        why: "An independent solution does not share the worker's edited formula. More attempts at the same check only satisfy the same check."
+      - q: "The reviewer rejects it. Attempt 3 fails the validator again. What is the final state of the task?"
+        a: ["failed"]
+        options: ["accepted", "failed", "waiting for attempt 4"]
+        why: "The budget is 3 attempts in total. The task ends as failed and must be visible."
+      - q: "Every other task was accepted. May the release go out under the rules above?"
+        a: ["No"]
+        options: ["Yes", "No"]
+        why: "The rule needs every task to be accepted. Leaving the item out is possible, but it is a decision for a person, not something the loop does silently."
+    why: "The best moment in this story is the third step: the worker satisfied the check without being right. If you can explain what your gate misses, people believe you about what it catches."
+  - id: sceptic
+    type: sim
+    title: "Live: the sceptical staff engineer"
+    level: 5
+    role: Candidate, 20 minutes into an AI engineer interview
+    prompt: "You have just mentioned your multi-agent harness. The interviewer has seen many weak ones. In this scene, agents wrote most of the code, and you directed and reviewed it."
+    meters:
+      - { id: cred, label: Technical credibility, start: 45 }
+      - { id: honest, label: Trust in your word, start: 60 }
+    start: s1
+    nodes:
+      s1:
+        text: "\"I see a lot of these. How much of that code did you actually write?\""
+        choices:
+          - { t: "\"I built it end to end. The architecture, the loop and the validator are all my own work.\"", to: s2b, fx: { cred: 5, honest: -25 }, say: "He opens a file from your repository. \"Good. Then tell me why this function retries three times.\"" }
+          - { t: "\"Does that matter? Almost everyone works this way now, and the result is the same.\"", to: s2b, fx: { cred: -10, honest: -10 }, say: "It may even be true, but you argued with the question. He notes that you did not answer it." }
+          - { t: "\"Agents wrote most of it. I set the contract and the checks. Pick any part and I'll explain it.\"", to: s2, fx: { cred: 10, honest: 25 }, say: "\"Any part?\" He smiles. You have changed the question from typing to understanding." }
+      s2b:
+        text: "He waits. You do not remember deciding on three retries. An agent chose the number."
+        choices:
+          - { t: "\"An agent picked it, and I should have said so. I would set it from the pass rate per attempt.\"", to: s2, fx: { honest: 20, cred: 10 }, say: "The correction costs you something, but the reasoning is sound. He goes on." }
+          - { t: "\"Three is the industry standard for retries. More than that only adds load and cost.\"", to: lost, fx: { honest: -35, cred: -25 }, say: "There is no such standard, and he knows it. From now on he discounts everything you say." }
+      s2:
+        text: "\"Fine. Why several agents? One agent with a good loop is simpler, cheaper and easier to debug.\""
+        choices:
+          - { t: "\"I agree for dependent steps. These items were independent, and I could check each one alone.\"", to: s3, fx: { cred: 20 }, say: "You gave the condition and not just the choice. \"Okay, that is the right test.\"" }
+          - { t: "\"Several agents give better results, because each one specialises in its own role.\"", to: s2c, fx: { cred: -15 }, say: "\"Did you measure that?\" You did not." }
+      s2c:
+        text: "\"So you have no comparison with one agent.\" It is not quite a question."
+        choices:
+          - { t: "\"The output quality speaks for itself, if you look through the app.\"", to: partial, fx: { cred: -20 }, say: "He asked for evidence, and you offered an impression." }
+          - { t: "\"Correct. I can defend the time it saved, but not a quality gain. I'd run the same 20 items both ways.\"", to: s3, fx: { honest: 15, cred: 10 }, say: "You narrowed the claim to what you know and designed the missing test in one line." }
+      s3:
+        text: "\"Last one. Tell me about something wrong that got past your checks.\""
+        choices:
+          - { t: "\"An agent changed a formula to match its wrong answer. The validator passed it. I found it by reading.\"", to: win, fx: { cred: 25, honest: 10 }, say: "\"So your gate tests consistency, not truth.\" \"Yes. That is why facts need sources and a reviewer who solves it independently.\"" }
+          - { t: "\"Nothing that I know of. The validator runs every answer, so errors are caught before release.\"", to: partial, fx: { cred: -25, honest: -15 }, say: "Every check misses something. Now he wonders whether you have looked." }
+      win: { text: "You were open about who typed the code, precise about when the design fits, and able to name the blind spot. That is the engineer he wants near a client's system.", end: win }
+      partial: { text: "You have clearly built something, but one claim went further than your evidence. Make the claim smaller until you can prove it.", end: partial }
+      lost: { text: "He stopped evaluating the harness and started evaluating your honesty.", end: fail }
+    why: "Sceptics test three things: honesty about authorship, the condition under which the design makes sense, and knowledge of its blind spots. Volunteer all three."
+  - id: tell-harness
+    type: explain
+    title: Tell it to a client's operations director
+    level: 5
+    audience: An operations director who worries that AI makes things up
+    seconds: 90
+    prompt: "\"You used AI to check AI? Why would I trust that?\" Answer out loud, and connect it to the director's own team."
+    rubric:
+      - Accepts the worry as reasonable in the first sentence
+      - "Says that the final check is a fixed rule or a test, not another opinion from an AI"
+      - Says plainly what the checks cannot catch, and who covers that
+      - Uses no unexplained words such as agent, harness, orchestration or token
+      - Turns it into the director's own process, with a person handling the unclear cases
+      - Ends with a small, concrete next step
+    model: |
+      "You are right not to trust that, and I don't either. When the AI does a piece of work, it does not get to say that the work is finished. An ordinary
+      program tests it against rules that we wrote down first, in the same way that your accounting system refuses an invoice that does not
+      add up. That catches a lot, but not everything. It can tell that the numbers agree, not that they are true. So a person looks at
+      whatever is unusual or expensive. For your claims team, the rules would be your own approval limits, and that person would be
+      someone who knows the claims. Could we take 50 closed claims, where you already know the right answer, and count how often it is wrong?"
+    why: "The director's question is about risk, not architecture. Rules before opinions, a named blind spot, a person for the hard cases, and a test on their own data."

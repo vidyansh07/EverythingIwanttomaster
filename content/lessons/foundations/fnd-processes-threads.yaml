@@ -1,0 +1,323 @@
+id: fnd-processes-threads
+track: foundations
+title: Processes, threads and the scheduler
+minutes: 35
+hook: |
+  A team moves a search API from a virtual machine to Kubernetes, with a limit of 2 CPUs. Average CPU use is 40 percent. The code
+  is the same. Yet one request in fifty now freezes for almost 90 milliseconds, and the profiler finds nothing slow. The
+  code is not slow. **The kernel has stopped it from running**, and no graph on the wall shows that.
+predict:
+  q: |
+    A limit of 2 CPUs means: in every 100 ms, all threads together may use 200 ms of CPU time. The container starts 16 busy
+    threads on a 64-core machine. For how long do they run, and for how long do they stand still?
+  a: |
+    They burn the budget in `200 ÷ 16 = 12.5 ms`, then stand still for **87.5 ms** until the next period. A limit is not a slower CPU.
+    It is a full-speed CPU that is switched off for part of every period.
+layers:
+  child: |
+    A kitchen has four stoves and thirty dishes to cook. The head cook moves pans on and off the stoves so quickly that every dish
+    seems to be cooking. A dish waiting for the oven to heat up does not need a stove, so another one gets its turn.
+  client: |
+    One server runs hundreds of tasks by switching between them thousands of times a second. When a system is slow, there are two very
+    different reasons: the work takes long, or the work is waiting for its turn. More machines help with the second only when the
+    queue is for machines. We measure which one it is before we spend your money.
+  engineer: |
+    A process owns an address space, open files and credentials. Threads are schedulable contexts inside it that share memory. Per-CPU run
+    queues hold runnable threads, and Linux picks one by weighted fairness and virtual deadline (EEVDF, from version 6.6). Latency is
+    time on CPU, plus run-queue wait, plus blocked time, plus cgroup throttling.
+diagram:
+  caption: The life of a thread, and the four places it can be
+  nodes:
+    - { id: runq, label: Runnable, sub: waiting for a core, x: 0, y: 1, kind: queue }
+    - { id: sched, label: Scheduler, sub: picks who runs next, x: 2, y: 0, kind: service }
+    - { id: cpu, label: Running on a core, x: 4, y: 1, kind: compute }
+    - { id: blocked, label: Blocked, sub: "I/O, lock, sleep", x: 2, y: 2, kind: store }
+    - { id: throttled, label: Throttled, sub: CPU quota used up, x: 2, y: 3, kind: external }
+  edges:
+    - { from: runq, to: sched }
+    - { from: sched, to: cpu, label: picked }
+    - { from: cpu, to: runq, label: preempted }
+    - { from: cpu, to: blocked, label: must wait }
+    - { from: blocked, to: runq, label: data ready }
+    - { from: cpu, to: throttled, label: quota spent, dashed: true }
+    - { from: throttled, to: runq, label: next period, dashed: true }
+  steps:
+    - { focus: [runq], say: "A runnable thread has everything it needs except a core. Time spent here is **scheduler latency**." }
+    - { focus: [sched, cpu], say: "The scheduler picks one and restores its registers. The thread continues as if nothing had happened." }
+    - { focus: [cpu, runq], say: "A timer or a more urgent thread can take the core away. This is an *involuntary* context switch." }
+    - { focus: [cpu, blocked, runq], say: "If the thread reads a socket with no data, it gives up the core itself. This is a *voluntary* switch. The arrival of data makes it runnable, not running." }
+    - { focus: [cpu, throttled], say: "In a container with a CPU limit, the group's quota can run out. Every thread in it stops, even if other cores are idle." }
+sections:
+  - h: What is shared and what is not
+    md: |
+      | | Process | Thread | Coroutine (async task) |
+      |---|---|---|---|
+      | Own memory space | Yes | No, shares it | No, shares it |
+      | Own stack and registers | Yes | Yes | Only a small saved frame |
+      | Who switches it | Kernel | Kernel | The program, at `await` |
+      | A crash (bad memory access) kills | One process | The whole process | The whole process |
+      | Typical number | Tens | Hundreds | Hundreds of thousands |
+
+      On Linux, both processes and threads are *tasks*, created by the same system call, `clone`. Flags decide what they share. `fork`
+      gives the child a copy of the parent's memory map. That copy is cheap at first, and the next lesson shows why.
+
+      Choose processes for isolation, threads for parallel work on shared memory, and coroutines for many connections that mostly wait.
+  - h: What a context switch really costs
+    md: |
+      The direct cost is saving one set of registers and loading another, typically one to a few microseconds including the scheduler's decision.
+      The larger cost often comes later: the new thread finds the caches full of someone else's data. Switching to another
+      *process* also changes the address space, which can cost extra address-translation misses.
+
+      Do the sum before you worry. At 10,000 switches a second on a core and 2 µs each, you lose `20 ms` per second, or 2 percent. At
+      200,000 a second you lose 40 percent.
+
+      A **system call** is not a context switch. The same thread enters the kernel and returns, usually in well under a microsecond.
+  - h: How Linux chooses
+    md: |
+      For years the scheduler was **CFS**. It tracked each task's *virtual runtime*, which is CPU time divided by its weight, and ran the task with the least.
+      It was fair, but a task could not say "I need little time, but I need it soon".
+
+      Since version 6.6 (2023), Linux has been replacing its rule with **EEVDF**, *earliest eligible virtual deadline first*:
+
+      1. A task is **eligible** if it has not received more than its fair share so far.
+      2. Each task has a **virtual deadline**: its virtual runtime plus its requested slice divided by its weight.
+      3. Among eligible tasks, run the one with the earliest deadline.
+
+      A task that asks for short slices gets earlier deadlines. It runs *sooner*, not *more*.
+
+      A lower `nice` value raises the weight, and so the share. This matters only when tasks compete. On an idle machine, `nice 19` still gets a full core.
+    reveal:
+      q: Load average is 60 on a 16-core Linux machine, but the CPUs are 5% busy. How is that possible?
+      a: |
+        Linux counts tasks in *uninterruptible sleep* (state D) in the load average, as well as runnable ones. Usually about 60 tasks are stuck
+        waiting for a slow disk or a dead network file system. Adding cores would do nothing.
+  - h: The quota trap in containers
+    md: |
+      A Kubernetes CPU **request** becomes a weight: your share when the machine is busy. A CPU **limit** becomes a quota, usually
+      per 100 ms. When the group has spent it, all its threads wait for the next period.
+
+      Two things make this worse. Many runtimes and libraries count the *host's* cores and start 64 threads in a 2-CPU container. And average CPU graphs
+      cover a minute, which hides a freeze of 90 ms. Read `cpu.stat` in the container's cgroup: `nr_throttled ÷ nr_periods` is the share
+      of periods in which you were stopped.
+  - h: How many threads should you start?
+    md: |
+      For work that only computes, use about one thread per *available* core. For work that waits, a good starting point is:
+
+      `threads = cores × (1 + wait time ÷ compute time)`
+
+      Four cores with 90 ms of waiting per 10 ms of computing gives `4 × (1 + 9) = 40`. That formula keeps your CPUs busy, but it says nothing about the
+      database behind you. If it can handle 20 connections, 20 is your limit.
+
+      In standard Python the **GIL** lets one thread run Python bytecode at a time. Threads still help with I/O, and with libraries such as NumPy that release
+      it during heavy work. For pure Python computing, use processes. The build without a GIL has been officially supported since Python 3.14
+      (October 2025), but it is a separate, optional build. Node.js has one JavaScript thread, so 200 ms of JSON parsing blocks every client for 200 ms.
+
+      **Where the rule breaks:** sharing memory brings races. `count += 1` is a read, an add and a write, and another thread can run between them.
+real:
+  name: Indeed and the CPU quota that disappeared
+  md: |
+    In 2019, engineers at Indeed described container applications that were throttled heavily while using far less CPU than their
+    limit. They traced it to a scheduler change in Linux 4.18. The kernel hands quota to each CPU in small slices, and leftovers of up to 1 ms per CPU
+    were now expiring at the end of each period. A program with many threads, spread over many cores, lost a little on each one, and together that was a
+    large part of its budget. Their fix, which stopped these slices from expiring, went into Linux 5.4. In one application, worst-case response time fell
+    from over two seconds to 30 milliseconds.
+numbers:
+  - { n: 100 ms, what: default CPU quota period for a Kubernetes limit }
+  - { n: 1-5 µs, what: typical direct cost of a context switch }
+  - { n: 8 MB, what: "default stack reserved per thread on Linux (address space, not RAM used)" }
+  - { n: cores × (1 + wait/compute), what: starting size for a thread pool }
+say: |
+  "A process is an isolation boundary with its own memory. Threads share that memory and are what the kernel schedules. When a
+  request is slow, I split its time into four parts: running, runnable but waiting for a core, blocked on I/O or a lock, and throttled by a CPU quota. Each has
+  a different fix. In containers I check throttling first, because a limit is a budget per 100 milliseconds, and too many threads spend
+  it in a few milliseconds and then freeze. So I size pools from the container's limit, not the host's cores, and use async or more threads only for work that waits."
+traps:
+  - "Adding threads to CPU-bound work. Past the number of cores you add switching, not speed."
+  - "Reading a low average CPU graph as proof that CPU is not the problem. Throttling hides inside averages."
+  - "Saying that threads are useless in Python. They work well for I/O and for native code that releases the GIL."
+  - "Calling async code parallel. One event loop runs one piece of code at a time."
+cards:
+  - { q: "What are the four places a request's time can go?", a: "Running on a CPU, runnable in the queue, blocked (I/O or lock), or throttled by a quota." }
+  - { q: "What does Linux's load average count?", a: "Runnable tasks plus tasks in uninterruptible sleep, such as those stuck on disk I/O." }
+  - { q: "How do a Kubernetes CPU request and limit differ inside the kernel?", a: "A request becomes a weight that matters under contention. A limit becomes a hard quota per period." }
+  - { q: "Voluntary or involuntary switch: what does each suggest?", a: "Voluntary: the thread blocked, so look at waiting. Involuntary: it was preempted, so look for too many runnable threads." }
+  - { q: "In EEVDF, what does asking for a shorter slice give a task?", a: "An earlier deadline, so it runs sooner. Its total share does not grow." }
+  - { q: "Where do you see throttling for a container?", a: "In the cgroup's cpu.stat: compare nr_throttled with nr_periods." }
+  - { q: "Is a system call a context switch?", a: "No. The same thread enters and leaves the kernel. A switch happens only if it blocks or is preempted." }
+links:
+  - { t: "Indeed Engineering: Unthrottled, fixing CPU limits in the cloud", u: "https://engineering.indeedblog.com/blog/2019/12/unthrottled-fixing-cpu-limits-in-the-cloud/" }
+  - { t: "Linux kernel documentation: EEVDF scheduler", u: "https://docs.kernel.org/scheduler/sched-eevdf.html" }
+  - { t: "Linux kernel documentation: CFS bandwidth control", u: "https://docs.kernel.org/scheduler/sched-bwc.html" }
+games:
+  - id: throttled-request
+    type: estimate
+    title: How long does the request really take?
+    level: 5
+    prompt: |
+      A container has a limit of **4 CPUs** with the default 100 ms period, on an idle 32-core machine. A request needs **600 ms of
+      CPU time**, split evenly over **20 threads**. Nothing else runs in the container, and the request arrives exactly when a period starts with its
+      full quota. Ignore switching costs.
+
+      After how many milliseconds does the request finish?
+    calc: "100 + (600 - 4*100) / 20"
+    answer: 110
+    unit: ms
+    within: 1.05
+    steps:
+      - "Quota per period: `4 × 100 = 400 ms` of CPU time."
+      - "20 threads spend it in `400 / 20 = 20 ms`. Then all of them stop until the period ends at 100 ms."
+      - "Work left: `600 − 400 = 200 ms`. In the new period, 20 threads finish it in `200 / 20 = 10 ms`."
+      - "Total: `100 + 10 = 110 ms`. Without the limit it would take 30 ms."
+    why: |
+      150 ms is the answer if you treat the limit as four slower cores. 30 ms ignores the limit. In reality the request runs for 30 ms and
+      stands still for 80. With 4 threads it would take 150 ms and never be throttled, so throttling is not always worse. But it makes latency jump, because
+      a request of 390 ms of CPU time takes about 20 ms and one of 410 takes over 100.
+    hint: "How much wall-clock time do 20 threads need to use up the whole quota?"
+  - id: eevdf-by-hand
+    type: trace
+    title: Be the Linux scheduler
+    level: 5
+    prompt: "Apply the EEVDF rule by hand. Simplified: every chosen task runs its whole slice."
+    setup: |
+      One core and three tasks, always runnable, with equal weight. Virtual runtime (`v`) starts at 0 for all.
+      Slices: **A = 6 ms, B = 6 ms, C = 2 ms**.
+
+      - Average `V` = the mean of the three `v` values. A task is **eligible** if `v ≤ V`.
+      - Deadline = the task's current `v` + its slice.
+      - Run the eligible task with the earliest deadline. If there is a tie, choose the earlier letter.
+      - A task's `v` grows by the milliseconds it ran.
+    steps:
+      - { q: "At the start all three have v = 0, so all are eligible. Who runs first?", a: ["C"], options: ["A", "B", "C"], why: "Deadlines are A 6, B 6, C 2. The short slice wins the earliest deadline." }
+      - { q: "Now v is A 0, B 0, C 2, so V is about 0.67. Is C eligible?", a: ["No"], options: ["Yes", "No"], why: "2 is greater than 0.67. C has had more than its share, so its early deadline does not matter now. A runs for 6 ms." }
+      - { q: "Now v is A 6, B 0, C 2, so V is about 2.67. Deadlines: B 6, C 4. Who runs?", a: ["C"], options: ["A", "B", "C"], why: "B and C are both eligible, and C's deadline is earlier. The old CFS rule, least virtual runtime, would have chosen B." }
+      - { q: "Now v is A 6, B 0, C 4, so V is about 3.33. Who runs?", a: ["B"], options: ["A", "B", "C"], why: "Only B is eligible. B runs for 6 ms." }
+      - { q: "Now v is A 6, B 6, C 4, so V is about 5.33. C is the only eligible task and runs. How many milliseconds has each task received in total?", a: ["6"], why: "All three are at 6 after 18 ms. C got its time in three short turns, A and B in one long turn each." }
+      - { q: "What did C gain by asking for a 2 ms slice?", a: ["It waited less between turns, with the same share"], options: ["It waited less between turns, with the same share", "It received more CPU time than A and B", "It could never be delayed by A", "It used fewer context switches"], why: "Eligibility protects fairness, and the deadline gives responsiveness. The price is more context switches." }
+    why: "The rule separates *how much* from *how soon*. CFS had one number for both, which is why latency-sensitive tasks were hard to express."
+  - id: lost-wakeup
+    type: bug
+    title: The mailbox that pops from an empty queue
+    level: 4
+    lang: python
+    prompt: |
+      Two consumer threads call `take()`. Most days it works. Under load it sometimes raises `IndexError: pop from an empty deque`,
+      although every access is inside the lock. Which line is wrong?
+    code: |
+      class Mailbox:
+          def __init__(self):
+              self.items = deque()
+              self.cond = threading.Condition()
+
+          def put(self, item):
+              with self.cond:
+                  self.items.append(item)
+                  self.cond.notify_all()
+
+          def take(self):
+              with self.cond:
+                  if not self.items:
+                      self.cond.wait()
+                  return self.items.popleft()
+    bug: "            if not self.items:"
+    fix: |
+      ```python
+      while not self.items:
+          self.cond.wait()
+      ```
+      Or `self.cond.wait_for(lambda: self.items)`, which contains the same loop.
+    why: |
+      `wait()` releases the lock while it sleeps and takes it again before it returns. One `put` wakes both consumers. The first
+      takes the item. The second then gets the lock, does not check again, and pops from an empty queue. Changing to `notify()` makes this
+      rarer but not impossible: a third thread can call `take()` between the wake-up and the moment the sleeper gets the lock.
+    hint: "What is guaranteed to be true at the moment `wait()` returns?"
+  - id: symptom-to-cause
+    type: match
+    title: Read the symptom, name the cause
+    level: 4
+    prompt: "Each line comes from a different server. Match it to the most likely cause."
+    pairs:
+      - { l: "p99 has a bump near 100 ms, average CPU is 40%, and `nr_throttled` keeps rising", r: "Threads use up the container's CPU quota early in each period" }
+      - { l: "Load average is 90 on 16 cores, the CPUs are idle, and many tasks are in state D", r: "Tasks are stuck in uninterruptible disk or network file system I/O" }
+      - { l: "All 16 cores are at 100%, `vmstat` shows a run queue of 160, and most switches are involuntary", r: "Far more CPU-hungry threads than cores" }
+      - { l: "CPU is at 0%, and two thread dumps each show one lock held and the other wanted", r: "Deadlock: locks were taken in opposite orders" }
+      - { l: "Eight threads run pure Python code, and exactly one core is busy", r: "The global interpreter lock lets one of them run at a time" }
+      - { l: "A Node service's `/health` check times out whenever one client uploads 80 MB of JSON", r: "One long synchronous task blocks the event loop" }
+      - { l: "New processes cannot start, memory is free, and `ps` shows thousands of entries in state Z", r: "A parent never collects the exit status of its children" }
+    decoys: ["The kernel's out-of-memory killer removed a worker process", "The processors slowed down to avoid overheating"]
+    why: "Ask what the threads are doing: running, queued, blocked, throttled, or already dead. The state letter in `ps`, the run queue and `cpu.stat` answer most of it in a minute."
+  - id: right-worker
+    type: fill
+    title: Give each kind of work the right worker
+    level: 4
+    lang: python
+    prompt: |
+      A crawler fetches pages (mostly waiting) and parses them in pure Python (heavy CPU work). It runs on standard CPython with the GIL, in a container
+      limited to **4 CPUs** on a 64-core machine. The target site allows 50 requests at a time. Complete it.
+    text: |
+      pool = ___1___(max_workers=___2___)
+      gate = asyncio.___3___(50)
+
+      async def handle(url):
+          async with gate:
+              raw = await fetch(url)
+          loop = asyncio.get_running_loop()
+          return await loop.___4___(pool, parse, raw)
+    blanks: [[ProcessPoolExecutor], ["4"], [Semaphore, BoundedSemaphore], [run_in_executor]]
+    bank: [ThreadPoolExecutor, "64", "50", Lock, call_soon, create_task]
+    why: |
+      Threads would take turns on the GIL, so parsing needs **processes**. Four of them match the quota. 64, the number that `os.cpu_count()` reports from the
+      host, would burn the quota early and freeze. The semaphore covers only the fetch, so a slow parse does not hold a slot at the target site.
+    hint: "Which of the two jobs waits, and which one computes?"
+  - id: frozen-api
+    type: sim
+    title: "Client call: the CPU graph says we are fine"
+    level: 5
+    role: Forward deployed engineer
+    prompt: "A client moved a search API to Kubernetes last week. They are losing patience. Find the cause and keep their trust."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: health, label: Request health, start: 30 }
+    start: s1
+    nodes:
+      s1:
+        text: "The 99th percentile response time went from 40 ms to 180 ms after the move. Pods have a limit of 2 CPUs and average 45% CPU. The machines have 64 cores and are mostly idle. The CTO says: \"CPU is clearly fine, so it is your code.\" What do you do first?"
+        choices:
+          - { t: "Read `cpu.stat` in one pod and compare throttled periods with all periods", to: s2, fx: { trust: 10 }, say: "38% of periods were throttled. Now you have a number instead of an opinion." }
+          - { t: "Double the number of pods, because the machines have room", to: s1b, fx: { trust: -10, health: 5 }, say: "The bill doubles and p99 is still 170 ms. Each single request still freezes." }
+          - { t: "Collect a CPU profile and look for slow functions", to: s1c, fx: { trust: -5 }, say: "The profile looks the same as before the move. It samples only threads that are running." }
+      s1b:
+        text: "The CTO asks why he pays twice for the same problem. Low load per pod did not help, so queueing between requests is not the cause."
+        choices:
+          - { t: "Say what this rules out, and check for throttling inside a pod", to: s2, fx: { trust: 5 }, say: "A failed test that removes a theory is still progress, if you say so. 38% of periods are throttled." }
+          - { t: "Double the pods once more", to: lost, fx: { trust: -40 }, say: "Four times the cost, the same freeze." }
+      s1c:
+        text: "The profile is clean: about 90 ms of CPU time per request, as before, spread over many workers. That should finish well within 40 ms, but slow requests take 180. Where does the rest go?"
+        choices:
+          - { t: "Look at time spent *off* the CPU, starting with quota and scheduler wait", to: s2, fx: { trust: 5 }, say: "`cpu.stat` shows 38% of periods throttled. The time is spent standing still." }
+          - { t: "Rewrite the hottest function in Rust", to: slow, fx: { trust: -30 }, say: "Two weeks later each request uses 10% less CPU time. It still freezes, and p99 is 170 ms." }
+      s2:
+        text: "In the pod you count 70 threads. The ranking library read the host's core count and started a pool of 64 workers. When a few queries overlap, they burn the 200 ms quota in a few milliseconds. What do you change?"
+        choices:
+          - { t: "Set the library's pool to 2 workers and measure again", to: s3, fx: { health: 40, trust: 10 }, say: "Throttled periods fall from 38% to 4%. p99 drops to 60 ms." }
+          - { t: "Raise the limit to 4 CPUs", to: s2b, fx: { health: 10 }, say: "Better but odd: 64 workers now burn 400 ms of quota in about 6 ms, and then freeze again." }
+          - { t: "Remove CPU limits from the whole cluster tonight", to: s2c, fx: { health: 35, trust: -10 }, say: "p99 is good on Monday. On Tuesday a batch job without a limit takes over the same machines." }
+      s2b:
+        text: "p99 is 120 ms, and throttling is at 22%. Finance asks if the limit will go up again."
+        choices:
+          - { t: "Fix the number of workers, then set the limit from measurements", to: s3, fx: { health: 35, trust: 5 }, say: "With 2 workers, throttling nearly disappears, and the limit can come back down." }
+          - { t: "Raise it to 16 CPUs so that the problem goes away", to: slow, fx: { trust: -20, health: 15 }, say: "It mostly does, at eight times the reserved budget. The next library upgrade brings it back." }
+      s2c:
+        text: "Search is slow again, because the batch job competes for every core. Removing limits can be a sound policy, but only if CPU requests are set correctly. Here they are not."
+        choices:
+          - { t: "Restore the limits, set honest requests, and fix the worker count", to: s3, fx: { health: 10, trust: 5 }, say: "The weights now protect search under contention, and the pool fits the quota." }
+          - { t: "Ask the batch team to run at night", to: slow, fx: { trust: -10 }, say: "It works until someone forgets. Nothing enforces it." }
+      s3:
+        text: "p99 is 55 ms. The CTO asks: \"So why did my CPU graph say 45%?\""
+        choices:
+          - { t: "\"It shows an average over a minute. Your pods sprinted for 5 ms, then stood still for 95. I have added a throttling graph with an alert.\"", to: win, fx: { trust: 25 }, say: "He repeats it to his team in his own words. That is the sign that it landed." }
+          - { t: "\"The CFS bandwidth controller enforces cfs_quota_us per period, so utilisation is not informative.\"", to: partial, fx: { trust: -10 }, say: "It is accurate, and nobody in the room can use it." }
+      win: { text: "You measured before you changed anything, fixed the cause rather than the budget, and left behind a graph that will catch it next time.", end: win }
+      partial: { text: "The system is healthy, but the client still does not know what happened. He will call you for the next one too.", end: partial }
+      slow: { text: "The symptom is smaller, but the cause is still there, and you spent time or money that you did not need to spend.", end: partial }
+      lost: { text: "The client brings in another firm. They read one file, `cpu.stat`, and find it in an hour.", end: fail }
+    why: "Slow with low CPU use means waiting. Find out what the threads are waiting for: I/O, a lock, a core or a quota. Then explain it with a picture the listener can repeat."

@@ -1,0 +1,358 @@
+id: llm-tokens-sampling
+track: llm
+title: Tokens, logits and sampling
+minutes: 40
+hook: |
+  A bank's assistant reads complaint letters and returns a category. The team set temperature to 0 "so that it is
+  deterministic", and the auditor signed it off. On a busy Monday the same letter, sent twice, comes back as
+  *Fees* and then as *Fraud*. The auditor asks one question: **"You told me this could not happen. Why did it?"**
+  You can only answer if you know what happens between the last layer of the model and the word on the screen.
+predict:
+  q: |
+    A model gives four candidate tokens the scores 3, 2, 1 and 0. At temperature 1 the top token gets 64 percent.
+    You lower the temperature to 0.5. Does the top token go to about 70, 87 or 99 percent? Reason it out before you read on.
+  a: |
+    About **87 percent**. Dividing by 0.5 doubles every gap, so the scores become 6, 4, 2 and 0. The odds between
+    neighbours go from `e¹ ≈ 2.7` to `e² ≈ 7.4`. In other words, halving the temperature *squares the odds*.
+layers:
+  child: |
+    The computer writes one small piece of a word at a time. For each piece it gives every possible piece a score, like
+    judges in a contest. Then it picks. You can tell it to always take the winner, or to sometimes let a runner-up in.
+  client: |
+    The system does not look up an answer. At each step it ranks the possible next pieces of text and picks one. We
+    control how adventurous that choice is. A strict setting gives steadier wording, but it does not make a wrong belief
+    right, and it does not promise the same output every time.
+  engineer: |
+    A tokenizer maps text to integer ids. The model outputs one logit per vocabulary entry for the last position.
+    Divide by temperature, truncate with top-k, top-p or min-p, apply softmax, draw one id, append it, and repeat.
+    Every decoding problem lives in one of those steps or in the numerics underneath them.
+diagram:
+  caption: One pass around the loop produces one token
+  nodes:
+    - { id: text, label: Prompt text, sub: with chat template, x: 0, y: 0, kind: actor }
+    - { id: tok, label: Tokenizer, sub: text to ids, x: 1, y: 0, kind: service }
+    - { id: model, label: Transformer, x: 2, y: 0, kind: compute }
+    - { id: logits, label: Logits, sub: one per vocab entry, x: 3, y: 0, kind: store }
+    - { id: sampler, label: Sampler, sub: "temperature, top-p", x: 3, y: 2, kind: service }
+    - { id: next, label: Next token id, x: 2, y: 2, kind: store }
+    - { id: detok, label: Detokenizer, x: 1, y: 2, kind: service }
+    - { id: reader, label: Reader, x: 0, y: 2, kind: actor }
+  edges:
+    - { from: text, to: tok }
+    - { from: tok, to: model, label: ids }
+    - { from: model, to: logits }
+    - { from: logits, to: sampler }
+    - { from: sampler, to: next, label: draw one }
+    - { from: next, to: model, label: append and repeat }
+    - { from: next, to: detok }
+    - { from: detok, to: reader, label: stream }
+  steps:
+    - { focus: [text, tok], say: "Your messages are first wrapped in a **chat template** that marks who is speaking. Then the tokenizer cuts the text into known pieces and returns integers." }
+    - { focus: [model, logits], say: "The model reads all the ids. For the last position it returns one raw score, a **logit**, for every entry in the vocabulary: about 128,000 scores for Llama 3." }
+    - { focus: [logits, sampler], say: "The sampler reshapes the scores with temperature, removes the unlikely tail, and turns the rest into probabilities." }
+    - { focus: [sampler, next], say: "It draws **one** id. The model has no say in this step, and it cannot take the token back later." }
+    - { focus: [next, model], say: "The id is appended to the input and the loop runs again. A bad draw at step 40 is part of the prompt at step 41." }
+    - { focus: [next, detok, reader], say: "The id is turned back into text and streamed. The loop ends on a stop token or a length limit." }
+sections:
+  - h: Tokens are the unit of everything
+    md: |
+      Most language models use **byte pair encoding (BPE)**. Training starts from single bytes and repeatedly merges the pair that
+      occurs most often. The list of merges, in order, is the tokenizer. To encode new text, you apply the same merges,
+      earliest-learned first. This has effects that surprise people:
+
+      - **Spaces belong to tokens.** ` data` with a leading space and `data` without one are different ids. A prompt that
+        ends in a stray space forces the model away from its usual next token.
+      - **The model does not see letters.** `strawberry` may arrive as two or three pieces. Counting its r's means
+        recalling the spelling, not reading it.
+      - **Languages cost different amounts.** A NeurIPS 2023 paper by Petrov and others found that the same text could need up to
+        15 times more tokens in one language than in another.
+      - **Tokenizers change between model versions.** Anthropic's migration guide for Claude Opus 5.6 (read in December
+        2026) warns that, compared with some earlier models, the same text can take up to about 35 percent more tokens.
+        A price per token is not comparable until you count tokens on your own data.
+  - h: Temperature changes the odds, not the ranking
+    md: |
+      A **logit** is a raw score. Softmax turns scores into probabilities: `p(i) = exp(z(i) / T) / sum of exp(z(j) / T)`.
+      The scores 3, 2, 1, 0 become:
+
+      | Temperature | Token A | Token B | Token C | Token D |
+      |---|---|---|---|---|
+      | 0.5 | 86.5% | 11.7% | 1.6% | 0.2% |
+      | 1 | 64.4% | 23.7% | 8.7% | 3.2% |
+      | 2 | 45.5% | 27.6% | 16.7% | 10.2% |
+
+      The order never changes. Temperature 0 would divide by zero, so servers treat it as a special case: take the
+      largest logit. This is called **greedy decoding**.
+
+      Greedy is not the same as "most likely answer". It takes the best *next token*, which may lead into a weak sentence.
+      It also tends to loop in open-ended writing, because each repetition makes the next repetition more likely.
+    reveal:
+      q: A model states a wrong date with 97 percent probability. What does temperature 0 do to that error?
+      a: |
+        It makes the error permanent. Temperature removes variation around the model's belief. It cannot correct the belief.
+        You need better context, retrieval or a check.
+  - h: Cutting off the tail
+    md: |
+      At temperature 1, tens of thousands of tokens each hold a tiny probability. Together they can hold a few percent, and one
+      draw from that tail can derail an answer. Three filters remove it:
+
+      | Filter | Keeps | Weak point |
+      |---|---|---|
+      | **top-k** | the k best tokens | k is fixed, whether the model is sure or not |
+      | **top-p** (nucleus) | the smallest set whose probabilities reach p | on a flat distribution, the set is still huge |
+      | **min-p** | tokens with at least `min_p × the top probability` | less widely offered by hosted APIs |
+
+      **Order matters.** Hugging Face Transformers applies temperature first, so a low temperature also shrinks the top-p set.
+      llama.cpp applies temperature last by default, so there it does not. The same two numbers can behave differently
+      after a migration. Tune one knob, not both.
+  - h: Why temperature 0 still varies
+    md: |
+      Three things are often confused: *greedy*, *seeded* and *reproducible*. Greedy removes the random draw. It does not
+      fix the logits themselves.
+
+      Floating-point addition depends on order: `(a + b) + c` may differ from `a + (b + c)` in the last bits. When your
+      request shares a batch with 7 others instead of 31, the GPU may split the arithmetic differently. The logits move
+      by a tiny amount. If two tokens are almost tied, the winner flips, and every later token follows the new path.
+      In September 2025 Horace He at Thinking Machines Lab argued that this **missing batch invariance**, driven by changing
+      load, is the main cause on real endpoints. It is not random behaviour inside one kernel.
+
+      So what do you tell the auditor? Store the output, the model version and the input for each decision. Measure
+      the disagreement rate on repeated runs. Send near-ties to a person. If you need bitwise repeatability, you
+      must control the serving stack, use batch-invariant kernels, and accept slower inference.
+  - h: Which knob for which job
+    md: |
+      1. **Extraction and classification:** greedy or low temperature, plus a schema. Constrained decoding sets the
+         logits of illegal tokens to minus infinity, so the *shape* is guaranteed and the *content* is not.
+      2. **Writing and brainstorming:** moderate temperature with top-p or min-p.
+      3. **Several candidates, then pick the best:** you *need* variety. Ten greedy samples are one answer paid for ten times.
+      4. **Newer hosted models:** the knob may be gone. The Claude Opus 5.6 guide says to omit `temperature`, `top_p` and
+         `top_k`, because sending them can return a 400 error. Steer with the prompt, and get certainty from
+         validation.
+real:
+  name: "Anthropic, August 2025: the most likely token went missing"
+  md: |
+    Anthropic's postmortem of 17 September 2025 describes a sampler bug on its TPU servers. The model computed
+    probabilities in 16-bit precision, while a compiler setting let some operations run in 32-bit. Two steps then
+    disagreed about which token scored highest. An *approximate* top-k operation, deployed on 25 August, could then
+    drop the most likely token entirely. Claude Haiku 3.5 was confirmed as affected. The fix was to roll back,
+    then move to **exact** top-k and run key operations in 32-bit, accepting a small loss in efficiency. The model weights were fine throughout.
+numbers:
+  - { n: "~128K", what: "entries in the Llama 3 vocabulary, so also the logits produced per step" }
+  - { n: "up to 15×", what: "token count gap for the same text across languages (Petrov et al., 2023)" }
+  - { n: "T ÷ 2", what: "squares the odds between any two tokens" }
+  - { n: "0.999⁷⁰⁰ ≈ 50%", what: chance of no accident in 700 tokens if each has a 0.1 percent accident rate }
+say: |
+  "The tokenizer turns text into ids, and the model returns one logit per vocabulary entry for the last position. We divide
+  by temperature, cut the tail with something like top-p, apply softmax and draw one token, then loop. Lower temperature sharpens
+  the odds but never changes the ranking, so it reduces variation and not hallucination. Temperature 0 is greedy, but it
+  is still not bitwise repeatable on a shared server, because batch size changes the floating-point arithmetic and a near-tie can
+  flip. So for an audited system I would log every output, measure the disagreement rate, and validate the result
+  instead of trusting a sampler setting."
+traps:
+  - "Saying temperature 0 is deterministic. It is greedy. Reproducibility also needs identical numerics."
+  - "Lowering the temperature to stop hallucination. You get the same wrong answer, more consistently."
+  - "Comparing two vendors on price per token without counting tokens for the same documents."
+  - "Reading a token's probability as the chance that the statement is true. It is the chance of that wording coming next."
+cards:
+  - { q: "What does halving the temperature do to the odds between two tokens?", a: "It squares them, because it doubles the gap between their logits." }
+  - { q: "What does top-p 0.9 keep?", a: "The smallest set of top tokens whose probabilities add up to at least 0.9, including the token that crosses the line." }
+  - { q: "Why can temperature 0 give two different outputs?", a: "Batch size and hardware change the floating-point arithmetic. The logits shift slightly, and a near-tie flips." }
+  - { q: "In what order does BPE apply merges when encoding?", a: "Earliest-learned merge first, not left to right and not longest match." }
+  - { q: "What does constrained decoding guarantee?", a: "The output's form. Illegal tokens get a logit of minus infinity. The values can still be wrong." }
+  - { q: "How do top-p and min-p differ when the model is unsure?", a: "Top-p keeps adding tokens until the total reaches p, so the pool can be huge. Min-p sets a floor relative to the best token." }
+links:
+  - { t: "Anthropic: A postmortem of three recent issues", u: "https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues" }
+  - { t: "The Curious Case of Neural Text Degeneration (top-p)", u: "https://arxiv.org/abs/1904.09751" }
+  - { t: "Defeating Nondeterminism in LLM Inference", u: "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/" }
+games:
+  - id: sampler-by-hand
+    type: trace
+    title: Run the sampler by hand
+    level: 4
+    prompt: "Walk one decoding step. This server applies **temperature first, then the filter**, then renormalises."
+    setup: |
+      At temperature 1 the probabilities are:
+
+      | Token | A | B | C | D | E |
+      |---|---|---|---|---|---|
+      | p | 0.50 | 0.20 | 0.15 | 0.10 | 0.05 |
+
+      Useful fact: at temperature `T`, each probability becomes `p^(1/T)`, divided by the new total.
+    steps:
+      - q: "Temperature 1, top-p 0.8. How many tokens stay in the pool?"
+        a: ["3", "three"]
+        why: "A and B reach 0.70, which is short of 0.8. C takes the total to 0.85, so C is in: the token that crosses the line is kept."
+      - q: "Temperature 1, min-p 0.25. How many tokens stay?"
+        a: ["3", "three"]
+        why: "The floor is `0.25 × 0.50 = 0.125`. A, B and C are above it. D at 0.10 is not."
+      - q: "Now set temperature 0.5. What are the odds of A against B (answer as x, for x to 1)?"
+        a: ["6.25", "6.25:1", "6.25 to 1"]
+        why: "The odds were `0.50 / 0.20 = 2.5`. Halving the temperature squares them: `2.5² = 6.25`."
+      - q: "At temperature 0.5 the squares are 0.25, 0.04, 0.0225, 0.01 and 0.0025, which total 0.325. What is A's probability, to two decimals?"
+        a: ["0.77", ".77", "77%"]
+        why: "`0.25 / 0.325 = 0.769`."
+      - q: "Temperature 0.5, top-p 0.8. How many tokens stay now?"
+        a: ["2", "two"]
+        why: "A alone has 0.769, just short. B adds 0.123 and crosses 0.8. The setting is the same top-p, but the pool is smaller."
+      - q: "You move to a server that applies top-p **before** temperature. With the same settings, how many tokens can be drawn?"
+        a: ["3", "three"]
+        why: "Top-p sees the original probabilities and keeps A, B and C. Temperature then reshapes those three. Same numbers, different behaviour."
+    why: "Temperature and top-p interact, and the order depends on the server. That is why a migration can change output with an unchanged config."
+  - id: bpe-encoder
+    type: code
+    title: Write the BPE encoder
+    level: 4
+    prompt: |
+      `merges` lists token pairs in the order the tokenizer learned them. Encode `word`:
+
+      1. Start with single characters.
+      2. Among all neighbouring pairs, find the one that comes **earliest in `merges`**.
+      3. Merge every non-overlapping occurrence of that pair, left to right.
+      4. Repeat until no neighbouring pair is in `merges`.
+
+      Return the list of tokens.
+    fn: bpeEncode
+    starter: |
+      function bpeEncode(word, merges) {
+        // merges: [["l","o"], ["lo","w"], ...]  earlier = higher priority
+        return [...word]
+      }
+    tests:
+      - { in: ["lower", [["l", "o"], ["lo", "w"], ["e", "r"]]], out: ["low", "er"] }
+      - { in: ["abc", [["b", "c"], ["a", "b"]]], out: ["a", "bc"] }
+      - { in: ["aaa", [["a", "a"]]], out: ["aa", "a"] }
+      - { in: ["", [["a", "b"]]], out: [] }
+      - { in: ["xyz", []], out: ["x", "y", "z"] }
+      - { in: ["aaaa", [["a", "a"], ["aa", "aa"]]], out: ["aaaa"] }
+      - { in: ["abab", [["ab", "ab"], ["a", "b"]]], out: ["abab"] }
+      - { in: ["banana", [["a", "n"], ["b", "an"], ["an", "a"], ["ban", "ana"]]], out: ["banana"] }
+      - { in: ["mississippi", [["s", "s"], ["i", "ss"], ["p", "i"], ["m", "iss"], ["iss", "i"], ["miss", "issi"]]], out: ["mississi", "p", "pi"] }
+    solution: |
+      function bpeEncode(word, merges) {
+        const key = (a, b) => JSON.stringify([a, b])
+        const rank = new Map(merges.map(([a, b], i) => [key(a, b), i]))
+        let parts = [...word]
+        while (true) {
+          let best = Infinity, pair = null
+          for (let i = 0; i + 1 < parts.length; i++) {
+            const r = rank.get(key(parts[i], parts[i + 1]))
+            if (r !== undefined && r < best) { best = r; pair = [parts[i], parts[i + 1]] }
+          }
+          if (!pair) return parts
+          const next = []
+          for (let i = 0; i < parts.length; i++) {
+            if (parts[i] === pair[0] && parts[i + 1] === pair[1]) { next.push(pair[0] + pair[1]); i++ }
+            else next.push(parts[i])
+          }
+          parts = next
+        }
+      }
+    python: |
+      def bpeEncode(word, merges):
+          rank = {tuple(m): i for i, m in enumerate(merges)}
+          parts = list(word)
+          while True:
+              pairs = [p for p in zip(parts, parts[1:]) if p in rank]
+              if not pairs:
+                  return parts
+              a, b = min(pairs, key=rank.get)
+              out, i = [], 0
+              while i < len(parts):
+                  if i + 1 < len(parts) and parts[i] == a and parts[i + 1] == b:
+                      out.append(a + b)
+                      i += 2
+                  else:
+                      out.append(parts[i])
+                      i += 1
+              parts = out
+    hints:
+      - "Turn `merges` into a map from pair to position, so that checking a pair is one lookup."
+      - "Scan all neighbours first and remember the best rank. Merge only after the scan."
+      - "After a merge, new pairs exist that did not exist before. Start the scan again."
+    complexity: "O(n²) for a word of n characters: at most n − 1 rounds, each scanning n parts. Words are short, and production tokenizers use a heap or a cache."
+    say: "BPE encoding replays training. I always apply the earliest-learned merge that is present, because later merges were learned on top of it. Going left to right instead would give valid pieces but the wrong ids."
+    why: "`abc` shows the trap. Left to right gives `ab` + `c`, but `b c` was learned first, so the answer is `a` + `bc`. Wrong ids still decode to the same text, so the mistake is silent and only quality suffers."
+  - id: nan-nucleus
+    type: bug
+    title: The sampler that crashes when the model is sure
+    level: 5
+    lang: python
+    prompt: |
+      A custom top-p sampler works in creative writing. In JSON extraction with `p=0.9` it crashes: `multinomial` reports
+      invalid probabilities (NaN). The logits are finite and `temperature` is 0.7. Which line causes it?
+    code: |
+      def sample_top_p(logits, p, temperature):
+          probs = torch.softmax(logits / temperature, dim=-1)
+          sorted_probs, sorted_ids = probs.sort(descending=True)
+          cumulative = sorted_probs.cumsum(dim=-1)
+          drop = cumulative > p
+          sorted_probs[drop] = 0.0
+          sorted_probs = sorted_probs / sorted_probs.sum()
+          pick = torch.multinomial(sorted_probs, num_samples=1)
+          return sorted_ids[pick]
+    bug: "    drop = cumulative > p"
+    fix: |
+      Drop a token only if the mass **before** it already reaches `p`:
+      ```python
+      drop = (cumulative - sorted_probs) >= p
+      ```
+      The first token has zero mass before it, so it always survives.
+    why: |
+      After `{"name"` the model may be 99 percent sure of `:`. The first cumulative value is 0.99, which is above 0.9, so *every*
+      token is dropped. The sum is 0, and 0 / 0 is NaN. In creative writing no token exceeds 0.9, so it does not
+      crash, but it silently drops the token that crosses the line and samples from a smaller pool than you asked for.
+    hint: "Work through it with probabilities 0.99 and 0.01."
+  - id: which-layer
+    type: sort
+    title: Which layer is at fault?
+    level: 4
+    prompt: "You own a self-hosted assistant. Put each report where the **fix** belongs."
+    buckets: [Tokenisation, Chat template, Sampler settings, None of these]
+    items:
+      - { t: "It miscounts the letters in a product code, but is correct when the code is typed with spaces between letters", b: 0, why: "Spaces force one token per letter, so the model can finally see them." }
+      - { t: "The raw-completion script answers, then goes on to write the user's next question itself", b: 1, why: "Without role markers and an end-of-turn token, the model is just continuing a transcript." }
+      - { t: "800-word reports start well and drift into odd words. The same prompts are fine at a lower temperature", b: 2, why: "Long outputs give the tail many chances. One bad draw then becomes context." }
+      - { t: "It names the wrong finance director with 97% probability, at every temperature from 0 to 1", b: 3, why: "The belief is wrong. No decoding setting repairs it. Supply the fact in context." }
+      - { t: "The Burmese version of a prompt exceeds the context limit. The English one uses a quarter of it", b: 0, why: "Poorly covered scripts break into many more pieces." }
+      - { t: "Fine-tuned with one set of role markers, served with another. It now ignores the system prompt", b: 1, why: "The model learned that instructions sit between specific markers. It no longer sees them." }
+      - { t: "With greedy decoding, product descriptions repeat one sentence until the length limit", b: 2, why: "Repetition feeds itself under greedy. Some sampling breaks the loop." }
+      - { t: "It quotes the refund period that applied before last month's policy change", b: 3, why: "Stale knowledge. This is a retrieval problem." }
+      - { t: "A template string ends in a space, and completions often start mid-word. Removing the space fixes it", b: 0, why: "The usual next token already contains the space, so a trailing space pushes the model off its normal path." }
+    why: "Ask what would fix it. If changing how text is cut fixes it, it is tokenisation. If changing markers fixes it, it is the template. If no decoding change can fix it, look at the context."
+  - id: audit-flip
+    type: choice
+    title: The answer that flips on Mondays
+    level: 5
+    prompt: |
+      A self-hosted model runs with temperature 0, a fixed seed and one fixed model version. You collect evidence:
+
+      - Replayed **alone** at night, a letter gives the identical answer 500 times out of 500.
+      - Replayed at Monday peak, 3 percent of runs differ. They split at one token, where the top two probabilities are 0.412 and 0.411.
+      - Both answers are fluent and relevant to that same letter.
+
+      Which cause fits **all** the evidence?
+    options:
+      - { t: "The number of requests sharing the batch changes the floating-point arithmetic, and a near-tie flips", ok: true, why: "It explains the clean night runs (constant batch of one), the effect of load, and the split exactly at a near-tie." }
+      - { t: "Parallel GPU threads finish in a random order, so sums inside each kernel come out differently every run", why: "This is the popular explanation, but it would also break some of the 500 solo runs. The kernels repeat exactly when the batch is the same." }
+      - { t: "Temperature 0 is implemented as a very small positive number, so the sampler still draws the second token", why: "With a fixed seed, the draw would be the same at night and at peak, so this cannot explain why only load makes a difference." }
+      - { t: "The KV cache is mixing up users at peak, so part of another customer's letter leaks into the context", why: "A leak would give content from other letters and would not wait for a near-tie. It deserves a check, but the evidence points away from it." }
+    why: "Good diagnosis finds the variable that changed. Only the load changed. For the auditor: log outputs, flag near-ties for review, and do not promise bitwise repeatability from a sampler setting."
+    hint: "What is different between the night test and Monday?"
+  - id: tail-risk
+    type: estimate
+    title: How far must the tail shrink?
+    level: 4
+    prompt: |
+      An agent writes 700-token configuration files at temperature 1 with no truncation. Each token has a **0.1 percent** chance of
+      being a tail draw that breaks the file. Treat the draws as independent. The client accepts **1 broken file in 100**.
+      By what factor must the per-token risk fall?
+    calc: "0.001 / (1 - Math.pow(0.99, 1/700))"
+    answer: 69.7
+    unit: times lower
+    within: 1.15
+    steps:
+      - "Today: `0.999^700 ≈ 0.50` of the files are clean, so half are broken."
+      - "Target: `(1 − r)^700 = 0.99`. For small r this is about `700 × r = 0.01`."
+      - "So `r ≈ 0.0000143`, or 14 accidents per million tokens."
+      - "Factor: `0.001 / 0.0000143 ≈ 70`."
+    why: "The naive answer is 50, because broken files must fall from 50 percent to 1 percent. But failures at 50 percent already overlap: many files have more than one bad token. A 70-fold cut does not come from a small change of temperature. It needs truncation of the tail, constrained decoding, and a validator that retries."
+    hint: "Write the chance that a whole file is clean, and set it to 0.99."

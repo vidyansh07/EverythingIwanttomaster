@@ -1,0 +1,385 @@
+id: fs-testing
+track: full-stack
+title: Testing strategy that catches real bugs
+minutes: 35
+hook: |
+  A payments team has 2,400 unit tests, 94 percent coverage and a green build. On Monday, 312 customers are charged twice.
+  The retry code worked. The payment code worked. Each was tested with a mock of the other, and **both mocks were wrong in the
+  same way**. The tests did not check the system. They checked the team's beliefs about it.
+predict:
+  q: |
+    A function has 100 percent line coverage, and all its tests pass. You change `>=` to `>` in it, and all the tests still pass.
+    What does that tell you about the tests?
+  a: |
+    No test checks the boundary value. Coverage says a line **ran**, not that anyone would notice if it were wrong. Changing the code on
+    purpose to see whether a test fails is called **mutation testing**, and it measures what coverage only seems to measure.
+layers:
+  child: |
+    You build a toy bridge. You can check each brick, but a bridge of good bricks can still fall. So you also drive a toy car over it.
+    You drive the heaviest car, because that is the one that breaks bridges.
+  client: |
+    We do not try to test everything equally. We list the failures that would cost you money or trust, such as charging twice or showing
+    one customer another's data. Each of those has a check that runs before every release, in minutes. Rare cosmetic faults get less.
+  engineer: |
+    A test is worth having if it fails for a real defect and stays quiet otherwise. Put each test at the cheapest level where the bug can
+    exist: pure logic in unit tests, SQL and locking against the real database, service boundaries in contracts, and a few journeys end to end.
+diagram:
+  caption: Put each check where its bug lives
+  nodes:
+    - { id: ui, label: Browser, x: 0, y: 1, kind: actor }
+    - { id: api, label: API handler, x: 1, y: 1, kind: service }
+    - { id: logic, label: Pricing rules, sub: pure functions, x: 2, y: 0, kind: compute }
+    - { id: db, label: PostgreSQL, sub: "real, in a container", x: 2, y: 2, kind: store }
+    - { id: contract, label: Contract, sub: shared examples, x: 3, y: 1, kind: queue }
+    - { id: pay, label: Payment provider, x: 4, y: 1, kind: external }
+  edges:
+    - { from: ui, to: api, label: few E2E tests }
+    - { from: api, to: logic, label: many unit tests }
+    - { from: api, to: db, label: integration tests }
+    - { from: api, to: contract, label: we expect }
+    - { from: contract, to: pay, label: they provide }
+  steps:
+    - { focus: [logic], say: "Rules with no input or output: thousands of fast checks, including generated inputs. This is where edge cases are cheap." }
+    - { focus: [api, db], say: "Constraints, locks, isolation levels and migrations exist only in the **real database**. A fake repository cannot fail in the same way." }
+    - { focus: [api, contract, pay], say: "You cannot run the provider in your build. A contract records what you expect, and each side checks itself against it." }
+    - { focus: [ui, api, db], say: "A few end-to-end journeys prove that the parts are connected: sign in, buy, refund. They are slow, so each must earn its place." }
+sections:
+  - h: Start from failures, not from layers
+    md: |
+      The test pyramid (many unit tests, fewer integration tests, very few end-to-end tests) is about **cost**. It does not tell you what
+      to test. Start with a list of expensive failures, then ask for each one: *what is the lowest level where this bug can exist?*
+
+      | Failure | Where the bug lives | Cheapest honest test |
+      |---|---|---|
+      | Tax rounded the wrong way | One function | Unit test with exact cases |
+      | Two people book one seat | Isolation level or missing constraint | Two real transactions, in parallel |
+      | Provider renames a field | Between two teams | Contract test |
+      | Login button does nothing | Wiring in the page | One end-to-end journey |
+      | Slow only with 10 million rows | Query plan | Load test on realistic data |
+
+      A bug in SQL locking cannot appear in a unit test with a fake repository, no matter how many you write. The opposite mistake is to test
+      forty tax cases through the browser. It works, but each one takes seconds, and when it fails you learn only that "something" broke.
+
+      The size of each layer then follows from your system. A tax engine is mostly rules, so its plan looks like a pyramid. A service that mainly
+      moves data between a queue and a database has little logic, so most of its useful tests are integration tests.
+  - h: Mocks encode your beliefs
+    md: |
+      A mock answers the way *you* think the other side answers. It is useful for forcing rare events, such as a timeout. It is dangerous as
+      proof that two things work together.
+
+      1. **Own the boundary.** Wrap the provider in a small class of your own. Mock that class in most tests, and test the class itself
+         against the provider's sandbox or recorded responses.
+      2. **Keep the signature honest.** In Python, `create_autospec` rejects calls that the real function would reject. A plain `Mock`
+         accepts anything.
+      3. **Check results, not calls.** "The balance is 70" survives a refactor. "`save` was called twice" breaks when nothing is wrong.
+
+      A **fake** is a small working version, such as an in-memory queue. Run one shared set of tests against the fake and the real thing, so
+      that the two cannot drift apart.
+    reveal:
+      q: Your tests use SQLite because it is fast. Production uses PostgreSQL. Name two real bugs this hides.
+      a: |
+        **Concurrency:** SQLite allows one writer at a time, so lost updates and deadlocks never appear. **Types and constraints:** by default
+        SQLite will store the text `abc` in an integer column, which PostgreSQL rejects. Run PostgreSQL in a container instead.
+        Creating it once per run and rolling back after each test keeps it quick.
+  - h: Let the machine find the case you did not imagine
+    md: |
+      Example tests check cases you thought of. **Property-based testing** states a rule, and generates inputs that try to break it:
+
+      ```python
+      @given(st.lists(st.integers(min_value=0, max_value=10**9)), st.integers(1, 50))
+      def test_split_never_loses_money(items, ways):
+          total = sum(items)
+          assert sum(split_bill(total, ways)) == total
+      ```
+
+      When it fails, the library **shrinks** the input to a small one, often something like `[1], 2`. Good rules to look for:
+
+      - **Round trip:** `decode(encode(x)) == x`.
+      - **Invariant:** money in equals money out.
+      - **Same as a simple version:** the fast algorithm agrees with the slow, obvious one.
+      - **Repeat:** doing it twice equals doing it once. This is the test for idempotency.
+  - h: Test the unhappy path, then trust the build
+    md: |
+      Most outages do not start in the main path. They start in `except` blocks that nobody has ever run. For each call that leaves your
+      process, write three tests: it fails, it is slow, and **it succeeds but the reply is lost**. The third one finds double charges.
+
+      A **flaky** test passes and fails on the same code. It costs more than its own time, because it teaches people to press "retry", and
+      then a real race condition gets retried too. Common causes are fixed sleeps, shared data, real clocks and dependence on test order.
+
+      Move a flaky test out of the blocking set the same day, with an owner and a deadline. Then find out whether the *test* is
+      unstable or the *product* is. For AI features, whose output varies, use scored evaluations with a threshold instead of exact matches.
+real:
+  name: 198 failures, and the tests that were missing
+  md: |
+    In a 2014 OSDI paper, Ding Yuan and colleagues studied 198 user-reported failures in Cassandra, HBase, HDFS, Hadoop MapReduce and Redis.
+    These are complex distributed systems, so you might expect exotic causes. Instead, **92 percent of the catastrophic failures came from
+    wrong handling of errors that the software had already signalled**. In 58 percent of the catastrophic failures, simple testing of the
+    error-handling code could have found the fault. They also report that 77 percent of the failures could be reproduced by a unit test.
+
+    Some of the faulty handlers were empty, or only logged a message. The lesson is cheap to apply: run your `except` blocks before production does.
+numbers:
+  - { n: 92%, what: "catastrophic failures caused by wrong handling of signalled errors (Yuan et al., OSDI 2014)" }
+  - { n: 77%, what: "failures in that study that a unit test could reproduce" }
+  - { n: 84%, what: "pass-to-fail changes at Google that involved a flaky test (Google Testing Blog, 2016)" }
+  - { n: 1 − (1 − p)^n, what: "chance that n tests with flake rate p turn a good build red" }
+say: |
+  "I start from failures that would hurt the business, and I put each check at the lowest level where that bug can exist. Rules go in unit
+  tests, often with generated inputs. Anything about locks or constraints runs against a real PostgreSQL in a container, because a mock
+  cannot have a race condition. Between services I use contract tests, and I keep a handful of end-to-end journeys. For every outside
+  call I test failure, slowness, and success with a lost reply, because that is where double charges come from. I use coverage to find
+  untested code, never as proof of quality. And I treat a flaky test as a bug with an owner, because once people press retry
+  without thinking, the suite stops protecting us."
+traps:
+  - "Giving a coverage number as proof of quality. Coverage shows what ran, not what was checked."
+  - "Reciting the pyramid without naming one failure that the plan would catch."
+  - "Testing concurrency with threads that never actually overlap. The test is green whether or not the lock exists."
+  - "Adding automatic retries to a flaky suite and calling it fixed. You have also hidden real race conditions."
+cards:
+  - { q: "What does mutation testing measure?", a: "Whether tests fail when the code is changed on purpose. Coverage only shows that a line ran." }
+  - { q: "When is a mock the right tool?", a: "To force a rare event, such as a timeout, or to isolate logic. Not to prove that two systems fit together." }
+  - { q: "Name three good properties for generated tests.", a: "Round trip, a conserved quantity, and agreement with a simple slow version." }
+  - { q: "Which three failures do you test for every outside call?", a: "It fails, it is slow, and it succeeds but the reply is lost." }
+  - { q: "Why run tests on the same database engine as production?", a: "Locks, isolation, constraints and types differ by engine, and those bugs exist only there." }
+  - { q: "What do you do with a flaky test today?", a: "Take it out of the blocking set, give it an owner and a deadline, and find out whether the test or the product is unstable." }
+links:
+  - { t: "Yuan et al., Simple Testing Can Prevent Most Critical Failures (OSDI 2014)", u: "https://www.usenix.org/conference/osdi14/technical-sessions/presentation/yuan" }
+  - { t: "Google Testing Blog: Flaky Tests at Google", u: "https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html" }
+games:
+  - id: lowest-honest-level
+    type: sort
+    title: Which test would have caught it?
+    level: 4
+    prompt: |
+      Each bug reached production. Choose the **cheapest** kind of test that could have caught it. Our own integration tests use a real PostgreSQL,
+      and replace outside companies with stubs that we wrote.
+    buckets: [Unit test, Integration with real DB, Contract test, End-to-end journey]
+    items:
+      - { t: "A discount of 33.335 is rounded down instead of to the nearest cent, inside `price()`", b: 0, why: "Pure arithmetic. No other part is needed for this bug to exist." }
+      - { t: "Two requests read a stock level of 1, and both sell the last item", b: 1, why: "The bug is in how two transactions interact. Only a real database shows it." }
+      - { t: "The shipping company now sends `weight_g` instead of `weight`. Our stub still sends `weight`", b: 2, why: "Our stub repeats our belief. A contract checked by both sides exposes the difference." }
+      - { t: "The Pay button is covered by a cookie banner on small screens", b: 3, why: "Every part works alone. The bug exists only in a real, assembled page." }
+      - { t: "A retry helper waits 1, 2, 4 and then 0 seconds because of a wrong power calculation", b: 0, why: "Pass in a fake clock and check the list of waits." }
+      - { t: "A unique index was created on `email`, but the code expects `A@x.com` and `a@x.com` to clash", b: 1, why: "Case rules belong to the database's index, so the database must be in the test." }
+      - { t: "Another team's API began to return `404` for an empty list, where the agreed answer was `200` and `[]`", b: 2, why: "Status codes are part of the agreement. Their build should fail when they break it." }
+    why: "Ask: what is the smallest set of real parts in which this bug can still exist? Smaller cannot catch it. Bigger costs more and tells you less about the cause."
+  - id: polite-mock
+    type: output
+    title: The mock that agrees with everything
+    level: 4
+    prompt: "The real `refund` takes two arguments. The code under test passes three. What does this print?"
+    lang: python
+    code: |
+      from unittest.mock import Mock, create_autospec
+
+      class Payments:
+          def refund(self, charge_id, cents):
+              raise NotImplementedError
+
+      def cancel_order(payments):
+          payments.refund("ch_1", 500, "EUR")
+          return "refunded"
+
+      fakes = [Mock(), Mock(spec=Payments), create_autospec(Payments, instance=True)]
+      for fake in fakes:
+          try:
+              print(cancel_order(fake))
+          except TypeError:
+              print("TypeError")
+    answer: |-
+      refunded
+      refunded
+      TypeError
+    why: |
+      A plain `Mock` accepts any method and any arguments. `Mock(spec=Payments)` looks safer, but it only checks that the **name** `refund` exists, so both of
+      these tests would be green while production crashes. `create_autospec` also copies the signature of each method and rejects the call. The body of `refund` never runs in either case, so nobody sees `NotImplementedError`.
+      Autospec checks the **shape** of a call, but it still cannot tell you what the provider will do with it.
+    hint: "One object knows nothing about `Payments`, one knows the method names, and one also knows their arguments."
+  - id: red-builds
+    type: estimate
+    title: How many red builds are lies?
+    level: 4
+    prompt: |
+      A suite has **3,000 tests**. Each one fails for no reason in **1 run out of 2,000**, independently of the others. The team runs **60 builds a
+      day**, and the code is always correct. How many builds a day turn red?
+    calc: "60*(1-Math.pow(1-1/2000,3000))"
+    answer: 46.6
+    unit: builds a day
+    within: 1.15
+    steps:
+      - "One test passes with probability `1 − 1/2000 = 0.9995`."
+      - "All 3,000 pass with probability `0.9995^3000`, which is about `e^(−1.5) = 0.22`."
+      - "So a build is red with probability `0.78`."
+      - "`60 × 0.78 ≈ 47` false alarms a day."
+    why: |
+      Each test looks 99.95 percent reliable, and the suite is still useless. Retrying each failed test once cuts the false alarms to about
+      0.045 a day (`60 × 3,000 / 2,000²`), which is tempting. It also hides most rare race conditions in your own product. So record every
+      retry as a flake to be fixed, and do not retry in silence.
+    hint: "Find the chance that every test passes. When p is small, `(1 − p)^n` is about `e^(−pn)`."
+  - id: race-that-never-ran
+    type: bug
+    title: The concurrency test that is always green
+    level: 5
+    lang: python
+    prompt: |
+      This test should prove that two withdrawals cannot spend the same money. A reviewer deletes `FOR UPDATE` from `withdraw()`, and the
+      test **still passes, every time**. Each call to `withdraw` opens its own connection. Which line makes the test useless?
+    code: |
+      def test_no_double_spend(db):
+          account = db.create_account(balance_cents=100)
+          results = []
+
+          def attempt():
+              results.append(withdraw(account.id, cents=80))
+
+          threads = [Thread(target=attempt) for _ in range(20)]
+          for t in threads:
+              t.start()
+              t.join(timeout=10)
+
+          assert results.count("ok") == 1
+          assert db.balance(account.id) == 20
+    bug: "        t.join(timeout=10)"
+    fix: |
+      Start them all, and only then wait for them:
+      ```python
+      for t in threads:
+          t.start()
+      for t in threads:
+          t.join(timeout=10)
+      ```
+      To make the overlap reliable, have every thread wait at a `Barrier(20)` just before it calls `withdraw`.
+    why: |
+      `join` waits for a thread to finish. Inside the starting loop, it makes the withdrawals run one after another, so there is never a race
+      to catch. The reviewer's method is the real lesson: **break the code on purpose and check that the test goes red.** A test
+      that you have never seen fail proves nothing.
+    hint: "How many withdrawals are running at any one moment?"
+  - id: all-interleavings
+    type: code
+    title: Find every outcome of a race
+    level: 5
+    fn: outcomes
+    prompt: |
+      A thread test may run a million times and miss the bad order. Instead, try **every** order. Each thread is a list of steps, and all threads share one
+      number. Return the sorted list of distinct final values of that number.
+
+      - `["read"]` copies the shared number into the thread's own register.
+      - `["add", n]` adds `n` to the register. `["write"]` copies the register to the shared number.
+      - `["lock"]` can run only when no thread holds the single lock. `["unlock"]` releases it.
+
+      Registers start at 0. A step is atomic. Every lock that is taken is later released by the same thread.
+    starter: |
+      function outcomes(start, threads) {
+        // threads: [[["read"], ["add", -30], ["write"]], ...]
+        return [start];
+      }
+    tests:
+      - { in: [100, []], out: [100] }
+      - { in: [100, [[["read"], ["add", -30], ["write"]]]], out: [70] }
+      - { in: [100, [[["read"], ["add", -30], ["write"]], [["read"], ["add", -50], ["write"]]]], out: [20, 50, 70] }
+      - { in: [100, [[["lock"], ["read"], ["add", -30], ["write"], ["unlock"]], [["lock"], ["read"], ["add", -50], ["write"], ["unlock"]]]], out: [20] }
+      - { in: [100, [[["lock"], ["read"], ["add", -30], ["write"], ["unlock"]], [["read"], ["add", -50], ["write"]]]], out: [20, 50, 70] }
+      - { in: [0, [[["read"], ["lock"], ["add", 1], ["write"], ["unlock"]], [["read"], ["lock"], ["add", 1], ["write"], ["unlock"]]]], out: [1, 2] }
+      - { in: [5, [[["read"]], [["add", 7], ["write"]]]], out: [7] }
+      - { in: [0, [[["read"], ["add", 1], ["write"], ["read"], ["add", 1], ["write"]], [["read"], ["add", 1], ["write"], ["read"], ["add", 1], ["write"]]]], out: [2, 3, 4] }
+      - { in: [0, [[["read"], ["add", 1], ["write"]], [["read"], ["add", 2], ["write"]], [["read"], ["add", 4], ["write"]], [["read"], ["add", 8], ["write"]]]], out: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
+    solution: |
+      function outcomes(start, threads) {
+        const seen = new Set(), finals = new Set();
+        const visit = (shared, pc, regs, owner) => {
+          const key = JSON.stringify([shared, pc, regs, owner]);
+          if (seen.has(key)) return;
+          seen.add(key);
+          let done = true;
+          threads.forEach((steps, t) => {
+            if (pc[t] === steps.length) return;
+            done = false;
+            const [op, n] = steps[pc[t]];
+            if (op === "lock" && owner !== -1) return;
+            const pc2 = pc.slice(), regs2 = regs.slice();
+            pc2[t]++;
+            if (op === "read") regs2[t] = shared;
+            if (op === "add") regs2[t] += n;
+            const next = op === "write" ? regs[t] : shared;
+            visit(next, pc2, regs2, op === "lock" ? t : op === "unlock" ? -1 : owner);
+          });
+          if (done) finals.add(shared);
+        };
+        visit(start, threads.map(() => 0), threads.map(() => 0), -1);
+        return [...finals].sort((a, b) => a - b);
+      }
+    python: |
+      def outcomes(start, threads):
+          seen, finals = set(), set()
+
+          def visit(shared, pc, regs, owner):
+              state = (shared, pc, regs, owner)
+              if state in seen:
+                  return
+              seen.add(state)
+              if all(pc[t] == len(s) for t, s in enumerate(threads)):
+                  finals.add(shared)
+                  return
+              for t, steps in enumerate(threads):
+                  if pc[t] == len(steps):
+                      continue
+                  op, *arg = steps[pc[t]]
+                  if op == "lock" and owner != -1:
+                      continue
+                  reg, value, holder = regs[t], shared, owner
+                  if op == "read":
+                      reg = shared
+                  elif op == "add":
+                      reg += arg[0]
+                  elif op == "write":
+                      value = reg
+                  else:
+                      holder = t if op == "lock" else -1
+                  visit(value, pc[:t] + (pc[t] + 1,) + pc[t + 1:],
+                        regs[:t] + (reg,) + regs[t + 1:], holder)
+
+          zeros = (0,) * len(threads)
+          visit(start, zeros, zeros, -1)
+          return sorted(finals)
+    hints:
+      - "Describe the whole machine as one state: the shared number, each thread's position, each register, and the lock's owner."
+      - "From a state, try one step of each thread that can move, and recurse."
+      - "Different orders often reach the same state. Remember visited states, or four threads will take far too long."
+    complexity: "O(S × T), where S is the number of distinct states and T the number of threads. Without the visited set it is exponential in the number of steps."
+    say: "I model the program as a state machine and search all interleavings, with a visited set. This is a tiny model checker. It turns a race that appears once in a million runs into a test that fails every time."
+    why: |
+      Test 6 is the one to remember. The lock is there, but the read happens **before** it, so the update can still be lost. Tools such as TLA+
+      use this idea on designs, and deterministic simulation testing, made well known by FoundationDB, uses a related one on real code.
+  - id: ten-minute-build
+    type: design
+    title: Spend ten minutes of build time
+    level: 5
+    prompt: |
+      A checkout service charges cards through an outside provider. In the last quarter it had three incidents: a double charge after a provider timeout,
+      two sales of one item, and a provider field that changed type. The build before each merge may take **10 minutes**. Choose the checks.
+    budget: 10
+    unit: minutes
+    needs:
+      - A charge that succeeds but whose reply is lost must not be charged again
+      - Two buyers cannot both get the last item
+      - A change in the provider's responses is noticed before customers notice it
+      - Prove that a customer can complete a purchase on the deployed page
+    parts:
+      - { id: unit, name: Unit and property tests, cost: 1, note: Pricing and state rules }
+      - { id: race, name: Parallel tests on real PostgreSQL, cost: 3, note: Two transactions that really overlap }
+      - { id: sqlite, name: Repository tests on SQLite, cost: 1, note: Same queries on a fast in-memory database }
+      - { id: fault, name: Fault-injecting provider stub, cost: 2, note: "Errors, delays, and lost replies" }
+      - { id: contract, name: Checks against provider's sandbox, cost: 2, note: Real responses checked against our schema }
+      - { id: smoke, name: One browser purchase journey, cost: 2, note: Sign in and pay in a preview deploy }
+      - { id: e2e, name: 60 browser journeys, cost: 9, note: "Every page, against our own stub" }
+      - { id: cov, name: Coverage gate at 95 percent, cost: 1, note: Blocks merges below the limit }
+    checks:
+      - { label: Lost replies do not charge twice, all: [fault], why: "Only a stub that does the work and then drops the reply repeats the incident. Ordinary journeys always get their reply." }
+      - { label: The last item is sold once, all: [race], why: "SQLite allows a single writer, so the race cannot occur there. You need overlapping transactions on PostgreSQL." }
+      - { label: Provider changes are noticed, all: [contract], why: "Your own stub cannot change when the provider does. Something must look at real responses." }
+      - { label: A real purchase works, any: [smoke, e2e], why: "At least one journey must go through the deployed page." }
+    model: [unit, race, fault, contract, smoke]
+    why: |
+      The model uses exactly 10 minutes: 1 + 3 + 2 + 2 + 2. Sixty browser journeys look thorough and cost 9, yet they would have caught **none** of the three
+      incidents. The coverage gate would not have caught them either. In a real team, also run the sandbox check every hour, since the provider
+      changes on its own schedule, not on yours.
+    hint: "Take the three incidents one at a time. In which test could each of them actually occur?"

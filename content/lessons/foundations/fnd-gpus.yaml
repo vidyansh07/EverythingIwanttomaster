@@ -1,0 +1,321 @@
+id: fnd-gpus
+track: foundations
+title: GPUs, TPUs and why AI needs them
+minutes: 35
+hook: |
+  A client's dashboard says **GPU utilisation: 98 percent**. They ask you to approve eight more GPUs. You run one profile.
+  Only 6 percent of the time are the units that multiply matrices doing any work. The chips are busy the way a chef is busy
+  who walks to the cellar for every single carrot. Eight more chefs would walk to the same cellar.
+predict:
+  q: |
+    An NVIDIA H100 can do 67 trillion 32-bit operations a second, and its memory delivers 3.35 trillion bytes a second. You add two very long lists of 32-bit numbers and store the result.
+    What fraction of the peak speed can you reach?
+  a: |
+    About **0.4 percent**. Each addition reads 8 bytes and writes 4, so it needs 12 bytes of traffic. `3.35 trillion / 12 ≈ 0.28 trillion` additions a second.
+    Moving the numbers is the work. The arithmetic is almost free. Most of AI hardware design follows from this one fact.
+layers:
+  child: |
+    A normal computer chip is a few very clever cooks who can make any dish. A GPU is a hall with thousands of simple cooks who all do the same step together. For one
+    omelette, take the clever cook. For a million identical cakes, take the hall. But the hall is only fast if flour arrives quickly enough.
+  client: |
+    AI is the same simple multiplication repeated trillions of times. These chips do huge numbers of them side by side, and they have very fast memory next to them. That memory is a large part of what you pay for.
+    So before we buy more chips, we check that the ones you have are truly calculating, and not waiting for data.
+  engineer: |
+    A CPU spends its area on low latency for one thread: large caches, out-of-order execution, branch prediction. A GPU spends it on throughput: thousands of lanes, and cheap switching between warps to hide memory latency.
+    Attainable speed is `min(peak FLOPS, bandwidth × FLOPs per byte)`. Matrix multiplication does well because its work grows faster than its data. Most other operations are limited by memory.
+diagram:
+  caption: "Every step away from the arithmetic is slower (H100, one direction)"
+  nodes:
+    - { id: host, label: CPU and RAM, sub: "loads data, starts work", x: 0, y: 1, kind: service }
+    - { id: hbm, label: HBM, sub: "80 GB, holds the model", x: 1, y: 1, kind: store }
+    - { id: l2, label: L2 cache, sub: "50 MB, shared", x: 2, y: 1, kind: store }
+    - { id: sm, label: 132 SMs, sub: registers + L1, x: 3, y: 1, kind: compute }
+    - { id: tensor, label: Tensor Cores, sub: matrix multiply, x: 4, y: 1, kind: compute }
+    - { id: peer, label: Other GPUs, x: 1, y: 3, kind: external }
+  edges:
+    - { from: host, to: hbm, label: "~64 GB/s" }
+    - { from: hbm, to: l2, label: "3,350 GB/s" }
+    - { from: l2, to: sm }
+    - { from: sm, to: tensor }
+    - { from: peer, to: hbm, label: "NVLink 450 GB/s" }
+  steps:
+    - { focus: [host, hbm], say: "Data enters over PCIe, about **50 times slower** than the GPU's own memory. So the model is loaded once and stays there." }
+    - { focus: [hbm, l2], say: "HBM is memory stacked next to the chip. It is fast, and still the limit for many AI workloads." }
+    - { focus: [l2, sm], say: "The chip has 132 *streaming multiprocessors*, or SMs. Each keeps many groups of 32 threads ready. When one group waits for memory, another runs." }
+    - { focus: [sm, tensor], say: "Tensor Cores multiply small matrices in one step. They provide most of the peak speed, and only if numbers arrive quickly enough." }
+    - { focus: [peer, hbm], say: "Large models are split over GPUs. The link between them is faster than PCIe, and much slower than local memory." }
+sections:
+  - h: Two answers to slow memory
+    md: |
+      Memory is slow compared with arithmetic. A **CPU** hides this from one thread: big caches, guessing the next branch, running instructions out of order. A **GPU** accepts the wait
+      and has other work ready. It runs threads in groups of 32, called **warps**. Each SM can hold 64 warps, so an H100 can have about 270,000 threads in progress, and it switches between warps at almost no cost.
+
+      The price is that the 32 threads of a warp run **the same instruction**. If half of them take the `if` and half the `else`, the warp runs both parts, and half of the lanes
+      do nothing each time. This is **divergence**. It is why GPUs like regular work, and why sequences of similar length are grouped into one batch.
+
+      So parsing JSON, following pointers and complex business rules belong on the CPU.
+  - h: The roofline, one formula to diagnose speed
+    md: |
+      Count two things for an operation: arithmetic (FLOPs) and bytes moved to and from memory. Their ratio is the **operational intensity**.
+
+      `speed = min(peak FLOPS, memory bandwidth × FLOPs per byte)`
+
+      For an H100 with 16-bit numbers, the peak is about 989 trillion FLOPS and the bandwidth is 3.35 trillion bytes a second. The two limits meet at **about 295 FLOPs per byte**. Below that, the operation is limited by
+      memory, and more FLOPS change nothing.
+
+      | Operation | FLOPs per byte | Limited by |
+      |---|---|---|
+      | Adding two long vectors | about 0.1 | Memory |
+      | One vector × a large 16-bit matrix | about 1 | Memory |
+      | Large matrix × large matrix | hundreds or more | Compute |
+
+      This explains AI serving. Reading a long prompt multiplies matrix by matrix, so compute is the limit. Writing the answer for one user multiplies one vector by all the weights, so memory is the limit. Batching
+      users together turns the second case into the first.
+    reveal:
+      q: "Why does multiplying two n × n matrices suit this hardware so well?"
+      a: |
+        The work grows with `2n³` operations, but the data only with `3n²` numbers. Double the size, and each number is used twice as often after it has been loaded. With blocks that
+        fit in the cache, slow memory is paid for once and used many times.
+  - h: What a TPU does differently
+    md: |
+      Google's TPU is built around a **systolic array**: a grid of multiply-and-add units. Weights wait in the grid, and values move from neighbour to neighbour. A number read once is used by a whole row without going back to a register,
+      which saves energy. A compiler, XLA, plans data movement in advance, so much less hardware is needed for scheduling.
+
+      | | GPU | TPU |
+      |---|---|---|
+      | Strength | Flexible: custom kernels, odd shapes, wide software support | Large, regular matrix work at scale |
+      | Software | CUDA and most open-source tools first | JAX and XLA first, PyTorch supported |
+      | Where | Every cloud, or your own building | Mainly Google Cloud |
+      | Joined chips | NVLink inside a server or rack, then network | Direct chip-to-chip links across a pod |
+
+      The gap is smaller than it sounds. Tensor Cores are also matrix units, and TPUs also have vector units.
+
+      For **dates**: NVIDIA's Rubin GPU, in production since mid-2026, has 288 GB of HBM4. Google announced its eighth generation in April 2026 with two chips, the TPU 8t for training and the TPU 8i for inference.
+      The inference chip has more memory bandwidth, and that is the point of this lesson turned into a product.
+  - h: When one chip is not enough
+    md: |
+      - **Data parallel**: every GPU has the whole model and different examples. After each step, all gradients are averaged with an *all-reduce*. In a ring, each GPU sends about **2 × the size of the gradients**.
+      - **Tensor parallel**: each matrix is split. GPUs must exchange results in *every layer*, so keep this inside one NVLink group.
+      - **Pipeline parallel**: each GPU has some of the layers. There is less traffic, but some chips wait for others.
+
+      Example: 16 GB of gradients means 32 GB sent per GPU in each step. At 450 GB/s over NVLink that takes 0.07 seconds. Over a 400 Gbit/s network card, which is 50 GB/s, it takes 0.64 seconds. If the calculation takes 0.5 seconds,
+      the second design spends most of its time talking, unless calculation and sending overlap.
+  - h: "\"98 percent utilised\" means little"
+    md: |
+      The `GPU-Util` number in `nvidia-smi` is the share of **time** in which at least one kernel was running. One tiny kernel on one of 132 SMs counts as busy. Look at these:
+
+      1. **SM activity**, `DCGM_FI_PROF_SM_ACTIVE`: how much of the chip has work.
+      2. **Tensor pipe activity**, `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE`: are the matrix units calculating?
+      3. **Memory activity**, `DCGM_FI_PROF_DRAM_ACTIVE`: is the memory bus full?
+      4. **The gap between kernels**: is the GPU waiting for the CPU, the disk or the network?
+
+      Low tensor activity with a full memory bus calls for batching or smaller number formats. Low activity everywhere usually means tiny batches or a slow input pipeline.
+real:
+  name: "Google's first TPU"
+  md: |
+    In 2013 Google estimated that if people used voice search for three minutes a day, its data centres would need twice the computing power. So it built its own chip. The 2017 paper *In-Datacenter Performance Analysis of a Tensor
+    Processing Unit* describes the result: 65,536 small multipliers for 8-bit numbers and a peak of 92 trillion operations a second. On average it was about 15 to 30 times faster than the CPU and GPU of its time on Google's models. The most useful part is the weakness. Four of
+    the six measured applications were **limited by memory bandwidth**. The authors estimated that the faster memory of the GPU would have tripled the achieved speed.
+numbers:
+  - { n: "≈295", what: "FLOPs per byte at which an H100 changes from memory-limited to compute-limited, 16-bit" }
+  - { n: 3.35 TB/s, what: H100 SXM memory bandwidth }
+  - { n: "≈50×", what: "how much faster HBM is than PCIe Gen5 x16 in one direction, on an H100" }
+  - { n: 32 threads, what: "one warp, which runs one instruction together" }
+  - { n: 2 × gradients, what: "bytes that each GPU sends in a ring all-reduce, about" }
+say: |
+  "A CPU makes one thread finish quickly. A GPU makes thousands of threads finish together, and hides slow memory by switching between them. Neural networks are mostly matrix multiplication, which
+  is regular and does a lot of arithmetic for each byte loaded, so it fits. But the chip reaches its peak only if there are enough operations per byte. On an H100 the limit is near 300. Generating text for one
+  user does about one operation per byte, so memory bandwidth decides the speed, and batching is the answer. A TPU makes the same bet with a systolic array and a compiler that plans data movement.
+  So when someone shows me 98 percent GPU utilisation, I ask for tensor activity and memory activity first."
+traps:
+  - "Comparing chips by peak FLOPS. For text generation, memory bandwidth and capacity often decide."
+  - "Reading `GPU-Util` as \"how much of the GPU we use\". It is only the time in which something ran."
+  - "Measuring GPU code without waiting for it. Calls return before the work is done."
+  - "Saying that TPUs are always cheaper or faster. It depends on the model, the software and where the data is."
+cards:
+  - { q: "How does a GPU hide slow memory, compared with a CPU?", a: "It switches to another warp that is ready. A CPU uses big caches, prediction and out-of-order execution for one thread." }
+  - { q: "State the roofline formula.", a: "`min(peak FLOPS, memory bandwidth × FLOPs per byte)`." }
+  - { q: "What is divergence?", a: "Threads of one warp take different branches, so the warp runs both and some lanes are idle in each." }
+  - { q: "What does `GPU-Util` in nvidia-smi measure?", a: "The share of time in which at least one kernel was running, however small." }
+  - { q: "Why is a systolic array efficient?", a: "A value is read once and passed between neighbours, so there are fewer trips to registers and memory." }
+  - { q: "Which kind of model splitting must stay inside a fast GPU group?", a: "Tensor parallelism, because it exchanges data in every layer." }
+  - { q: "Why does batching speed up text generation?", a: "One read of the weights serves many users, so there are more FLOPs per byte moved." }
+links:
+  - { t: "In-Datacenter Performance Analysis of a TPU (2017)", u: "https://arxiv.org/abs/1704.04760" }
+  - { t: "NVIDIA H100 specifications", u: "https://www.nvidia.com/en-us/data-center/h100/" }
+  - { t: "NVIDIA DCGM: profiling metrics", u: "https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html" }
+  - { t: "Google: eighth generation TPUs (April 2026)", u: "https://blog.google/innovation-and-ai/infrastructure-and-cloud/google-cloud/eighth-generation-tpu-agentic-era/" }
+games:
+  - id: batch-to-the-roof
+    type: estimate
+    title: How many users fill the arithmetic?
+    level: 5
+    prompt: |
+      A layer multiplies an `n × n` weight matrix by `B` vectors at once, one vector for each user. Weights are 16-bit numbers and do not fit in the cache, so they are read from HBM **once per step**, whatever `B` is.
+      Ignore the traffic for the vectors, because `n` is large.
+
+      The GPU has a peak of 989 × 10¹² FLOPS and 3.35 × 10¹² bytes a second. One multiply-and-add counts as 2 FLOPs. From about which batch size `B` does **compute** become the limit?
+    calc: "989e12 / 3.35e12"
+    answer: 295
+    unit: users in the batch
+    within: 1.15
+    steps:
+      - "Work: `n²` multiply-and-adds per vector, so `2 × n² × B` FLOPs."
+      - "Data: `n²` weights of 2 bytes, so `2 × n²` bytes."
+      - "Intensity: `2n²B / 2n² = B` FLOPs per byte."
+      - "The two limits meet at `989 / 3.35 ≈ 295` FLOPs per byte, so `B ≈ 295`."
+    why: "`n` disappears: the answer depends only on the chip and the number format. Below about 295 users, adding a user costs almost no extra time in this layer. Real servers fill up earlier, because each user also needs a KV cache in the same memory, which costs both space and bandwidth. With 8-bit weights the bytes halve and the peak doubles, so the answer stays near 295 for each step, but each step is twice as fast."
+    hint: Write FLOPs per byte in terms of B. What happens to n?
+  - id: which-wall
+    type: sort
+    title: Which wall did it hit?
+    level: 5
+    prompt: "Each line is an observation from a different AI system. What limits the speed?"
+    buckets: [Memory bandwidth, Compute, Input pipeline, Link between GPUs]
+    items:
+      - { t: "One user's text generation gets no faster on a chip with twice the FLOPS and the same HBM", b: 0, why: "One vector against all weights is about 1 FLOP per byte. Only faster memory or smaller weights help." }
+      - { t: "Tensor pipe activity is 85%. Lowering the core clock by 20% lowers the speed by 20%", b: 1, why: "Speed follows the arithmetic clock, so the matrix units are the limit." }
+      - { t: "GPU activity falls to zero for 300 ms between steps, while eight CPU workers decode images at 100%", b: 2, why: "The GPU is hungry. The CPU cannot prepare data fast enough." }
+      - { t: "A step takes 0.5 s on 8 GPUs in one server and 1.1 s on 16 GPUs in two servers, with the same batch per GPU", b: 3, why: "The work per GPU did not change. The gradients now cross a slower network." }
+      - { t: "Keeping the decoded dataset in RAM doubles the training speed", b: 2, why: "The model did not change, only how fast examples arrive." }
+      - { t: "A recommendation model gathers rows from random places in a 60 GB table in HBM, and tensor activity is 3%", b: 0, why: "Many bytes are moved and hardly any arithmetic is done. The DRAM is the limit." }
+      - { t: "Sending gradients in 8 bits, not 16, makes each training step 30% shorter", b: 3, why: "Only the exchange became smaller. A gain there shows that the exchange was the limit." }
+      - { t: "Large matrix multiplications already reach 900 of the 989 trillion FLOPS that the chip can do", b: 1, why: "The job sits near the flat roof. Only fewer operations, a smaller number format or a faster chip will help." }
+    why: "Change one resource and watch the speed. The one that moves the result is the wall. This is quicker and more honest than guessing from one utilisation number."
+  - id: waiting-lanes
+    type: output
+    title: Three ways to fill four lanes
+    level: 5
+    lang: python
+    prompt: |
+      Four lanes work side by side. `work` lists how many turns each job needs. `fixed` starts four jobs together and waits for the slowest before the next four. `refill` gives a free lane the next job at once.
+      The program prints the total turns for: fixed groups in order of arrival, fixed groups after sorting, and refilling in order of arrival. What are the three numbers?
+    code: |
+      import heapq
+
+      def fixed(work, width=4):
+          return sum(max(work[i:i + width]) for i in range(0, len(work), width))
+
+      def refill(work, width=4):
+          lanes = [0] * width
+          for job in work:
+              heapq.heappush(lanes, heapq.heappop(lanes) + job)
+          return max(lanes)
+
+      work = [2, 10, 1, 3, 9, 2, 10, 2]
+      print(fixed(work), fixed(sorted(work)), refill(work))
+    answer: 20 12 13
+    why: |
+      - **Fixed, arrival order**: each group has a job with 10 turns, so `10 + 10 = 20`.
+      - **Fixed, sorted**: `[1, 2, 2, 2]` and `[3, 9, 10, 10]` cost `2 + 10 = 12`.
+      - **Refill**: the lanes end at 6, 10, 10 and 13. The second long job started late, at turn 3, so the total is 13.
+
+      The first case is divergence, or a batch padded to its longest item. Sorting by length fixes it if all jobs are known before you start. A live service does not know its future jobs, so it refills. LLM servers call this
+      continuous batching. It comes close to the sorted result without waiting for a full set of jobs.
+    hint: "For `refill`, write down four finish times, and always add the next job to the smallest."
+  - id: fast-benchmark
+    type: bug
+    title: The benchmark that is too good
+    level: 4
+    lang: python
+    prompt: |
+      This benchmark says that one step takes 0.4 ms. The model's real output rate shows that a step needs about 30 ms. Which line makes the result wrong?
+    code: |
+      model = model.to("cuda").eval()
+      x = torch.randn(64, 3, 224, 224, device="cuda")
+
+      with torch.inference_mode():
+          for _ in range(20):
+              model(x)
+          torch.cuda.synchronize()
+
+          start = time.perf_counter()
+          for _ in range(10):
+              y = model(x)
+          elapsed = time.perf_counter() - start
+
+      print(f"{elapsed / 10 * 1000:.1f} ms per step")
+    bug: "    elapsed = time.perf_counter() - start"
+    fix: |
+      Wait for the GPU before you read the clock:
+      ```python
+      torch.cuda.synchronize()
+      elapsed = time.perf_counter() - start
+      ```
+    why: |
+      Calls that start GPU work are **asynchronous**. The CPU puts kernels in a queue and continues. The clock is read when ten steps are *queued*, not when they are *finished*. The author knew this for the warm-up, but not for the measurement.
+      The same effect misleads profilers in the other direction: the time appears at the first line that needs a value on the CPU, such as `.item()`, and that innocent line gets the blame.
+    hint: At that moment, which processor has finished its work?
+  - id: eight-more-gpus
+    type: sim
+    title: "Client call: \"we need eight more GPUs\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "An insurer runs a model that classifies claim documents on four GPUs. It handles 320 documents a second. In March they need 2,000. The budget meeting is tomorrow."
+    meters:
+      - { id: trust, label: Client trust, start: 55 }
+      - { id: money, label: Budget kept, start: 100 }
+    start: s1
+    nodes:
+      s1:
+        text: "Their head of platform shows a chart: GPU utilisation 98 percent on all four cards. \"We are full. Please support our request for eight more.\""
+        choices:
+          - { t: "Ask for one hour with their monitoring, to see SM and tensor activity as well", to: s2, fx: { trust: 5 }, say: "\"98 percent tells us that something is always running. I want to see how much is running.\" They agree, with some doubt." }
+          - { t: "Support the request. 98 percent is full by any standard", to: s1b, fx: { money: -60, trust: 5 }, say: "The budget is approved. Twelve cards arrive in February." }
+          - { t: "Say that the chart is wrong, and that they do not need hardware", to: s1c, fx: { trust: -25 }, say: "You may be right, but you have shown nothing. The room gets cold." }
+      s1b:
+        text: "The first load test on twelve cards gives 960 documents a second, not 2,000. All twelve show 98 percent. The finance director asks why."
+        choices:
+          - { t: "Say that you accepted a number without checking it, and profile one card now", to: s2late, fx: { trust: 5 }, say: "It takes an hour. SM activity is 21 percent." }
+          - { t: "Explain that they need 25 cards for 2,000 documents", to: burned, fx: { money: -40, trust: -30 }, say: "The arithmetic is correct. The assumption under it is not." }
+      s1c:
+        text: "\"Then explain the 98 percent,\" says the head of platform."
+        choices:
+          - { t: "Explain what the number counts, and offer to measure the rest together", to: s2, fx: { trust: 15 }, say: "\"One small job on 1 of 132 blocks also counts as busy.\" She opens the monitoring tool herself." }
+          - { t: "Repeat that you have seen this many times", to: burned, fx: { trust: -30, money: -60 }, say: "They thank you and approve the eight cards without you." }
+      s2:
+        text: "Same hour, same cards: GPU utilisation 98 percent, SM activity 21 percent, tensor activity 6 percent, memory activity 9 percent. The server sends one document at a time. What do you conclude?"
+        choices:
+          - { t: "Many tiny kernels, one after another. The chip is nearly empty, so batch the documents", to: s3, fx: { trust: 10 }, say: "Neither arithmetic nor memory is busy. There is simply too little work in each call." }
+          - { t: "The memory bandwidth is the limit, so choose cards with faster memory", to: s2b, fx: { trust: -10 }, say: "Their engineer points at the 9 percent. The memory is asleep too." }
+          - { t: "The CPU cannot prepare documents fast enough, so add CPU servers", to: s2b, fx: { trust: -10, money: -10 }, say: "But then the GPU would often be idle, and the first number would not be 98 percent." }
+      s2late:
+        text: "Twelve cards, all with 21 percent SM activity and 6 percent tensor activity. Documents are sent one at a time."
+        choices:
+          - { t: "Batch the documents, and return the cards that are not needed", to: returned, fx: { money: 20, trust: 10 }, say: "The target needs four cards. Eight go back, after a cancellation fee." }
+          - { t: "Batch the documents, and keep all twelve quietly", to: burned, fx: { trust: -35 }, say: "In June, an audit finds eight idle cards and your name on the approval." }
+      s2b:
+        text: "Look again. A kernel is always running, but arithmetic is at 6 percent and memory at 9."
+        choices:
+          - { t: "The calls are too small. Put many documents in each call", to: s3, fx: { trust: 5 }, say: "That fits all four numbers." }
+          - { t: "Buy two cards as a test, and decide later", to: burned, fx: { money: -20, trust: -15 }, say: "Six cards at 6 percent. The meeting is over and nobody knows more." }
+      s3:
+        text: "Claims have between 40 and 4,000 words. You have one evening before the meeting. How do you batch?"
+        choices:
+          - { t: "Group documents of similar length, wait at most 20 ms to fill a batch, and measure p95 as well as speed", to: win, fx: { trust: 25 }, say: "Four cards reach 2,600 documents a second, and p95 stays inside their limit." }
+          - { t: "Take 32 documents in order of arrival, and pad all of them to the longest", to: padded, fx: { trust: 5 }, say: "Speed triples to 960. Most of the arithmetic now goes into empty padding." }
+      win: { text: "Tomorrow the client asks for **zero** new cards and shows the test. You saved their budget and became the person they call first.", end: win }
+      padded: { text: "A real gain, but 960 is not 2,000. One long claim forces 31 short ones to be padded. Grouping by length was the missing step.", end: partial }
+      returned: { text: "The target is met. The detour cost a fee and some pride. One hour of measuring in January would have avoided it.", end: partial }
+      burned: { text: "The client paid for hardware, and the cause stayed. A single number was believed because it was large.", end: fail }
+    why: "`GPU-Util` near 100 with low SM, tensor and memory activity is the signature of calls that are too small. Batch first, and group by length to avoid padding. Buy hardware when the tensor units or the memory bus are truly busy."
+  - id: cfo-question
+    type: explain
+    title: "\"We already have servers. Why these chips?\""
+    level: 4
+    audience: A finance director who must sign a large GPU contract
+    seconds: 90
+    prompt: "She asks: \"Our servers have 64 cores and sit half idle at night. Why can they not run the AI model? And how will I know that we are not wasting the new ones?\" Answer both questions out loud."
+    rubric:
+      - Answers the first question in one or two sentences before any detail
+      - Uses one everyday comparison for few clever workers against many simple ones
+      - Says that fast memory, not only calculation, is what the money buys
+      - Is honest that ordinary servers can run small models or jobs that may be slow
+      - Gives one measurement that shows waste, and says who will report it and when
+      - Uses no unexplained term such as FLOPS, HBM or tensor
+    model: |
+      "Your servers could run a small model, or a job that may take all night. For this one, users would wait minutes for each answer. A normal server is a few expert cooks who can make any dish. AI is one simple step
+      repeated trillions of times, so we need a hall with thousands of cooks who work together, and a very fast supply of ingredients. A large part of the price is that supply: memory that is many times faster than in your servers. Your second question
+      is the better one. The usual chart says a chip is busy when even one cook is working. So each month I will send you two numbers: how much of the hall is really cooking, and what a thousand documents cost. If the first is
+      low, we fix the software before we ask you for more chips."
+    why: "She asked about money and control, not hardware. A clear comparison answers the first question. A number that she will receive regularly answers the second, and that is what lets her sign."

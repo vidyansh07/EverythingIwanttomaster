@@ -1,0 +1,295 @@
+id: redis-structures
+track: caching
+title: Sorted sets, streams, HyperLogLog and when each wins
+minutes: 40
+hook: |
+  A game studio stores its leaderboard in PostgreSQL. "What is my rank?" means counting everyone above you, among 8 million players, on
+  every screen load. The database is at its limit. Somebody moves it to one Redis sorted set, and the query becomes one command. The team is delighted, until two
+  players with equal points swap places at random, **because of a rounding error nobody looked for.** The right structure solves the problem. Knowing its limits keeps it solved.
+predict:
+  q: |
+    You want to count how many different people viewed a page. One million people did. A set of their ids needs tens of megabytes. Could any structure
+    answer from 12 kilobytes? What would you have to give up?
+  a: |
+    Yes, if you give up exactness and the list itself. A HyperLogLog keeps only small facts about the *hashes* of the ids, about 12 KB however many you add, and it answers
+    with a standard error of 0.81 percent. You can never ask it "was Mia one of them?"
+layers:
+  child: |
+    You can count the people at a party by writing down every name. That needs a lot of paper. Or you can use a clever trick that guesses the number quite well from
+    a tiny note. The tiny note cannot tell you who came.
+  client: |
+    We choose a storage shape for each question you ask. Rankings, queues and "how many different visitors" each have a shape that answers at once. For visitor counts we
+    use a method that is within about one percent. That keeps the cost flat as you grow. For invoices we use exact counts.
+  engineer: |
+    Pick by query. A sorted set gives O(log n) ranks and ranges over a double score. A stream is an append-only log with consumer groups, a list of
+    unacknowledged entries, and at-least-once delivery. HyperLogLog estimates cardinality in fixed space, and merges as a union. Each is one key on one shard, which limits its size and throughput.
+diagram:
+  caption: A stream entry that survives a crashed worker
+  nodes:
+    - { id: prod, label: Producer, sub: XADD, x: 0, y: 1, kind: service }
+    - { id: stream, label: Stream, sub: append-only log, x: 1, y: 1, kind: queue }
+    - { id: group, label: Consumer group, sub: last delivered id, x: 2, y: 1, kind: service }
+    - { id: c1, label: Worker 1, x: 3, y: 0, kind: compute }
+    - { id: c2, label: Worker 2, x: 3, y: 2, kind: compute }
+    - { id: pel, label: Pending list, sub: delivered but not done, x: 4, y: 1, kind: store }
+  edges:
+    - { from: prod, to: stream }
+    - { from: stream, to: group }
+    - { from: group, to: c1, label: XREADGROUP }
+    - { from: group, to: c2, label: XREADGROUP }
+    - { from: c1, to: pel, label: XACK removes }
+    - { from: c2, to: pel, label: XAUTOCLAIM }
+  steps:
+    - { focus: [prod, stream], say: "A producer appends entries. Each gets an id made from the time and a sequence number. Reading does not remove them." }
+    - { focus: [group, c1, c2], say: "The group gives each new entry to **one** worker. It remembers the last id it handed out." }
+    - { focus: [pel], say: "Every delivered entry goes on the **pending list** with its owner and its delivery time. `XACK` removes it." }
+    - { focus: [c1, pel], say: "Worker 1 crashes before `XACK`. The entry stays pending. Nobody receives it automatically." }
+    - { focus: [c2, pel], say: "Worker 2 runs `XAUTOCLAIM` for entries that have been idle for 60 seconds, takes ownership, and does the work. It may now happen **twice**." }
+sections:
+  - h: Choose by the question, not by the data
+    md: |
+      | The question | Structure | Why it wins |
+      |---|---|---|
+      | What is my rank? Who is in the top 100? | Sorted set | Ordered by score; rank in O(log n) |
+      | Which jobs are due now? | Sorted set, score = due time | `ZRANGEBYSCORE` up to now |
+      | Work that must not vanish when a worker dies | Stream + group | Pending list and claiming |
+      | How many different visitors, roughly? | HyperLogLog | About 12 KB for any count |
+      | Which of 100 million users were active today? | Bitmap | 1 bit for each dense integer id |
+      | Have we *possibly* seen this id? | Bloom filter | Small; never says "no" wrongly |
+      | Tell whoever is connected right now | Pub/Sub | No storage, and no second chance |
+
+      Ask what you would lose. Pub/Sub loses messages for absent subscribers. A HyperLogLog loses identity. A bitmap loses its advantage when ids are random strings.
+  - h: "Sorted sets, and the score that is a double"
+    md: |
+      A sorted set keeps a skiplist ordered by score and a hashtable from member to score. That gives leaderboards, delay queues, and sliding-window
+      rate limits, where the score is a timestamp and you trim old entries with `ZREMRANGEBYSCORE`.
+
+      The score is a **64-bit floating point number**. It holds whole numbers exactly only up to `2^53`, about 9.007 quadrillion. A common trick packs two values in one score,
+      such as "points, then earliest first". If the packed number needs more than 53 bits, the low bits are rounded away silently. The low bits are your tie-break.
+
+      When scores are equal, Redis orders members **by their bytes**. So with no tie-break, the player called `aaron` always beats `zoe`. Players notice.
+  - h: Streams are a log with receipts
+    md: |
+      A list used as a queue (`LPUSH`, `BRPOP`) deletes the job at the moment it is handed over. If the worker crashes, the job is gone. A stream keeps the entry and
+      records who has it.
+
+      You own three duties that new users forget:
+
+      1. **Claim** entries from dead workers (`XAUTOCLAIM`, or `XREADGROUP` with `CLAIM` since Redis 8.4). Redis does not do it on its own. Since Redis 8.8 (May 2026) a worker that is shutting down can also hand entries back at once with `XNACK`.
+      2. **Trim** the stream (`XADD ... MAXLEN ~ 1000000`). Acknowledging does not delete.
+      3. **Expect duplicates.** Claiming a slow worker's entry means that two workers did the job. Make the effect idempotent, so that doing it twice changes nothing.
+
+      Streams or Kafka? A stream is one key, so it lives on one shard and in memory. Choose it for moderate volume when Redis is already there. Choose Kafka
+      for long retention, replay by many teams, or more throughput than one shard gives.
+    reveal:
+      q: "A worker restarts and calls `XREADGROUP ... STREAMS orders >`. Does it get the entries it was working on when it crashed?"
+      a: |
+        No. `>` means "entries never delivered to anyone in this group". Its old entries are on the pending list. To get them it must read with an explicit id such as `0`,
+        which replays its **own** pending entries. This only works if it comes back under the same consumer name.
+  - h: How 12 KB can count a billion
+    md: |
+      Hash every id to random-looking bits. A hash whose bits begin with ten zeros is rare: about one in 1,024. If the longest run of zeros you
+      ever saw is ten, you have probably seen about a thousand different ids. Repeats do not matter, because the same id gives the same hash.
+
+      One maximum is a very noisy estimate. So **HyperLogLog** uses part of the hash to choose one of `16,384` small registers, keeps a maximum in each, and combines them
+      with a harmonic mean. Each register has 6 bits: `16,384 × 6 / 8 = 12,288` bytes. The standard error is `1.04 / √16,384 = 0.81` percent.
+
+      Merging two of them means taking the larger value in each register. That gives the exact registers you would have had by adding both groups to one counter. So **daily counters
+      merge into weekly unique visitors** with no double counting. Intersections do not work this way. "Visited both A and B" must be computed by subtraction, and the errors of the large numbers can be bigger
+      than the answer.
+  - h: One key is one shard
+    md: |
+      Every structure here is a single key. In a cluster, one 60-million-member leaderboard sits on one node. It cannot be split, and its commands compete with everything else there.
+      Split it yourself: by region or by league, or by member hash, and then merge the top 100 of each part. An exact global rank becomes a sum over all parts. For most
+      players "top 12 percent" is enough, and much cheaper.
+real:
+  name: How Reddit counts views
+  md: |
+    In 2017 Reddit's engineers described how they show view counts on posts. The count had to be close to real time, and each user had to be counted once in a short window. Storing every viewer's id for popular posts
+    needed too much memory, so they chose Redis HyperLogLogs. Events flow through Kafka. One consumer, **Nazar**, decides whether an event should count. A second, **Abacus**, runs `PFADD` for the post. The counters are
+    also written to Cassandra regularly, so that Redis can drop posts that nobody reads any more. The pattern is worth copying: the filter for bad events is separate from the counter,
+    and the counter in memory has a durable copy.
+numbers:
+  - { n: 12 KB, what: "largest size of one Redis HyperLogLog, for any count" }
+  - { n: 0.81%, what: standard error of a Redis HyperLogLog }
+  - { n: "2^53", what: "largest range of whole numbers a sorted set score holds exactly" }
+  - { n: 12.5 MB, what: a bitmap for 100 million dense user ids }
+say: |
+  "I choose the structure from the question. For ranks and due times I use a sorted set. For work that must survive a crashed worker I use a stream with a consumer group, because each entry stays on a pending list until it is
+  acknowledged, and I run a claimer for the ones whose worker died. That means at-least-once, so my handlers are idempotent. For unique visitors I use HyperLogLog: 12 kilobytes, about 0.8 percent error, and daily counters merge into weekly ones. It cannot tell me who came, and I would not use it for
+  billing. Two limits I always mention: a sorted set score is a double, exact only to 2 to the 53, and each structure is one key, so it lives on one shard."
+traps:
+  - "Thinking `XACK` deletes the entry, or that Redis redelivers a dead worker's entries on its own. It does neither."
+  - "Using HyperLogLog to answer \"has this user seen it?\" It has no membership test."
+  - "Packing points and a millisecond timestamp into one score without counting the bits."
+  - "Using Pub/Sub for jobs. A subscriber that is offline for one second loses that second."
+cards:
+  - { q: "Why does a list lose jobs when a stream does not?", a: "Popping from a list removes the job on delivery. A stream keeps it, and records it as pending until XACK." }
+  - { q: "What does the id `>` mean in XREADGROUP?", a: "Entries never delivered to this group. A consumer reads its own pending entries with an explicit id such as 0." }
+  - { q: "How do two HyperLogLogs merge?", a: "Take the maximum of each register. The result is a union, without double counting." }
+  - { q: "Why is \"visited A and B\" unreliable with HyperLogLog?", a: "It needs |A| + |B| − |A∪B|, and errors on large counts can exceed a small overlap." }
+  - { q: "How are ties ordered in a sorted set?", a: "By comparing the member names byte by byte." }
+  - { q: "When does a bitmap beat a set?", a: "When ids are dense integers and a good share of them are present. It costs 1 bit per possible id." }
+links:
+  - { t: "Redis streams documentation", u: "https://redis.io/docs/latest/develop/data-types/streams/" }
+  - { t: "Redis HyperLogLog documentation", u: "https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/" }
+games:
+  - id: pick-structure
+    type: match
+    title: The detail that decides
+    level: 4
+    prompt: "Each line has one detail that rules out the obvious choice. Match each need to the structure that fits."
+    pairs:
+      - { l: "Send reminder emails at the exact minute each user chose, for millions of different times", r: "Sorted set with the due time as score" }
+      - { l: "Resize images. A job must be done again if its worker dies halfway", r: "Stream with a consumer group" }
+      - { l: "Show \"about 2.1 million unique viewers\" for each of 5,000 videos, in little memory", r: "HyperLogLog" }
+      - { l: "Which of 80 million users (ids 1 to 80,000,000) were active on both Monday and Tuesday?", r: "Bitmaps combined with BITOP AND" }
+      - { l: "Tell open browser tabs that a price changed. A missed message does not matter, because tabs reload every minute", r: "Pub/Sub" }
+      - { l: "Reject signups with a leaked password: 800 million entries, small memory, a rare false alarm is fine", r: "Bloom filter" }
+    decoys: ["List with LPUSH and BRPOP"]
+    why: "The deciding words were: *due time*, *again if the worker dies*, *about*, *which users on both days*, *a missed message does not matter*, and *a rare false alarm is fine*. A plain list loses the job when its worker dies."
+  - id: pending-trace
+    type: trace
+    title: The slow worker that was not dead
+    level: 5
+    prompt: "Follow a consumer group through a pause and a claim. Type numbers or entry letters."
+    setup: |
+      Stream `orders` holds entries **A, B, C, D, E**, in that order. Group `g` starts at the beginning. The commands run in this order:
+
+      - `c1` reads 2 new entries (`XREADGROUP ... COUNT 2 ... >`).
+      - `c2` reads 2 new entries.
+      - `c1` finishes A and sends `XACK`. Then `c1` freezes while it works on its other entry.
+      - `c2` acknowledges both of its entries.
+    steps:
+      - { q: "Which entry is still on the pending list?", a: [B], why: "c1 received A and B. c2 received C and D. A, C and D are acknowledged." }
+      - { q: "`c2` now reads with `>` and COUNT 5. Which entry does it receive?", a: [E], why: "`>` gives only entries that were never delivered. B was delivered to c1, so c2 does not see it." }
+      - { q: "B has been idle for 30 seconds. `c3` runs `XAUTOCLAIM` with a minimum idle time of 60,000 ms. How many entries does it get?", a: ["0", zero, none], why: "30 seconds is less than 60. The threshold protects workers that are only slow." }
+      - { q: "At 90 seconds `c3` tries again, gets B, processes it, and sends `XACK`. How many entries does that `XACK` report as acknowledged?", a: ["1", one], why: "B was pending, now under c3. The acknowledgement removes it." }
+      - { q: "Now `c1` wakes up, finishes B as well, and sends `XACK` for B. What number does it get back?", a: ["0", zero], why: "B is no longer pending. The reply 0 is a sign that somebody else finished it." }
+      - { q: "How many times was the work for B done?", a: ["2", two, twice], why: "This is at-least-once delivery. If B charged a card, the customer paid twice, unless the handler is idempotent." }
+      - { q: "Nothing was trimmed. How many entries does the stream hold now?", a: ["5", five], why: "Reading and acknowledging never delete. You must trim." }
+    why: "No timeout can tell a dead worker from a slow one. A short idle time gives duplicates, and a long one gives delay. Choose the delay you can accept, and make duplicates harmless."
+  - id: tie-break
+    type: bug
+    title: The leaderboard that rounds its winners
+    level: 5
+    lang: python
+    prompt: |
+      Points go up to 2 million. On equal points, the player who got there first must rank higher. Tests with 5 points passed. In production, players with equal
+      high scores are often in the wrong order. Which line is wrong?
+    code: |
+      BOARD = "board:season7"
+
+      def submit(player, points):
+          now_ms = int(time.time() * 1000)
+          score = points * 10**13 + (10**13 - now_ms)
+          redis.zadd(BOARD, {player: score}, gt=True)
+
+      def rank(player):
+          position = redis.zrevrank(BOARD, player)
+          return None if position is None else position + 1
+
+      def top(n):
+          return redis.zrevrange(BOARD, 0, n - 1)
+    bug: "    score = points * 10**13 + (10**13 - now_ms)"
+    fix: |
+      Make both parts fit in 53 bits. Seconds since the season began need 22 bits for a 30-day season, which leaves 31 bits for points:
+      ```python
+      elapsed = int(time.time()) - SEASON_START          # below 2**22 for 30 days
+      score = points * 2**22 + (2**22 - 1 - elapsed)
+      ```
+      The largest score is 2,000,000 × 2^22, about 8.4 × 10^12, far below 2^53. If ties within one second matter, use milliseconds since the start (32 bits). Points then have 21 bits, a maximum of 2,097,151.
+    why: |
+      Two million points give a score near 2 × 10^19. A double is exact only to about 9 × 10^15. At this size, neighbouring doubles are thousands apart, so two times a second apart can become the same score. Redis then sorts by
+      player name. Python's integers are exact, so the bug is invisible until the value reaches Redis. With 5 points the score is 5 × 10^13, and that fits.
+    hint: "How large is the score for a top player, and which number type does Redis store it in?"
+  - id: hll-registers
+    type: code
+    title: Build the inside of a HyperLogLog
+    level: 4
+    prompt: |
+      Implement `mergedRegisters(days, p)`. `days` is a list of days. Each day is a list of hashes, given as strings of `0` and `1` with equal length greater than `p`.
+
+      For each hash:
+
+      - The first `p` bits, read as a binary number, choose a register from `0` to `2^p − 1`.
+      - Look at the remaining bits. The **rank** is the position of the first `1`, counting from 1. If there is no `1`, the rank is the number of remaining bits plus 1.
+      - The register keeps the **largest** rank it has seen. Registers start at 0.
+
+      Return the registers for all days merged together. (Redis takes the index from the other end of the hash; the idea is the same.)
+    fn: mergedRegisters
+    starter: |
+      function mergedRegisters(days, p) {
+        const registers = new Array(2 ** p).fill(0)
+        return registers
+      }
+    tests:
+      - { in: [[["001000"]], 2], out: [1, 0, 0, 0] }
+      - { in: [[["000001"]], 2], out: [4, 0, 0, 0] }
+      - { in: [[["110000"]], 2], out: [0, 0, 0, 5] }
+      - { in: [[["010100", "010010", "011111"]], 2], out: [0, 3, 0, 0] }
+      - { in: [[["010100", "100001"], ["010001", "101000"]], 2], out: [0, 4, 4, 0] }
+      - { in: [[["010100"], ["010100"], ["010100"]], 2], out: [0, 2, 0, 0] }
+      - { in: [[[], []], 1], out: [0, 0] }
+      - { in: [[["00010000", "11100001", "10101000"], ["00000001", "01100000", "11111000"], ["10100100"]], 3], out: [5, 0, 0, 6, 0, 3, 0, 5] }
+    solution: |
+      function mergedRegisters(days, p) {
+        const registers = new Array(2 ** p).fill(0)
+        for (const day of days) for (const hash of day) {
+          const index = parseInt(hash.slice(0, p), 2)
+          const rest = hash.slice(p)
+          const first = rest.indexOf('1')
+          const rank = first === -1 ? rest.length + 1 : first + 1
+          registers[index] = Math.max(registers[index], rank)
+        }
+        return registers
+      }
+    python: |
+      def mergedRegisters(days, p):
+          registers = [0] * (2 ** p)
+          for day in days:
+              for h in day:
+                  index, rest = int(h[:p], 2), h[p:]
+                  first = rest.find("1")
+                  rank = len(rest) + 1 if first == -1 else first + 1
+                  registers[index] = max(registers[index], rank)
+          return registers
+    hints:
+      - "Split each string once: the first p characters are the index, and the rest gives the rank."
+      - "The maximum does not care about order or repeats. Do you need separate registers for each day?"
+      - "What should the rank be if the rest is all zeros?"
+    complexity: "O(N × L) time for N hashes of L bits, O(2^p) space, whatever N is"
+    say: "Part of the hash picks a register, and the rest gives a rank: how long until the first one-bit. I keep the maximum for each register. A maximum ignores duplicates and order, and that is exactly why merging two counters equals counting the union. The estimate then comes from a harmonic mean of the registers."
+    why: "The third day added the same visitor again and nothing changed. Adding the same thing twice has no effect, so a HyperLogLog is safe to feed from an at-least-once stream."
+  - id: hll-overlap
+    type: choice
+    title: How many people saw both campaigns?
+    level: 5
+    prompt: |
+      Campaign A reached about 10 million users. Campaign B reached about 50,000. Marketing expects that about 20,000 users saw **both** and wants the number to within 5 percent. User ids are integers from 1 to 40 million.
+      You have a HyperLogLog for each campaign, and the raw events. What do you do?
+    options:
+      - { t: "Compute PFCOUNT(A) + PFCOUNT(B) − PFCOUNT(A, B)", why: "The standard error on 10 million is about 81,000 users. That is four times larger than the answer. You could even get a negative number." }
+      - { t: "Use PFMERGE to combine A and B, then run PFCOUNT on the result", why: "A merge is a union. It answers \"A or B\", not \"A and B\"." }
+      - { t: "Build one bitmap per campaign from the raw events, then BITOP AND and BITCOUNT", ok: true, why: "It is exact, and each bitmap needs 40 million bits, which is 5 MB. Dense integer ids make this cheap." }
+      - { t: "Run the HyperLogLog subtraction several times and take the average", why: "The registers are fixed, so every run gives the same answer. The error is not noise that averages away." }
+    why: "Check the error against the **size of the answer**, not the size of the input. 0.81 percent sounds small until you subtract two large numbers. BITOP walks the whole bitmap, so run it on a replica or outside busy hours."
+    hint: "What is 0.81 percent of 10 million?"
+  - id: hll-many-keys
+    type: estimate
+    title: When 12 KB is not small
+    level: 4
+    prompt: |
+      A publisher keeps one HyperLogLog per article per day, for 50,000 busy articles and 90 days. Every counter has grown to its full 12,288 bytes. That is about 55 GB, and the budget is 16 GB.
+      You propose this: keep the last 7 days as daily counters, and merge the 12 full weeks before them into **one counter per week**. How many **gigabytes** does it need now? Use 1 GB = 10^9 bytes.
+    calc: "50000*(7+12)*12288/1e9"
+    answer: 11.7
+    unit: GB
+    within: 1.15
+    steps:
+      - "Before: `50,000 × 90 = 4.5 million` counters, `× 12,288 bytes ≈ 55 GB`."
+      - "After: `7 + 12 = 19` counters per article, so `950,000` counters."
+      - "`950,000 × 12,288 ≈ 11.7 × 10^9` bytes. A merged counter is **not** bigger than a daily one: it keeps the larger value of each register."
+      - "The cost: you can no longer ask about a single day, or a range that starts mid-week, more than 7 days ago."
+    why: "The size does not depend on visitors, only on the *number of counters*. Because the merge is a true union, weekly unique visitors stay as accurate as before. Adding seven daily counts would count returning readers again and again."
+    hint: "How large is a counter that holds a week instead of a day?"

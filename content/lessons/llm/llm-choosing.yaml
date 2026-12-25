@@ -1,0 +1,270 @@
+id: llm-choosing
+track: llm
+title: "Choosing a model: hosted, open weights or fine-tuned"
+minutes: 40
+hook: |
+  A client's CTO opens the meeting: "Our competitor runs an open model on its own servers, so it pays nothing per token. Why do you want us to pay a vendor?" Your team has two weeks. The legal department has said that
+  "data cannot leave". The finance department wants one number. **Each of these sentences sounds like a decision, and none of them is one yet.**
+predict:
+  q: |
+    A rented server with 8 GPUs costs $3.50 per GPU per hour and runs all day, every day. The same work through a hosted API costs $0.01 per request. About how many requests a month must you serve before the server is cheaper, if you count only the rent?
+  a: |
+    A month has about 730 hours, so the server costs `8 × 3.50 × 730 ≈ $20,400`. At one cent per request, you need about **2 million requests a month**, or 70,000 a day. And that is the *best* case for the server: one machine with no spare, no engineer and no quiet nights.
+    With a second server and people to run both, the break-even point is often two or three times higher.
+layers:
+  child: |
+    You can eat in a restaurant, cook from a recipe book, or write your own recipe. A restaurant is easy, but it can change the menu. Cooking gives you control, but you must buy the kitchen and wash up.
+  client: |
+    There are three separate choices: whose model it is, where it runs, and whether we adapt it to you. Renting is quickest. Running your own gives control, but you pay for machines and people even when nobody uses them. We test the candidates
+    on your real tasks, and build so that you can change the model later without starting again.
+  engineer: |
+    Filter by hard constraints first: data location, licence, latency, context and modality. Then compare the remaining models on your own evaluation set, with enough examples to separate them. Decide on cost per successful task, including
+    idle capacity and people. Keep the choice reversible with a pinned version, a gateway and a regression suite.
+diagram:
+  caption: From many models to one decision that you can reverse
+  nodes:
+    - { id: all, label: All candidates, x: 0, y: 1, kind: external }
+    - { id: gates, label: Hard constraints, sub: "data, licence, limits", x: 1, y: 1, kind: service }
+    - { id: evals, label: Your evaluation set, sub: real tasks, x: 2, y: 1, kind: store }
+    - { id: cost, label: Cost per success, x: 3, y: 1, kind: service }
+    - { id: shadow, label: Shadow traffic, sub: "answers not shown", x: 3, y: 3, kind: compute }
+    - { id: gateway, label: Model gateway, sub: one place to switch, x: 4, y: 1, kind: service }
+    - { id: watch, label: Production samples, x: 2, y: 3, kind: queue }
+  edges:
+    - { from: all, to: gates }
+    - { from: gates, to: evals, label: 3 to 5 remain }
+    - { from: evals, to: cost }
+    - { from: cost, to: gateway, label: winner }
+    - { from: gateway, to: shadow, label: next candidate, dashed: true }
+    - { from: shadow, to: watch }
+    - { from: watch, to: evals, label: new hard cases }
+  steps:
+    - { focus: [all, gates], say: "First remove what is **not allowed**: wrong region, wrong licence, too slow, context too small. This takes hours and needs no test." }
+    - { focus: [evals], say: "Test the few that remain on *your* tasks. Public rankings only help you to choose whom to invite." }
+    - { focus: [cost], say: "Compare the cost of a **successful** task: tokens, retries, people who repair failures, and idle machines." }
+    - { focus: [gateway], say: "Applications call a gateway, not a vendor. The version is pinned, and one setting changes it." }
+    - { focus: [shadow, watch], say: "The next candidate receives a copy of the traffic. Users do not see its answers. You compare." }
+    - { focus: [watch, evals], say: "Failures from production become new test cases, so the next decision is better than this one." }
+sections:
+  - h: Three questions that people mix together
+    md: |
+      1. **Whose weights?** *Closed*: you can only call the model. *Open weights*: you can download it.
+      2. **Where does it run?** On the vendor's API, inside your cloud account's region, on a specialist host, or on your own machines.
+      3. **Who adapts it?** Nobody, you with prompts and retrieval, or you with fine-tuning.
+
+      The combinations matter. An open-weight model on a *hosted* service has no servers to manage, and you can move it to another host. A closed model through a cloud provider can often satisfy a data region rule. "Hosted or open?" is therefore the wrong question.
+
+      | Option | You gain | You accept |
+      |---|---|---|
+      | Closed model, vendor or cloud API | Best quality soon after release, no operations | Price, limits and retirement dates that others set |
+      | Open weights, hosted by others | Low effort, several possible hosts | Hosts may differ in precision, context length and tool support |
+      | Open weights, your machines | Control over data, version and tuning | Idle cost, on-call duty, upgrades and safety are yours |
+      | Fine-tuned small model | Low cost and delay on one stable task | A training pipeline that you own for years |
+  - h: "Constraints first: read the actual rule"
+    md: |
+      "Data cannot leave" may mean the country, the cloud account, the building, or only that a vendor may not *train* on it. Ask for the written rule and the person who owns it. Each meaning allows different options, and only one of them requires GPUs in the basement.
+
+      For open weights, read the **licence**. "Open weights" does not mean "open source". gpt-oss-120b uses Apache 2.0, and DeepSeek-V4 uses MIT; both are permissive. Meta's Llama 4 licence is different. A company with more than 700 million monthly users must ask Meta for a separate
+      licence, and the multimodal models are not licensed to companies based in the European Union (checked in December 2026). Also check where the file came from, because a "free" copy with unknown changes is a supply-chain risk.
+  - h: "Evaluate: is the difference real?"
+    md: |
+      Collect 100 to 300 real tasks with a clear definition of success, including the ugly ones. Run every candidate on **the same examples**, with a prompt that has been adapted to it. A prompt that was tuned for months on model A is an unfair test for model B.
+
+      Then be honest about noise. With 200 examples and about 90 percent accuracy, the 95 percent interval is about ±4 points. So 88 and 91 do not prove much on their own. Look at the *pairs*: how many examples did only A solve, and how many did only B solve?
+      If it is 8 against 14, chance alone can explain it. If it is 2 against 20, it cannot.
+    reveal:
+      q: Model B is 25 percent cheaper per token than model A. Give three reasons why your bill could still rise.
+      a: |
+        B's tokenizer may split the same text into more tokens. Anthropic, for example, says that the tokenizer of Claude 4.7 and later produces about 30 percent more tokens for the same text than the one before. B may write longer answers or more hidden reasoning. And B may fail more often, which causes
+        retries and human repair. Compare **cost per successful task** on your data, never the price list.
+  - h: "Self-hosting: utilisation decides"
+    md: |
+      An API costs nothing at 3 a.m. A GPU costs the same all day. So the question is how busy your machines will be:
+
+      `real cost per request = (machines + people) ÷ requests actually served`
+
+      Remember the parts that are missing from most spreadsheets: a second replica for failures and deployments, capacity for the busiest hour, engineers on call, and the next upgrade. Self-hosting tends to win when volume is high and *steady*, when the model is small, when the rules require it, or
+      when the network is not there: a ship, a factory, a phone.
+  - h: "Fine-tuned, and what happens next year"
+    md: |
+      Consider fine-tuning only when a good prompt with retrieval has reached its limit, the task is narrow and stable, and you have hundreds of checked examples. It changes *behaviour*. It is a poor store for facts that change. (The training lesson covers how it works.)
+
+      The hidden cost is **lifecycle**. Your tuned model depends on a base model that will be retired. OpenAI shows the risk: it closed its self-serve fine-tuning service to new jobs on 15 December 2026. Existing tuned models run only until their base models are shut down.
+      Keep your training data, evaluation set and recipe outside the vendor. They are the asset. The weights can be made again.
+
+      The same is true for a prompt-only system. Anthropic promises at least 60 days of notice before it retires a public model. Claude Opus 4.1 was launched on 5 August 2025 and retired from its own API on 5 August 2026. Plan a model change every year, and make it boring:
+
+      `pin the version → compare on the evaluation set → adapt the prompt → shadow → a small share of traffic → everyone`
+real:
+  name: "15 December 2026: a fine-tuning service closes"
+  md: |
+    OpenAI announced in 2026 that it would end self-serve fine-tuning in stages. From 7 May, organisations that had never tuned a model could not start. From 2 July, those that had not used a tuned model in the last 60 days lost access. The final date for new jobs was first given as
+    6 January 2027 and was then moved **forward** to 15 December 2026, according to OpenAI's deprecations page. Tuned models still answer requests until their base models shut down.
+    Teams that had kept their datasets and evaluations could tune an open-weight model, or test whether a newer model with a good prompt was already enough. Teams that had only a model id had nothing to move. In an interview, use this story to explain why an exit plan is part of model choice.
+numbers:
+  - { n: "730 hours", what: "in a month. Multiply by GPUs and hourly price for the rent" }
+  - { n: "±4 points", what: "95 percent interval for 90 percent accuracy on 200 examples" }
+  - { n: "about 30%", what: "more tokens for the same text with the newer Claude tokenizer (Anthropic, December 2026)" }
+  - { n: "60 days", what: "minimum notice before Anthropic retires a public model" }
+  - { n: "$3.50 to $4.40", what: "typical on-demand rent per hour for one H100 at mid-size clouds, December 2026" }
+say: |
+  "I separate three questions: whose weights, where it runs, and who adapts it. I start with hard constraints, and I ask to see the written rule, because 'data cannot leave' often allows a hosted model in the right region. Then I test three to five candidates on one to three hundred
+  of the client's own tasks, look at paired differences, and compare cost per successful task. My default is a hosted model behind a gateway, because it is the fastest way to learn what users need. I move to our own machines when volume is high and steady, or when the rules require it, and I
+  fine-tune when the task is narrow and stable. Models are retired about once a year, so I pin versions and keep the evaluation set. That set is what makes the decision reversible."
+traps:
+  - "Saying \"open models are free\". You pay for idle GPUs, a second replica and the people on call."
+  - "Choosing by leaderboard position. The leaderboard did not test this client's documents."
+  - "Calling 91 against 88 percent on 200 examples a clear win."
+  - "Comparing prices per token across vendors, although their tokenizers and answer lengths differ."
+  - "Accepting \"data cannot leave\" without asking what, from where, and who says so."
+cards:
+  - { q: "Which three questions hide inside \"hosted or open?\"", a: "Whose weights, where it runs, and who adapts it." }
+  - { q: "What do you filter on before you run any evaluation?", a: "Hard constraints: data location, licence, latency, context length and modality." }
+  - { q: "Why compare two models on the same examples as pairs?", a: "Only the examples where they disagree carry information. This removes the noise of easy and hard examples." }
+  - { q: "When does self-hosting tend to win?", a: "High and steady volume, a small model, a rule that requires it, or no network." }
+  - { q: "What must you own so that a retired model is not a disaster?", a: "The evaluation set, the training data and recipe, and a gateway that lets you switch." }
+  - { q: "Why can a lower price per token give a higher bill?", a: "More tokens for the same text, longer answers, and more failures to repair." }
+links:
+  - { t: "Claude model deprecations", u: "https://platform.claude.com/docs/en/about-claude/model-deprecations" }
+  - { t: "OpenAI deprecations", u: "https://developers.openai.com/api/docs/deprecations" }
+  - { t: "Llama 4 Community License", u: "https://developer.meta.com/ai/llama4/license/" }
+games:
+  - id: place-the-workload
+    type: sort
+    title: Where should each workload run?
+    level: 4
+    prompt: "One fact in each request decides the answer. Choose the best **starting point**. Assume that several open and closed models are good enough in every case unless the text says otherwise."
+    buckets: [Closed model through an API, Open weights on a hosted service, Open weights on your own machines, Fine-tuned small model]
+    items:
+      - { t: "\"A prototype in two weeks. 300 requests a day. We need the best reasoning that exists, because our tests fail with every open model.\"", b: 0, why: "Low volume, little time, and only the strongest closed models pass. Nothing here justifies operations work." }
+      - { t: "\"The ship is offline for three weeks at a time. The crew needs help with repairs from the manuals on board.\"", b: 2, why: "There is no network, so no API of any kind can answer." }
+      - { t: "\"No servers, please. But our contract requires that we can move the *same* model to another supplier within 30 days.\"", b: 1, why: "Several companies can host the same open weights. A closed model cannot be moved away from its owner." }
+      - { t: "\"90 million short messages a day, sorted into 8 fixed classes that have not changed for years. We have 50,000 checked labels and an ML platform team.\"", b: 3, why: "Narrow, stable, very high volume, with labels and a team to maintain it. This is the textbook case for a tuned small model." }
+      - { t: "\"Our regulator's written rule says that patient text must be processed on hardware that the hospital owns.\"", b: 2, why: "The rule names the hardware. A private region in a cloud would not satisfy it." }
+      - { t: "\"Our contract says EU region only, and our cloud provider offers a strong closed model in that region. We have no ML engineers.\"", b: 0, why: "The constraint is the region, and it is met. Running your own model would add work for no gain in compliance." }
+      - { t: "\"We want an exact, published model version that we can call for ten years to repeat a study. Traffic is tiny, and we do not want to run GPUs.\"", b: 1, why: "You can keep the open weights and ask any host to run that exact version. With tiny traffic, your own GPUs would be idle. A closed model will be retired." }
+    why: "Look for the fact that removes options: no network, owned hardware, portability, a stable narrow task, or no team. If nothing removes options, start with the quickest one and learn."
+  - id: true-break-even
+    type: estimate
+    title: The break-even that finance should see
+    level: 4
+    prompt: |
+      A request uses 3,000 input tokens at $2 per million and 500 output tokens at $10 per million on a hosted API.
+      Self-hosting an equally good open model needs **two** servers for availability. Each has 8 GPUs at $3.50 per GPU-hour, all month (730 hours). Half of one engineer's time costs $8,000 a month. Either server alone could handle the load.
+      How many requests a month, in **millions**, make the two options cost the same?
+    calc: "(2*8*3.5*730 + 8000) / (3000*2/1e6 + 500*10/1e6) / 1e6"
+    answer: 4.44
+    unit: million requests
+    within: 1.1
+    steps:
+      - "API per request: `3,000 × $2 / 1M + 500 × $10 / 1M = $0.006 + $0.005 = $0.011`."
+      - "Servers: `2 × 8 × $3.50 × 730 = $40,880`."
+      - "With the engineer: `$48,880` a month."
+      - "Break-even: `$48,880 ÷ $0.011 = 4.44 million` requests, about 146,000 a day."
+    why: "One server without people would give 1.86 million, so the simple version is wrong by more than a factor of two. Now challenge the other side as well. Prompt caching or a batch discount lowers the API price and moves the point higher. A one-year reservation lowers the GPU price and moves it lower. Say which way each assumption pushes."
+    hint: "Count everything you must pay for, even if no request arrives."
+  - id: three-points-better
+    type: choice
+    title: Three points better, three times the price
+    level: 5
+    prompt: |
+      You test two models on the same 200 real tasks. A solves 176 (88 percent). B solves 182 (91 percent). On 14 tasks only B succeeds, and on 8 tasks only A succeeds.
+      One call to B costs as much as **3 calls to A**. Repairing a failed task costs as much as **50 calls to A**.
+      The launch is in five days, and one setting changes the model later. What do you recommend?
+    options:
+      - { t: "Launch with B, because 91 percent is higher than 88 percent on the client's own tasks", why: "A split of 14 to 8 or more uneven would appear in more than a quarter of such tests, even if both models were equally good. And the gain has not been compared with its price." }
+      - { t: "Launch with B, because one failure costs as much as 50 calls, so better accuracy always pays", why: "This is the tempting one. Do the sum for 100 tasks: B avoids 3 failures, worth 150 calls, and costs 200 calls more. The gain is real money, but it is smaller than the price." }
+      - { t: "Launch with A, because this test proves that the two models are equally accurate", why: "The recommendation is right and the reason is wrong. A small test that finds no clear difference does not prove that there is none." }
+      - { t: "Launch with A, because even if the three points are real, they are worth less than B's extra price", ok: true, why: "Per 100 tasks, B costs 200 more A-calls and saves 150. So you do not need to settle whether the gain is real. B would need a gain of more than 4 points, so keep testing pairs and switch if you find it." }
+      - { t: "Delay the launch until 2,000 tasks have been labelled, so that the difference is certain", why: "The choice can be changed with one setting. A delay costs more than a small mistake that you can correct next week." }
+    why: "Find the break-even first: `extra price ÷ repair cost = 2 ÷ 50 = 4 points`. Then ask whether the evidence supports a gain of that size. Here it does not: you measured 3, with a lot of noise. Because 4 is still inside the noise, name it as the number that would change your mind."
+    hint: "For 100 tasks, compare the extra price of B with the value of the failures that it avoids. Count both in calls to A."
+  - id: cheap-model-expensive-task
+    type: output
+    title: Which model is really cheaper?
+    level: 4
+    lang: python
+    prompt: "Each failed task is repaired by a person for $1.50. Prices are dollars per million tokens. `scale` corrects for a tokenizer that produces more tokens for the same text. What does this print?"
+    code: |
+      models = {
+          "small": dict(inp=0.5, out=2.0, scale=1.0, ok=0.90),
+          "large": dict(inp=4.0, out=20.0, scale=1.25, ok=0.98),
+      }
+
+      def cost(m, inp=4000, out=400, repair=1.50):
+          tokens = (inp * m["inp"] + out * m["out"]) * m["scale"] / 1e6
+          return tokens + (1 - m["ok"]) * repair
+
+      best = min(models, key=lambda name: cost(models[name]))
+      print(best, f"{cost(models[best]):.3f}")
+    answer: large 0.060
+    why: |
+      Small: `(2,000 + 800) / 1M = $0.0028` for tokens, plus `0.10 × 1.50 = $0.150`, so about `$0.153`. Large: `(16,000 + 8,000) × 1.25 / 1M = $0.030`, plus `0.02 × 1.50 = $0.030`, so `$0.060`. The large model's tokens cost more than ten times as much, and the task costs
+      less than half. When people repair failures, accuracy usually matters more than token price. When a failure costs nothing, the result turns around.
+  - id: data-cannot-leave
+    type: sim
+    title: "\"Our data cannot leave\""
+    level: 5
+    role: Forward deployed engineer
+    prompt: "You meet a European private bank. In the room: Katrin, the CTO, who wants her own GPU cluster, and Paul, head of compliance. The goal is a research assistant for 400 analysts, with a first version in six weeks. Her budget proposal for the cluster is €900,000."
+    meters:
+      - { id: trust, label: Trust, start: 50 }
+      - { id: time, label: Weeks left, start: 60 }
+      - { id: safe, label: Compliance, start: 50 }
+    start: s1
+    nodes:
+      s1:
+        text: "Katrin: \"Our data cannot leave the bank. So we need our own GPUs and an open model. Can your team build that?\""
+        choices:
+          - { t: "\"Yes. Let us choose the hardware today.\"", to: s1b, fx: { time: -35 }, say: "She is pleased. Delivery of the servers takes fourteen weeks, and nobody asked Paul." }
+          - { t: "\"We may need that. Paul, which written rule applies, and what exactly does it forbid?\"", to: s2, fx: { trust: 10, safe: 15 }, say: "Paul opens the policy. It speaks about storage and processing *outside the EU*, and about vendors who train on client data." }
+          - { t: "\"Hosted models are safe. Other banks use them.\"", to: s1c, fx: { trust: -20 }, say: "Paul writes something down. \"Which banks, and under what contract?\" You do not have the answer." }
+      s1b:
+        text: "In week three, the order is stuck in purchasing. Paul asks to see the risk assessment, and there is none."
+        choices:
+          - { t: "Stop the order, and go through the written policy with Paul", to: s2, fx: { trust: 5, safe: 15 }, say: "It takes one hour. The rule is about the EU and about training. It does not mention owned hardware." }
+          - { t: "Push the purchase through the CTO", to: fail, fx: { trust: -25, safe: -20 }, say: "Compliance blocks the project two days before the pilot." }
+      s1c:
+        text: "The room is cooler now. Paul says: \"We decide on our own rules, not on other banks' habits.\""
+        choices:
+          - { t: "\"You are right. May I read the rule with you?\"", to: s2, fx: { trust: 10, safe: 10 }, say: "He turns his screen towards you. The rule says: EU processing, and no training on client data." }
+          - { t: "Send a vendor's security brochure after the meeting", to: fail, fx: { trust: -25 }, say: "Nobody replies." }
+      s2:
+        text: "So the rule allows processing in the EU under a contract that forbids training. Katrin is still worried: \"And if a vendor retires the model, or doubles the price?\" What do you propose?"
+        choices:
+          - { t: "A closed model in an EU region of the bank's existing cloud, behind a gateway, with an open model tested on the same evaluation set as the exit", to: s3, fx: { trust: 20, safe: 20 }, say: "Katrin sees that her concern has a place in the plan. Paul already has a contract with the cloud provider." }
+          - { t: "Only the closed model. \"Prices always go down\"", to: s2b, fx: { trust: -15 }, say: "You answered a question about risk with a hope." }
+          - { t: "Both in production from the first day, with traffic split equally", to: s2b, fx: { time: -25 }, say: "Two systems to secure, two sets of prompts, and six weeks." }
+      s2b:
+        text: "Katrin: \"I do not want to depend on anyone, and I do not want two projects.\""
+        choices:
+          - { t: "\"Then we run one, and we prove every quarter that we can leave it.\"", to: s3, fx: { trust: 15, safe: 10 }, say: "A quarterly test of an open model on the same evaluation set. She writes that down as a requirement." }
+          - { t: "Return to the GPU cluster", to: partial, fx: { time: -40 }, say: "It will work. In seven months." }
+      s3:
+        text: "Week five. The assistant answers well on 150 test questions from analysts. The open model scores 9 points lower today. Paul must sign. What do you give him?"
+        choices:
+          - { t: "A data-flow page: what is sent, which region, how long logs are kept, the no-training clause, and who can read them", to: win, fx: { safe: 25, trust: 10 }, say: "He finds one problem. Debug logs go to a system outside the EU. You fix it in a day, and he signs." }
+          - { t: "The evaluation results, since quality is what matters", to: partial, fx: { safe: -15 }, say: "They are good results, but they answer a question that Paul did not ask. The signature waits for a month." }
+      win: { text: "Live in six weeks, with a contract that fits the rule, a tested exit, and €900,000 not spent on an assumption. Katrin may still buy GPUs one day. Then she will know the volume that justifies them.", end: win }
+      partial: { text: "It will be delivered, but late. The rule, the risk and the evidence never came together in one conversation.", end: partial }
+      fail: { text: "The project stops. The objection was in a document that nobody opened in the first meeting.", end: fail }
+    why: "A constraint that people repeat is often stricter than the one that is written down. Find the owner, read the text, meet it, and give the CTO's deeper worry, dependence on a vendor, its own answer."
+  - id: defend-the-choice
+    type: explain
+    title: "\"Why pay per token when open models are free?\""
+    level: 5
+    audience: "Chief financial officer, with the CTO listening"
+    seconds: 90
+    prompt: "The client expects about 600,000 requests a month at roughly one cent each. A pair of GPU servers would cost about $41,000 a month before people. Answer the CFO's question, and make clear when your answer would change."
+    rubric:
+      - Agrees that the model file is free to download, and says what is not free
+      - Compares both options in dollars per month (about 6,000 against at least 41,000)
+      - Mentions that servers cost the same when nobody uses them
+      - States the volume or the condition at which you would switch
+      - Explains how the choice stays reversible (gateway, evaluation set, or a tested open model)
+      - Does not attack open models or praise a vendor
+    model: |
+      "You are right that the model itself is free to download. The machines and the people are not. At 600,000 requests a month, the service costs about six thousand dollars. Two servers of our own cost about forty-one thousand, the same on a busy Monday as on a Sunday night, and
+      somebody has to look after them. So today, renting is clearly cheaper. That changes if you grow. Somewhere near five million requests a month, the lines cross, and I would then recommend our own servers. A new rule about where data may be processed could also change it.
+      We are preparing for that now. The applications talk to one gateway, and every quarter we test an open model on your own tasks. If the day comes, moving is a planned project of a few weeks, not a new start."
+    why: "Give the number, the condition that flips it, and the preparation. A CFO trusts advice that says when it will stop being true."

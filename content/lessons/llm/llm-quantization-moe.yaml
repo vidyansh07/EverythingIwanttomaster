@@ -168,7 +168,7 @@ games:
     items:
       - { t: "\"The 70B model passes every test. In 16-bit it needs two GPUs and we own one with 80 GB.\"", b: 0, why: "Quality is fine and only bytes are the problem. At 4 bits the weights take about 35 GB." }
       - { t: "\"We label 40 million tickets a day with 12 fixed labels. Any model of 8B or more costs too much, even in 4-bit. The large model labels them perfectly.\"", b: 1, why: "A narrow, stable task with a strong teacher. A much smaller student can copy it." }
-      - { t: "\"Hundreds of users ask about everything. We have a full 8-GPU server with spare memory, but dense models of the quality we need do too much arithmetic per token.\"", b: 2, why: "Memory is available and work per token is the problem. That is the trade an MoE makes." }
+      - { t: "\"Hundreds of users ask about everything. We have a full 8-GPU server with spare memory, but dense models of the quality we need do too much arithmetic per token, even in FP8.\"", b: 2, why: "Memory is available and work per token is the problem. That is the trade an MoE makes." }
       - { t: "\"Our 4-bit model mixes up columns in wide tables. We loaded the 16-bit original to compare, and it makes the same mistakes.\"", b: 3, why: "The original fails too, so rounding is not the cause. Change the table format, the prompt or the model. More bits would only cost more." }
       - { t: "\"The phone has room for 2 GB of weights. The one task is rewriting text politely. The 8B model does it well, and even at 4 bits it needs about 4 GB.\"", b: 1, why: "Quantisation was tried on paper and is not enough. A smaller student on one task is the way down." }
       - { t: "\"The dense model runs well. We only want longer conversations on the same GPU, and the weights are still in 16-bit.\"", b: 0, why: "Smaller weights free memory for the KV cache." }
@@ -199,7 +199,7 @@ games:
     level: 5
     prompt: "This is the DeepSeek-V3 idea with small numbers. The bias decides who is *chosen*. The original scores decide how outputs are *mixed*."
     setup: |
-      Four experts. Each token uses the best **2**, ranked by `score + bias`. After each training step, an expert with more tokens than average has its bias lowered by 0.05. One with fewer has it raised by 0.05.
+      Four experts. Each token uses the best **2**, ranked by `score + bias`. After each training step, an expert with more tokens than average has its bias lowered by 0.05. One with fewer has it raised by 0.05. An expert exactly at the average keeps its bias.
 
       | | E1 | E2 | E3 | E4 |
       |---|---|---|---|---|
@@ -210,7 +210,7 @@ games:
       - { q: "Of the chosen two, which gets the larger mixing weight?", a: [E2], options: [E2, E3, They are equal], why: "Mixing uses the original scores, 0.60 and 0.58. The bias helped E3 to be chosen, but it does not make its output count for more." }
       - { q: "The batch had 8 tokens. What is the average number of tokens per expert?", a: ["4"], why: "Each token goes to 2 experts, so there are `8 × 2 = 16` assignments over 4 experts." }
       - { q: "The counts were E1: 2, E2: 4, E3: 7, E4: 3. What is E3's bias after the step?", a: ["0", "0.00", "0.0"], why: "E3 had 7, more than the average of 4, so its bias falls from +0.05 to 0.00." }
-      - { q: "What is E1's bias after the step?", a: ["-0.18", "−0.18"], why: "E1 had 2, fewer than average, so its bias rises by 0.05 from −0.23." }
+      - { q: "What is E1's bias after the step?", a: ["-0.18", "−0.18", "-.18", "−.18"], why: "E1 had 2, fewer than average, so its bias rises by 0.05 from −0.23." }
       - { q: "The same token arrives again with the same scores. Which two are chosen now?", a: ["E1 and E2"], options: ["E1 and E2", "E2 and E3", "E1 and E3", "E1 and E4"], why: "Adjusted scores are now 0.62, 0.60, 0.58 and 0.25. A small change in bias moved the token back to E1." }
     why: "The bias works like a thermostat for load. A balancing term in the loss pulls the model's weights towards balance even when that hurts prediction. Changing only the selection avoids most of that conflict."
   - id: negative-kl
@@ -218,7 +218,7 @@ games:
     title: The distillation loss that goes below zero
     level: 4
     lang: python
-    prompt: "A team distils a large model into a small one. The soft-target part of the loss is negative from the first step, although a KL divergence can never be negative. The student does not learn to imitate the teacher. Which line is wrong?"
+    prompt: "A team distils a large model into a small one. The soft-target part of the loss is negative from the first step, although a KL divergence can never be negative. The student does not learn to imitate the teacher. A reviewer confirms that the line starting with `soft =` is right as it stands. Which other line is wrong?"
     code: |
       import torch
       import torch.nn.functional as F

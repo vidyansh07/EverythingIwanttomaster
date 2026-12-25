@@ -78,7 +78,7 @@ sections:
     reveal:
       q: Your tests use SQLite because it is fast. Production uses PostgreSQL. Name two real bugs this hides.
       a: |
-        **Concurrency:** SQLite allows one writer at a time, so lost updates and deadlocks never appear. **Types and constraints:** by default
+        **Concurrency:** SQLite allows one writer at a time, so PostgreSQL's row locks, deadlocks and isolation levels are never tested. **Types and constraints:** by default
         SQLite will store the text `abc` in an integer column, which PostgreSQL rejects. Run PostgreSQL in a container instead.
         Creating it once per run and rolling back after each test keeps it quick.
   - h: Let the machine find the case you did not imagine
@@ -154,7 +154,7 @@ games:
       and replace outside companies with stubs that we wrote.
     buckets: [Unit test, Integration with real DB, Contract test, End-to-end journey]
     items:
-      - { t: "A discount of 33.335 is rounded down instead of to the nearest cent, inside `price()`", b: 0, why: "Pure arithmetic. No other part is needed for this bug to exist." }
+      - { t: "A price of 33.337 becomes 33.33 instead of 33.34, inside `price()`", b: 0, why: "Pure arithmetic. No other part is needed for this bug to exist." }
       - { t: "Two requests read a stock level of 1, and both sell the last item", b: 1, why: "The bug is in how two transactions interact. Only a real database shows it." }
       - { t: "The shipping company now sends `weight_g` instead of `weight`. Our stub still sends `weight`", b: 2, why: "Our stub repeats our belief. A contract checked by both sides exposes the difference." }
       - { t: "The Pay button is covered by a cookie banner on small screens", b: 3, why: "Every part works alone. The bug exists only in a real, assembled page." }
@@ -362,6 +362,7 @@ games:
       - A charge that succeeds but whose reply is lost must not be charged again
       - Two buyers cannot both get the last item
       - A change in the provider's responses is noticed before customers notice it
+      - A wrong pricing rule fails in seconds and points to the function
       - Prove that a customer can complete a purchase on the deployed page
     parts:
       - { id: unit, name: Unit and property tests, cost: 1, note: Pricing and state rules }
@@ -374,12 +375,13 @@ games:
       - { id: cov, name: Coverage gate at 95 percent, cost: 1, note: Blocks merges below the limit }
     checks:
       - { label: Lost replies do not charge twice, all: [fault], why: "Only a stub that does the work and then drops the reply repeats the incident. Ordinary journeys always get their reply." }
-      - { label: The last item is sold once, all: [race], why: "SQLite allows a single writer, so the race cannot occur there. You need overlapping transactions on PostgreSQL." }
+      - { label: The last item is sold once, all: [race], why: "SQLite allows a single writer and has no row locks, so it cannot show how PostgreSQL behaves here. You need overlapping transactions on PostgreSQL." }
       - { label: Provider changes are noticed, all: [contract], why: "Your own stub cannot change when the provider does. Something must look at real responses." }
+      - { label: Pricing mistakes are found cheaply, all: [unit], why: "Pricing is pure logic. A browser journey tries one price, takes seconds, and does not say which rule is wrong." }
       - { label: A real purchase works, any: [smoke, e2e], why: "At least one journey must go through the deployed page." }
     model: [unit, race, fault, contract, smoke]
     why: |
       The model uses exactly 10 minutes: 1 + 3 + 2 + 2 + 2. Sixty browser journeys look thorough and cost 9, yet they would have caught **none** of the three
       incidents. The coverage gate would not have caught them either. In a real team, also run the sandbox check every hour, since the provider
       changes on its own schedule, not on yours.
-    hint: "Take the three incidents one at a time. In which test could each of them actually occur?"
+    hint: "Take the needs one at a time, starting with the three incidents. In which test could each of them actually occur?"

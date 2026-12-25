@@ -62,7 +62,7 @@ sections:
     md: |
       Functions remove idle cost and server care. They fail you in five known ways:
 
-      1. **Duration.** AWS Lambda event functions allow 30 minutes since 19 November 2026 (before that, 15). Many blog posts still say 15. An HTTP-triggered Azure Function must *answer* within 230 seconds, whatever its own timeout is. Cloud Run allows 60 minutes per request.
+      1. **Duration.** AWS Lambda event functions allow 30 minutes since 19 November 2026 (before that, 15). Many blog posts still say 15. Lambda Managed Instances, which run on EC2 capacity in your account, allow 90. An HTTP-triggered Azure Function must *answer* within 230 seconds, whatever its own timeout is. Cloud Run allows 60 minutes per request.
       2. **Cold start.** A new copy must load your code before its first request. A large Python image with an ML library can need seconds.
       3. **One request per copy.** A Lambda event function handles one at a time. AWS added *Lambda Web Functions* in October 2026, which share an environment between up to 128 requests, so this is now a choice you make.
       4. **Frozen after the answer.** An event function's environment stops when the handler returns. Background threads stop with it.
@@ -217,8 +217,8 @@ games:
     title: "Slow at 26 percent CPU"
     level: 5
     prompt: |
-      A pricing API runs on Cloud Run: 4 vCPU per instance, maximum concurrency 80, at most 100 instances, 12 running. Each request does 150 ms of pure Python calculation. After launch, p95 latency went from 0.2 to 9 seconds.
-      Each instance shows about 60 requests in progress and 26 percent CPU. The container starts one Python process. What fixes it?
+      A pricing API runs on Cloud Run: 4 vCPU per instance, maximum concurrency 80, at most 100 instances, 12 running. Each request does 150 ms of pure Python calculation. After launch, p95 latency went from 0.2 to 6.8 seconds.
+      Each instance shows about 45 requests in progress and 26 percent CPU. The container starts one Python process. What fixes it?
     code: |
       CMD ["uvicorn", "app:api", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
     lang: dockerfile
@@ -228,8 +228,8 @@ games:
       - { t: "Give each instance 8 vCPU so that it calculates faster", why: "One Python process with the usual global lock runs this code on one core at a time. You would see 13 percent CPU." }
       - { t: "Change the handlers to `async def` so that they do not block", why: "Async helps while waiting. This code calculates, so it would block the event loop, and even health checks would wait." }
       - { t: "Raise the maximum concurrency to 200 to use the free CPU", why: "The CPU is not free, it is unreachable. More requests would wait in the same line." }
-    why: "26 percent of four cores is about one full core. 60 requests in line × 150 ms = 9 seconds, exactly the p95. When latency equals *queue length × service time*, look for the hidden queue."
-    hint: "What is 100 ÷ 4? Then multiply 60 by 0.15."
+    why: "26 percent of four cores is about one full core. 45 requests in line × 150 ms = 6.75 seconds, which matches the p95. The autoscaler sees no problem either: by default it aims for 60 percent of CPU and 60 percent of the maximum concurrency (48 of 80), and both are below target. When latency equals *queue length × service time*, look for the hidden queue."
+    hint: "What is 100 ÷ 4? Then multiply 45 by 0.15."
   - id: nine-oclock-agent
     type: design
     title: The document agent at 09:00
@@ -248,7 +248,7 @@ games:
       - { id: intake, name: Function for uploads, cost: 1, note: Validates and enqueues }
       - { id: queue, name: Durable queue, cost: 2, note: Holds the backlog }
       - { id: jobs, name: Container workers that scale to zero, cost: 3, note: Any run length }
-      - { id: longfn, name: Function per file, cost: 1, note: Up to 30 minutes per run on AWS }
+      - { id: longfn, name: Function per file, cost: 1, note: "On-demand Lambda, 30 minutes at most" }
       - { id: vms, name: VM pool sized for 09:00, cost: 5, note: Always ready }
       - { id: ckpt, name: Checkpoint after each agent step, cost: 2, note: Saved to object storage }
       - { id: cap, name: Shared limit on model calls, cost: 1, note: One counter for all workers }
@@ -256,7 +256,7 @@ games:
       - { id: gpu, name: Own GPU nodes, cost: 7, note: Run an open model yourself }
     checks:
       - { label: Uploads confirm at once, all: [intake, queue], why: "Accept, store, answer. The work happens later." }
-      - { label: A 75-minute run can finish, any: [jobs, vms], none: [longfn], why: "One function run stops at 30 minutes on AWS. You could chain runs, but then you are building a workflow engine to avoid a container." }
+      - { label: A 75-minute run can finish, any: [jobs, vms], none: [longfn], why: "One on-demand Lambda run stops at 30 minutes. You could split the work into chained runs, but the budget and the need are both met by one container that simply runs." }
       - { label: A crash costs under five minutes, all: [ckpt, queue], why: "The queue delivers the file again, and the checkpoint tells the next worker where to continue." }
       - { label: Nights are almost free, none: [vms, gpu], why: "Both sit idle for most of the day at full price." }
       - { label: At most 40 model calls, all: [cap, api], why: "Autoscaling sees a queue of 200 and starts many workers. Without a shared limit, they turn the quota into a storm of retries." }

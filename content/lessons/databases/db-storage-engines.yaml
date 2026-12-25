@@ -308,7 +308,7 @@ games:
       Level 0 grew from 4 files to over 20, and pending compaction bytes keep growing. The 2 configured compaction threads are always
       busy. The machine has 32 cores at 15% CPU, and the disk is at 40% of its bandwidth. What do you change first?
     options:
-      - { t: "Allow more parallel compaction jobs, then check that debt stops growing at peak", ok: true, why: "The limit is two threads, with spare CPU and disk beside them. Compaction must outrun ingest during the peak." }
+      - { t: "Allow more compaction jobs and subcompactions, then check that debt stops growing at peak", ok: true, why: "The limit is two threads, with spare CPU and disk beside them. Compaction must keep up with ingest during the peak. Subcompactions matter because merges from level 0 to level 1 overlap, so extra jobs alone may not run in parallel there." }
       - { t: "Raise the level 0 slowdown and stop limits so that writes are not delayed", why: "It removes the brake, not the debt. Reads then check more files, and the stall comes back later and worse." }
       - { t: "Turn off the write-ahead log so that each write does less disk work", why: "The log is not the limit here, since the disk has room. You would lose acknowledged writes in a crash." }
       - { t: "Make the memtable four times larger so that it absorbs the burst", why: "A larger buffer delays the problem by minutes. The peak lasts three hours, and the same data still needs merging." }
@@ -323,7 +323,7 @@ games:
       - { l: "Disk writes are 60 times the ingested bytes. Keys are UUIDv4 and the table is 8 times RAM", r: "Each small insert dirties a different leaf page" }
       - { l: "Fetching the oldest 5 jobs from a queue table takes 3 seconds, although only 5 rows remain", r: "The scan steps over many delete markers" }
       - { l: "Disk use nearly doubles for an hour during maintenance, then returns to normal", r: "A size-tiered merge keeps its inputs until the output is complete" }
-      - { l: "An index is twice the size of a rebuilt copy, and the row count never fell", r: "Random page splits left leaves partly empty" }
+      - { l: "An index is a third larger than a rebuilt copy, although rows are only ever inserted, never updated or deleted", r: "Random page splits left leaves partly empty" }
       - { l: "Lookups of missing keys are quick, but scans of small empty ranges read a block from every run", r: "Filters test exact keys and cannot rule out a range" }
     decoys: ["The write-ahead log was not flushed before the acknowledgement"]
     why: "Two are B-tree costs and three are LSM costs. Naming the engine first narrows the cause quickly."

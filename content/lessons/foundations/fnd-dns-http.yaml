@@ -53,7 +53,7 @@ sections:
       |---|---|---|
       | Address, with TTL | It exists | For the TTL |
       | `NXDOMAIN` | The name **does not exist** | Negative caching. The zone's SOA record sets the time |
-      | `SERVFAIL` or timeout | **I could not find out** | For seconds, never as "does not exist" |
+      | `SERVFAIL` or timeout | **I could not find out** | Briefly, five minutes at most, and never as "does not exist" |
 
       Negative caching has a classic trap: you test a new name *before* you create it. Your resolver now remembers "does not exist" for minutes, perhaps an hour.
 
@@ -153,9 +153,9 @@ games:
       The search stops at the first name that exists. Nothing is cached in the pod, and none of the suffixed versions of `api.example.com` exist.
     steps:
       - { q: "Which full name does the pod ask for first?", a: ["api.example.com.shop.svc.cluster.local"], options: ["api.example.com", "api.example.com.shop.svc.cluster.local", "api.example.com.cluster.local", "shop.svc.cluster.local"], why: "The name has 2 dots, fewer than 5, so the first search suffix is added." }
-      - { q: "How many DNS queries does one lookup send in total?", a: ["10"], why: "Four suffixed names fail, and the fifth, as written, works. Five names × 2 record types = 10." }
-      - { q: "You write the host as `api.example.com.` with a dot at the end. How many queries now?", a: ["2"], why: "The final dot marks a complete name, so the search list is skipped. Some HTTP servers and TLS checks handle the dot badly, so test it." }
-      - { q: "Instead, you set `ndots:2` for this pod. How many queries does `api.example.com` need?", a: ["2"], why: "It has 2 dots, which is not fewer than 2. It is tried as written first, and that works." }
+      - { q: "How many DNS queries does one lookup send in total?", a: ["10", "10 queries"], why: "Four suffixed names fail, and the fifth, as written, works. Five names × 2 record types = 10." }
+      - { q: "You write the host as `api.example.com.` with a dot at the end. How many queries now?", a: ["2", "2 queries"], why: "The final dot marks a complete name, so the search list is skipped. Some HTTP servers and TLS checks handle the dot badly, so test it." }
+      - { q: "Instead, you set `ndots:2` for this pod. How many queries does `api.example.com` need?", a: ["2", "2 queries"], why: "It has 2 dots, which is not fewer than 2. It is tried as written first, and that works." }
       - { q: "With `ndots:2`, the pod also calls the service `payments` in the namespace `billing`, by the short name `payments.billing`. Does it still work?", a: ["Yes, on the second name tried"], options: ["Yes, on the first name tried", "Yes, on the second name tried", "No, the search list is skipped", "No, short names need ndots:5"], why: "One dot is fewer than 2, so the suffixes are tried. `payments.billing.shop.svc.cluster.local` fails, then `payments.billing.svc.cluster.local` exists." }
     why: "80 percent of the DNS load came from names that could never exist. Lower `ndots` for pods that mostly call outside names, reuse connections so that there are fewer lookups, and run a DNS cache on each node."
   - id: slower-on-the-train
@@ -361,7 +361,7 @@ games:
           - { t: "Ask the partner to shorten the DNS cache time in Java", to: slow, fx: { trust: -5 }, say: "They change it and deploy on Friday. The *restart* fixes it. The setting had nothing to do with it." }
           - { t: "Block the partner's address at the firewall to force a reconnect", to: dead, fx: { orders: -30, trust: -35 }, say: "The pool waits for timeouts on 40 half-dead connections. Orders queue up for 15 minutes." }
       win: { text: "No lost order. Short TTL first, both systems running, then connections closed politely. You turned the old cluster off because its traffic was zero.", end: win }
-      slow: { text: "It worked by luck, hours before the contract ended. You still cannot say why, and it will return at the next migration.", end: partial }
+      slow: { text: "It worked by luck, hours before the contract ended. Nothing limits the age of a connection, so the same thing will happen at the next migration.", end: partial }
       back: { text: "A safe retreat. The customer pays for the old contract a little longer. Lower the TTL first next time.", end: partial }
       dead: { text: "The old address was still in use when it disappeared. A TTL is a promise about caches, not about clients.", end: fail }
     why: "Two different things keep old addresses alive. Caches respect the **old** TTL. Pools respect nothing until they reconnect. A falling line means caches. A flat line means connections."

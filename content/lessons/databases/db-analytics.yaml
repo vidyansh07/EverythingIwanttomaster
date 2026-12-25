@@ -92,7 +92,7 @@ sections:
     md: |
       The usual shape is a **star**. A large *fact* table holds events, such as one row per order line. Small *dimension* tables describe them: product, shop, date. First state the **grain**: what does one row mean? Most wrong totals come from joining two facts with different grains, which repeats rows before the sum.
 
-      Finally, know when you do not need this. If all the data is 50 GB, a read replica, or DuckDB on one machine, gives answers in seconds. And if thousands of *customers* load dashboards that must be fresh to the second, look at a real-time columnar store such as ClickHouse or Apache Pinot, since warehouses are built for fewer, heavier queries.
+      Finally, know when you do not need this. If all the data is 50 GB, DuckDB on one machine gives answers in seconds, and a read replica is often quick enough. And if thousands of *customers* load dashboards that must be fresh to the second, look at a real-time columnar store such as ClickHouse or Apache Pinot, since warehouses are built for fewer, heavier queries.
 real:
   name: Netflix and the ten-minute plan
   md: |
@@ -155,15 +155,15 @@ games:
       - { l: "Deleting 50 rows from a 500 MB file takes a second, but later reads of that file are a little slower", r: Merge-on-read }
       - { l: "Revenue is too high after joining order lines with shipments, but only for orders sent in several parcels", r: Two fact tables with different grain }
     decoys: [Copy-on-write, Write-ahead logging]
-    why: "Interviewers often describe an effect and wait for the mechanism. Practise this direction: symptom first, name second. The third and the second line have the same statistics. Only the order of the rows decides if they help."
+    why: "Interviewers often describe an effect and wait for the mechanism. Practise this direction: symptom first, name second. The June query and the shop query have the same kind of statistics. Only the order of the rows decides if they help."
   - id: sum-over-runs
     type: code
     title: Add up a column without unpacking it
-    level: 4
+    level: 3
     prompt: |
       Two columns of the same table are run-length encoded as lists of `[value, count]`. Both describe the same rows in the same order, but their runs do **not** line up.
 
-      `sumWhere(region, qty, wanted)` returns the sum of `qty` over the rows whose region equals `wanted`. Runs can be a billion rows long, so you must not expand them.
+      `sumWhere(region, qty, wanted)` returns the sum of `qty` over the rows whose region equals `wanted`. Every count is at least 1. Runs can be a billion rows long, so you must not expand them.
 
       Example: region `[["DE",3],["FR",2]]` and qty `[[5,2],[7,3]]` describe the rows DE 5, DE 5, DE 7, FR 7, FR 7. For `"DE"` the answer is `17`.
     fn: sumWhere
@@ -238,7 +238,7 @@ games:
 
       `W1` commits first. Its swap 12 → 13 succeeds.
     steps:
-      - { q: "Does report `R` see the rows in file `E`?", a: ["No, it stays on version 12"], options: ["Yes, as soon as E exists", "No, it stays on version 12", "Only if it is restarted by W1", "Yes, from version 13 onward"], why: "R chose its snapshot when it began. Data files never change, so version 12 stays complete and readable." }
+      - { q: "Does report `R` see the rows in file `E`?", a: ["No, it stays on version 12"], options: ["Yes, as soon as E exists", "No, it stays on version 12", "Only if it is restarted by W1", "Yes, because version 13 is now current"], why: "R chose its snapshot when it began. Data files never change, so version 12 stays complete and readable." }
       - { q: "`W2` tries to swap 12 → 13 and fails, because the pointer is already at 13. What must it do?", a: ["Rebuild its metadata on version 13 and retry"], options: ["Rebuild its metadata on version 13 and retry", "Write file F again", "Wait for a lock on the table", "Overwrite version 13 with its own"], why: "Two appends cannot conflict. File F is still valid, so only the small metadata is written again. Then the swap 13 → 14 succeeds." }
       - { q: "A privacy job `P` now marks one customer's rows in file `B` as deleted, with a deletion vector. Which version does it create?", a: ["15", "v15", "version 15"], why: "It starts from 14, and its swap 14 → 15 succeeds. File B still exists, with a note beside it." }
       - { q: "`K` is ready to replace A, B and C with D. It read them at version 12. What must happen?", a: ["Reject the commit, because B has new deletes"], options: ["Commit, since D holds the same rows", "Reject the commit, because B has new deletes", "Commit, since compaction never conflicts", "Delete files E and F first"], why: "D was built from B **before** the delete. Committing it would bring the deleted customer back. K must rebuild its work from the current version." }

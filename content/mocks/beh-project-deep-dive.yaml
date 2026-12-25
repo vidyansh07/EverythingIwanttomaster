@@ -1,0 +1,216 @@
+id: beh-project-deep-dive
+title: One project, one hour, no place to hide
+round: behavioral
+level: 5
+minutes: 60
+brief: |
+  Bring **one** project that you know well. Your multi-agent harness is a good choice. The interviewer will go down until you reach the bottom of what you know, and she wants to see how you behave there. "I do not know, and here is how I would find out" is a good answer. A guess that sounds certain is not.
+
+  Before you begin, write on paper: who had the problem, your own part, the hardest decision, one failure with its mechanism, one number and how it was measured.
+
+  The strong answers below come from **Amir, an invented candidate**, about an invented project: an agent harness that moved 412 report queries from Oracle to PostgreSQL. Copy the structure, not the facts. Claim only what you decided, built, checked or can explain.
+interviewer: "Principal engineer. Curious and friendly. Draws your system on her own paper while you talk, and points at the gaps."
+stages:
+  - minutes: 7
+    ask: "Pick the project you know best and take me through it. Three minutes, and I will not interrupt. Then I will choose where we go deeper."
+    nudges:
+      - "Who had the problem, and what did it cost them?"
+      - "Which part was yours?"
+      - "What was hard about it, in one sentence?"
+    listen:
+      - Opens with a person or company and a problem, and not with the technology
+      - Says what made the problem hard
+      - Separates their own part from the work of others and of tools
+      - Gives one decision, one failure and one result
+      - Finishes in about three minutes and offers directions to go deeper
+    strong: |
+      (Amir, an invented candidate.) "This is a story about how to trust work that you did not do yourself.
+
+      A logistics company had to leave its Oracle database, because the licence was ending in five months. The tables were easy to move. The hard part was 412 report queries, written over 15 years, with almost no documentation. The finance team bills customers from them. A query that fails is annoying. A query that runs and returns a slightly wrong number is dangerous.
+
+      I was the only engineer on this part. A colleague moved the tables. I designed a harness: AI agents translated each query, and a program that I specified and reviewed ran the old and the new query on the same frozen data and compared the rows. The agents never decided whether they were finished. The comparison did.
+
+      It fooled me once. I had 391 green results, and 29 of them proved **nothing**, because both queries returned zero rows. I will gladly tell you more about that.
+
+      In the end, 384 queries were proven automatically, and I translated 28 by hand. It took five weeks. Then the company ran both databases side by side for a month, and that found three more mistakes.
+
+      We could go into the comparison, the failure, or why I used agents at all."
+    redflags:
+      - Begins with a list of tools or with the number of agents
+      - Talks for eight minutes and has not reached the problem
+      - "Uses only \"we\", or hides that AI tools wrote much of the code"
+  - minutes: 12
+    ask: "Draw it. Then take one query from the list and walk it through your system, from the start until somebody trusts it. Tell me what is stored at each step."
+    nudges:
+      - "The process dies in the middle. What happens when you start it again?"
+      - "What does the agent see? What can it touch?"
+      - "How do you compare two results that have no fixed order?"
+    listen:
+      - Draws at most about seven boxes, and follows one item through all of them
+      - Says what is stored after each step, so that the run can continue after a crash
+      - Limits what an agent can read and change
+      - Gives exact rules for the comparison, such as row order, rounding and dates
+      - Has a limit for the number of attempts and a separate state for giving up
+      - Points at the part that carries the most risk
+      - Names a rule that must always stay true
+    strong: |
+      (Amir.) "Five boxes: a table of jobs, a worker, the agent, the comparer, and a list for people.
+
+      Take query 88, 'open invoices per customer'. It has a row in the jobs table with a state: waiting, translated, proven, or needs a person. Each step writes the state and the output before the next one begins. If the process dies, I start it again, and it takes every row that is not finished. An agent may work twice, which only wastes a little money.
+
+      The worker gives the agent the old query, the table definitions, and a list of 14 known differences between the two databases. The agent returns text. It has no connection to any database. The only customer data it ever sees is a few rows that differ, and I masked the names in those.
+
+      The comparer runs both queries on the same frozen copy with the same parameters. It sorts the rows where the query promises no order, compares money exactly, and compares other decimals to six places. 'Today' was a problem, because two runs at different times see a different today. So I replaced it by a parameter with a fixed date in both.
+
+      If the rows differ, the agent gets the first ten differences and may try again. After three attempts, the job goes to a person. **It never becomes 'proven' because we are tired of trying.** That is the rule that must always be true: only the comparer can write that state.
+
+      The risk is in the comparer. If it is wrong, everything is wrong and green, so I read that part line by line."
+    redflags:
+      - Draws 15 boxes and cannot follow one item through them
+      - "Says \"the agent checks its own work\""
+      - Has no answer for a crash in the middle
+  - minutes: 10
+    ask: "What was the hardest decision? Convince me that the option you rejected was a serious one. In fact: why agents at all? There are tools that translate SQL by fixed rules."
+    nudges:
+      - "Did you try the simpler thing first?"
+      - "What did your choice make worse?"
+      - "Under which conditions would you choose the other option?"
+    listen:
+      - Presents the rejected option at its best, with a case where it wins
+      - Tried or measured the simpler option, or admits that they did not
+      - Ties the choice to a constraint of this project
+      - Names a cost of the chosen way that they accepted
+      - Says what would change the decision
+      - Did not choose agents because they were new
+    strong: |
+      (Amir.) "The serious option was a rule-based converter. It is fast and free to run, and above all it is *predictable*. The same input gives the same output, and if it is wrong, it is wrong in the same way everywhere. I like that.
+
+      So I tried it first, for two days, on 40 queries, and checked the results by hand. 23 came out right. The others used old Oracle habits, such as hierarchical queries and functions that somebody had written in 2011. I would have had to write a rule for each habit, and many of them appeared only two or three times. For one-time work, that is a poor investment.
+
+      In both cases I needed the comparer. That was the real decision: I spent the first **two weeks of five** on it and only then let an agent translate anything. My client was nervous, because after two weeks he had seen zero finished queries. I showed him the comparer catching a mistake that I had put in on purpose. That bought me the third week.
+
+      What did agents make worse? The translations had different styles, so they are harder to maintain. And the model bill was about 600 dollars, where the converter costs nothing.
+
+      With 40,000 queries in a regular style, or if the same translation had to run every night, I would choose rules. And if I could not compare results, I would not use agents here at all."
+    redflags:
+      - "\"Agents are the future\""
+      - Has never heard of the simpler option
+      - Describes the rejected option as if only a fool would choose it
+  - minutes: 11
+    ask: "You said it fooled you. Take me through that: what you saw, what you thought first, what the cause really was, and how you know that this was the cause."
+    nudges:
+      - "How did you notice? Was it luck?"
+      - "What was your first wrong idea?"
+      - "How do you know that there is not a second hole of the same kind?"
+    listen:
+      - Tells the symptom, the first idea and the real cause in the order in which they happened
+      - Explains the mechanism so clearly that the listener could reproduce it
+      - Shows a test that proved the cause
+      - Admits how much luck was involved in finding it
+      - Corrected the numbers that had already been reported
+      - Changed the check itself and not only the affected items
+      - Looked for other holes of the same kind
+    strong: |
+      (Amir.) "After the first full run, 391 of 412 were green, so 95 percent. I told the client. Two days later I opened query 203 for another reason, 'credit notes with a dispute'. The new version had a condition that was obviously wrong. But it was green.
+
+      My first idea was that the comparer had read an old result. I deleted the stored results and ran it again. Still green. Then I looked at the rows. There were none, on **either side**. In my frozen data, no credit note had a dispute with those parameters. Zero rows equal zero rows. The comparer was right, and it had proven nothing.
+
+      To be sure, I replaced the condition with something absurd, and it was still green. Then I searched for all green results with zero rows: 29. So the truth was 362 proven, 88 percent, and I called the client the same afternoon to correct my number.
+
+      The repair has two parts. 'Zero rows on both sides' is now its own state, called unproven. And I picked parameters for each of the 29 from real past reports. 22 then passed. **Seven failed**, most of them because Oracle treats an empty text as null, and PostgreSQL does not.
+
+      Was it luck? Finding it, yes. So I looked for the same weakness elsewhere. I broke 50 correct queries on purpose and counted how many the comparer caught. It caught 46. The four that it missed led me to better test data."
+    redflags:
+      - Has no failure, or one that was somebody else's fault
+      - Jumps to the solution and cannot say how the cause was proven
+      - Did not correct a number that had already been reported
+  - minutes: 9
+    ask: "Now the result. 384 of 412 proven, five weeks. Attack your own numbers for me. What would a sceptical client say, and what is left when he has finished?"
+    nudges:
+      - "Compared to what? How long would it have taken without agents?"
+      - "Three mistakes were found later. In which group?"
+      - "What does 'proven' really mean here?"
+    listen:
+      - Gives the full count, including what failed and what was done by hand
+      - Names the baseline, and says openly if it is an estimate and not a measurement
+      - Defines exactly what the check proves and what it does not
+      - Reports the mistakes that were found after the project
+      - Ends with a smaller claim that they can defend
+      - Stays calm, and does not add new numbers under pressure
+    strong: |
+      (Amir.) "He would start with the word 'proven'. It means: the same rows as the old query, on one frozen copy, with the parameters that I chose. It does not mean correct for all data. The month with both databases showed this. We found **three mistakes, all in the automatic group**: 3 of 384. One was about the change to summer time, and my frozen copy was from February.
+
+      Next, the five weeks. Faster than what? The client had an offer from two consultants for 14 weeks. That is an offer, not a measurement. Perhaps they would have needed nine. I cannot say that agents were three times faster, and I do not say it.
+
+      Then the 28 that I did by hand. They took about 42 hours, so more than one of my five weeks. The easy work became very cheap, and the hard work stayed the same.
+
+      What is left? All 412 reports were moved before the licence ended. 384 of them needed no translation by hand. Every difference that we know of was found before the old system was switched off, and no wrong invoice went out. And I can show for each query which data it was tested on.
+
+      The value for the client was less the speed than the list. Before, nobody could say which reports were safe."
+    redflags:
+      - "Says \"10x faster\" without a baseline"
+      - Hides the three mistakes until the interviewer asks
+      - Invents a new number when the first one is attacked
+  - minutes: 6
+    ask: "Same system, ten times the work: 4,120 queries, same deadline. What breaks first? And if I force you to delete half of what you built, what goes?"
+    nudges:
+      - "Is it the model, the database, or you?"
+      - "Use your own numbers from before."
+      - "What did you build that you did not need?"
+    listen:
+      - Uses their own numbers to find the first limit
+      - Finds that people are the limit, about 280 hard cases and about 420 hours
+      - Names the second limit, such as the load on the old database
+      - Proposes a change at the first limit, and not everywhere
+      - Names a part to delete, and the part that must stay
+    strong: |
+      (Amir.) "I break first. 28 of 412 needed a person, at about an hour and a half each. With ten times the work, that is 280 cases and **420 hours**. No model limit comes close to that.
+
+      So I would not add workers. I would look at the hard cases in groups. In the first project, 11 of the 28 failed for the same reason: a `DATE` in Oracle also stores the time of day, and in PostgreSQL it does not. One rule for the agent, or one helper function in the new database, would remove the whole group. After every 200 queries I would stop, group the failures, and repair the most common cause.
+
+      The second limit is the old database. The comparer ran eight queries at a time, because the finance team was working on the same machine. A full pass took a night. With ten times as many, I need my own copy of Oracle on a separate machine, and I would ask about the licence for that on the first day.
+
+      What would I delete? The dashboard, first. I built it for the client, and he read my weekly email instead. Then a step that I left out of my drawing, where a second agent reviewed the style. It found little that mattered. I would delete the agents before I delete the comparer. With the comparer and a keyboard you can finish this project. With agents and without the comparer, you only believe that you did."
+    redflags:
+      - "\"I would use Kubernetes\""
+      - Scales every part equally
+      - Defends every piece of the system
+  - minutes: 5
+    ask: "Last one. Imagine that my chief financial officer walks in. She has one minute. She uses these reports every day. Tell her what you did and why she can trust her numbers."
+    nudges:
+      - "She does not know what a query is."
+      - "'So it is one hundred percent safe?'"
+    listen:
+      - Uses no technical words such as query, agent, harness or schema
+      - Begins with her reports and her risk
+      - Explains the check with something from her own world
+      - Says truthfully what was not covered, and what protects her there
+      - Stays near one minute
+    strong: |
+      (Amir.) "You have 412 reports, and some of them become invoices. The system behind them had to be replaced this year. My job was to make sure that no number changes because of that.
+
+      Think of two accountants who calculate the same report separately, one with the old system and one with the new. If they agree on every line, we accept the report. If they differ by one cent, we do not accept it until we know why. We did this for every report. For 28 of them, the differences were tricky enough that I rebuilt the report by hand.
+
+      Is it one hundred percent safe? No, and I would be careful with anybody who says yes. The two accountants can only compare the cases that we gave them. So for one month, your team ran both systems side by side with real invoices. That found three more differences. All three were corrected before the old system was switched off, and no wrong invoice went out.
+
+      What I would ask from you: keep the old numbers readable for one year. If somebody asks about an old invoice, you can show both. And if a number ever looks strange to you, here is the list that shows how each report was checked, and by whom."
+    redflags:
+      - Explains the architecture more slowly instead of explaining the risk
+      - Promises that nothing can go wrong
+      - Talks down to her
+debrief: |
+  The interviewer wanted to find three things: **did you do it, do you understand it, and are you honest at the edge?** The project itself is almost not important.
+
+  Check your own version against Amir's:
+
+  | Question | What he had ready |
+  |---|---|
+  | What was yours? | "I designed it, I specified and reviewed the comparer" |
+  | What must always be true? | "Only the comparer can write 'proven'" |
+  | What broke? | A mechanism that you could rebuild at home |
+  | Is the number real? | `391 − 29 = 362`, then `362 + 22 = 384`, and `384 + 28 = 412` |
+  | What would you delete? | The dashboard |
+
+  His numbers add up in every part of the hour. Yours must too, because she writes them down. Put your real numbers on one page and calculate every percentage yourself before the interview.
+
+  If you got stuck in part 2, draw your own system tonight with at most seven boxes and follow one item through it aloud. If you got stuck in part 4, look into your commit history. The failure is there.

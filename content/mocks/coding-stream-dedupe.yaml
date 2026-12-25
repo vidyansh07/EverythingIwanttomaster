@@ -1,0 +1,271 @@
+id: coding-stream-dedupe
+title: Remove duplicates from a stream that never ends
+round: coding
+level: 4
+minutes: 50
+brief: |
+  A payments company (made up for this round) receives events from thousands of shop terminals. The network is unreliable, so terminals send an event again when they get no answer.
+  The same event can therefore arrive two or more times. Your code must let each event through **once**.
+
+  You write real Python, first on a plain editor without autocomplete, then you talk. The first version is short. The follow-ups change one assumption at a time, and each change breaks something.
+  Say your assumptions before you type, and test your code by hand before you say that it is finished.
+interviewer: "Senior engineer on the ingestion team. Quiet, lets you work, then removes the assumption you liked best."
+stages:
+  - minutes: 6
+    ask: "Terminals send us events, and some arrive more than once. I want a component that tells me for each event whether to process it or drop it. Do not write code yet. What do you need to know from me?"
+    nudges:
+      - "How would you recognise that two events are the same event?"
+      - "The stream never ends. What does that do to your memory?"
+      - "Which mistake is worse for a payments company: a duplicate that gets through, or a real event that gets dropped?"
+    listen:
+      - Asks what identifies an event, and who creates that id
+      - Notices that two real purchases can have identical content, so comparing the content is not safe
+      - Says that remembering every id forever is impossible, and asks for a time window
+      - Asks whether the window starts at the first copy or restarts with every copy
+      - Asks which error costs more, a missed duplicate or a dropped real event
+      - Proposes a small interface before writing the body
+    strong: |
+      "First, identity. Is there an id that the terminal creates once and sends again unchanged on every retry? If the id is created per *request*, the copies look different and I cannot help. I also would not compare the content:
+      two people can buy the same coffee for 3 euros at the same terminal in the same minute, and both sales are real.
+
+      Second, time. The stream does not end, so I cannot remember every id. How late can a copy arrive? Let me assume ten minutes. Does the window start at the first copy, or does every copy restart it?
+
+      Third, the cost of being wrong. If I let a duplicate through, a customer may pay twice. If I drop a real event, a shop loses a sale silently. Neither is acceptable, but I would like to know which one has a second line of defence, because later choices depend on it.
+
+      Fourth, volume, and whether one process sees all events.
+
+      My interface would be one method: `accept(event_id, now)` returns true the first time and false for a copy. I pass the time in as an argument, so that tests do not have to sleep. Shall I start with one process, a ten-minute window that begins with the first copy, and ids that
+      the terminal creates?"
+    redflags:
+      - Starts typing a set and never mentions that it grows forever
+      - Hashes the whole payload to find duplicates
+      - Asks ten questions, none of which would change the code
+  - minutes: 14
+    ask: |
+      "Your assumptions are fine. Ids come from the terminal. The window is 600 seconds from the first accepted copy, and copies do not extend it. An event that arrives exactly 600 seconds later counts as new. `now` never goes backwards. Write it, and tell me the cost of one call."
+    nudges:
+      - "How do you find the ids that have expired without looking at all of them?"
+      - "What happens to memory when 5,000 different ids arrive and then nothing for an hour?"
+      - "What would change if every copy did restart the window?"
+    listen:
+      - Combines a structure for lookup with a structure in arrival order, and says why each is needed
+      - Expires old ids before checking the new one
+      - Gets the boundary right, so an event at exactly 600 seconds is accepted
+      - Does not refresh the time when a duplicate arrives
+      - Says that a call is O(1) amortised, and explains that one call can still do a lot of clean-up
+      - Walks through a small example by hand, including the boundary
+    strong: |
+      "I need two things: 'have I seen this id?', which is a set, and 'which id is the oldest?', which is a queue. Time never goes backwards, so ids enter the queue already sorted by time. That means I do not need a heap.
+
+      ```python
+      from collections import deque
+
+      class Deduper:
+          def __init__(self, window=600):
+              self.window = window
+              self.seen = set()
+              self.order = deque()              # (first_seen, event_id), oldest on the left
+
+          def accept(self, event_id, now):
+              while self.order and now - self.order[0][0] >= self.window:
+                  _, old = self.order.popleft()
+                  self.seen.remove(old)
+              if event_id in self.seen:
+                  return False
+              self.seen.add(event_id)
+              self.order.append((now, event_id))
+              return True
+      ```
+
+      Let me test it by hand. A at 0: accepted. A at 599: 599 is less than 600, so it is still there, and I return false without touching the time. A at 600: the loop removes it first, so it is accepted again. That is your rule.
+
+      The invariant is that `seen` and `order` always hold the same ids, once each. So `remove` cannot fail, and I prefer it to `discard`, because it would show me a bug.
+
+      Each id is added once and removed once, so a call is O(1) amortised. After a quiet period one call could clear many ids and be slow. If that matters, I would remove at most a hundred per call, and keep the time beside each id so that a lookup can see that it has expired. The clean-up must then skip a queue entry whose id has been accepted again since.
+      Memory is the number of distinct ids in the last ten minutes, but only while calls keep coming. After traffic stops, the old ids stay until the next call.
+
+      If copies did restart the window, I would use an `OrderedDict` and move the id to the end."
+    redflags:
+      - Scans the whole dictionary on every call to find expired ids
+      - Updates the time on a duplicate, so an id that repeats often is never accepted again
+      - Says "done" without checking the boundary at 600
+  - minutes: 10
+    ask: |
+      "Now I take away your favourite assumption. We use the time stamped by the terminal, and every copy carries the same stamp. Events arrive out of order, normally up to five minutes late. How do you decide when an id can be forgotten? Change the code."
+    nudges:
+      - "What is the latest point at which you still have to accept an event with stamp T?"
+      - "An event arrives that is 20 minutes late. Do you know whether it is a duplicate?"
+      - "One terminal has its clock set to next year. What happens to everybody else?"
+    listen:
+      - Defines a watermark as the highest event time seen minus the allowed delay
+      - Explains that an id can go when its stamp falls behind the watermark, because a later copy would be classed as late
+      - Replaces the queue with a heap, because arrival order is no longer time order
+      - Keeps late events as a separate result and does not silently drop or accept them
+      - Sees that one clock in the future moves the watermark for everyone, and limits it
+      - States the new cost of O(log n) for each new event
+    strong: |
+      "The queue breaks, because arrival order is no longer time order. I need the smallest *stamp*, so I use a heap.
+
+      I also need a rule for how long to wait. I keep a **watermark**: the highest stamp seen so far, minus five minutes. It means 'I no longer expect anything older than this'. All copies carry the same stamp, so when an id falls behind the watermark, any later copy is behind it too. I can forget the id safely.
+
+      ```python
+      import heapq
+
+      class EventTimeDeduper:
+          def __init__(self, max_delay=300, max_ahead=60):
+              self.max_delay, self.max_ahead = max_delay, max_ahead
+              self.watermark = float("-inf")
+              self.seen, self.heap = set(), []          # heap holds (event_time, event_id)
+
+          def classify(self, event_id, event_time, now):
+              if event_time > now + self.max_ahead:
+                  return "bad_clock"
+              self.watermark = max(self.watermark, event_time - self.max_delay)
+              while self.heap and self.heap[0][0] < self.watermark:
+                  self.seen.remove(heapq.heappop(self.heap)[1])
+              if event_time < self.watermark:
+                  return "late"
+              if event_id in self.seen:
+                  return "duplicate"
+              self.seen.add(event_id)
+              heapq.heappush(self.heap, (event_time, event_id))
+              return "new"
+      ```
+
+      For a very late event I honestly do not know whether it is a copy, because I may have forgotten the id. So I return 'late', and it goes to a slower path that checks a permanent table. Dropping it could lose a real sale.
+
+      The dangerous case is a terminal whose clock says next year. Without the first check, it pushes the watermark a year forward, and every honest event becomes late. So I compare with our server clock and put such events aside **before** they touch the watermark.
+      Each new event now costs O(log n)."
+    redflags:
+      - Keeps the queue and assumes that the events are still sorted
+      - Treats late events as new, or drops them without counting them
+      - Trusts the clocks of thousands of devices
+  - minutes: 8
+    ask: "Forget late events for now. We reach 200,000 events a second, and the window is ten minutes. A colleague says: 'Use a Bloom filter, problem solved.' Give me numbers. Is he right?"
+    nudges:
+      - "How many ids are in the window?"
+      - "What does a false positive of a Bloom filter mean for this company?"
+      - "Do we really have to use Python objects for the ids?"
+    listen:
+      - Calculates 120 million ids in the window
+      - Estimates about 2 GB for raw 16-byte ids, and several times more in plain Python objects
+      - Says that a false positive of the filter is a real payment dropped as a duplicate
+      - Turns an error rate into events per day, about 17,000 at one in a million
+      - Concludes that exact ids split over several workers are affordable
+      - Names a correct use of the filter, such as avoiding a lookup in a slower store
+    strong: |
+      "200,000 times 600 seconds is **120 million** ids, if nearly all are distinct. An id of 16 bytes gives about 2 gigabytes raw. My Python version is far worse. A string, a tuple, a float and a set entry add up to roughly 200 bytes, so I would expect about 24 gigabytes.
+
+      A Bloom filter with an error rate of one in a million needs about 29 bits for each id, so about 430 megabytes. That sounds great. But what is the error? A Bloom filter can say 'seen' for something it has never seen. Here, that means a **real payment is dropped**. One in a million at 200,000 a second is one every five
+      seconds, or about 17,000 a day. I would not sign that. It also cannot forget single ids, so I would have to rotate several filters.
+
+      So I say: he solved the memory and created silent data loss.
+
+      Exact is affordable. I would split by a hash of the id over 16 workers. Each holds 7.5 million ids, about 120 megabytes raw, and maybe 250 in a compact hash table that is not made of Python objects. That is a small process.
+
+      The filter has a good use when the exact ids live in a slower store. If the filter says 'never seen', that is certain, so I skip the lookup. If it says 'maybe', I ask the store. Most events are new, so most lookups disappear, and no payment is lost."
+    redflags:
+      - Agrees with the Bloom filter without asking what a false positive does
+      - Believes that a Bloom filter can miss an id that was added
+      - Cannot get from a rate and a window to a number of ids
+  - minutes: 8
+    ask: "Your worker crashes and restarts. The set in memory is gone, and the queue sends us the last 30 seconds again. These events add money to shop balances. Make it correct, and show me the code that matters."
+    nudges:
+      - "You mark the id as seen, then crash before you update the balance. What now?"
+      - "And if you update first and mark afterwards?"
+      - "Does the set in memory still have a job?"
+    listen:
+      - Shows that marking first can lose an event, and that marking last can process it twice
+      - Puts the id and the balance change in one database transaction
+      - Uses a unique key on the event id so that two workers cannot both win
+      - Confirms the message to the queue only after the commit
+      - Describes the memory set as an optimisation and the database as the truth
+      - Says what still is not covered, such as an email or a call to another company
+    strong: |
+      "There is a gap between two steps. If I mark the id first and crash, the retry looks like a duplicate and the shop loses money. If I update first and crash, the retry pays twice. No order of the two steps is safe, so I make them **one** step: the same database transaction.
+
+      ```python
+      def handle(conn, event):
+          with conn.transaction():
+              first = conn.execute(
+                  "INSERT INTO processed (event_id) VALUES (%s) "
+                  "ON CONFLICT DO NOTHING RETURNING event_id", (event.id,)).fetchone()
+              if first:
+                  conn.execute("UPDATE balances SET cents = cents + %s WHERE shop_id = %s",
+                               (event.cents, event.shop_id))
+          event.ack()        # only after the commit
+      ```
+
+      `event_id` is the primary key. If two workers handle the same event at once, the second insert waits for the first transaction. Then it finds the row, returns nothing, and skips the update. If the first one rolls back, the second one wins, which is also right.
+
+      If I crash after the commit and before the `ack`, the event comes again and the insert does nothing. So delivery is *at least once*, and the effect is once.
+
+      The set in memory stays, but only as a fast filter in front of the database, and I add an id to it only after the commit. Losing it costs speed, not correctness.
+      I keep the rows in `processed` longer than the queue can replay, and delete older ones in small batches. If I partition the table by day, PostgreSQL wants the day inside the primary key. So it must be the day of the terminal's stamp, which is the same on every copy, and not the day of arrival.
+
+      This works because the balance is in the same database. For an email or another company's API, I need an idempotency key on their side."
+    redflags:
+      - "Says that the queue is \"exactly once\", so there is nothing to do"
+      - Saves the set to a file every minute and accepts the gap
+      - Checks with a SELECT and then inserts, so two workers can both pass the check
+  - minutes: 4
+    ask: "Last one. You have a quarter of an hour to test the first version before it goes live. Which test finds the bug that you did not think of?"
+    nudges:
+      - "Could you write a second version that is slow but obviously right?"
+      - "What must be true after every single call?"
+    listen:
+      - Names the boundary cases, just before, exactly at and after the window
+      - Compares the fast version with a slow and simple one on random input
+      - Uses few ids and small time steps, so that collisions really happen
+      - Fixes the random seed, so that a failure can be repeated
+      - Checks an invariant after each call, and not only the final output
+    strong: |
+      "I would write three fixed cases first: a copy just inside the window, one exactly at 600, and one after it. They test the bugs that I can imagine.
+
+      For the others I write a slow version that is so simple that I trust it, and compare the two on random input.
+
+      ```python
+      import random
+
+      def slow(events, window):
+          last, out = {}, []                    # never forgets, so nothing can go wrong in clean-up
+          for t, e in events:
+              new = e not in last or t - last[e] >= window
+              if new:
+                  last[e] = t
+              out.append(new)
+          return out
+
+      def test_matches_slow_version():
+          rng = random.Random(7)
+          for _ in range(1000):
+              t, events = 0, []
+              for _ in range(50):
+                  t += rng.choice([0, 1, 5, 10])
+                  events.append((t, rng.choice("abc")))
+              d, got = Deduper(window=10), []
+              for t, e in events:
+                  got.append(d.accept(e, t))
+                  assert len(d.seen) == len(d.order)
+              assert got == slow(events, 10)
+      ```
+
+      The choice of input matters more than the amount. With random UUIDs, nothing would ever collide and the test would always pass. Three ids and steps that can land exactly on 10 hit the boundary all the time. The seed is fixed, so a failure repeats.
+
+      In production I would watch two numbers: the share of duplicates and the size of the set. If the share of duplicates jumps from 2 percent to 40, either a terminal is broken or my code is."
+    redflags:
+      - Tests only one duplicate and one new event
+      - Uses real sleeps, so that the tests are slow and sometimes fail
+      - Plans to find the rest in production
+debrief: |
+  The first version is worth less than half of the score. The interviewer wants to see whether you know **which assumption each line depends on**, so that you can repair the right line when it changes.
+
+  | What changed | What broke | The repair |
+  |---|---|---|
+  | Events out of order | The queue | A heap and a watermark |
+  | More traffic | Memory | Split by id, compact exact storage |
+  | A crash | The gap between "seen" and "done" | One transaction |
+
+  Two sentences separate strong candidates. In stage 4: *"A false positive is a dropped payment."* In stage 5: *"No order of the two steps is safe."*
+
+  If you ran over time in stage 2, practise writing the class from an empty file until it takes eight minutes including the hand test. Then try the version where every copy restarts the window.

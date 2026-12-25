@@ -1,0 +1,324 @@
+id: os-linux-postgres
+track: open-source
+title: How Linux and PostgreSQL are built
+minutes: 35
+hook: |
+  Linux 7.3 came out on 18 October 2026 with 18,765 changes from 3,021 developers. One person merged them into the main tree.
+  PostgreSQL 19 came out one month later. About 30 people in the world can push to its repository, and it was **late on purpose**.
+  Banks, phones and hospitals run on both. Nobody signed a contract that says who is the boss.
+predict:
+  q: |
+    Linux 7.3 merged 18,765 changes in a cycle of about 63 days. If Linus Torvalds reviewed each change for 10 minutes, 8 hours a day,
+    how long would it take? What must be true about the way Linux is organised?
+  a: |
+    `18,765 × 10 / 60 / 8 ≈ 391` working days, for a nine-week cycle. So he cannot review them. Review must happen **below** him, and he
+    must trust people instead of patches. Subsystem maintainers check the work and he pulls whole branches from them. The structure is a tree.
+layers:
+  child: |
+    A very big book is written by thousands of people. Each chapter has a keeper who checks every page. The head keeper does not read every
+    page. He knows which keepers are careful, and he looks closely when a chapter smells wrong.
+  client: |
+    These projects are not a free-for-all. Every change has a named author, a public review and a record of who approved it. New features stop on a
+    fixed date, and after that only fixes go in. That is stricter than many companies' own process.
+  engineer: |
+    Linux scales review with a hierarchy: maintainers own paths, tags record who vouched, and the mainline pulls signed branches during a two-week merge window.
+    PostgreSQL uses a flat model: one main list, commitfests as a review queue, and a small group of committers who are each responsible for what
+    they push. Both separate a feature phase from a stabilisation phase, and both would rather revert than ship a doubtful feature.
+diagram:
+  caption: "Two routes from an idea to a release: Linux above, PostgreSQL below"
+  nodes:
+    - { id: dev, label: Developer, x: 0, y: 1, kind: actor }
+    - { id: lkml, label: Subsystem list, sub: patches by email, x: 1, y: 0, kind: queue }
+    - { id: sub, label: Subsystem tree, sub: maintainer, x: 2, y: 0, kind: service }
+    - { id: next, label: linux-next, sub: integration test, x: 3, y: 1, kind: compute }
+    - { id: linus, label: Mainline, sub: Linus pulls, x: 4, y: 0, kind: store }
+    - { id: hackers, label: pgsql-hackers, sub: one main list, x: 1, y: 3, kind: queue }
+    - { id: cf, label: Commitfest, sub: review queue, x: 2, y: 3, kind: queue }
+    - { id: comm, label: Committer, sub: about 30 people, x: 3, y: 3, kind: actor }
+    - { id: master, label: master branch, x: 4, y: 3, kind: store }
+    - { id: back, label: Older branches, sub: fixes only, x: 4, y: 5, kind: store }
+  edges:
+    - { from: dev, to: lkml }
+    - { from: lkml, to: sub, label: accepted }
+    - { from: sub, to: next, dashed: true }
+    - { from: sub, to: linus, label: pull request }
+    - { from: dev, to: hackers }
+    - { from: hackers, to: cf }
+    - { from: cf, to: comm, label: ready }
+    - { from: comm, to: master, label: push }
+    - { from: comm, to: back, label: back-patch }
+  steps:
+    - { focus: [dev, lkml], say: "In Linux you send a patch as plain-text email to the maintainers and lists of that part of the code. `get_maintainer.pl` tells you who they are." }
+    - { focus: [sub, next], say: "The subsystem maintainer applies it to their own tree. `linux-next` merges these trees together to find conflicts early." }
+    - { focus: [linus], say: "When the merge window opens, maintainers ask Linus to pull. He merges **branches from people he trusts**." }
+    - { focus: [hackers, cf], say: "In PostgreSQL the design is argued on one main list. A commitfest is a month in which registered patches must get a review or a decision." }
+    - { focus: [comm, master], say: "One committer takes responsibility and pushes. If the change breaks, that person must fix or revert it." }
+    - { focus: [comm, back], say: "A bug fix is also applied to every supported older version that has the bug, normally by the same committer." }
+sections:
+  - h: "Linux: a tree of trust"
+    md: |
+      The kernel's `MAINTAINERS` file has more than 31,000 lines (December 2026). It maps paths to people, lists and trees. Only one person can merge into
+      the mainline, but he chooses few patches himself. The kernel's own documentation gives an old example: in version 2.6.38, only 112 of
+      more than 9,500 patches were picked directly by him.
+
+      Trust is recorded in **tags** at the end of each commit message:
+
+      | Tag | The claim |
+      |---|---|
+      | `Signed-off-by` | I wrote this or may pass it on, under the project's licence |
+      | `Reviewed-by` | I did a technical review and know of no serious problem |
+      | `Acked-by` | I own or know this area, and I accept the change. It may not be a full review |
+      | `Tested-by` | I ran it, in some environment, and it worked |
+      | `Fixes` | This commit repairs that earlier commit |
+
+      `Fixes` is more than politeness. The stable team uses it to find which old kernels contain the bug. In Linux 7.3, about 51 percent of
+      the commits had a `Reviewed-by` tag, according to LWN. So about half did not have one. Sign-off is universal. Recorded review is not.
+  - h: "Linux: the clock"
+    md: |
+      The calendar decides, not the feature:
+
+      1. A release appears. The **merge window** opens for about two weeks, and features go in.
+      2. `-rc1` closes the window. From here only fixes go in, with a new `-rc` each week.
+      3. After about seven of them, the final version appears. Then the next window opens.
+
+      A feature that misses the window waits about nine weeks. Because the next train is so close, nobody needs to push unfinished
+      code onto this one. The rule behind it all is **no regressions**: if a program worked on the old kernel and fails on the new one, that is the
+      kernel's bug.
+
+      Fixes for released kernels must be **in the mainline first**. Otherwise a user could upgrade and get the old bug again.
+    reveal:
+      q: "Why must every patch in a series build and run, even patch 3 of 8?"
+      a: |
+        Because of `git bisect`. Somebody who looks for another bug may land on patch 3. If the kernel does not build
+        there, the search has a hole. In a project with thousands of authors, a bisectable history is shared infrastructure.
+  - h: "PostgreSQL: one list, few keys"
+    md: |
+      PostgreSQL has no owner company and no single leader. A small core team handles releases and administration. About 30 committers can push. New committers are considered
+      about once a year, and in April 2026 none were added.
+
+      A major version appears once a year. There are five **commitfests** in a cycle, from July to March. The app shows the real bottleneck: the July 2026
+      commitfest listed 628 patches, and 290 of them moved to the next one. The rare thing is not code. It is **review**. The custom is that if you submit a
+      patch, you also review somebody else's.
+
+      After the feature freeze in April come testing, betas and release candidates. Each major version gets fixes for five years. Minor versions carry **only fixes**, and they do not change the format on
+      disk, so you can go from 18.1 to 18.2 by replacing the binaries and restarting.
+  - h: The same problem, two designs
+    md: |
+      | | Linux | PostgreSQL |
+      |---|---|---|
+      | Shape | Hierarchy of maintainers | Flat group of committers |
+      | Unit that is trusted | A maintainer's branch | One committer's push |
+      | Rhythm | About 9 weeks | 1 year |
+      | Late feature | Next window | Next year, or a revert |
+      | Old versions | A separate stable team | The same committers back-patch |
+      | Main risk | A weak maintainer in one subtree | Too few reviewers for the queue |
+
+      Linux can divide its work, because a network driver and a file system barely touch each other. A database cannot divide so easily: the
+      planner, storage and transactions share assumptions about correctness. The structure follows the software.
+
+      In your own company, copy the ideas and not the email. Give each path an owner. Record who approved. Fix the date and let the scope change. Make reverting normal.
+real:
+  name: PostgreSQL 19 ships late
+  md: |
+    PostgreSQL usually releases a major version in September or October. On 25 August 2026, committer Robert Haas sent the list an email with the subject **"scary patch
+    contest"**. It ranked new features by how many fixes they had needed since the freeze, and asked what to do about them. `REPACK`, which rebuilds tables, had 28, including one for data
+    loss. The fast path for foreign-key checks had about 16, some for wrong enforcement. AI-assisted review was finding bugs faster than before.
+
+    In September, committers took several features out of version 19. Graph queries (SQL/PGQ), online changes to data checksums, and `UPDATE ... FOR PORTION OF` were
+    reverted. Amit Langote removed the batching of foreign-key checks from version 19 on 10 September, and from the development branch in October. `REPACK` stayed.
+    The date moved to 29 October and then to **19 November**, when version 19 was released. A fixed yearly rhythm did not stop the project from choosing correctness over the date.
+numbers:
+  - { n: "18,765", what: "non-merge commits in Linux 7.3, from 3,021 developers, 807 of them new (LWN, October 2026)" }
+  - { n: 9 to 10 weeks, what: a normal Linux release cycle }
+  - { n: about 30, what: "PostgreSQL committers (31 in a talk in February 2026)" }
+  - { n: 290 of 628, what: "patches in the July 2026 PostgreSQL commitfest that moved to the next one" }
+  - { n: 5 years, what: how long each PostgreSQL major version gets fixes }
+say: |
+  "Linux and PostgreSQL solve the same problem in two ways: how do you accept code from strangers and stay reliable? Linux uses a tree. Subsystem
+  maintainers review and collect patches, and Linus pulls their branches in a two-week merge window. After that, only fixes go in, for about seven weeks.
+  PostgreSQL is flatter. Design happens on one mailing list, commitfests organise the review, and about thirty committers each answer for what they push. Both
+  fix the date and let features slip, and both are willing to revert. The limit in both is not writing code. It is trusted review. I would copy that at work:
+  owners for each path, a recorded approval, a freeze, and no shame in a revert."
+traps:
+  - "Saying that Linus reviews every patch. The arithmetic shows that he cannot."
+  - "Treating `Acked-by` and `Reviewed-by` as the same thing. An ack means acceptance, often from the area's owner. It does not promise a full review."
+  - "Fixing a bug only in the version that the customer runs. When they upgrade, the bug comes back."
+  - "Believing that more contributors make a project faster. They can add more work to the same few reviewers."
+cards:
+  - { q: "What happens in the Linux merge window, and how long is it?", a: "New features are pulled into the mainline, for about two weeks. `-rc1` ends it." }
+  - { q: "Why must a stable kernel fix be in the mainline first?", a: "So that nobody loses the fix when they upgrade to a newer version." }
+  - { q: "What does a `Fixes:` tag make possible?", a: "Tracing a bug to the commit that introduced it, and finding which stable versions need the fix." }
+  - { q: "What is a PostgreSQL commitfest?", a: "A month in which registered patches should be reviewed and then committed, returned, rejected or moved." }
+  - { q: "Can a PostgreSQL minor release change the on-disk format?", a: "No. Minor versions carry fixes only, so you replace the binaries and restart." }
+  - { q: "Which resource limits both projects?", a: "Trusted review, not code." }
+links:
+  - { t: "How the kernel development process works", u: "https://docs.kernel.org/process/2.Process.html" }
+  - { t: "Submitting patches to the kernel", u: "https://docs.kernel.org/process/submitting-patches.html" }
+  - { t: "PostgreSQL commitfests", u: "https://commitfest.postgresql.org/" }
+games:
+  - id: which-release
+    type: trace
+    title: Which release gets the patch?
+    level: 5
+    prompt: "Follow four patches through the kernel's calendar. Every date and version is made up. The rules are the real ones."
+    setup: |
+      - **3 January**: 9.4 is released, and the merge window for 9.5 opens.
+      - **17 January**: `9.5-rc1`. The window closes.
+      - **7 March**: 9.5 is released.
+      - Stable updates of 9.4 are named 9.4.1, 9.4.2 and so on.
+    steps:
+      - { q: "A new feature for the scheduler was reviewed and has waited in the maintainer's tree since December. In which release does it normally appear?", a: ["9.5"], options: ["9.4.1", "9.5", "9.6"], why: "It was ready before the window opened. The maintainer asks Linus to pull it in January. Stable releases do not take features." }
+      - { q: "Another feature is accepted by its maintainer on 2 February. In which release does it normally appear?", a: ["9.6"], options: ["9.5", "9.6", "9.4.6"], why: "The 9.5 window closed on 17 January. The feature waits in the maintainer's tree for the window that opens on 7 March." }
+      - { q: "On 5 February a user reports that 9.4 crashes with a common network card. 9.3 was fine. A fix is ready on 9 February. Where does the fix go first?", a: ["Mainline, in the next 9.5-rc"], options: ["The 9.4 stable branch", "Mainline, in the next 9.5-rc", "It waits for the 9.6 merge window"], why: "Fixes are welcome during the `-rc` phase, regressions most of all. Stable branches take only fixes that are already in the mainline." }
+      - { q: "Which tag names the commit that caused the crash, so that the right old kernels can be found?", a: ["Fixes:"], options: ["Closes:", "Fixes:", "Acked-by:", "Reported-by:"], why: "`Fixes:` names the guilty commit. `Closes:` links to the report. For the stable trees, the author should also add `Cc: stable@vger.kernel.org`." }
+      - { q: "Somebody wants the 2 February feature in 9.4.x, because their company runs 9.4. What will the stable team say?", a: ["No, features are not stable material"], options: ["Yes, once it is in the mainline", "No, features are not stable material", "Yes, if it has a Tested-by tag"], why: "The mainline rule is necessary, but it is not enough. The patch must also fix a real bug, or just add a device id." }
+    why: "Ask two questions about each patch: is it a feature or a fix, and is the window open? The stable tree adds one more: is it in the mainline already?"
+  - id: spinlock-error
+    type: bug
+    title: One line that can stop the whole database
+    level: 5
+    lang: c
+    prompt: |
+      This code is written in the style of PostgreSQL. In tests it is fine. In production, when the queue becomes full, every process that touches it hangs. A minute or two later
+      the whole server restarts. In PostgreSQL, `ereport(ERROR, ...)` does not return: it jumps to the error handler. Which line is the fault?
+    code: |
+      void
+      enqueue_job(JobQueue *q, JobId id)
+      {
+          SpinLockAcquire(&q->mutex);
+          if (q->used >= q->capacity)
+              ereport(ERROR, (errmsg("job queue is full")));
+          q->jobs[q->used] = id;
+          q->used++;
+          SpinLockRelease(&q->mutex);
+      }
+    bug: "        ereport(ERROR, (errmsg(\"job queue is full\")));"
+    fix: |
+      Copy the result out, release the lock, and only then raise the error:
+      ```c
+      bool full;
+
+      SpinLockAcquire(&q->mutex);
+      full = (q->used >= q->capacity);
+      if (!full)
+          q->jobs[q->used++] = id;
+      SpinLockRelease(&q->mutex);
+      if (full)
+          ereport(ERROR, (errmsg("job queue is full")));
+      ```
+    why: |
+      The error jumps out of the function, so the release never runs. PostgreSQL's lock README says that spinlocks have no automatic release on error, and that you should not hold one
+      across a call to any nontrivial subroutine. Lightweight locks (LWLocks) **are** released during error recovery, so the same code with an LWLock would be safe. Other processes
+      wait for a lock that nobody will release, until the "stuck spinlock" check raises a PANIC, and a PANIC restarts all of them. A reviewer who knows this rule finds the bug in seconds. A test of the normal path never does.
+    hint: "What still has to happen after the error is raised? Does it?"
+  - id: tag-claims
+    type: match
+    title: Which trailer has this person earned?
+    level: 4
+    prompt: "Six people replied to one kernel patch. Give each the trailer that matches what they really did, and no more than that."
+    pairs:
+      - { l: "Read every line, asked about a race, was satisfied with the answer, and knows of no serious problem", r: "`Reviewed-by`" }
+      - { l: "Maintains the driver that this patch touches. Agrees with the approach, but did not go through the code in detail", r: "`Acked-by`" }
+      - { l: "Ran it on two servers for a night with no crash. Never opened the diff", r: "`Tested-by`" }
+      - { l: "Sent the crash log that started all of this", r: "`Reported-by`" }
+      - { l: "Collected the patch in the subsystem tree and passed it on towards the mainline", r: "`Signed-off-by`" }
+      - { l: "Wrote on the list last year: \"This should be a per-CPU counter\". That idea is the patch", r: "`Suggested-by`" }
+    decoys: ["`Fixes`"]
+    why: "The maintainer who forwards a patch signs off too, so the chain of sign-offs records the route that it took. `Signed-off-by` is a statement about the right to submit, not about quality. That is why the kernel's guide says that AI agents must not add it. `Fixes` names a commit, never a person."
+    hint: "Separate four things: responsibility for the route, technical review, acceptance by an interested party, and running the code."
+  - id: release-manager
+    type: sim
+    title: "Release team: keep it or revert it?"
+    level: 5
+    role: Member of a database project's release team
+    prompt: "Six weeks before the release. A popular new feature keeps breaking. The project and people are made up, but the pressure is real."
+    meters:
+      - { id: safety, label: Safety of the release, start: 45 }
+      - { id: team, label: Trust in the project, start: 65 }
+    start: a
+    nodes:
+      a:
+        text: "The feature is a faster check of foreign keys (the rule that a child row must have a parent). It needed 14 fixes since the freeze. Its author says: \"The last bug is fixed now.\" What do you ask first?"
+        choices:
+          - { t: "\"What kinds of bug were they? Could any of them store wrong data with no error?\"", to: b, fx: { safety: 10, team: 5 }, say: "Three of the 14 allowed rows with no parent. The last one was found nine days ago." }
+          - { t: "\"How many users have asked for this feature?\"", to: a2, fx: { safety: -5 }, say: "Many. That was never in doubt, and it does not tell you if the feature is safe." }
+          - { t: "\"Can you promise that there are no more bugs?\"", to: a2, fx: { team: -10 }, say: "The author gets angry, and nobody can make that promise." }
+      a2:
+        text: "A day is lost to debate. A tester reports a new case: a child row with no parent, and no error message."
+        choices:
+          - { t: "Sort all the bugs by the damage they do, and look at how quickly new ones appear", to: b, fx: { safety: 10 }, say: "Four of 15 allowed wrong data. The rate of new reports is not falling." }
+          - { t: "Fix this one too, and continue to the release", to: ship, fx: { safety: -35 }, say: "The fix is merged with one reviewer, late on a Friday." }
+      b:
+        text: "The bugs are not slowing down, and some corrupt data silently. Three proposals are on the list."
+        choices:
+          - { t: "Take the feature out of this release and keep it on the development branch", to: c, fx: { safety: 40, team: -5 }, say: "The author is sad, and answers: \"I would rather ship it right.\"" }
+          - { t: "Ship it switched off, with a note that it is experimental", to: off, fx: { safety: 10, team: -5 }, say: "It sounds safe. But the feature changed shared code that also runs when it is off." }
+          - { t: "Ship it on the planned date, and fix the rest in minor releases", to: ship, fx: { safety: -35 }, say: "Minor releases can stop new damage. They cannot repair rows that are already wrong." }
+      off:
+        text: "A reviewer proves that the changed shared code has one of the bugs even when the switch is off."
+        choices:
+          - { t: "Remove the feature and its shared changes from this release", to: c, fx: { safety: 30 }, say: "A switch protects only the code that is behind it." }
+          - { t: "Keep the switch and patch the shared code", to: ship, fx: { safety: -25 }, say: "This is fix number 17, two weeks before the release." }
+      c:
+        text: "The removal is a large change itself, and late. A vendor has announced the original date, and asks you to keep it."
+        choices:
+          - { t: "Move the date by three weeks and publish another test version, because the code has changed", to: win, fx: { safety: 20, team: 15 }, say: "The vendor complains for a day. Two small problems are found in the test version." }
+          - { t: "Keep the date. The code without the feature is the old code, so it is known to be good", to: part, fx: { safety: -15 }, say: "Almost. Two later features depended on the code that you removed." }
+      win: { text: "The release is late, smaller and correct. For a database, a missing feature is a disappointment. Wrong data is a loss of trust that lasts for years.", end: win }
+      part: { text: "The feature is out, but a removal that nobody tested broke something else. A revert is a change, and it needs its own testing.", end: partial }
+      ship: { text: "Two months later a user finds 40,000 rows with no parent. The fix takes a day. Finding every damaged system takes a year.", end: fail }
+    why: "Judge by the worst kind of bug and by whether the rate is falling, not by the author's confidence. Remove early, treat the removal as a change, and move the date if you must."
+  - id: internal-monorepo
+    type: design
+    title: Run your company's code like a kernel
+    level: 5
+    prompt: |
+      A company has 300 engineers, 12 teams and one shared repository. Six people review everything, and they are swamped. Bad changes reach production about twice a month, and nobody can say who
+      approved them. Design the process. The budget is change that people will accept in one quarter.
+    budget: 11
+    unit: change points
+    needs:
+      - Spread review beyond the six people
+      - Record who approved each change
+      - Make undoing a bad change fast and normal
+      - Find the commit that caused a failure quickly
+      - Protect the quarterly customer release from late features
+    parts:
+      - { id: owners, name: Owners file for each path, cost: 3, note: "The owning team must approve" }
+      - { id: central, name: Central architecture board, cost: 4, note: "Senior group approves every change" }
+      - { id: small, name: One logical change per commit, cost: 2, note: "Each commit builds and passes tests" }
+      - { id: revert, name: Revert-first rule, cost: 2, note: "Undo now, discuss later" }
+      - { id: freeze, name: Feature freeze before release, cost: 2, note: "Only fixes for the last two weeks" }
+      - { id: email, name: Patches by mailing list, cost: 5, note: "The way that the kernel works" }
+      - { id: two, name: Two approvals on every change, cost: 3, note: "Any two engineers" }
+      - { id: fork, name: One long-lived branch per team, cost: 4, note: "Merged every quarter" }
+    checks:
+      - { label: Review is spread out, all: [owners], none: [central], why: "Owners move each decision to the team that knows the code. A board that approves everything is the same queue with a new name." }
+      - { label: Approval has a name, any: [owners, email], why: "You need a record of who was responsible for that path. Two approvals from any two people give you names, but not responsibility." }
+      - { label: Bad changes leave quickly, all: [revert], why: "If a revert is an insult, people argue while production is down." }
+      - { label: You can bisect, all: [small], none: [fork], why: "Small commits that build let you find the guilty one. A quarterly merge of a team branch hides hundreds of changes in one step." }
+      - { label: The release is stable, all: [freeze], why: "Without a freeze, the riskiest code arrives in the last week, because that is when everyone finishes." }
+    model: [owners, small, revert, freeze]
+    why: "These four cost 9. You copy the principles of the kernel, not its tools. Email suits thousands of strangers in many companies. Your 300 colleagues already share an account system and a chat."
+    hint: "Which parts only add another queue in front of the same six people?"
+  - id: no-boss
+    type: explain
+    title: "\"Who is responsible if it breaks?\""
+    level: 4
+    audience: The chief technology officer of a bank
+    seconds: 75
+    prompt: "The CTO says: \"You want us to move from Oracle to PostgreSQL. There is no company behind it. Who is responsible if it breaks?\" Answer out loud."
+    rubric:
+      - Accepts that the question is fair, and does not defend open source as a cause
+      - Separates two things, how the code is checked and who answers the phone at night
+      - Gives one specific fact about the process, such as about 30 committers or the late version 19
+      - Offers a concrete support route, such as a paid vendor or a managed cloud service
+      - Names one real risk or limit
+      - Ends with a next step that the bank can take
+    model: |
+      "That is the right question, and it has two parts. First, who checks the code? About thirty people can approve a change, every review is public, and each version gets fixes
+      for five years. This autumn they delayed version 19 by several weeks and took out features that were not ready. No sales team could overrule them. Second,
+      who answers at three in the morning? Not the community. For that you buy support from one of several companies, or use a managed service from your cloud provider, with
+      a contract. Because the code is open, you can change that supplier. There is a real cost: you must test each yearly upgrade yourselves. I suggest that we start with one system
+      that is important but not critical, with a support contract, and review it after ninety days."
+    why: "The CTO is asking about accountability, not about licences. Separate engineering quality from contractual support, and give both a clear answer."

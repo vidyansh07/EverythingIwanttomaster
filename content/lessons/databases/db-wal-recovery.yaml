@@ -160,7 +160,7 @@ games:
       - { q: "Which transactions must be rolled back?", a: ["T2 and T4"], options: ["T2 only", "T4 only", "T2 and T4", "T3 and T4"], why: "Neither has a commit record in the log on disk. T4 may have been about to commit. Its client never got an answer." }
       - { q: "From which LSN must redo start reading? (number)", a: ["10"], why: "The checkpoint says that P1 may miss changes since 10. The start is the oldest such LSN, not the checkpoint's own position at 40." }
       - { q: "Which updates does redo really apply?", a: ["50 and 80"], options: ["50 and 80", "50, 60 and 80", "All of them", "50 only"], why: "P1 is at 10, so 50 is new. P2 is at 20, so nothing is needed. P3 is at 60, so only 80 is new. The page LSN decides." }
-      - { q: "80 belongs to T4, which will be rolled back. Why redo it?", a: ["To rebuild the exact state at the crash, so that undo is always the same"], options: ["To rebuild the exact state at the crash, so that undo is always the same", "Because T4 might still commit", "Because 80 is the end of the log", "It is an optimisation to save reads"], why: "This is called repeating history. Undo can then treat every page in the same way, whether or not it was flushed before the crash." }
+      - { q: "80 belongs to T4, which will be rolled back. Why redo it?", a: ["To rebuild the exact state at the crash, so that undo is always the same"], options: ["To rebuild the exact state at the crash, so that undo is always the same", "Because T4 might still commit when its client connects again", "Because the last record in the log must always be applied", "Because applying it is cheaper than checking whether T4 committed"], why: "This is called repeating history. Undo can then treat every page in the same way, whether or not it was flushed before the crash." }
       - { q: "In which order does undo process the updates?", a: ["80, 60, 20"], options: ["80, 60, 20", "20, 60, 80", "60, 20, 80", "80, 20"], why: "Newest first, so that each step restores the value that was there just before it." }
       - { q: "After recovery, what is the value of D? (number)", a: ["4"], why: "P3 with D = 8 had already reached the disk, although T2 never committed. Undo restores 4. Without the `before` value this would be impossible." }
     why: "Uncommitted data on disk and committed data missing from disk are both normal. The log makes both repairable."
@@ -224,12 +224,12 @@ games:
       - "Images for each checkpoint: `200,000 × 8 KB = 1.6 GB`."
       - "Checkpoints a day: `288` before and `48` after, so `240` fewer."
       - "`240 × 1.6 GB = 384 GB` a day."
-    why: "Every replica and every archive also receives those 384 GB. The price is a longer replay after a crash, up to about 30 minutes of log instead of 5. Decide it from the recovery time that the business accepts."
+    why: "Every replica and every archive also receives those 384 GB. The price is a longer replay after a crash, perhaps 30 minutes of log or more, where it was about 5. Decide it from the recovery time that the business accepts."
   - id: commit-order
     type: order
     title: From UPDATE to recycled log
     level: 3
-    prompt: "One transaction runs on a quiet server with default durability. Nothing else forces the page to disk early. Put the events in order."
+    prompt: "One transaction runs on a quiet server with default durability. Nothing else forces the page to disk early, and the next checkpoint starts after the client has its answer. Put the events in order."
     items:
       - "The page is loaded into memory"
       - "The page is changed in memory and its log record is placed in the log buffer"

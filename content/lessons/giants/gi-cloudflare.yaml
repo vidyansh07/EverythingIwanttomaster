@@ -52,7 +52,7 @@ diagram:
     - { focus: [bots1, bots2, city1, city2], say: "Both cities announce the **same** IP addresses. Internet routing sends each bot to a nearby site. The botnet has divided itself." }
     - { focus: [city1, xdp], say: "Each packet meets a tiny program in the network driver. At this point the kernel has not yet built its own record for it." }
     - { focus: [xdp, daemon], say: "A small sample goes to a daemon on the same server. It counts which combinations of header fields suddenly became common." }
-    - { focus: [daemon, xdp], say: "It installs a rule such as \"UDP, source port 123, length 468: drop\". No central system took part." }
+    - { focus: [daemon, xdp], say: "It installs a rule such as \"UDP, source port 123, packet length 468: drop\". No central system took part." }
     - { focus: [daemon, kv, city2], say: "Servers in one site share what they see, and good rules travel to other cities within seconds." }
     - { focus: [http, origin], say: "Only survivors reach the expensive steps. The customer's server sees normal traffic, **if** attackers do not know its real address." }
 sections:
@@ -97,7 +97,7 @@ sections:
       6. **Cache**, and only then the customer's origin.
 
       ```c
-      if (ip->protocol == IPPROTO_UDP && udp->source == bpf_htons(123) && payload_len == 468)
+      if (ip->protocol == IPPROTO_UDP && udp->source == bpf_htons(123) && ip->tot_len == bpf_htons(468))
           return XDP_DROP;      // an NTP reflection flood ends here
       return XDP_PASS;
       ```
@@ -142,7 +142,7 @@ real:
     and compiled it into eBPF drop rules, with no human action. Records do not last: 31.4 Tbps followed within the year, and
     Cloudflare counted 935 attacks above 1 Tbps in the first half of 2026.
 numbers:
-  - { n: 31.4 Tbps / 35 s, what: "Cloudflare's largest published attack as of its report for the first half of 2026" }
+  - { n: 31.4 Tbps / 35 s, what: "a record attack from late 2025, in Cloudflare's report for the last quarter of that year" }
   - { n: 500 Tbps, what: "Cloudflare's external capacity, April 2026" }
   - { n: "935", what: "attacks above 1 Tbps that Cloudflare counted in the first half of 2026" }
   - { n: 201 million/s, what: "HTTP requests at the peak of Rapid Reset at Cloudflare, August 2023" }
@@ -210,14 +210,14 @@ games:
     prompt: "Earlier is cheaper, but an early stage sees less. Put each decision at the **earliest** stage that has enough information to make it."
     buckets: ["XDP, before the kernel", "TCP state on the server", "HTTP rules, after TLS", "The customer's application"]
     items:
-      - { t: "Drop UDP packets with source port 123 and length 468", b: 0, why: "Everything needed is in the headers of this one packet." }
+      - { t: "Drop UDP packets with source port 123 and packet length 468", b: 0, why: "Everything needed is in the headers of this one packet." }
       - { t: "Tell a real visitor's connection opening from one with a forged sender", b: 1, why: "One opening packet proves nothing. The sender must receive the reply and answer it, which is what a SYN cookie checks." }
       - { t: "Allow each client five attempts a minute on `POST /login`", b: 2, why: "The method and path are encrypted until TLS is finished." }
       - { t: "Stop a bot that puts scarce concert tickets into 3,000 baskets and never pays", b: 3, why: "Each request is a valid basket action. Only the application knows about stock, baskets and payments." }
       - { t: "Close a connection that cancels almost every HTTP/2 request it opens", b: 2, why: "Cancel frames are inside the encrypted stream." }
       - { t: "Reject a TCP packet that claims to belong to a connection nobody opened", b: 1, why: "The packet looks normal on its own. You need the list of existing connections." }
       - { t: "Drop everything sent to TCP port 25 of a customer who only runs a website", b: 0, why: "Destination address and port are enough. No state is needed." }
-      - { t: "Notice that one paid account runs the most expensive report 400 times, from 400 addresses", b: 3, why: "The requests share an account and a cost, not a network pattern. The application must limit work per account." }
+      - { t: "Notice that 400 separate login sessions, from 400 addresses, belong to one paid account that keeps running the most expensive report", b: 3, why: "Nothing in a request shows that the sessions share one account. Only the application can look that up and limit the work per account." }
     why: "A drop in the network driver costs very little. A drop in the application costs a TLS handshake, a session lookup and maybe a query. So move each rule as early as it can go, and no earlier: a rule that lacks information must guess, and guessing blocks customers."
     hint: "For each line, ask: one packet, one connection, one readable request, or business knowledge?"
   - id: find-fingerprint
@@ -375,7 +375,7 @@ games:
         text: "40 Gbps arrives at a 1 Gbps link, sent directly to the origin's address. What stops it?"
         choices:
           - { t: "Ask the hosting provider to drop, in its own network, everything for this address except the protection network's ranges", to: s3, fx: { shop: 75, trust: 10 }, say: "It takes effect in four minutes, on their side, where the pipe is large enough. Orders start again." }
-          - { t: "Get a new IP address and update the shop's record in the protection network", to: s3b, fx: { shop: 60, trust: 5 }, say: "The flood continues to hit the old address, and the shop is back. The attackers will look for the new one." }
+          - { t: "Get a new IP address, have the provider stop routing the old one to you, and update the protection network", to: s3b, fx: { shop: 60, trust: 5 }, say: "The flood for the old address now ends in the provider's network, and the shop is back. The attackers will look for the new one." }
           - { t: "Rent a 10 Gbps link for the origin", to: s2b, fx: { trust: -20 }, say: "It would take days, and 40 Gbps would fill it just the same." }
       s2b:
         text: "The provider asks whether you want help from their network team in the meantime."

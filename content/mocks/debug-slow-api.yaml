@@ -1,0 +1,241 @@
+id: debug-slow-api
+title: "The API is slow since Tuesday"
+round: debugging
+level: 5
+minutes: 50
+brief: |
+  You are new in a team that runs an orders API for online shops (made up for this round). The service is Python with FastAPI, on 4 pods. It uses one PostgreSQL database and calls an outside shipping service.
+  Each pod runs one process and has a pool of 10 database connections.
+
+  Since Tuesday, customers say that the API is slow. The interviewer plays your team and has all logs, traces and code. **You get only what you ask for.** Say what you want to see, what you expect to find, and what each result would tell you.
+interviewer: "Site reliability engineer who has been on call for nine years. Friendly, but gives no free hints. Asks 'what would prove you wrong?' whenever you sound certain."
+stages:
+  - minutes: 6
+    ask: "All I can tell you is: 'The API is slow since Tuesday.' You have me and any dashboard you like. What do you ask first?"
+    nudges:
+      - "Slow for everyone? How would you check?"
+      - "The average latency looks almost normal. Does that end the discussion?"
+      - "Something changed on Tuesday. What kinds of change do you look for?"
+    listen:
+      - Makes "slow" exact, with an endpoint, a percentile, a time and a customer
+      - Looks at p50, p95 and p99 instead of the average
+      - Asks what changed on Tuesday, including traffic, data, customers and dependencies, not only deploys
+      - Checks errors and traffic together with latency
+      - Asks how bad it is now, and whether something must be rolled back first
+      - Says what each answer would exclude
+    strong: |
+      "First: how bad is it right now? If orders fail, I want to reduce the damage before I look for the cause. For example, roll back.
+
+      If it is only slow, I make the word exact. I want p50, p95 and p99 for each endpoint, for the last ten days on one chart. The average can hide a lot: if 5 percent of requests take 2 seconds, the average moves only by 100 milliseconds.
+
+      The **shape** tells me much. If p50 and p95 both went up, something affects every request, such as the network or CPU. If only p95 went up, a group of requests is slow. Then I split by customer, by pod, by size of the response. One slow pod means a machine problem. One slow customer means a data problem.
+
+      Then the time. Did it jump at one minute, or grow over the day? A jump suggests a deploy or a configuration change. A slow growth suggests data or traffic. I put all changes next to it: our deploys, database changes, feature flags, new customers, and new versions at the shipping service.
+
+      And I look at traffic and errors on the same chart. If traffic doubled on Tuesday, latency is the result and not the cause.
+
+      You will tell me what you find. My first guess is a deploy, because these are the most common. I would drop this guess if the jump starts before the deploy."
+    redflags:
+      - Starts with a fix, such as more pods or a cache, before asking a question
+      - Looks only at the average
+      - Reads code at random without first making the problem smaller
+  - minutes: 10
+    ask: |
+      "Good questions. It jumped on Tuesday at 14:05, just after a deploy. For `GET /orders`, p50 went from 60 to 70 milliseconds, and p95 from 180 to 2,200. Other endpoints got a worse p95 as well, but their own queries are as fast as before. Slow requests come in groups. Here is one slow trace:
+
+      | Part | Time |
+      |---|---|
+      | Wait for a database connection | 1,440 ms |
+      | `SELECT ... FROM orders` | 16 ms |
+      | 200 × `SELECT ... FROM order_items` | 700 ms |
+      | Build the JSON | 44 ms |
+
+      What is going on? Be careful, there is more than one thing here."
+    nudges:
+      - "Why would an endpoint that nobody changed get slower?"
+      - "How many connections do we have in total, and how long does one big request keep one?"
+      - "Someone suggests a pool of 100 for each pod. What do you say?"
+    listen:
+      - Recognises one query per order as the N+1 pattern
+      - Explains that the long wait is a consequence, because big requests keep connections busy
+      - Explains the slower neighbours by the shared pool
+      - Calculates about 56 big requests a second as the limit, from 40 connections and 716 milliseconds
+      - Doubts a bigger pool, because it moves the waiting into the database
+      - Names a test that could disprove the theory
+    strong: |
+      "I see one cause and one consequence.
+
+      The cause is the 200 queries. The code loads 200 orders, and then the items of each order, one by one. Each takes only 3.5 milliseconds, so no slow-query log shows it. Together, they are 700.
+
+      The consequence is the wait. A big request keeps a connection for 16 plus 700, so 716 milliseconds. We have 4 pods times 10, so 40 connections. 40 divided by 0.716 is about **56 big requests a second**, and then the pool is empty. If a customer's program sends 120 at the same moment, spread evenly over the pods, 40 start, 40 wait for 716 milliseconds, and 40 wait for about 1,430. That is almost exactly the 1,440 in your trace. It also explains the groups.
+
+      And it explains the innocent endpoints. Their queries are fast, but they stand in the same line for a connection.
+
+      I would not set the pool to 100. That allows 400 connections with the same bad work, so the queue moves from the pool into the database, where it hurts everybody.
+
+      What would prove me wrong? If slow requests exist with 20 orders and no wait, there is another cause. And I want to see the deploy: I expect that something raised the page size or added the items. Today, I would roll it back, or limit the page to 50. That cuts the hold time to about 190 milliseconds, and gives us calm to fix it properly."
+    redflags:
+      - Blames the database because the largest number has the word "database" in it
+      - Raises the pool size as the solution
+      - Sees the 200 queries but cannot explain why other endpoints got slower
+  - minutes: 8
+    ask: |
+      "Right. The deploy added items to the response and raised the maximum page from 50 to 200. Here is the code:
+
+      ```python
+      orders = db.fetch_all(
+          "SELECT * FROM orders WHERE tenant_id = %s "
+          "ORDER BY created_at DESC LIMIT %s", (tenant, limit))
+      for o in orders:
+          o["items"] = db.fetch_all(
+              "SELECT * FROM order_items WHERE order_id = %s", (o["id"],))
+      return orders
+      ```
+
+      Fix it. Then tell me why you did not use a simple JOIN."
+    nudges:
+      - "With a JOIN and LIMIT 200, what are you limiting?"
+      - "An order without items: what does your version return?"
+      - "How do you stop the next person from adding the same problem?"
+    listen:
+      - Loads all items with one query, using the list of order ids
+      - Groups the items in memory and returns an empty list for orders without items
+      - Explains that LIMIT on a JOIN counts item rows and cuts orders
+      - Checks that an index on order_items.order_id exists
+      - Selects only the needed columns, or notes that the data size stays the same
+      - Adds a test that counts queries for a request with many orders
+    strong: |
+      "Two queries instead of 201:
+
+      ```python
+      ids = [o["id"] for o in orders]
+      rows = db.fetch_all(
+          "SELECT order_id, sku, qty, price_cents FROM order_items "
+          "WHERE order_id = ANY(%s) ORDER BY order_id, id", (ids,))
+      by_order = defaultdict(list)
+      for r in rows:
+          by_order[r["order_id"]].append(r)
+      for o in orders:
+          o["items"] = by_order[o["id"]]
+      ```
+
+      Orders without items get an empty list, as before.
+
+      A simple JOIN has a trap. The result has one row for each **item**. So `LIMIT 200` gives 200 items, perhaps only 40 orders, and the last order may be cut in the middle. It would look fine in a test with one item per order. I could limit the orders in a subquery first and then join. That is correct too, but it repeats every order's columns for each item. Two queries are simple to read.
+
+      I expect that the second query needs 10 to 20 milliseconds, if `order_items.order_id` has an index. I would check that, because PostgreSQL does not create an index for a foreign key by itself. The hold time falls from 716 to about 35 milliseconds, so connections are no longer the limit. The next limit is Python: 44 milliseconds of JSON on 4 processes is about 90 big requests a second. That is one more reason for a smaller page.
+
+      To keep it fixed: a test creates 1 order and then 50 orders, and checks that the number of queries is the same. Next to it, I add the number of queries per request to our traces, with an alert. And I keep a maximum page size on the server."
+    redflags:
+      - Puts LIMIT on a JOIN and does not notice that it counts items
+      - Adds a cache in front of the loop
+      - Runs the 200 queries in parallel, so that one request takes many connections
+  - minutes: 10
+    ask: |
+      "Your fix is live. p95 is 110 milliseconds. Everyone is happy, except one customer, tenant 8812. For them, every call takes 400 milliseconds. They have 400,000 orders from the past, but their last one was three weeks ago. Here is the plan of the first query, with LIMIT 50:
+
+      ```
+      Limit (actual time=388.1..391.6 rows=50 loops=1)
+        -> Index Scan Backward using orders_created_at_idx on orders
+             (actual time=388.0..391.5 rows=50 loops=1)
+             Filter: (tenant_id = 8812)
+             Rows Removed by Filter: 1904312
+             Buffers: shared hit=66120 read=2033
+      ```
+
+      Read this to me like a story. Why is one of our *quietest* customers the slowest?"
+    nudges:
+      - "In which direction does the database walk, and when can it stop?"
+      - "There is also an index on tenant_id alone. Why might the planner not use it?"
+      - "The table has 60 million rows and gets writes all day. How do you add an index?"
+    listen:
+      - Explains that the database walks from the newest order back, and throws away 1.9 million rows of others
+      - Explains that active customers are fast because their 50 rows appear early
+      - Explains the planner's mistake, it assumes that a tenant's rows are spread evenly over time
+      - Proposes an index on tenant_id and then created_at, and explains the order of the columns
+      - Builds the index without blocking writes and checks that it is valid afterwards
+      - Verifies with the plan for both a quiet and a busy customer
+    strong: |
+      "The database uses the index on `created_at` and walks **backwards from the newest order**. At each row it asks: 'Is this tenant 8812?' It can stop when it has found 50. For a busy customer, these are found almost at once. But 8812 has been quiet for three weeks. So the database walks through three weeks of other people's orders. It throws away 1,904,312 rows to keep 50.
+
+      The planner chose this because it guesses. 8812 has 400,000 of 60 million orders, so 1 in 150. If they were spread evenly over time, 50 would come after about 7,500 rows. The planner does not know that all of them are old.
+
+      The fix is an index that has both: `(tenant_id, created_at DESC)`. All orders of one tenant are together, already sorted. The database jumps to 8812, reads 50 entries, and stops. The order of the columns is important. With `created_at` first, we would have the same walk again.
+
+      On a live table, I use `CREATE INDEX CONCURRENTLY`. It takes longer, but it does not block writes. It cannot run inside a transaction, so many migration tools need a special setting. And if it fails, it leaves an invalid index that costs writes and helps nobody. So I check for that at the end.
+
+      Then I run the plan again for 8812 and for a busy tenant. I expect well below 5 milliseconds, and fewer than 100 buffers instead of 68,000."
+    redflags:
+      - Says "it does use an index, so the query is fine"
+      - Puts created_at first in the new index
+      - Creates the index in the normal way on a busy table and blocks all writes
+  - minutes: 10
+    ask: "Two weeks later, Friday, 16:00. New alert. For periods of five seconds, one pod answers nothing. Even `/health` takes five seconds, and that endpoint only returns 'ok'. CPU is at 12 percent. The database is almost idle, and nobody waits for a connection. It moves from pod to pod. Go."
+    nudges:
+      - "Your last cause was the connection pool. What in this evidence speaks against it?"
+      - "What does `/health` share with the other endpoints, if not the database?"
+      - "The endpoints that you fixed are plain `def`. On Thursday, a colleague released a new one with `async def`."
+      - "The shipping service had a slow afternoon. How do you prove what the frozen process is doing?"
+    listen:
+      - Drops the old theory and says which evidence excludes it
+      - Reasons that low CPU with no answers means that the process waits, not that it works
+      - Suspects a blocking call inside an async function, which stops the single event loop
+      - Uses a stack dump of the running process to prove it, for example with py-spy
+      - Replaces the blocking call with an async client, or moves it to a thread, and sets a short timeout
+      - Adds a limit for the dependency, so that a slow shipping service cannot take down orders
+    strong: |
+      "It is tempting to say 'the pool again', but the evidence says no. Nobody waits for a connection, and `/health` does not use the database.
+
+      So what does `/health` share with the others? Only the process. We have one process for each pod, and it runs one **event loop**. If something stops the loop, everything stops. CPU at 12 percent means that the loop does not calculate. It waits. My theory: somewhere in an `async def`, there is a normal blocking call. For example, `requests.get` to the shipping service. While it waits, no other request can move. Exactly five seconds also looks like a timeout.
+
+      The proof: during a freeze, I run `py-spy dump` on the process. It prints the current line without a restart. I expect to see the main thread inside `requests` or a socket read. If the main thread is idle and all worker threads wait for shipping, the thread pool is full instead. That needs the same limits.
+
+      The fix has two layers. First, an async client such as `httpx.AsyncClient`, so that waiting does not block. The quick version is a plain `def` endpoint, because FastAPI runs that in a thread. Second, a timeout of 800 milliseconds, a limit on parallel shipping calls, and a circuit breaker. If shipping is down, we return the order with 'shipping status unknown'. Without this layer, async only changes the failure: waiting requests fill the memory.
+
+      Then I would add a measure for event loop delay."
+    redflags:
+      - Repeats the fix from the first incident without checking the new evidence
+      - Adds pods or CPU, although the CPU is at 12 percent
+      - Removes /health from the monitoring, or makes its timeout longer
+  - minutes: 6
+    ask: "Your biggest customer is on the phone. Their CTO says: 'You told us two weeks ago that this was fixed. Now it is broken again. Why should I believe you?' You have about ninety seconds. I'm the CTO."
+    nudges:
+      - "Was it the same problem?"
+      - "I don't know what an event loop is, and I don't want to."
+      - "What will be different next time? Give me something that I can check."
+    listen:
+      - Accepts the damage first, without excuses or blaming the shipping service
+      - Says honestly that it was a different cause with the same effect
+      - Explains the cause in one sentence without technical terms
+      - Separates what is done, what comes next and when
+      - Promises something measurable, and does not promise that it will never happen again
+      - Offers a direct way to verify, such as shared numbers or a review call
+    strong: |
+      "You are right to ask. For your team, it was the same: our service was slow, twice in one month. I am sorry. I will tell you what happened, and then what you can check.
+
+      It was not the same fault. Two weeks ago, large order lists used too much of our database. That fix still works, and I can show you the numbers. On Friday, a shipping partner answered slowly. Our system waited for them, and while it waited, it did not answer you. That was **our** mistake. A slow partner must not stop your orders.
+
+      Since Friday evening, we wait less than one second for that partner. After that, you get your orders, with the note 'shipping status unknown'. We tested it yesterday: we made the partner artificially slow, and your calls stayed fast.
+
+      What was missing after the first incident was a wider question. We repaired one fault, and did not ask what else can block the service. We are doing that now, for every outside service and every shared part that your orders depend on. You get the result by next Friday, in writing.
+
+      I cannot promise that nothing will ever fail. I can promise this: 95 of 100 calls answer within 300 milliseconds. You get the measured number every Monday, for your own traffic. If we miss it, I call you before you call me.
+
+      Which of your processes was hurt the most on Friday? I want to test that one first."
+    redflags:
+      - Blames the shipping partner
+      - Says "it will never happen again"
+      - Explains event loops and connection pools to a person who asked for trust
+debrief: |
+  Four problems, and each looks like the one before:
+
+  | Symptom | Tempting answer | Real cause |
+  |---|---|---|
+  | Long wait for a connection | "The pool is too small" | 201 queries keep each connection busy |
+  | A quiet customer is slowest | "It already uses an index" | The index walks through other customers' rows |
+  | Everything freezes, CPU is low | "The pool again" | One blocking call stops the event loop |
+  | "You said it was fixed" | Explain the technology | Trust needs a number that they can check |
+
+  The interviewer scores your **method** more than the answers. For each step, say three things: what I expect, what I will look at, and what would prove me wrong. You can miss one cause and still pass if this is clear.
+
+  Little's law returns here: `connections / time each one is held = maximum requests per second`. So `40 / 0.716 ≈ 56`. Practise saying it in one breath.

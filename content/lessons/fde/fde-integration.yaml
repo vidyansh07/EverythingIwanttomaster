@@ -45,7 +45,7 @@ diagram:
     - { from: proxy, to: raw, label: HTTPS }
     - { from: raw, to: valid, label: parse }
     - { from: raw, to: quar, label: cannot parse }
-    - { from: erp, to: rec, label: "count, sum" }
+    - { from: rep, to: rec, label: "count, sum" }
     - { from: valid, to: rec, label: "count, sum", dashed: true }
   steps:
     - { focus: [erp, rep], say: "Leave the primary alone. A heavy query at 09:00 can stop a factory, and then your project is over." }
@@ -53,7 +53,7 @@ diagram:
     - { focus: [agent, proxy, raw], say: "The agent opens an outbound HTTPS connection. If the link is down, rows wait in its disk buffer." }
     - { focus: [raw], say: "Store the exact bytes first. When you find a parsing mistake in week 6, you can replay without asking the client again." }
     - { focus: [valid, quar], say: "Rows that parse become typed records. Rows that do not are set aside **with a reason**, and the others continue." }
-    - { focus: [erp, valid, rec], say: "Every day, compare counts and sums on both sides. This step catches the failures that raise no error." }
+    - { focus: [rep, valid, rec], say: "Every day, compare counts and sums on both sides, up to the same cut-off time. This step catches the failures that raise no error." }
 sections:
   - h: Choose the way in
     md: |
@@ -107,8 +107,9 @@ sections:
         the source side with a query that *their* team owns. Two mistakes can cancel out in one check, but hardly in three.
   - h: Writing back
     md: |
-      Reading is a small risk. Writing into the system that runs the factory is a large one. Move in this order: propose changes in a
-      report, then write into a **staging table** that their own job imports, and only then use their supported API.
+      Reading is a small risk. Writing into the system that runs the factory is a large one. First propose changes in a
+      report that a person applies. When that is trusted, write through their **supported API**. If there is none, write into a
+      **staging table** that their own import job checks and loads.
 
       Do not insert into core tables directly. You would skip rules that live in the application, such as credit checks, number ranges
       and audit records. Give every write an **idempotency key**, so that a retry after a timeout does not create a
@@ -126,7 +127,7 @@ real:
     The first fix was to split the data into smaller files. The lesson is larger. Nothing crashed, and one comparison of *rows sent* with
     *rows loaded* would have raised the alarm on the first day.
 numbers:
-  - { n: "15,841", what: "COVID-19 cases missing from English daily figures, 25 September to 2 October 2020" }
+  - { n: "15,841", what: "COVID-19 cases missing from the reported daily figures, 25 September to 2 October 2020" }
   - { n: "65,536", what: "rows in an old .XLS sheet (2^16). The newer .XLSX format holds 1,048,576" }
   - { n: port 443 outbound, what: "the one network rule to ask for first" }
   - { n: 3 checks, what: "row count, control total, ids on one side only" }
@@ -135,7 +136,7 @@ say: |
   a small agent inside their network. It reads from a replica and pushes out over HTTPS, with a disk buffer and a cursor, so it
   can resume. I land the raw bytes unchanged, then parse. Bad rows go to quarantine with a reason, and good rows continue. I
   worry most about silent loss, so every day I compare row counts and control totals with a query that the client's team owns. For
-  write-back I start with a staging table that their job imports, with idempotency keys, never direct inserts into core tables."
+  write-back I use their supported API, or a staging table that their job imports, with idempotency keys. I never insert directly into core tables."
 traps:
   - "Proposing Kafka and change data capture when a nightly file meets the need. Ask about freshness first."
   - "Turning off TLS verification to get past the proxy. Security-minded interviewers stop there."
@@ -304,7 +305,7 @@ games:
       - "In JavaScript, `1.15 * 100` is `114.99999999999999`. Work with the text, not with a float."
     complexity: "O(n log n) for sorting the results, O(n) space"
     say: "I normalise both sides first: ids stay text, and amounts become whole cents, because floats lose cents. Then it is three set questions: only in the source, only in the target, and in both with different values. Test two is the classic failure, where a lost leading zero shows up as one missing row and one extra row. If I see equal numbers of both, I suspect the id format before I suspect lost data."
-    why: "A shape of equal counts in `missing` and `extra` means the keys were changed, not that rows were lost. A row count alone would have looked perfect."
+    why: "A shape of equal counts in `missing` and `extra` suggests that the keys were changed, not that rows were lost. A row count alone would have looked perfect."
   - id: backfill-nights
     type: estimate
     title: How many nights will the backfill take?
@@ -318,10 +319,10 @@ games:
     within: 1.2
     steps:
       - "Pages: `240,000,000 ÷ 500 = 480,000`."
-      - "With repeats: `480,000 × 1.1 = 528,000` requests."
+      - "With repeats: `480,000 × 1.1 = 528,000` requests. Dividing by 0.9 also covers repeats that fail, and gives almost the same."
       - "Time: `528,000 ÷ 4 = 132,000` seconds, about 36.7 hours."
       - "At 10 hours a night: about 3.7, so plan for **four nights** and book five."
-    why: "Now the design question: rows change while you copy. Start capturing changes **before** the backfill begins, then apply them on top with upserts, so that an old page never overwrites a newer version. Also ask whether anyone needs all 240 million rows. Two years may be enough."
+    why: "Now the design question: rows change while you copy. Start capturing changes **before** the backfill begins, then apply them on top. Each write must compare `updated_at` and skip older versions, because a plain upsert would let a late backfill page overwrite a newer row. Also ask whether anyone needs all 240 million rows. Two years may be enough."
   - id: factory-link
     type: design
     title: Connect a factory that allows nothing in

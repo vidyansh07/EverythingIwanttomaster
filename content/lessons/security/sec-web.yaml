@@ -182,7 +182,7 @@ games:
           parts = urlsplit(url)
           if parts.scheme not in ("http", "https") or not parts.hostname:
               raise Rejected("scheme not allowed")
-          infos = socket.getaddrinfo(parts.hostname, None, family=socket.AF_INET)
+          infos = socket.getaddrinfo(parts.hostname, None)
           for info in infos:
               addr = ipaddress.ip_address(info[4][0])
               if not addr.is_global:
@@ -231,7 +231,7 @@ games:
   - id: imds-walk
     type: trace
     title: Follow an SSRF to the metadata service
-    level: 5
+    level: 4
     prompt: "Decide what the attacker gets at each step."
     setup: |
       An image proxy on an EC2 instance fetches user-supplied URLs with GET and returns the body. The instance has a role called `img-proxy`. IMDSv1 answers a plain GET.
@@ -250,8 +250,8 @@ games:
         options: [It fails because no token can be obtained, It works because the request still comes from the instance, It works if the attacker's site redirects to the metadata address, It fails because v2 checks the end user's identity]
         why: "Getting a token needs a PUT and a custom header. A URL-only SSRF can send neither, and a redirect to the metadata address arrives as another plain GET."
       - q: "Another feature lets users choose the **method and headers** of a request (a webhook tester). Is IMDSv2 enough there?"
-        a: [No, the attacker can request a token first]
-        options: [No, the attacker can request a token first, Yes, IMDSv2 checks who the user is, Yes, tokens work only over TLS]
+        a: ["No, the attacker can request a token first"]
+        options: ["No, the attacker can request a token first", "Yes, IMDSv2 checks who the user is", "Yes, the token is bound to the instance and useless to outsiders", "No, IMDSv2 accepts any PUT without checking headers"]
         why: "IMDSv2 raises the bar for simple SSRF. If the attacker controls the method and headers, they can follow the whole protocol. You still need egress control."
       - q: "The webhook tester moves into a container on a bridge network. The instance's IMDSv2 hop limit is 1. Why does the token request now get no answer?"
         a: [The reply runs out of hops before the container]
@@ -261,7 +261,7 @@ games:
   - id: patch-authz
     type: code
     title: Write the check that scanners cannot find
-    level: 5
+    level: 4
     prompt: |
       Users update expense claims with a JSON patch. Write `applyPatch(user, doc, patch)` that returns `{ status, doc }`.
 
@@ -345,7 +345,7 @@ games:
       - { t: "`GET /payslips/311` returns a colleague's payslip when the id is changed", b: 2, why: "The object is served without asking whose it is." }
       - { t: "A search box value of `%' UNION SELECT ...` returns rows from the users table", b: 0, why: "Data was parsed as SQL." }
       - { t: "A markdown comment renders `<img src=x onerror=...>` for every reader", b: 1, why: "Stored XSS. The renderer let raw HTML through." }
-      - { t: "A PDF exporter renders user HTML, and an `<iframe>` in it shows the internal Grafana page", b: 4, why: "The exporter fetches from inside the network. This is SSRF through a renderer." }
+      - { t: "A PDF exporter must render full user HTML, iframes included. One `<iframe>` shows the internal Grafana page", b: 4, why: "The exporter fetches from inside the network. This is SSRF through a renderer." }
       - { t: "A page on a taken-over sibling subdomain adds an attacker's SSH key to a logged-in user's account", b: 3, why: "The cookie is valid and same-site. The server never checked where the request came from." }
       - { t: "A user sets `is_staff: true` in a profile update, and it is saved", b: 2, why: "Mass assignment. The server did not check who may change that field." }
       - { t: "A nightly report breaks because a customer's stored company name contains a quote and SQL keywords", b: 0, why: "Second-order injection. The insert was safe, but the report built a string." }

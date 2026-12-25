@@ -86,9 +86,9 @@ sections:
 
       The **phi accrual** detector learns the usual gap between heartbeats from each peer and outputs a number:
 
-      `phi = -log10(probability that a heartbeat this late is still on its way)`
+      `phi = -log10(probability that a live node's next heartbeat takes at least this long)`
 
-      At phi 1, you are wrong about 1 time in 10. At phi 8, 1 in 100 million, *if* future delays look like past ones. Cassandra's
+      If you suspect at phi 1, a healthy node trips the alarm for about 1 gap in 10. At phi 8, for 1 in 100 million, *if* future delays look like past ones. Cassandra's
       `phi_convict_threshold` is 8 by default. With a simple exponential model and one heartbeat a second, phi 8 is reached after
       about 18 seconds of silence.
 
@@ -101,7 +101,7 @@ sections:
       Two failures defeat simple detectors:
 
       - **The checker is sick.** A starved node sees everyone else as silent. HashiCorp's *Lifeguard* work makes a node that misses expected
-        replies trust itself less and wait longer. The paper reports more than 50 times fewer false alarms.
+        replies trust itself less and wait longer. The first version of the paper (2017) reports more than 50 times fewer false alarms.
       - **Gray failure.** The node answers pings, but its disk hangs. The ping tests the wrong thing. Test the path that users
         need, or use the error rate that callers see.
   - h: A membership list is not an agreement
@@ -117,14 +117,14 @@ real:
   md: |
     S3 servers used gossip to share the state of the system. On that Sunday morning, a few messages had a **single corrupted bit**. They could still be
     read, but the state inside was wrong. Customer data was protected by MD5 checksums. These internal messages were not. The
-    bad state spread, servers spent most of their time gossiping, and by 08:50 Pacific time very few requests succeeded. Restarting
-    single servers could not help, because their peers would tell them the bad state again. Amazon had to stop **all** communication between servers,
+    bad state spread, servers spent most of their time gossiping, and by 08:50 Pacific time very few requests succeeded. With
+    gossip, restarting servers one at a time is no cure, because their peers can pass the bad state back. Amazon had to stop **all** communication between servers,
     clear the state and start again. Afterwards it added checksums to these messages, so that corrupted state is detected, and alarms on gossip activity.
 numbers:
   - { n: O(log N), what: rounds for gossip to reach a cluster of N nodes }
   - { n: ~1.6 periods, what: "average time until some node first pings a dead one in SWIM, at any large size" }
   - { n: phi 8, what: Cassandra's default threshold for marking a node down }
-  - { n: ">50×", what: "fewer false positives reported in HashiCorp's Lifeguard paper" }
+  - { n: ">50×", what: "fewer false positives, reported in the first version of HashiCorp's Lifeguard paper" }
 say: |
   "For hundreds of nodes I would use SWIM-style gossip. Each node pings one random peer per period, so load per node stays constant, and
   news spreads in a logarithmic number of rounds. If a ping fails, it asks other nodes to try before it accuses anyone. The accused node
@@ -140,12 +140,12 @@ cards:
   - { q: "How many messages a second does all-to-all heartbeating need for 1,000 nodes, and SWIM?", a: "About a million, against about 2,000 for a ping and a reply per node." }
   - { q: "What does an indirect ping rule out?", a: "A fault only on the path between the checker and the target." }
   - { q: "Who may raise a node's incarnation number, and when?", a: "Only the node itself, to refute a suspicion." }
-  - { q: "What does phi 8 mean?", a: "If delays follow the learned pattern, the chance that the node is still alive and merely late is about 1 in 100 million." }
+  - { q: "What does phi 8 mean?", a: "If delays follow the learned pattern, a live node would be silent this long only about 1 time in 100 million. It is not the probability that the node is alive." }
   - { q: "What is a gray failure?", a: "Health checks pass but real work fails, for example when pings are answered while the disk hangs." }
   - { q: "Gossip or consensus: which one decides who owns a shard?", a: "Consensus, with a lease and a fencing token. Gossip only suggests who is alive." }
 links:
   - { t: "SWIM (Das, Gupta, Motivala, DSN 2002)", u: "https://courses.grainger.illinois.edu/cs425/fa2022/dsn02-SWIM.pdf" }
-  - { t: "Lifeguard: Local Health Awareness for More Accurate Failure Detection", u: "https://arxiv.org/abs/1707.00788" }
+  - { t: "Lifeguard: SWIM-ing with Situational Awareness (first version, 2017)", u: "https://arxiv.org/abs/1707.00788v1" }
 games:
   - id: rumour-rules
     type: trace
@@ -169,7 +169,7 @@ games:
   - id: false-suspicions
     type: estimate
     title: False alarms per day
-    level: 5
+    level: 4
     prompt: |
       Every node is healthy, but each message is lost with probability 1 percent, independently. There are 2,000 nodes, and each probes one peer a second.
       A direct probe needs 2 messages. If it fails, 3 helpers try, and each helper route needs 4 messages (request, ping, reply, report).
@@ -188,7 +188,7 @@ games:
   - id: phi-detector
     type: code
     title: Build an adaptive failure detector
-    level: 4
+    level: 3
     prompt: |
       Implement `suspects(history, now, windowSize, threshold)`. `history` maps a node name to its heartbeat arrival times in seconds, in
       increasing order. For each node:
@@ -256,7 +256,7 @@ games:
       - { l: "After a partition heals, two nodes have both written to shard 7", r: "Ownership was computed from the membership view" }
       - { l: "A dead node keeps coming back as alive for a few minutes at a time", r: "Old alive messages are accepted without comparing versions" }
       - { l: "Nodes in the far region go down and up all day. Nodes in the same rack never do", r: "One fixed timeout is used for very different links" }
-      - { l: "A test node with a copied config appears in the production member list", r: "Join requests are not checked for cluster name or key" }
+      - { l: "A test node started with a production seed address appears in the production member list", r: "Join requests are not checked for cluster name or key" }
     decoys: ["Gossip fanout is too high for the number of nodes"]
     why: "Before you tune a timeout, ask which question went wrong: whose version is newer, what the check really tests, whether one timeout fits every link, or whether gossip should have decided this at all."
   - id: shard-control-plane
@@ -267,7 +267,7 @@ games:
     budget: 12
     unit: complexity points
     needs:
-      - Background load per worker stays flat as the fleet grows
+      - Workers detect each other's failure, with background load per worker that stays flat as the fleet grows
       - No shard accepts writes from two owners, even during a partition or a long pause
       - A worker that pauses for 3 seconds is not removed
       - The system survives the loss of any one machine
@@ -281,7 +281,7 @@ games:
       - { id: ringown, name: Owner from local member list, cost: 1, note: Hash ring over the gossip view }
       - { id: fast, name: Dead after 500 ms of silence, cost: 1, note: Very fast failover }
     checks:
-      - { label: Load per worker stays flat, all: [swim], none: [alltoall, raftall], why: "All-to-all grows with N squared. With 600 voters, a leader must reach 300 machines for each change." }
+      - { label: Failures are found at flat load, all: [swim], none: [alltoall, raftall], why: "Something must notice dead workers, and one random ping per period costs the same at any size. All-to-all grows with N squared. With 600 voters, a leader must reach 300 machines for each change." }
       - { label: One agreed owner per shard, all: [raft5], none: [ringown], why: "Each side of a partition computes its own ring from its own list. Ownership needs one agreed record." }
       - { label: A paused old owner cannot write, all: [fencing], why: "A worker can pause, lose its lease and wake up in the middle of a write. Only the storage can stop it, by rejecting an old token." }
       - { label: A 3-second pause is tolerated, all: [suspicion], none: [fast], why: "A 500 ms limit turns each garbage collection pause into a shard move." }

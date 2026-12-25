@@ -1,0 +1,284 @@
+id: coding-scheduler
+title: Build a job scheduler, then make it survive
+round: coding
+level: 5
+minutes: 55
+brief: |
+  You build a small job scheduler: "run this job at that time". It starts as one class in memory. By the end it runs on several machines, one of which freezes at a bad moment.
+
+  Write real Python. The first two parts need running code. Later parts need the few lines that carry the idea, and clear speech about the rest. The interviewer cares about three questions:
+  can a job be **lost**, can it run **twice**, and what happens when the machine was **off** at the planned time?
+interviewer: "Staff engineer who once spent a night cleaning up after a cron job that ran on two servers. Asks \"and then what happens?\" a lot."
+stages:
+  - minutes: 6
+    ask: "I want to say 'run job X at time T', to change my mind, and to cancel. Before you code: give me the methods, and tell me which behaviours you want to agree on first."
+    nudges:
+      - "I schedule the same job id twice. What should happen?"
+      - "Two jobs have the same time. Does the order matter?"
+      - "Who tells your class what time it is?"
+    listen:
+      - Proposes a small interface with schedule, cancel and a method that returns the jobs that are due
+      - Decides what scheduling an existing id means, and says it aloud
+      - Asks how precise the timing must be
+      - Asks what happens to jobs whose time passed while the program was down
+      - Separates deciding what is due from running it
+      - Passes the time in, so that it can be tested without waiting
+    strong: |
+      "Three methods. `schedule(job_id, run_at)`, `cancel(job_id)`, which returns whether there was something to cancel, and `pop_due(now)`, which returns the jobs whose time has come and removes them. I pass `now` in, so tests can jump a year ahead without sleeping.
+
+      I want `pop_due` to only *decide*. It should not run anything. A slow job must not delay the next one, and that is easier if deciding and running are separate.
+
+      Then I would like to agree on four behaviours. One: scheduling an id that already exists replaces the old time. That gives us 'change my mind' for free. Two: with equal times, the job that was scheduled first comes first. It is cheap and makes tests stable. Three: how exact must it be? I assume that a second late is fine and early is not. Four, the
+      important one: if we were down when a job was due, do we run it late or skip it? For one-time jobs I would run it late.
+
+      Also, can we lose jobs in a restart? I would start in memory, because you asked for a class, and I expect that you will take that away from me later."
+    redflags:
+      - Starts with threads and sleep before the data structure
+      - Leaves the behaviour for a repeated id open and never mentions it
+      - Names Celery or a cloud product and stops there
+  - minutes: 14
+    ask: "Good, take exactly those rules. Write the class. Expect a million waiting jobs, and most of them get cancelled before they run."
+    nudges:
+      - "How do you remove something from the middle of a heap?"
+      - "I reschedule job A from 9:00 to 17:00. What happens at 9:00?"
+      - "A million jobs are cancelled, and all were planned for next year. What is in your memory?"
+    listen:
+      - Chooses a heap ordered by time, and explains why a sorted list is worse
+      - Cancels in O(1) by marking the entry as dead, and skips dead entries later
+      - Uses a version or sequence number so that a rescheduled job does not run at its old time
+      - Breaks ties by sequence number
+      - Notices that dead entries fill the memory, and rebuilds the heap when they dominate
+      - Traces a reschedule by hand
+      - Gives the cost of each method
+    strong: |
+      "I need the smallest time again and again, so I use a heap. The trouble is cancelling, because finding a job inside a heap costs O(n). So I do not remove it. A dictionary holds the number of the entry that is *current* for each job. Any other entry in the heap is dead, and I skip it when it comes out.
+
+      ```python
+      import heapq, itertools
+
+      class Scheduler:
+          def __init__(self):
+              self.heap = []                    # (run_at, seq, job_id)
+              self.live = {}                    # job_id -> seq of its current entry
+              self.seq = itertools.count()
+
+          def schedule(self, job_id, run_at):
+              n = next(self.seq)
+              self.live[job_id] = n
+              heapq.heappush(self.heap, (run_at, n, job_id))
+              self._compact()
+
+          def cancel(self, job_id):
+              found = self.live.pop(job_id, None) is not None
+              self._compact()
+              return found
+
+          def pop_due(self, now):
+              due = []
+              while self.heap and self.heap[0][0] <= now:
+                  _, n, job_id = heapq.heappop(self.heap)
+                  if self.live.get(job_id) == n:
+                      del self.live[job_id]
+                      due.append(job_id)
+              self._compact()
+              return due
+
+          def _compact(self):
+              if len(self.heap) > 2 * len(self.live) + 64:
+                  self.heap = [e for e in self.heap if self.live.get(e[2]) == e[1]]
+                  heapq.heapify(self.heap)
+      ```
+
+      Test: A at 9 gets number 0. I move A to 17, number 1. At 9, entry 0 comes out, but the live number is 1, so I skip it. At 17, it runs. A simple 'cancelled' set would fail here: A is not cancelled, so it would run at 9 as well.
+
+      Most jobs get cancelled, so dead entries would fill the memory. When they are more than about half, I rebuild the heap. That costs O(n), but only after about n changes, so it is O(1) amortised.
+      Scheduling is O(log n), and so is each entry that comes out."
+    redflags:
+      - Searches the whole heap on every cancel, with a million jobs
+      - Lets a rescheduled job run at both times
+      - Changes entries inside the heap without restoring its order
+  - minutes: 10
+    ask: "Now recurring jobs: every 60 seconds, forever. One: after a week, I do not want the job to have drifted. Two: the machine was off from Friday evening to Monday morning. What runs on Monday? Show me the function that decides."
+    nudges:
+      - "Do you add 60 to the planned time or to the time when the job finished?"
+      - "One job refreshes a cache. Another creates the daily invoice. Should they behave the same?"
+      - "The job takes 90 seconds, but it is planned every 60. And then what happens?"
+    listen:
+      - Calculates the next time from the planned time and not from the current time
+      - Jumps over missed times with a division and not with a loop over each one
+      - Says that the right behaviour depends on the job, and gives an example of each kind
+      - Passes the planned time to the job, so that a late invoice run knows its own date
+      - Puts a limit on catching up, so that Monday does not start with thousands of runs
+      - Decides what happens when a run is still active at the next planned time
+    strong: |
+      "Drift comes from adding 60 to the wrong number. If I add it to the moment when the job *finished*, every run adds a little delay. So I always add to the **planned** time.
+
+      What runs on Monday depends on the job. A cache refresh needs only the newest run. A daily invoice needs every missed day. So the owner of the job must choose.
+
+      ```python
+      def plan(planned, every, now, missed="latest", limit=100):
+          """Return (planned times to run now, next planned time)."""
+          if now < planned:
+              return [], planned
+          n = (now - planned) // every + 1              # how many planned times have come
+          first = {"latest": n - 1, "all": max(0, n - limit)}[missed]
+          return [planned + i * every for i in range(first, n)], planned + n * every
+      ```
+
+      With `planned=0`, `every=60`, `now=185`, four times have come: 0, 60, 120 and 180. 'Latest' runs only 180, 'all' runs the four, and the next one is 240 in both cases, back on the grid.
+
+      From Friday evening to Monday morning, a one-minute job has missed about 3,700 runs, so 'all' has a limit. If the limit cuts something off, I raise an alert, because for invoices that is lost work.
+
+      The job receives its *planned* time. An invoice job that starts on Monday for Saturday must not ask the clock which day it is.
+
+      If a run takes 90 seconds, I would by default not start a second one beside it. I skip, count it, and alert, because the job no longer fits in its interval."
+    redflags:
+      - "Uses \"sleep 60\" in a loop and says that the drift is small"
+      - Runs every missed time for every job without a limit
+      - Lets the job read the current date and so bills the wrong day
+  - minutes: 10
+    ask: "Put it in a real process. One thread waits for the next job, and other threads add jobs at any time. I do not want a loop that wakes up every 10 milliseconds. Write the waiting part."
+    nudges:
+      - "The thread sleeps until 17:00. Now somebody adds a job for 16:00. And then what happens?"
+      - "Do you hold the lock while the job runs?"
+      - "An administrator sets the clock back by an hour. Does your thread notice?"
+    listen:
+      - Uses a condition variable with a timeout equal to the time until the next job
+      - Wakes the waiting thread when a new job is added
+      - Checks the state again after waking, in a loop, and does not assume why it woke
+      - Runs the job outside the lock
+      - Uses a monotonic clock for delays, and knows that a calendar time needs the wall clock
+      - Has a clean way to stop the thread
+    strong: |
+      "A plain sleep is wrong, because a job for 16:00 can arrive while I sleep until 17:00. I need a sleep that somebody can interrupt. That is a condition variable with a timeout.
+
+      ```python
+      import heapq, itertools, threading, time
+
+      class Timer:
+          def __init__(self, submit):
+              self.submit = submit                      # for example, pool.submit
+              self.cv = threading.Condition()
+              self.heap, self.seq, self.stopped = [], itertools.count(), False
+
+          def run_in(self, delay, job):
+              with self.cv:
+                  heapq.heappush(self.heap, (time.monotonic() + delay, next(self.seq), job))
+                  self.cv.notify()
+
+          def stop(self):
+              with self.cv:
+                  self.stopped = True
+                  self.cv.notify()
+
+          def loop(self):
+              while True:
+                  with self.cv:
+                      while not self.stopped:
+                          wait = self.heap[0][0] - time.monotonic() if self.heap else None
+                          if wait is not None and wait <= 0:
+                              break
+                          self.cv.wait(wait)            # None means: until somebody notifies
+                      if self.stopped:
+                          return
+                      job = heapq.heappop(self.heap)[2]
+                  self.submit(job)                      # the lock is free again
+      ```
+
+      `wait` releases the lock while it sleeps, so others can add jobs. After it wakes, I do not care why. I look at the heap again and calculate the wait again. That covers a new earlier job, a timeout, and waking for no reason.
+
+      The job is handed to a pool after the lock is released. Otherwise one slow job blocks everyone who wants to add another.
+
+      I use the monotonic clock, because it never jumps when somebody changes the system time. But it means nothing after a restart. For 'tomorrow at 9:00' I store the wall-clock time, wait at most a minute at a time, and compare again."
+    redflags:
+      - Polls in a tight loop, or sleeps without a way to be woken
+      - Uses "if" where the state must be checked again after waking
+      - Runs the job while holding the lock
+  - minutes: 10
+    ask: "We now run this on three machines, with the jobs in PostgreSQL. A machine takes a job, freezes for two minutes, and then wakes up and continues. Show me how a machine claims a job, how it finishes it, and tell me honestly what can still go wrong."
+    nudges:
+      - "How do the other machines know that the first one is dead and not only slow?"
+      - "The frozen machine wakes up and writes 'done'. Should you believe it?"
+      - "The job sends money to a supplier. And then what happens?"
+    listen:
+      - Claims with a row lock that lets the others skip locked rows, in one short transaction
+      - Uses a lease with an end time, so that a job of a dead machine becomes free again
+      - Says that a slow machine and a dead one look the same from outside
+      - Increases an attempt number on each claim and checks it on finish
+      - Admits that the job can run twice, and that the attempt check does not protect an outside system
+      - Gives the outside call an idempotency key that stays the same across attempts
+    strong: |
+      "The database is the referee. A claim is one short transaction that sets a lease, which is a claim that runs out.
+
+      ```python
+      CLAIM = """
+      WITH picked AS MATERIALIZED (
+        SELECT id FROM jobs
+        WHERE done_at IS NULL AND run_at <= now()
+          AND (lease_until IS NULL OR lease_until < now())
+        ORDER BY run_at LIMIT 10
+        FOR UPDATE SKIP LOCKED)
+      UPDATE jobs j SET lease_until = now() + interval '60 seconds', attempt = attempt + 1
+      FROM picked WHERE j.id = picked.id
+      RETURNING j.id, j.attempt, j.payload"""
+
+      FINISH = """
+      UPDATE jobs SET done_at = now()
+      WHERE id = %s AND attempt = %s AND done_at IS NULL"""
+      ```
+
+      `SKIP LOCKED` lets three machines claim at the same moment without waiting for each other. A healthy machine extends its lease every 20 seconds, under the same attempt number.
+
+      Now machine A freezes with attempt 1. After 60 seconds, B claims the job with attempt 2. A wakes up and tries to finish with attempt 1. The update changes zero rows, so A knows that it lost the job, and stops.
+
+      Here is what can still go wrong. From outside, frozen and dead look the same, so I **cannot** prevent two machines from running the job. The attempt number protects our own table. It does not protect the supplier's bank. A might wake up exactly before the payment call and send it.
+      So the payment carries an idempotency key made from the job id and its planned time. It must *not* contain the attempt number, because then both calls would look new.
+
+      Without support for keys on the other side, I would ask 'does this payment exist?' first, and accept a small gap that a daily comparison finds."
+    redflags:
+      - Holds the row lock during the whole job
+      - "Claims \"exactly once\" because of the lease"
+      - Uses a new idempotency key for each attempt
+  - minutes: 5
+    ask: "Two quick ones. Customers created 40,000 jobs that all start at midnight. And a job is set for 02:30 local time in Berlin. What do you tell the customer about each?"
+    nudges:
+      - "Each job takes two seconds, and you have 50 workers. When does the last one finish?"
+      - "How often does 02:30 happen on the days when the clocks change?"
+    listen:
+      - Calculates about 27 minutes to work through the midnight jobs
+      - Spreads flexible jobs by a stable offset for each job, and keeps the exact time for those that need it
+      - Knows that 02:30 does not exist on one day in spring and happens twice on one day in autumn
+      - Stores the local time with the zone name, and not only a UTC time
+      - Decides on one run per calendar day and tells the customer the rule
+    strong: |
+      "Midnight first. 40,000 jobs at two seconds on 50 workers is 1,600 seconds, so the last one starts almost 27 minutes late. Most people chose midnight because it was the default. So I offer 'some time between midnight and one', and take the offset from a hash of the job id. It stays the same every night, so it is predictable. The few jobs that
+      really need midnight get their own workers.
+
+      Then 02:30 in Berlin. In spring the clock jumps from 2 to 3, so 02:30 does not exist. In autumn, the hour from 2 to 3 happens twice. A simple scheduler skips one day and runs twice on another. I plan one run for each *calendar day*, and store '02:30, Europe/Berlin'.
+
+      ```python
+      from datetime import datetime, timezone
+      from zoneinfo import ZoneInfo
+
+      def planned_utc(day, hour, minute, zone):
+          local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=ZoneInfo(zone))
+          return local.astimezone(timezone.utc)
+      ```
+
+      For autumn, Python takes the first of the two times. For the missing time in spring, it gives 01:30 UTC, which is 03:30 on the wall in Berlin. So the job runs once on both days.
+
+      To the customer I say: 'It runs once every day. On one day in spring, it runs at half past three. If the exact hour does not matter to you, choose 04:30, and you will never have to think about this.'"
+    redflags:
+      - Adds workers for the midnight peak and lets them idle all day
+      - "Says \"we store everything in UTC\" and believes that this solves local time"
+      - Uses a new random delay each night, so nobody can predict a run
+debrief: |
+  This round has one idea behind it: **a scheduler is a promise about time, and every layer can break the promise in a new way.**
+
+  Count how many times you answered "and then what happens?" before it was asked. The three moments that decide the result are:
+
+  1. **Rescheduling** in stage 2. A cancelled flag is the first idea of most people, and it runs the job at the old time.
+  2. **The planned time** in stage 3. Drift, catching up and late invoices all become easy when the job knows its planned time.
+  3. **The frozen machine** in stage 5. Saying "I cannot prevent two runs, so I make the second one harmless" is worth more than any lock.
+
+  Next time, explain stage 5 to a client in one minute: "A machine can go silent. We give its work to another one, and we make sure that a second payment order is ignored."

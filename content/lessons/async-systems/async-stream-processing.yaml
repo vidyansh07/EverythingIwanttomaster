@@ -95,7 +95,7 @@ sections:
     md: |
       You have three choices, and a good answer names the reason:
 
-      1. **Drop.** In Flink, allowed lateness is 0 by default, so events behind the watermark are dropped in silence. This is fine for a trend chart.
+      1. **Drop.** In Flink, allowed lateness is 0 by default, so an event is dropped in silence if the watermark has already passed the end of its window. This is fine for a trend chart.
       2. **Correct.** Keep window state for an extra time, the *allowed lateness*, and send an updated result. State grows with every
          extra minute.
       3. **Set aside.** Send very late events to a side topic, and let a daily job correct the invoice.
@@ -282,10 +282,10 @@ games:
   - id: adding-sink
     type: bug
     title: The invoice that is slightly too high
-    level: 4
+    level: 3
     lang: python
     prompt: |
-      A Flink job counts clicks per ad and minute, with 10 minutes of allowed lateness. When a late click arrives, the window sends its **full new count** again.
+      A Flink job counts clicks per ad and minute, with 10 minutes of allowed lateness. When a late click arrives, the window sends its full new count again.
       Invoices are 0.8 percent too high. Which line causes it?
     code: |
       UPSERT = """
@@ -314,8 +314,8 @@ games:
     title: Bill the clicks from the tunnel
     level: 5
     prompt: |
-      Build the click pipeline for an ad platform. Phones may deliver clicks up to **2 days** late. The app resends a click, with the same click id, if it
-      gets no answer within a few minutes. Invoices go out on the 5th of the next month.
+      Build the click pipeline for an ad platform. Phones may deliver clicks up to **2 days** late. If the app gets no answer, it resends the click once with
+      the same click id. The second copy always arrives within 10 minutes of the first. Invoices go out on the 5th of the next month.
     budget: 10
     unit: complexity points
     needs:
@@ -340,5 +340,5 @@ games:
       - { label: A restart changes nothing, all: [upsert], none: [adder], why: "After a restart, some results are sent again. Replacing is safe. Adding is not." }
       - { label: Reprocessing gives the same answer, all: [log, event], none: [proc], why: "You need the old events, and windows that depend on the data and not on the clock of the machine." }
     model: [log, event, side, dedupe, upsert]
-    why: "The model costs exactly 10. The tempting part is 48 hours of lateness: it is correct, but it costs twice as much as the side topic and holds two days of windows in memory to serve an invoice that is weeks away."
+    why: "The model costs exactly 10. The tempting part is 48 hours of lateness: it is correct, but it costs twice as much as the side topic and holds two days of windows in state to serve an invoice that is weeks away."
     hint: "Which need really requires a fast correction?"

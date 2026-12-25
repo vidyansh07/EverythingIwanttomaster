@@ -1,0 +1,178 @@
+id: sd-notifications
+title: Design a notification platform that never delays a login code
+round: system-design
+level: 4
+minutes: 60
+brief: |
+  A food delivery company (made up for this round) has 40 million registered users and 12 product teams. Each team sends its own push messages, emails and SMS with its own copy of the code.
+  Users complain that they get the same message twice, and that login codes arrive after the code has expired.
+
+  You will design **one notification platform** for all teams. It sends three kinds of message: login codes, order updates and marketing. It uses outside providers for the last step:
+  Firebase Cloud Messaging (FCM) for Android, Apple's push service (APNs) for iPhone, and commercial providers for email and SMS.
+interviewer: "Staff engineer who ran messaging at a large consumer app. Calm and practical. Asks what happens at the exact moment a process dies."
+stages:
+  - minutes: 6
+    ask: "Twelve teams send messages today. I want one platform. Before you draw anything, what do you need to know, and what are you going to promise?"
+    nudges:
+      - "Do a login code and a discount offer deserve the same promise?"
+      - "How many messages a second is that? Give me an average and a peak."
+      - "You promise 'delivered in two seconds'. Do you control the last step?"
+    listen:
+      - Splits messages into classes with different deadlines and different harm when late, lost or repeated
+      - Turns daily volume into an average rate and a separate peak rate
+      - Promises time until the provider accepts the message, not time until the phone shows it
+      - Asks who owns consent, language, templates and contact details
+      - Names something that is out of scope for the first version
+    strong: |
+      "I would first split messages by the harm they cause. A login code is worthless after about a minute, so late is as bad as lost. An order update should arrive within seconds, and an old one is confusing. A marketing message can wait an hour, but sending it twice, or to someone who opted out, is the real damage.
+
+      Now numbers. Let me assume 30 million order updates and codes a day. That is about 350 a second on average. Food orders come at lunch and dinner, so I plan for ten times that, 3,500 a second. Marketing is different: one campaign to 20 million people in an hour is about 5,600 a second. So one campaign is bigger than all the traffic that matters.
+
+      My promise is about what I control. For login codes, 99 percent are accepted by a provider within two seconds of the request. I cannot promise that the phone shows it, because the phone may be off. But I will measure delivery receipts, and for codes I will also measure how many are typed in.
+
+      I need to know who owns consent, and I want one answer: this platform. In the first version I leave out the campaign editor and in-app chat. Teams call an API with a template name, a user and data. They do not choose phone numbers or providers."
+    redflags:
+      - Gives one latency promise for every kind of message
+      - Uses only the daily average and never mentions a peak
+      - Promises delivery to the phone
+  - minutes: 14
+    ask: "Good. Now draw it for me. Follow one message, 'your courier is outside', from the order service to the phone. Tell me what is stored at each step."
+    nudges:
+      - "The order service saves the order and then calls you. It crashes between the two. What happens to the message?"
+      - "Why not one queue with a priority number on each message?"
+      - "One user has three devices, and one of them was sold last year. What do you do?"
+    listen:
+      - Closes the gap between saving business data and sending the event, for example with an outbox table
+      - Accepts quickly, stores the request durably, and does slow work after the reply
+      - Separates queues and workers by message class and by channel, with the reason
+      - Resolves preferences, language, template and devices in one place
+      - Uses provider feedback to remove dead device tokens and dead addresses
+      - Gives each message a life with recorded states, so support can answer "what happened?"
+    strong: |
+      "The order service changes the order to 'arrived' and writes an event into an **outbox** table in the same database transaction. A relay reads that table and calls my API. If the service crashes, both exist or neither does.
+
+      My API checks the request, stores one row with a notification id, puts a job on a queue and replies 202. That takes a few milliseconds.
+
+      A router picks up the job. It reads the user's preferences, language and devices, fills the template, and creates one **delivery** per device. Here, two phones, so two deliveries. Each goes to a queue for its class and channel: codes by SMS, order updates by push, marketing by email, and so on. Workers on each queue call the provider.
+
+      I use separate queues instead of one with priority numbers, because the shared part is not only the queue. It is workers, connections and provider quota. If marketing workers all hang on a slow email provider, the workers for codes do not notice.
+
+      Each delivery has a state: created, sent to provider, accepted, delivered, failed or expired. Receipts update it. When FCM says a token is unregistered, I delete the token. A logout deletes it too. That is how the sold phone disappears.
+
+      Every job also has an expiry time. 'Your courier is outside' is dropped after ten minutes. A late one is worse than none."
+    redflags:
+      - Calls the push provider inside the order request and waits for it
+      - Puts all classes in one queue and trusts a priority number
+      - Cannot say what is stored, so nobody can explain a missing message later
+  - minutes: 10
+    ask: "Your push worker calls the provider. The provider accepts the message. Then your worker dies, before it can write that down. What does the user see? And can you give me exactly once?"
+    nudges:
+      - "Your queue gives the job to another worker. That worker has no idea. Now what?"
+      - "You write 'sent' before the call instead. What did you just trade?"
+      - "Is the right choice the same for a login code and for a discount?"
+    listen:
+      - States plainly that exactly once is not possible across a provider that does not remove duplicates
+      - Separates duplicates from the caller, which a unique key can stop, from duplicates at the provider call
+      - Explains that marking before the call risks loss, and marking after risks a repeat
+      - Chooses a different side for each class and gives the reason
+      - Uses a provider idempotency key or a collapse id where one exists, to make a repeat harmless
+      - Retries with backoff and jitter, stops at the expiry time, and does not retry permanent errors
+    strong: |
+      "The user may see it twice. The queue did not get an acknowledgement, so it gives the job to a second worker, and that worker sends again.
+
+      There are two places for duplicates. The first is the caller. The order service may retry its request to me. That one I can stop fully: the caller sends a key such as `order-991:arrived`, and a unique constraint rejects the second row.
+
+      The second place is the provider call, and there I cannot have exactly once. If I write 'sent' before the call and crash between, the message is lost. If I write it after, it may repeat. The provider and my database do not share a transaction. So I choose, for each class.
+
+      For a login code, I choose repeat. Two SMS with the **same** code do no harm. A missing one locks the user out. So a retry must reuse the code, not create a new one. For order updates, I also choose repeat, and I make the second push replace the first on the screen. On iPhone that is `apns-collapse-id`, on Android it is the notification `tag`. I build both from the order id. For marketing, I choose loss. I mark first, then send. Nobody complains about a discount that did not arrive.
+
+      A clear refusal such as 429 is safe to retry for all classes, because nothing was sent. After a timeout, I retry codes and order updates only. Waits grow, with random jitter, and stop at the expiry time. An invalid number is final."
+    redflags:
+      - Claims that Kafka or a database transaction gives exactly once to the user's phone
+      - Creates a new login code on each retry, so the first SMS holds a code that no longer works
+      - Retries every error in the same way, forever
+  - minutes: 10
+    ask: "It is Friday, 12:15, lunch peak. Marketing presses send on a push campaign to 20 million users, 12 million on Android and 8 million on iPhone. Tell me what happens in your system, minute by minute."
+    nudges:
+      - "FCM's default quota is 600,000 messages a minute for one project. How long is the Android part?"
+      - "You have separate queues. Do the classes still share anything?"
+      - "People tap the message. Where does that traffic go?"
+    listen:
+      - Calculates about 20 minutes for Android at the default quota, longer when part of it is reserved
+      - Sees that order updates share the same FCM project quota, although the queues are separate
+      - Reserves quota for urgent traffic with a rate limiter in front of the provider
+      - Expands the audience in small steps with a saved position, not 20 million jobs at once
+      - Limits the campaign by what the app's own backend can take when people open it
+      - Gives the campaign a pause button that works within seconds
+    strong: |
+      "The Android part: 12 million at 600,000 a minute is 20 minutes, if the campaign uses the whole quota. That is the danger. My queues are separate, but the **quota is shared**. Order updates would get 429 errors at lunch.
+
+      So one rate limiter sits in front of FCM, and every worker asks it first. Order updates peak below 3,500 a second, which is 210,000 a minute, and only some go to Android. I reserve 200,000 for them. The campaign gets up to 400,000, so it takes 30 minutes. When FCM still answers 429, the campaign backs off first. Google's advice is to wait for the time in the `retry-after` header, or at least a minute. For 'your courier is outside', that is a long time, so I want to avoid the 429 and not only handle it.
+
+      I do not create 20 million jobs at 12:15. A campaign worker reads the audience in pages of 1,000 users, creates those deliveries, and saves its position. If it dies, it continues. Pause means that no new page starts, so at most a few seconds of messages still go out.
+
+      Then the part people forget. Android and iPhone together finish in 30 minutes, about 11,000 a second. If 3 percent tap right away, that is 330 app opens a second. With ten API calls for each, my own backend gets 3,300 extra requests a second, during lunch. So I agree a number with the team that runs the backend, and the campaign slows down when their latency grows.
+
+      And I would ask marketing one question: why 12:15? We could test 11:15 on a small group. If it earns the same, the conflict is gone."
+    redflags:
+      - Says "it autoscales", although the limit is the provider's quota
+      - Thinks that separate queues alone protect the urgent traffic
+      - Never mentions the load that comes back when users open the app
+  - minutes: 10
+    ask: "Sunday evening. All your dashboards are green. The SMS provider returns success for every request, with normal latency. But support says that people in one country cannot log in. What do you do, and how should you have known?"
+    nudges:
+      - "Your success rate is 99.9 percent. What exactly does that measure?"
+      - "You switch everyone to the second provider now. What could go wrong?"
+      - "It is not an outage. Traffic to that country is six times higher than normal. What else could it be?"
+    listen:
+      - Sees that "accepted" is not "delivered", and that receipts can be missing or untrue
+      - Uses codes entered divided by codes sent, per country and provider, as the honest signal
+      - Tests the second provider with a small share of traffic before moving everything
+      - Considers fraud, where attackers request codes to numbers that earn them money
+      - Limits spending and requests per number, per network range and per country
+      - Offers another way to log in while SMS is broken
+    strong: |
+      "My success rate only says that the provider took the request. It does not say that a phone rang. So I look at a number that the provider cannot fake: **codes typed in divided by codes sent**, per country and provider. If that is usually 85 percent, and now it is 20 in one country, SMS does not arrive there.
+
+      First I help the users. If they have the app on another device, or a verified email, I offer the code there. Then I send 5 percent of that country's traffic through the second provider. If the codes come back within two minutes, I move the rest in steps, because the second provider has its own rate limit there. I keep the same code valid on both, so a late SMS still works.
+
+      But I check one thing before that. If requests went up six times and conversion fell, it may not be an outage. It may be **SMS pumping**: bots request codes for numbers that pay the attacker for each message. Then switching provider only moves the bill. The signs are many numbers in the same range, and no login at the end. There I block the range, add a challenge before sending, and set a daily spending limit per country.
+
+      Afterwards I add an alert on conversion per country and provider, with a minimum number of messages, so that small countries do not wake someone every night."
+    redflags:
+      - Trusts the provider's success response or status page as proof
+      - Moves 100 percent of the traffic to an untested route
+      - Does not think of fraud when volume rises and logins do not
+  - minutes: 10
+    ask: "Last one. Marketing wants 'send at 9 in the morning, local time', for a campaign planned three weeks ahead. A user in that campaign opts out at 8:59. Legal says that she must not get it. Make this work, and tell me where it can still fail."
+    nudges:
+      - "You turned '9:00 local' into UTC three weeks ago. What can change in three weeks?"
+      - "Where in the pipeline do you check the opt-out? How old is the copy that you read?"
+      - "Your scheduler was down from 8:50 to 10:30. What happens at 10:30?"
+    listen:
+      - Stores local time plus a time zone name, and calculates the exact moment late
+      - Checks consent again right before the provider call, not only when the audience is built
+      - Reads consent from the source, or from a copy with a known small delay
+      - Admits that a small gap remains after the provider has accepted the message
+      - Defines what happens to late messages, with a latest time and quiet hours
+      - Keeps proof of which consent was read and when
+    strong: |
+      "I store what marketing means: '9:00 on 30 March, in the user's zone', with a zone name like `Europe/Berlin`. I do not store the UTC moment three weeks early. In Berlin, summer time starts at the end of March, so today's offset is wrong by an hour on the day. Governments sometimes change the rules, and users travel. The scheduler groups the campaign by zone and works out the moment for each zone on the day.
+
+      Now the opt-out. Checking when the audience is built is useful, because it saves work, but it does not protect her. So the worker checks again as the last step before the provider call. It reads the consent store directly, not a cache with a ten-minute life. At 11,000 a second and 500 users for each read, that is only 22 reads a second. If the consent store does not answer, marketing **stops**. Login codes do not depend on marketing consent, so they continue.
+
+      A gap remains. She opted out at 8:59, so the check at 9:00 catches her. But if the worker reads at 09:00:01 and someone opts out at 09:00:02, that message goes out. The provider cannot always take it back. I would tell legal this honestly: opt-outs take effect within a few seconds. I store which version of her consent I read and when, so we can prove it.
+
+      For the late scheduler, each campaign has a latest time. '9:00, but not after 11:00' is sent at 10:30. Without this rule, a repair at night would wake up 20 million people. If in doubt, I skip it."
+    redflags:
+      - Converts to UTC when the campaign is planned and never looks again
+      - Checks consent only when the audience list is created
+      - Sends everything that is overdue as soon as the scheduler recovers
+debrief: |
+  The round has one theme: **things that look separate still share something.** Separate queues share a provider quota. A success response and a delivery share a name, but not a meaning. An audience list and today's consent were equal once.
+
+  The strongest moment is the crash after the provider accepts. Do not try to escape it with a product name. Say that you must choose between loss and repetition, then choose for each class: codes and order updates repeat safely, marketing gets lost.
+
+  Arithmetic to remember: `20 million / 1 hour ≈ 5,600 per second`, and `12 million / 600,000 per minute = 20 minutes`.
+
+  The FCM quota is the documented default for its HTTP v1 API, checked in December 2026. Look up the current value before you use it at work: <https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas>

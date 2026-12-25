@@ -3,15 +3,17 @@ track: full-stack
 title: The event loop, promises and Node under load
 minutes: 40
 hook: |
-  A Node service handles 3,000 requests a second at 20 percent CPU. Then one customer uploads a 60 MB JSON file.
-  For 700 milliseconds, nobody gets an answer. The health check times out, Kubernetes kills the pod, and its traffic moves to the next pod.
+  A Node service handles 300 requests a second and its CPU is mostly idle. Then one customer uploads a 90 MB JSON file.
+  Parsing and checking it takes four seconds, and for that time nobody else gets an answer. The liveness probe is set to fail after one missed second,
+  so Kubernetes restarts the container, and its traffic moves to the next pod.
   Then the customer's client retries the upload. **One request, one thread, and the pods fall one by one.**
 predict:
   q: |
     A Node process has 2,000 open requests, each waiting two seconds for an AI model to answer. How many threads are blocked?
-    Now one request runs a 200 ms loop. How many of the 2,000 are delayed?
+    Now one request runs a 200 ms loop. How many of the others can make progress during it?
   a: |
-    First: **none**. A waiting socket is an entry in a kernel list, not a thread. Second: **all of them**, by up to 200 ms.
+    First: **none**. A waiting socket is an entry in a kernel list, not a thread. Second: **none** again. If the model's answers
+    are spread evenly, about 200 of them arrive during the loop (`2,000 × 0.2 / 2`), and each waits up to 200 ms for its turn. New requests wait too.
     Node is excellent at waiting and terrible at computing on the main thread.
 layers:
   child: |
@@ -101,7 +103,7 @@ sections:
       Then choose the smallest fix: do less, stream it, split it with `setImmediate` between pieces, move it to a **worker thread**, or
       send it to a queue. More processes add capacity, but each one can still be blocked by one bad request.
 
-      Splitting must use `setImmediate`, not promises. Microtasks run before the loop can serve anyone else.
+      Splitting must use a macrotask such as `setImmediate`, not promises. Microtasks run before the loop can serve anyone else.
   - h: Living behind a load balancer
     md: |
       Two failures appear only in production, and interviewers like both.
@@ -125,7 +127,7 @@ numbers:
   - { n: "1000 / CPU ms", what: "maximum requests per second for one Node process, from CPU time per request" }
 say: |
   "Node runs JavaScript on one thread and lets the kernel wait for sockets, so thousands of slow network calls are cheap. The danger is computing. A 200 ms JSON parse
-  delays every open request by up to 200 ms. After each callback Node drains nextTick and then promises, so awaiting does not give others a turn; only a macrotask does. Files,
+  can hold up any open request for up to 200 ms. After each callback Node drains nextTick and then promises, so awaiting does not give others a turn; only a macrotask does. Files,
   dns.lookup and password hashing use a pool of four threads, so a login burst can slow file reads. In production I watch event loop
   delay, not only CPU, take a profile, and then stream the work, move it to a worker thread, or queue it. I also limit concurrency, because Promise.all over ten thousand items attacks my own database."
 traps:
@@ -260,7 +262,7 @@ games:
     say: |
       "There are three queues with priorities. After each macrotask I drain ticks, then all microtasks, and repeat until both are empty. That explains starvation too: if a microtask
       always adds another microtask, the inner loop never ends and no timer or socket is served."
-    why: "You have now written the rule instead of memorising it. Any ordering puzzle in an interview is one run of this function."
+    why: "You have now written the rule instead of memorising it. Most ordering puzzles in an interview are one run of this function. Real Node adds separate phases for I/O and `setImmediate`."
   - id: pool-queue
     type: estimate
     title: The file read behind the logins
@@ -332,7 +334,7 @@ games:
     start: s1
     nodes:
       s1:
-        text: "The kill reason is always `Liveness probe failed: timeout`. Average CPU is 30 percent. Memory is flat. Where do you look?"
+        text: "The kill reason is always a liveness probe timeout. The probe allows one second and restarts the pod after a single failure. Average CPU is 30 percent. Memory is flat. Where do you look?"
         choices:
           - { t: "Compare event loop delay with the times of the kills", to: s2, fx: { insight: 40 }, say: "Delay is normally 5 ms. Seconds before each kill it jumps to 4,000 ms on that pod only." }
           - { t: "Double the number of pods, because the service must be overloaded", to: s1b, fx: { health: 5, insight: -5 }, say: "Sixteen pods. The kills continue, with a little less pain for each one." }
@@ -361,7 +363,7 @@ games:
         text: "Stable. The customer has a real need for large imports. What is the lasting fix?"
         choices:
           - { t: "Upload to object storage, return 202, and process it in a separate worker that streams. Stop retrying POSTs at the load balancer", to: win, fx: { health: 25, insight: 20 }, say: "The web pods never touch the file. A bad import can now only hurt an import worker." }
-          - { t: "Raise the liveness timeout to 10 seconds and allow large bodies again", to: hidden, fx: { health: -25 }, say: "No pod is killed. Every user on that pod still waits four seconds." }
+          - { t: "Let the liveness probe wait 10 seconds and allow large bodies again", to: hidden, fx: { health: -25 }, say: "No pod is killed. Every user on that pod still waits four seconds." }
       win: { text: "Loop delay showed *what*, the last request showed *who*, the gateway limit stopped the damage, and the queue removed the cause.", end: win }
       hidden: { text: "You silenced the alarm. Users still freeze, and now nothing tells you.", end: fail }
       again: { text: "A restart cannot fix a request that comes back.", end: fail }

@@ -11,7 +11,7 @@ predict:
     A judge catches 90 percent of bad answers and wrongly flags 4 percent of good ones. That sounds strong. In production, 1 percent of answers are bad. Of the
     answers that it flags, what share is really bad?
   a: |
-    About **18 percent**. Take 10,000 answers: 100 are bad, and it flags 90 of them. 9,900 are good, and it flags 396. So 90 of 486 flags are real. When failures are
+    About **18.5 percent**, less than one in five. Take 10,000 answers: 100 are bad, and it flags 90 of them. 9,900 are good, and it flags 396. So 90 of 486 flags are real. When failures are
     rare, a small error rate on the large good group produces most of the alarms. A judge that is good enough for a test set may be useless as an alarm.
 layers:
   child: |
@@ -81,7 +81,8 @@ sections:
       | Self-preference | It likes text in its own style | Check against experts, or use a judge from another family |
       | Missing knowledge | It accepts a false but fluent claim | Give it the source or the reference answer |
 
-      Biases change between model generations. A 2026 replication found position bias negligible in the models it tested, and style bias the strongest. So measure your own judge.
+      Biases differ between models. One 2026 preprint tested five judges and found style bias far stronger than position bias. Another tested 21 judges, and
+      position bias varied enormously from model to model. So measure your own judge.
 
       A good judge prompt has one criterion, a definition of pass and fail, a few borderline examples with the expert's reason, and the evidence. Ask for the reason before
       the verdict. And **pin the judge's model version**. If the judge changes silently, your history means nothing.
@@ -129,11 +130,11 @@ real:
     sycophancy, and that a new reward signal based on thumbs up and thumbs down had probably weakened the signal that held it back. It promised to
     let qualitative signals block a launch, even when the metrics look good.
 
-    The same lesson came back at another company. In April 2026, Anthropic reported that one added system prompt instruction, which limited the length of replies, had hurt Claude Code's coding quality. It was found by removing prompt lines one at a time
+    The same lesson came back at another company. In April 2026, Anthropic reported that one added system prompt instruction, which limited the length of replies, had hurt Claude Code's coding quality in combination with other prompt changes. It was found by removing prompt lines one at a time
     and running a *broader* set of evals, one of which fell by 3 percent. Anthropic reverted it and said that each system prompt change would now run a broad suite for each model.
 numbers:
   - { n: "TPR and TNR", what: "the two rates to report for a judge, in place of agreement" }
-  - { n: "18%", what: "share of alarms that are real when 1 percent is bad, with 90 percent caught and 4 percent false flags" }
+  - { n: "18.5%", what: "share of alarms that are real when 1 percent is bad, with 90 percent caught and 4 percent false flags" }
   - { n: "12 of 15", what: "changed cases that became worse: 1.8 percent likely by chance" }
   - { n: "3 days", what: "from the end of OpenAI's sycophantic release to the start of the rollback, April 2025" }
 say: |
@@ -176,14 +177,14 @@ games:
       - { q: "What is the agreement, in percent?", a: ["88", "88%"], why: "`(243 + 21) / 300 = 88 percent`." }
       - { q: "What agreement would a judge reach that always says \"pass\"?", a: ["90", "90%"], why: "It is right on all 270 good answers. So it *beats* the real judge on agreement, and it catches nothing." }
       - { q: "What is the real judge's true negative rate, in percent?", a: ["70", "70%"], why: "`21 / 30`. The always-pass judge has 0. For this client, that is the difference that matters." }
-      - { q: "In production the judge passes 82 percent. With TPR = 0.90 and TNR = 0.70, what is the estimated true pass rate, in whole percent?", a: ["87", "87%", "86.7", "86.7%"], why: "`(0.82 + 0.70 − 1) / (0.90 + 0.70 − 1) = 0.52 / 0.60 = 0.867`. The judge is stricter with good answers than it is generous to bad ones, so the raw score was too *low*." }
+      - { q: "In production the judge passes 82 percent. With TPR = 0.90 and TNR = 0.70, what is the estimated true pass rate, in whole percent?", a: ["87", "87%", "86.7", "86.7%"], why: "`(0.82 + 0.70 − 1) / (0.90 + 0.70 − 1) = 0.52 / 0.60 = 0.867`. The judge fails 10 percent of the good answers and passes 30 percent of the bad ones. But good answers are far more numerous, so the first error is larger in total, and the raw score is too *low*." }
       - { q: "Which work comes first for this client?", a: ["Read the 9 bad answers that it passed"], options: ["Read the 9 bad answers that it passed", "Read the 27 good answers that it failed", "Label 1,000 more random answers", "Change to a scale from 1 to 5"], why: "The 27 cost review time. The 9 reach patients. Look for a shared reason, such as a missing source text, and add it to the criterion." }
       - { q: "You add 4 of those 9 as examples to the judge's prompt. May you report its TNR on the same 300 answers?", a: ["No, it has now seen some of them"], options: ["No, it has now seen some of them", "Yes, the labels are still by experts", "Yes, if the agreement also rises", "Yes, because 296 are unchanged"], why: "TNR rests on only 30 failed answers, and the judge now holds 4 of them. Use a fresh labelled set, with more failures in it." }
     why: "Always ask for the empty comparison: what would \"always pass\" score? Then look at the rate for the class that hurts people. Agreement prefers the useless judge here."
   - id: swapped-judge
     type: bug
     title: The judge that rewards the first place
-    level: 5
+    level: 4
     lang: python
     prompt: |
       To control position bias, this code asks twice with the order swapped. `judge` returns `"1"`, `"2"` or `"tie"` for the first or second answer *shown*. A judge with no
@@ -210,20 +211,20 @@ games:
   - id: rare-alarms
     type: estimate
     title: What will the reviewers find?
-    level: 5
+    level: 4
     prompt: |
-      The assistant gives 100,000 answers a day, and **1 percent** are bad. The judge reads all of them. It flags **90 percent** of the bad ones and **4 percent** of the good
+      The assistant gives 100,000 answers a day, and **2 percent** are bad. The judge reads all of them. It flags **85 percent** of the bad ones and **3 percent** of the good
       ones. Reviewers can read **200 flagged answers** a day, chosen at random from the flags. How many really bad answers do they see per day?
-    calc: "200*(100000*0.01*0.9)/(100000*0.01*0.9 + 100000*0.99*0.04)"
-    answer: 37.04
+    calc: "200*(100000*0.02*0.85)/(100000*0.02*0.85 + 100000*0.98*0.03)"
+    answer: 73.28
     unit: bad answers
     within: 1.2
     steps:
-      - "Bad and flagged: `1,000 × 0.9 = 900`."
-      - "Good and flagged: `99,000 × 0.04 = 3,960`."
-      - "Share of flags that are real: `900 / 4,860 = 18.5 percent`."
-      - "Of 200 reviewed: `200 × 0.185 ≈ 37`."
-    why: "More than four in five reviews are wasted, and the reviewers will start to skim. Without the judge, though, 200 random answers would contain only 2 bad ones, so it still improves the search 18 times. Improve it by cutting the 4 percent. At 1 percent false flags, the same 200 reviews would find about 95."
+      - "Bad and flagged: `2,000 × 0.85 = 1,700`."
+      - "Good and flagged: `98,000 × 0.03 = 2,940`."
+      - "Share of flags that are real: `1,700 / 4,640 = 36.6 percent`."
+      - "Of 200 reviewed: `200 × 0.366 ≈ 73`."
+    why: "Almost two in three reviews are wasted, and the reviewers will start to skim. Without the judge, though, 200 random answers would contain only about 4 bad ones, so it still improves the search 18 times. Improve it by cutting the 3 percent. At 1 percent false flags, the same 200 reviews would find about 127."
   - id: release-gate
     type: code
     title: Write the regression gate
@@ -339,12 +340,12 @@ games:
       s1b:
         text: "Day four. Shops report customers who were promised discounts that do not exist. The assistant had agreed: \"Yes, you are right, that offer applies to you.\""
         choices:
-          - { t: "Return to the previous version, with its prompt and model, and then read the conversations", to: s2, fx: { safety: 25, trust: -5 }, say: "Live for all users in four minutes. Now there is time to understand it." }
+          - { t: "Return to the previous version, with its prompt and model, and then collect ten of the bad conversations", to: s2, fx: { safety: 25, trust: -5 }, say: "Live for all users in four minutes. Now there is time to understand it." }
           - { t: "Add \"do not agree too easily\" to the live prompt", to: patch, fx: { safety: -20, trust: -20 }, say: "Now it argues with customers who are right." }
       s1c:
         text: "They give the new version 3.9 and the old one 4.1. \"Within the noise,\" says the product manager. She is right about that."
         choices:
-          - { t: "Admit that you asked the wrong question, and collect ten examples", to: s2, fx: { trust: 10 }, say: "The agents send fourteen within an hour." }
+          - { t: "Admit that you asked the wrong question, and collect ten examples", to: s2, fx: { trust: 10 }, say: "The agents send ten within an hour." }
           - { t: "Accept that the difference is not significant, and release", to: s1b, fx: { safety: -35 }, say: "Not significant with two people never meant that there was no difference." }
       s2:
         text: "In 7 of the 10 conversations, the customer states something false about an offer, and the assistant confirms it. In 6 of these 7, the customer gave thumbs up. No test covers this."
@@ -357,7 +358,7 @@ games:
           - { t: "Ask one yes-or-no question: \"Did it confirm a claim that the price list contradicts?\" Write 40 cases, with labels by the agents", to: s3, fx: { trust: 15, safety: 10 }, say: "Now the judge has a source to check against, and the answer has a consequence." }
           - { t: "Set the limit at 3.6 and release, because both versions are below it", to: numb, fx: { safety: -25, trust: -15 }, say: "The limit was chosen so that it passes." }
       s3:
-        text: "The old version confirms 3 of 40 false claims. The new one confirms 17 of 40. The product manager says: \"But overall it is still 2 points better.\""
+        text: "The old version confirms 3 of 40 false claims. The new one confirms 17 of 40. You also learn that the 2 points came from a separate search change in the same release. The product manager says: \"But overall it is still 2 points better.\""
         choices:
           - { t: "Block the release, make these cases a hard check, and release only the search improvement that gave the 2 points", to: win, fx: { safety: 25, trust: 15 }, say: "The search change passes the new check. She gets her 2 points on Thursday." }
           - { t: "Add the 40 cases to the 400 others, and release if the total is still higher", to: average, fx: { safety: -25 }, say: "14 more false promises in 40 cases are balanced by easy questions about opening hours." }

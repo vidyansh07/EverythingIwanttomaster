@@ -143,7 +143,7 @@ games:
       - { t: "Passages that this employee may read: a list of 1,500 ids from the permission service", b: 0, why: "Compare exactly those 1,500. The list differs for each person, so no index can be prepared for it." }
       - { t: "language IN ('en', 'de'), which holds for 70% of the rows, and the languages asked for vary by user", b: 2, why: "Seven of ten candidates pass, so the walk ends early. The combinations change, so there is no fixed group to index." }
       - { t: "contract_number = ?, which gives about 12 passages", b: 0, why: "Twelve rows. The graph would visit thousands of nodes and probably miss them." }
-      - { t: "product_line = ?, one of 6, about 3 million each. By law, two of them must be deletable as a whole", b: 1, why: "Few large groups, always asked for one at a time. Partitions also make the deletion a single quick step." }
+      - { t: "product_line = ?, one of 6, about 3.3 million each. By law, two of them must be deletable as a whole", b: 1, why: "Few large groups, always asked for one at a time. Partitions also make the deletion a single quick step." }
     why: "Count the rows that pass. Thousands: compare them all. A few large, fixed groups: one index each. Most of the table: walk and skip."
     hint: "For each line, multiply first: how many rows pass?"
   - id: search-layer
@@ -253,8 +253,8 @@ games:
       The query is **14.9**, and you want the **2** nearest vectors.
     steps:
       - { q: "Which two vectors are the true nearest? Write the smaller one first, like `3, 5`.", a: ["14, 16", "14,16", "14 16", "14 and 16"], why: "The distances are 0.9 and 1.1. This is the exact answer, and everything else is judged against it." }
-      - { q: "With `probes = 1`, which list is scanned?", a: ["10", "the list of 10", "list 10"], why: "The query is 4.9 from centroid 10 and 5.1 from centroid 20. A tiny difference decides, because the query is almost on the border." }
-      - { q: "What is recall@2 with `probes = 1`, in percent?", a: ["50", "50%"], why: "The list gives 14 and 9. Of the true pair 14 and 16, only 14 was found." }
+      - { q: "With `probes = 1`, which list is scanned?", a: ["10", "the list of 10", "list 10", "centroid 10", "7, 9, 14"], why: "The query is 4.9 from centroid 10 and 5.1 from centroid 20. A tiny difference decides, because the query is almost on the border." }
+      - { q: "What is recall@2 with `probes = 1`, in percent?", a: ["50", "50%", "50 percent"], why: "The list gives 14 and 9. Of the true pair 14 and 16, only 14 was found." }
       - { q: "With `probes = 2`, how many distances are computed in total, centroids included?", a: ["9"], why: "3 centroids + 3 vectors + 3 vectors. Recall rises to 100% for 3 more comparisons. On real lists, those 3 would be thousands." }
       - { q: "Only 9 and 19 pass a filter `lang = 'de'`. With `probes = 1`, how many results are returned for LIMIT 2?", a: ["1", "one"], why: "List 10 contains only 9. The vector 19 passes the filter, but it is in a list that was never opened. There is no error, only a short result." }
       - { q: "Later, 5,000 new vectors arrive with values between 90 and 95. What happens to the index?", a: ["All go into list 40, which becomes slow"], options: ["All go into list 40, which becomes slow", "A new centroid is created near 92", "They are spread evenly over the lists", "They are rejected until a rebuild"], why: "The centroids are fixed when the index is built. Queries near 92 scan 5,003 vectors. Rebuild the index when the data has moved." }
@@ -292,13 +292,12 @@ games:
 
       def recall_at_10(conn, queries, ef_search):
           found = 0
+          conn.execute(f"SET hnsw.ef_search = {int(ef_search)}")
           for q in queries:
               with conn.transaction():
                   conn.execute("SET LOCAL enable_seqscan = off")
                   truth = {r[0] for r in conn.execute(SQL, (q,))}
-              with conn.transaction():
-                  conn.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)}")
-                  got = {r[0] for r in conn.execute(SQL, (q,))}
+              got = {r[0] for r in conn.execute(SQL, (q,))}
               found += len(truth & got)
           return found / (10 * len(queries))
     bug: "            conn.execute(\"SET LOCAL enable_seqscan = off\")"
@@ -309,7 +308,7 @@ games:
       ```
       Check it once with `EXPLAIN`: the reference query must show a sequential scan and a sort.
     why: |
-      Turning off sequential scans *forces* the index, so the "truth" is itself approximate. The test compares the index with the index. Both miss the same rows, so the score looks perfect. An evaluation needs a reference that is independent of the thing it tests. The same error appears when a model grades its own answers.
+      Turning off sequential scans *forces* the index, so the "truth" is itself approximate. The test compares the index with the index, at the same `ef_search`. Both miss the same rows, so the score looks perfect. An evaluation needs a reference that is independent of the thing it tests. The same error appears when a model grades its own answers.
     hint: "How is `truth` produced? Could it be missing a row?"
   - id: empty-matter
     type: sim

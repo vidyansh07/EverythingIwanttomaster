@@ -110,7 +110,7 @@ sections:
       traffic. Inverse weights are honest on average but noisy, because one click from a rare slot can count fifty times. So
       cap them, and accept a little bias.
 
-      **Exploration** is the only cure for the second and third. Give a few slots to uncertain items, log the
+      **Exploration** is the direct cure for the second and third, because no formula can recover data that was never collected. Give a few slots to uncertain items, log the
       probability of each choice, and count the cost as the price of data.
   - h: Offline up, online flat
     md: |
@@ -156,7 +156,7 @@ games:
   - id: funnel-budget
     type: design
     title: Fit the funnel into 120 milliseconds
-    level: 5
+    level: 4
     prompt: |
       A marketplace has 20 million items, and 50,000 new ones arrive each hour. Build the home feed. The parts you choose run **one
       after another**, and their time must fit in the budget.
@@ -165,12 +165,12 @@ games:
     needs:
       - Choose from 20 million items for each buyer
       - Final order must use features that combine this buyer with this item
-      - Items listed in the last hour must be able to appear
+      - A new item must be able to appear within 10 minutes of being listed
       - No more than two items per seller next to each other
       - Learn from clicks without only confirming today's order
     parts:
       - { id: tower, name: Two-tower retrieval with an ANN index, cost: 15, note: Returns 500 candidates }
-      - { id: fresh, name: New-listing source, cost: 5, note: "Content vectors, updated within minutes" }
+      - { id: fresh, name: New-listing source, cost: 5, note: "Content vectors, updated every 2 minutes" }
       - { id: daily, name: Daily precomputed list per buyer, cost: 3, note: Built each night at 02:00 }
       - { id: heavy, name: Heavy ranker over 550 candidates, cost: 60, note: Cross features of buyer and item }
       - { id: wide, name: Heavy ranker over 5000 candidates, cost: 480, note: Same model with ten times the work }
@@ -181,8 +181,8 @@ games:
       - { id: cache, name: 30-minute cache of finished pages, cost: 2, note: Serves the last page again }
     checks:
       - { label: Reaches the whole catalogue, all: [tower], why: "A list built at 02:00 cannot react to today's behaviour, and new-listing search covers only new items. The index over 20 million items is what makes the wide choice possible." }
-      - { label: Order uses buyer-item features, any: [heavy, wide], why: "The tower score never sees the buyer and the item together. The second stage must." }
-      - { label: Items from the last hour can appear, all: [fresh], none: [cache], why: "The main index learns from behaviour, which new items lack. A 30-minute page cache also delays them, on top of all other delays." }
+      - { label: Order uses buyer-item features, any: [heavy, wide], none: [light], why: "The tower score never sees the buyer and the item together, so it cannot give the final order. The second stage must." }
+      - { label: "New items can appear within 10 minutes", all: [fresh], none: [cache], why: "The main index learns from behaviour, which new items lack. A 30-minute page cache breaks the 10-minute limit, because a buyer can get an old page." }
       - { label: Sellers are spread out, all: [rules], why: "A ranker scores items one at a time. Only a step that sees the list can spread sellers." }
       - { label: The log can teach something new, all: [explore], why: "Without exploration, tomorrow's training data repeats today's opinion." }
     model: [tower, fresh, heavy, rules, explore]
@@ -191,7 +191,7 @@ games:
   - id: slot-five
     type: trace
     title: Remove the slot from the click
-    level: 4
+    level: 3
     prompt: "Correct two items for position bias, then see what a weight cap does."
     setup: |
       A swap test showed how often visitors look at each slot: **slot 1: 100%**, **slot 5: 25%**.
@@ -201,10 +201,10 @@ games:
       | A | 1 | 1,000 | 80 |
       | B | 5 | 1,000 | 40 |
     steps:
-      - { q: "What is the raw click rate of B, in percent?", a: ["4", "4%"], why: "`40 ÷ 1,000 = 4%`, half of A's 8%. A naive model learns that B is half as good." }
-      - { q: "What weight does each click on B get under inverse propensity scoring?", a: ["4", "4x", "4.0"], why: "`1 ÷ 0.25 = 4`. One click in slot 5 stands for four visitors who would have clicked if they had looked." }
-      - { q: "What is the corrected click rate of B, in percent?", a: ["16", "16%"], why: "`40 × 4 ÷ 1,000 = 16%`. B is twice as attractive as A." }
-      - { q: "To reduce noise, the team caps all weights at 2. What is B's rate now, in percent?", a: ["8", "8%"], why: "`40 × 2 ÷ 1,000 = 8%`. Now B looks equal to A. The cap reduced the noise and added bias, and here the cap is too low." }
+      - { q: "What is the raw click rate of B, in percent?", a: ["4", "4%", "4 percent", "4.0"], why: "`40 ÷ 1,000 = 4%`, half of A's 8%. A naive model learns that B is half as good." }
+      - { q: "What weight does each click on B get under inverse propensity scoring?", a: ["4", "4x", "x4", "4×", "×4", "4.0", "4 times"], why: "`1 ÷ 0.25 = 4`. One click in slot 5 stands for four visitors who would have clicked if they had looked." }
+      - { q: "What is the corrected click rate of B, in percent?", a: ["16", "16%", "16 percent", "16.0"], why: "`40 × 4 ÷ 1,000 = 16%`. B is twice as attractive as A." }
+      - { q: "To reduce noise, the team caps all weights at 2. What is B's rate now, in percent?", a: ["8", "8%", "8 percent", "8.0"], why: "`40 × 2 ÷ 1,000 = 8%`. Now B looks equal to A. The cap reduced the noise and added bias, and here the cap is too low." }
       - { q: "Item C was never shown last month. What does this method say about C?", a: ["Nothing, because there is no data to weight"], options: ["Nothing, because there is no data to weight", "Its rate is 0%", "Its rate equals the average", "Its weight is infinite, so it ranks at the top"], why: "Weighting can correct data that exists. An item with zero chance of being shown leaves no data. Only exploration can fix that." }
     why: "Position correction needs two things: an estimate of who looked, and a nonzero chance for every item. A cap trades noise for bias, so choose it by checking against the swap test."
   - id: vanished-hits
@@ -251,7 +251,7 @@ games:
       - { l: "The order by click chance is excellent, but `P(click) × price` puts poor items on top", r: "The scores are not calibrated probabilities" }
       - { l: "Clicks rise 6%, minutes watched fall 4%", r: "The objective rewards misleading thumbnails" }
       - { l: "Items added this week get almost no impressions, whatever their quality", r: "Features rely on past behaviour, with no exploration" }
-    decoys: ["The index was built with too few dimensions", "The learning rate was too high"]
+    decoys: ["The ranker answers too slowly", "The learning rate was too high"]
     why: "Find the stage before the fix. Test the ranker on a hand-made candidate list: if it likes the lost item, retrieval lost it. The slot case is the subtle one. The model correctly learned that high slots get clicks, so if you pass the old slot live, it copies the old order."
   - id: spread-creators
     type: code

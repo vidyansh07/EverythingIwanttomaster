@@ -180,8 +180,8 @@ games:
     title: The check that is not in the binary
     level: 5
     prompt: |
-      This is a simplified form of the 2009 kernel code. On a machine where an attacker can map address zero, a null `tun` led to root access
-      and not to an error. What had GCC done?
+      This is a simplified form of the 2009 kernel code. The optimiser deletes the `if`. The team wants one guarantee: **a null `tun` returns `POLLERR`, with any correct C compiler, any flags and any memory
+      setup.** Each option below is applied alone. Which ones give that guarantee? Select all that apply.
     lang: c
     code: |
       unsigned int poll(struct tun *tun) {
@@ -191,13 +191,15 @@ games:
           return do_poll(sk);
       }
     options:
-      - { t: "Removed the `if`, because the read above it lets the compiler assume that `tun` is not null", ok: true, why: "Reading through null is undefined, so in every program that follows the rules the test is false. A test that is always false is dead code." }
-      - { t: "Moved the read of `tun->sk` above the check, because the CPU could load it sooner there", why: "The author wrote the read first. No reordering was needed to create the problem." }
-      - { t: "Turned `POLLERR` into zero, because the caller ignored the return value of this function", why: "Nothing here lets the compiler change a returned constant, and the caller does use it." }
-      - { t: "Kept the check, but the CPU ran `do_poll` speculatively before the check had finished", why: "Speculation can leak data through timing, as Spectre showed. It does not commit the results of a wrong path, so it does not give control." }
+      - { t: "Move the read of `tun->sk` below the `if`, and change nothing else", ok: true, why: "Now no path reads through a null pointer. The compiler has no broken rule to reason from, so it must keep the test." }
+      - { t: "Keep the order, but read with `tun ? tun->sk : NULL`", ok: true, why: "The read happens only when `tun` is not null, so nothing is undefined and the later test keeps its meaning. It is clumsier than moving the read, and just as correct." }
+      - { t: "Build with `-fno-delete-null-pointer-checks` and keep the source", why: "The test survives, but the read still runs first. Where address zero is not mapped, the program crashes before it reaches the test. The flag also does not exist in every compiler. It is a second line of defence." }
+      - { t: "Build this one file with `-O0`, so that no optimiser pass runs on it", why: "The read still runs first and can crash. And the C standard promises nothing more at `-O0`: the behaviour is still undefined." }
+      - { t: "Forbid programs to map address zero, so that the read always faults", why: "This turns a root exploit into a crash, which is a real gain. A crash is still not `POLLERR`." }
+    hint: "Two things can go wrong: the test can disappear, and the read can fault before the test. Check each option against both."
     why: |
-      The proof runs backwards from line 2 to line 3. It is legal, so the lasting fix is in the source: check first, then read. Not every compiler makes this deduction, and that makes it
-      worse: the code can pass on one compiler and fail on the next version of it.
+      The read tells the compiler that `tun` is not null, so the test after it is dead code. Only a change that removes the undefined read fixes the cause. The kernel did both: it moved the read, and it added
+      the flag to limit the damage from the next mistake of this kind.
   - id: what-must-be-proved
     type: match
     title: Which proof unlocks which optimisation?

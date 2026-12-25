@@ -58,7 +58,7 @@ sections:
       - Give the pipeline short-lived credentials. It can change production, so it is an attractive target.
 
       Small changes are the real safety feature. If a release holds three commits, you know where to look. If it holds 300, you do not. The DORA research programme has measured this for years: teams can be fast *and* stable. Its core measures are how often you deploy, how long a change takes to reach production,
-      how many changes fail, and how quickly you recover from a failed one.
+      how many changes fail, and how quickly you recover from a failed one. Since 2024 it also tracks a fifth: how many deployments are unplanned repairs.
   - h: Deploying is not releasing
     md: |
       | Method | Way back | Main cost | Watch out for |
@@ -143,7 +143,7 @@ games:
   - id: silent-gate
     type: bug
     title: The gate that approved a dead version
-    level: 5
+    level: 4
     lang: python
     prompt: "A release crashed at start on every canary pod, and never answered a single request. The gate approved it, and it went to the whole fleet. (`metrics` returns 0 when it has no data.) Which line let it through?"
     code: |
@@ -152,9 +152,8 @@ games:
           errors = metrics.errors(canary, window="10m")
           canary_rate = errors / total if total else 0.0
           baseline_rate = metrics.error_rate(baseline, window="10m")
-          p99_ok = metrics.p99(canary) <= 1.2 * metrics.p99(baseline)
-          errors_ok = canary_rate <= max(0.005, 2 * baseline_rate)
-          return errors_ok and p99_ok
+          limit = max(0.005, 2 * baseline_rate)
+          return canary_rate <= limit
     bug: "    canary_rate = errors / total if total else 0.0"
     fix: |
       Refuse to judge without evidence:
@@ -164,7 +163,7 @@ games:
       canary_rate = errors / total
       ```
     why: |
-      The guard against division by zero silently turns "no information" into "zero errors", the best possible result. A pod that never starts has no requests, no errors and no slow answers. The same mistake makes alerts go quiet when a service dies: always add an alert for *missing* data.
+      The guard against division by zero silently turns "no information" into "zero errors", the best possible result. A pod that never starts has no requests and no errors. A latency check would have the same hole, because it has no slow answers either. The same mistake makes alerts go quiet when a service dies: always add an alert for *missing* data.
     hint: What does each variable hold when the pod never becomes ready?
   - id: rolling-arithmetic
     type: trace
@@ -179,7 +178,7 @@ games:
           maxSurge: 25%          # rounded up
           maxUnavailable: 25%    # rounded down
       ```
-      Each pod can serve 100 requests a second. The new image starts, but its readiness check always fails.
+      Each pod can serve 100 requests a second. The new image starts, but its readiness check always fails. Ignore pods that are still shutting down.
     steps:
       - { q: "How many pods may exist at the same time, at most?", a: ["13"], why: "25 percent of 10 is 2.5, rounded up to 3. `10 + 3 = 13`." }
       - { q: "How many pods must stay available, at least?", a: ["8"], why: "2.5 is rounded down to 2. `10 − 2 = 8`." }

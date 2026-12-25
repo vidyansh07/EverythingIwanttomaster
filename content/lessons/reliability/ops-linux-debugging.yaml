@@ -51,7 +51,7 @@ diagram:
 sections:
   - h: The first sixty seconds
     md: |
-      Netflix published a well-known list of ten commands for the first minute. The idea matters more than the list: go from the whole machine to one process, and look for *errors* and *waiting* before *usage*.
+      Netflix published a well-known list of ten commands for the first minute. This table is based on it, with `ss` for the sockets. The idea matters more than the list: go from the whole machine to one process, and look for *errors* and *waiting* before *usage*.
 
       | Command | Question |
       |---|---|
@@ -98,7 +98,7 @@ real:
   md: |
     In 2016, a Cloudflare engineer described a strange case. Some connections timed out, although the server and its program were running.
 
-    `ss` showed hundreds of sockets in `CLOSE-WAIT`. The program had a leak: when the other side hung up, it forgot to close its own end. The surprise was on the other side. There, the kernel gives up the half-closed connection after about a minute and may use the same port number again. When such a new connection met an old
+    The socket list showed many sockets in `CLOSE-WAIT`. The program had a leak: when the other side hung up, it forgot to close its own end. The surprise was on the other side. There, the kernel gives up the half-closed connection after about a minute and may use the same port number again. When such a new connection met an old
     `CLOSE-WAIT` socket with the same numbers, the handshake did not work, and the client waited until its timeout.
 
     So a small leak caused *random* timeouts for a few unlucky connections. One look at the socket states showed what no CPU chart could.
@@ -160,7 +160,7 @@ games:
     why: "Every line has a tempting wrong answer: buy disk, add memory, add CPU, blame the network. In each case one more command separates the cases, and knowing that command is what the interviewer tests."
   - id: throttled-request
     type: estimate
-    title: The request that used half its limit and still waited
+    title: Sixteen threads, two CPUs
     level: 5
     prompt: |
       A container has a limit of 2 CPUs on a machine with 16 cores. In each period of 100 ms, it may therefore use 200 ms of CPU time. A request arrives at the start of a period and needs 400 ms of CPU work, split evenly over 16 threads that run at the same time. Nothing else runs in the container. After how many ms is the request finished?
@@ -199,7 +199,7 @@ games:
     title: Save the evidence before the restart
     level: 3
     lang: bash
-    prompt: "Users are waiting, and you have one minute before the restart. The service is in a container with a CPU limit. Complete the script that saves what the restart would destroy."
+    prompt: "Users are waiting, and you have one minute before the restart. The service is in a container with a CPU limit, and you are root on the host. Complete the script that saves what the restart would destroy."
     text: |
       mkdir -p /var/tmp/case && cd /var/tmp/case
       ___1___ -T > kernel.txt              # OOM kills, disk errors, with readable times
@@ -208,7 +208,7 @@ games:
       ps -eLo pid,tid,___4___,wchan:32,comm > threads.txt   # state of each thread: R, S, D
       cat /proc/pressure/___5___ > pressure-io.txt          # share of time lost waiting for disk
       grep ___6___ /sys/fs/cgroup/app/cpu.stat > throttle.txt # was the CPU allowance used up?
-    blanks: [[dmesg], [ss], ["+L1"], [stat, state, s], [io], [nr_throttled, throttled]]
+    blanks: [[dmesg], [ss, netstat], ["+L1"], [stat, state, s], [io], [nr_throttled, throttled]]
     bank: [uptime, df, "-i", nice, swap, oom_kill]
     why: "All six disappear or change with a restart. `wchan` shows the kernel function in which a thread sleeps, which often names the guilty subsystem. After this, you can restart with a clear conscience."
   - id: disk-full-night
@@ -229,9 +229,9 @@ games:
           - { t: "\"Yes, delete the oldest half. We need space quickly.\"", to: wal, fx: { service: -20, data: -80 }, say: "It frees 15 GB. PostgreSQL stops a minute later, and will not start: it needs those files for recovery." }
           - { t: "\"Restart the server. That frees temporary files.\"", to: s1b, fx: { service: -5 }, say: "It takes nine minutes. PostgreSQL recovers from its log, and the disk is at 38 percent." }
       s1b:
-        text: "02:55. Everything works, and nobody knows why. The administrator wants to go to bed."
+        text: "02:55. The database works, and nobody knows why. The administrator wants to go to bed."
         choices:
-          - { t: "Compare the 310 GB that vanished with what the restart ended, and look at the export program", to: s4, fx: { service: 50 }, say: "The export's log was deleted by a cleanup job at midnight, and the program kept writing to it. The space came back when the process ended." }
+          - { t: "Compare the 310 GB that vanished with what the restart ended, and look at the export program", to: s4b, fx: { service: 50 }, say: "The export's log was deleted by a cleanup job at midnight, and the program kept writing to it. The space came back when the process ended." }
           - { t: "Agree, and write \"solved by restart\" in the ticket", to: again, fx: { service: 40 }, say: "The cleanup job runs again the next night." }
       s2:
         text: "310 GB are missing between `df` and `du`. What next?"
@@ -245,17 +245,17 @@ games:
           - { t: "`lsof +L1`", to: s3, say: "The export program holds a deleted `export.log` with 310 GB." }
           - { t: "Delete old backups to get some space", to: s3b, fx: { service: 40, data: -30 }, say: "You gain 60 GB and lose the backups. The free space falls by 1 GB every minute." }
       s3b:
-        text: "You have bought about an hour. Something is still writing, and `du` does not show it."
+        text: "You have bought an hour or two. Something is still writing, and `du` does not show it."
         choices:
           - { t: "Use the time to look for deleted open files", to: s3, say: "The export program holds a deleted `export.log`, and it is still growing." }
-          - { t: "Go to sleep and plan a larger disk for tomorrow", to: again, say: "The database stops again before four." }
+          - { t: "Go to sleep and plan a larger disk for tomorrow", to: again, say: "The database stops again before sunrise." }
       s3:
         text: "You know the file: `/proc/8812/fd/3`. The administrator says that the export is important for the morning, and that it takes five hours."
         choices:
-          - { t: "Save the last megabytes of the log, then empty the file through `/proc/8812/fd/3`", to: s4, fx: { service: 75 }, say: "310 GB are free in a second. The export continues, and PostgreSQL accepts writes again." }
+          - { t: "Copy the last megabytes of the log to `/dev/shm`, then empty the file through `/proc/8812/fd/3`", to: s4, fx: { service: 75 }, say: "310 GB are free in a second. The export continues, and PostgreSQL accepts writes again." }
           - { t: "Kill the export program with `kill -9 8812`", to: s4b, fx: { service: 70 }, say: "The space is free at once, and the database works. The morning report will be five hours late." }
       s4b:
-        text: "The database is healthy. The administrator is not happy about the export."
+        text: "The database is healthy. But the export stopped halfway, and the administrator needs it for the morning."
         choices:
           - { t: "Start the export again with a proper log setup, and tell the business side about the delay now", to: s4, fx: { service: 5 }, say: "They can plan around 09:00. A known delay is much better than a surprise." }
           - { t: "Leave it. The database was more important", to: late, say: "True. But nobody was told, and the finance team finds out at 08:00." }

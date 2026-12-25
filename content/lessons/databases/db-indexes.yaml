@@ -107,21 +107,21 @@ sections:
       the index without making it part of the key. In PostgreSQL this works well only if vacuum has marked the table pages as visible to everyone.
       Watch `Heap Fetches` in the plan.
 
-      Every index must be updated on inserts, and often on updates. In PostgreSQL, changing any indexed column also blocks the cheap **HOT**
+      Every index must be updated on inserts, and often on updates. In PostgreSQL, changing a column that a B-tree index uses also blocks the cheap **HOT**
       update path, so every index on the table gets a new entry. Before adding an index, look for unused ones, and build with
       `CREATE INDEX CONCURRENTLY` so that writes continue.
 real:
   name: Instagram's partial index for tag search
   md: |
     An early post from Instagram Engineering, *Handling Growth with Postgres: 5 Tips*, describes tag autocomplete. Searching `snow%` had to
-    find over 60,000 matching tags and sort them by popularity to show a few. Most tags are used by almost nobody. The team built an index
-    holding only tags with at least 100 photos (`WHERE media_count >= 100`). The same search then touched under 1,000 rows. A smaller index stays in memory, and the query must repeat the
+    sort about 15,000 matching tags by popularity to show a few. Most tags are used by almost nobody. The team built an index
+    holding only tags with at least 100 photos (`WHERE media_count >= 100`). The same search then touched 169 rows. A smaller index stays in memory, and the query must repeat the
     condition so that the planner knows the index applies.
 numbers:
   - { n: 10×, what: "estimate against actual rows: past this, suspect the statistics" }
   - { n: rows × loops, what: how to read the real row count inside a nested loop }
   - { n: "5", what: "custom plans PostgreSQL tries before it considers a generic plan for a prepared statement" }
-  - { n: 4 MB, what: "PostgreSQL's default work_mem, for each sort or hash step" }
+  - { n: 4 MB, what: "PostgreSQL's default work_mem for each sort step. A hash step may use twice that" }
 say: |
   "I start from the plan, not from a guess. I run EXPLAIN ANALYZE with buffers and find the deepest step where estimated and actual rows
   disagree, because the bad choice starts there. Then I ask whether the index can seek or only filter: equality columns first, then the sort or

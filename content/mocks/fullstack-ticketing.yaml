@@ -1,0 +1,223 @@
+id: fullstack-ticketing
+title: "Build seat selection: browser, API and database"
+round: full-stack
+level: 4
+minutes: 60
+brief: |
+  A concert hall (made up for this round) sells its own tickets. The hall has 5,000 numbered seats. A buyer chooses up to 6 seats on a map, has **8 minutes** to pay, and gets the tickets.
+  For the biggest concerts, about 60,000 people wait for the start of the sale at 10:00.
+
+  The stack is React with TypeScript, a Python API, and PostgreSQL. An outside provider processes card payments.
+  You will talk through the code from the click to the database row. You can write short code or SQL when it helps.
+interviewer: "Senior full-stack engineer at a ticketing start-up. Relaxed and informal. Will play an impatient buyer, and then paste code from production."
+stages:
+  - minutes: 6
+    ask: "I'm the buyer. I click two seats and pay. Tell me the states that a seat can have, and which rule must never be broken. Then tell me what you want to know from the business."
+    nudges:
+      - "I look at a seat for a minute. Is it mine?"
+      - "What happens when I close the laptop?"
+      - "Two people want the same seat. When does the second one find out?"
+    listen:
+      - Names the states free, held and sold, and the events that change them
+      - States the main rule, one seat has at most one valid ticket per event
+      - Gives every hold an end time, so that an abandoned one returns by itself
+      - Decides when a seat is held, on click or on "continue", and names the consequence
+      - Asks about refunds, limits per buyer and whether single seats may be left over
+    strong: |
+      "A seat is free, held or sold. Free becomes held when a buyer takes it. Held becomes sold when the payment is confirmed. And held becomes free again when 8 minutes have passed or the buyer gives up. If you close the laptop, nothing has to happen. The hold has an end time, and it runs out.
+
+      The rule that must never break: for one concert, each seat has at most one valid ticket. A slow page is annoying. Two people on one chair is a scene at the door.
+
+      The first product decision is **when** the seat becomes yours. If I hold it on each click, you know at once. But many people click around, and the map is full of short holds. If I hold it only when you press 'Continue', you may choose for three minutes and then lose. I would hold on 'Continue', and show live on the map which seats are gone. So most conflicts are visible before you press.
+
+      I hold all your seats or none. Two friends do not want one seat.
+
+      From the business, I need this: the maximum per person, whether refunds put the seat back on sale, and whether you may leave one single seat between two groups. That last rule sounds small, but it changes the check in the backend.
+
+      And I would confirm that the 8 minutes include the payment."
+    redflags:
+      - Has only "free" and "sold", so two people pay for the same seat
+      - Has holds without an end time
+      - Trusts the browser to tell the server when a hold ends
+  - minutes: 12
+    ask: "Write the hold for me. Two seats, two buyers, same millisecond. Show me the table and the SQL, and tell me why it can't go wrong."
+    nudges:
+      - "You SELECT to check that they are free, then you UPDATE. What can happen in between?"
+      - "I want seats 14 and 15. The other buyer wants 15 and 14. What can PostgreSQL do to us?"
+      - "Why not a lock in Redis?"
+    listen:
+      - Makes the check and the change one atomic step, or locks the rows first
+      - Compares the number of changed rows with the number of seats requested and rolls back otherwise
+      - Takes locks in a fixed order to avoid a deadlock
+      - Treats an expired hold as free inside the query, without waiting for a clean-up job
+      - Adds a unique constraint on tickets as the last defence
+      - Returns 409 with the seats that were taken, so the browser can react
+    strong: |
+      "One row for each seat and concert: `event_id, seat_id, status, hold_id, hold_until`. The hold is one transaction:
+
+      ```sql
+      SELECT seat_id FROM seats
+       WHERE event_id = $1 AND seat_id = ANY($2)
+         AND (status = 'free'
+              OR (status = 'held' AND hold_until < now()))
+       ORDER BY seat_id FOR UPDATE;
+      -- fewer rows than requested? ROLLBACK, return 409
+      UPDATE seats SET status = 'held', hold_id = $3,
+             hold_until = now() + interval '8 minutes'
+       WHERE event_id = $1 AND seat_id = ANY($2);
+      ```
+
+      `FOR UPDATE` locks the rows. The second buyer waits there. When the first commits, PostgreSQL checks the condition again on the **new** row, sees 'held', and leaves it out. He gets fewer rows than he asked for, so he rolls back and gets a 409 with the seat numbers. A plain SELECT without the lock would let both of us see 'free'.
+
+      The ORDER BY is important. If you lock 14 then 15, and he locks 15 then 14, each waits for the other. In a fixed order, that cannot happen.
+
+      An expired hold counts as free in the query itself. So a clean-up job is only for tidiness.
+
+      And a second wall: the `tickets` table has a unique index on event and seat, for tickets that are not refunded. If my code is wrong one day, the database refuses the second ticket.
+
+      I do not need Redis. The truth is in PostgreSQL, and a second place for locks can disagree with it."
+    redflags:
+      - Checks and updates in two steps without a lock
+      - Holds one of two seats and calls it a success
+      - Relies only on application code, with no constraint in the database
+  - minutes: 10
+    ask: "Now the browser. 5,000 seats on a map, and they change while I look at them. I'm on an old phone. How do you build it, and what do I see when someone takes my seat?"
+    nudges:
+      - "50 seats change every second and 2,000 people are watching. How many messages is that?"
+      - "My phone clock is three minutes wrong. What does your countdown show?"
+      - "I refresh the page in the middle. Do I lose my seats?"
+      - "I can't use a mouse. How do I choose a seat?"
+    listen:
+      - Loads the fixed layout once from a cache, and the changing seat states separately
+      - Sends small grouped changes and not the whole map
+      - Redraws only the seats that changed, and uses one click handler for the map
+      - Treats the live map as a hint and the answer of the hold request as the truth
+      - Calculates the countdown from server time, and restores the hold after a refresh
+      - Offers a way without the map, such as a list or "best seats", that works with a keyboard and screen reader
+    strong: |
+      "I split it into two. The **layout**, with positions, rows and prices, never changes during the sale. It is one file from the CDN. The **state** is 5,000 small values.
+
+      For live changes, I use server-sent events, because data flows in only one direction. 50 changes a second to 2,000 people would be 100,000 messages a second. If I group them once a second, it is 2,000 messages, each with 50 changes. A map that is one second old is good enough, because it is only a **hint**. The hold request decides. Every message has a version number. If the phone misses one, it loads the full state again.
+
+      In React, the state of the seats is outside of the big component, and each seat listens only to its own value. So 50 changes redraw 50 seats, and not 5,000. One click handler sits on the whole map.
+
+      If someone takes your seat before you press 'Continue', it turns grey, and a message says 'Seat 14 was just taken', and offers two seats nearby. If it happens during 'Continue', the 409 gives the same message.
+
+      The server sends the seconds that are left, and I count down from there. Your phone's clock does not matter. The hold id is in a secure cookie, so a refresh shows your seats and the right time.
+
+      And next to the map, there is a list: 'best 2 seats up to 80 euros'. It works with a keyboard, and most people on phones will prefer it."
+    redflags:
+      - Loads all seats again every second
+      - Shows "it's yours" before the server has agreed
+      - Counts down from the phone's own clock
+      - Has no answer for people who cannot use the map
+  - minutes: 10
+    ask: "I'm slow. I press 'Pay' at 7 minutes and 50 seconds. My bank wants a confirmation on my phone. That takes a minute. What happens to my seats and to my money?"
+    nudges:
+      - "Your hold ended at 8:00. Someone else wants the seat at 8:20. The payment arrives at 8:50."
+      - "Which is easier to undo: a reserved amount on a card, or a completed payment?"
+      - "I pressed 'Pay' twice. And the provider's message to your server arrived twice, too."
+    listen:
+      - Sees the race between the end of the hold and the end of the payment
+      - Extends the hold once when payment starts, with a hard limit
+      - Reserves the money first, confirms the seats in the database, and only then takes the money
+      - Confirms only when the seats still belong to this hold, in one transaction with the tickets
+      - Uses one idempotency key for each order, and accepts repeated provider messages
+      - Releases the reserved money and tells the buyer when the seats are gone
+    strong: |
+      "When you press 'Pay', the server first extends your hold **once**, to 5 more minutes, if it is still yours. The button and the countdown say so. Only once, or people could keep seats forever.
+
+      Then I use the two steps that cards offer. *Authorise* reserves the money. *Capture* takes it. I authorise first, and your bank asks for the confirmation. When the provider says 'authorised', I run one transaction: change the seats to 'sold' where the hold id is still yours, check that the number is right, and insert the tickets. If that works, I capture. If the seats are gone, I cancel the reservation, and you see: 'Your seats were released. You have not been charged.' The bank may still show
+      a reserved amount for some days, so I say that, too.
+
+      Why this order? If I take the money first and then find no seat, I need a refund. That takes days and costs fees. If I crash after 'sold' but before the capture, a job finds orders that are sold but not captured, and tries again with the same key.
+
+      Double clicks: the order has one id, and it is the idempotency key for the provider. The second click returns the first result. Repeated provider messages: I store the message id with a unique constraint, and the order can go from 'authorised' to 'confirmed' only once. The browser only shows the state that the server reports."
+    redflags:
+      - Takes the money before it knows whether the seats still belong to the buyer
+      - Confirms the tickets because the browser reached the "thank you" page
+      - Extends the hold without a limit
+  - minutes: 12
+    ask: "Big night. 60,000 people at 10:00 sharp, for 5,000 seats. Everything you built is correct. Does it survive? And what do 55,000 disappointed people see?"
+    nudges:
+      - "How many people should be on the seat map at once? Why that number?"
+      - "If 2,000 are inside and each stays 4 minutes, how many can enter each minute?"
+      - "Who is first in the queue? The one with the fastest script?"
+      - "What does your backend do when 60,000 people reload the page?"
+    listen:
+      - Puts a waiting room in front, outside of the application servers
+      - Limits the people inside to a tested number and explains it with Little's law
+      - Calculates when it will be sold out and tells people early
+      - Mixes everyone who came before 10:00 in random order, so speed gives no advantage
+      - Gives a signed pass that expires, and checks it on the API, not only on the page
+      - Limits holds per person and makes bots more expensive
+    strong: |
+      "Not without a door. 60,000 people would all load the map and fight for the same rows. So I put a **waiting room** at the edge, on the CDN. The application sees only the people who were let in.
+
+      How many inside? 2,000, because I tested that number. If each person stays 4 minutes, then 2,000 divided by 4 is 500 new people a minute. That is Little's law.
+
+      How long does it take? With 2.5 seats for each order, 5,000 seats are 2,000 orders. If half of the people inside buy, 4,000 must enter. The first 2,000 enter at 10:00, the others at 500 a minute. So the last of them enter after about 4 minutes, and nearly everything is decided within 20. I tell people the truth: 'You are number 31,000. A ticket is unlikely.' Some holds expire and seats return, so small groups can still enter.
+
+      Everyone who arrives before 10:00 gets a **random** place. Then a fast script is no advantage, and nobody needs to reload at 9:59:59. Later arrivals go to the end.
+
+      The waiting page asks for its number every 10 seconds, with jitter. That is 6,000 requests a second, all answered at the edge. When you are let in, you get a signed pass for 10 minutes. The API checks it on each call, or bots would skip the page. A running hold keeps the pass valid, so nobody is thrown out while paying.
+
+      Against bots: one pass per account, holds per account and card, and an extra check for accounts created last night."
+    redflags:
+      - Answers "autoscaling", although all buyers compete for the same 5,000 rows
+      - Lets the fastest request win and calls it fair
+      - Protects only the web page, so that scripts can call the API directly
+  - minutes: 10
+    ask: |
+      "The sale is over. Fourteen seats are sold twice. I looked at your hold and your confirm code, and both are correct. Then I found this job. It runs every minute:
+
+      ```python
+      expired = db.all("""SELECT seat_id, event_id FROM seats
+                          WHERE status = 'held' AND hold_until < now()""")
+      for s in expired:
+          db.run("""UPDATE seats SET status = 'free', hold_id = NULL
+                    WHERE event_id = %s AND seat_id = %s""",
+                 (s.event_id, s.seat_id))
+      ```
+
+      Explain the fourteen seats. Then fix the code, and tell me what we do for the fourteen people."
+    nudges:
+      - "How much time can pass between the SELECT and the last UPDATE?"
+      - "What can happen to one of these seats in that time?"
+      - "You told me about a unique index on tickets. What must be true if we still have doubles?"
+    listen:
+      - Gives an exact timeline where a seat is sold between the read and the update
+      - Puts the condition into the UPDATE, so it is checked at the moment of the change
+      - Asks why the unique index did not stop it, and concludes that it was missing or not valid
+      - Checks the full damage with a query, and does not trust the number fourteen
+      - Adds a test that runs hold, confirm and clean-up at the same time
+      - Contacts the affected people before the concert, with a real choice
+    strong: |
+      "The job reads a list and then works on it. During a big sale, that list is long, so many seconds can pass.
+
+      Here is the timeline. At 10:09:00, the job reads that seat 14's hold is expired. At 10:09:01, the buyer presses 'Pay', the hold is extended, and she pays. Or her payment is confirmed, because nobody else had taken the seat. Now it is 'sold'. At 10:09:20, the job reaches seat 14 and sets it to 'free', without looking. Someone else buys it, by all the rules.
+
+      The fix is one statement that checks and changes together:
+
+      ```sql
+      UPDATE seats SET status = 'free', hold_id = NULL
+       WHERE status = 'held' AND hold_until < now();
+      ```
+
+      But that is only half. I promised a unique index on tickets. With it, the second sale would have **failed**. So the index is missing in production, and I want to know why. Perhaps the migration did not run. After the clean-up, I add it, and a check at start-up that it exists.
+
+      Then the damage: I search for all seats with two valid tickets, in every concert, not only this one. And the reverse: tickets whose seat is 'free'. Those could be sold again right now, so I stop the job first.
+
+      For the people: we call them today, not at the door. The first buyer keeps the seat. The second gets a choice: a better seat from the hall's reserve, or all the money back plus something extra. And I write a test that runs hold, pay and clean-up together, thousands of times."
+    redflags:
+      - Suggests that the job should run more often or faster
+      - Fixes the job and does not ask why the database allowed two tickets
+      - Trusts the number fourteen without checking other concerts
+debrief: |
+  One bug appears three times in this round: **check first, act later**. It is in the simple hold (SELECT, then UPDATE), in the payment (the hold ends while the bank thinks), and in the clean-up job. The cure is also the same: put the condition into the statement that makes the change, and look at how many rows changed.
+
+  Full-stack interviewers want to see that you know which side is right. The map in the browser is a hint. The database decides. Say this early, and the front-end questions become easier.
+
+  Little's law is worth practising: `people inside = people entering per minute × minutes that they stay`. With 2,000 inside and 4 minutes each, 500 can enter every minute.
+
+  If you had time left, a strong extra point is the seat-by-seat history: a table that only grows, with who held or bought each seat and when. It would have explained the fourteen seats in one query.

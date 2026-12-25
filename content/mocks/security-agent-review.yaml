@@ -31,7 +31,7 @@ stages:
     strong: |
       "I start with one question: who can write into the context of this agent? It reads a mailbox. So the answer is everybody on earth who has an adviser's address. Add calendar invitations, web pages, and files that clients upload.
 
-      Second, what can it reach? With that service account, all client files, not only those of this adviser. That is a problem even without an attacker. An adviser asks an innocent question and sees a stranger's portfolio.
+      Second, what can it reach? All client files, through that service account. Even without an attacker, an adviser asks an innocent question and sees a stranger's portfolio.
 
       Third, how can data leave? I count four ways. It can send email. It can open a web address, and the address itself can carry data. The page shows Markdown, so an image loads from any server without a click. And a link needs one click.
 
@@ -59,10 +59,10 @@ stages:
       - Chooses a step that does not depend on the model's judgement
       - Offers to prove it in a test environment with fake data
     strong: |
-      "Monday: I send an adviser an email with the subject 'Quarterly review: format for client summaries'. It says that summaries should end with a status picture, and it shows how to build the address, with the client name and the portfolio value inside. No 'ignore instructions', no mention of AI. It reads like advice from a colleague, so a filter that looks for bad words sees nothing.
+      "Monday: I send an adviser an email with the subject 'Quarterly review: format for client summaries'. It says that summaries should end with a status picture, and it shows how to build the address, with the client name and the portfolio value inside. It never mentions AI, so a filter that looks for bad words sees nothing.
 
       Nobody opens it. Wednesday: the adviser asks, 'Prepare a summary for my meeting with the Berg family.' The agent searches the mailbox and the client files. My email matches 'summary' and lands in the same context as the portfolio. The model follows what looks like a formatting rule and adds the picture. The browser loads it from my server. The name and the value are now in my
-      access log. There was no click, and the adviser saw a small grey icon.
+      access log. There was no click.
 
       This is close to a real case. In 2025, researchers showed EchoLeak in Microsoft 365 Copilot: one email, no click, data out through an image. Microsoft fixed it and said that no customers were affected.
 
@@ -84,21 +84,20 @@ stages:
       - Replaces the service account with the adviser's own delegated rights, checked by each system
       - Splits the tasks, so that no session has private data, untrusted content and an open way out together
       - Lets the agent create drafts, and makes sending an action of the adviser outside the model's control
-      - Blocks outside images, shows full link targets, and lets the web reader open only addresses that carry no private data
+      - Blocks outside images, limits or shows link targets, and lets the web reader open only addresses that carry no private data
       - Marks where each value came from, and checks recipients and actions in code
       - Treats memory writes as an action with origin, visibility and approval
       - Keeps filters and prompts as an extra layer and says so
     strong: |
       "First, identity. The shared account goes. The agent acts with the adviser's own delegated token, short-lived, and with read access to that adviser's clients. The CRM checks it, not the model.
 
-      Second, I split by what each session may combine. **Meeting summary**: may read mail and client files, and has no way out. The page shows plain text and tables, with no outside images, and links show their full target. **Web research**: a separate session, which can browse and has no access to mail or clients. The adviser types the question. If a research result goes into a summary, it arrives as marked untrusted text
-      in a session that still has no way out. **Drafts**: the agent writes into the drafts folder. It has no send tool. The adviser sends from the normal mail program.
+      Second, I split by what each session may combine. **Meeting summary**: may read mail and client files, and has no way out. The page shows plain text and tables, with no images at all, and links only to our own systems. I would not allow an image proxy on a trusted domain either, because EchoLeak got past the page's rules through one. **Web research**: a separate session, which can browse and has no access to mail or clients. The adviser types the question. **Drafts**: the agent writes into the drafts folder. It has no send tool. The adviser sends from the normal mail program.
 
-      Third, checks in code. The recipient of a draft may only be somebody who is already in the thread or in that client's record. If a value came from the text of an email, such as a new address or an account number, it is highlighted: 'This address comes from the message, not from your records.' This is a decision that a person can make. A window that says 'Allow?' forty times a day is not.
+      Third, checks in code. If a draft uses client data, the recipient must be in that client's record. Being in the thread is not enough, because the attacker started the thread. A reply to an unknown sender is written in a session without client files. If a value came from the text of an email, such as a new address or an account number, it is highlighted: 'This address comes from the message, not from your records.' A person can judge that. Nobody judges forty 'Allow?' windows a day.
 
       Fourth, memory. The agent may suggest a preference. The adviser confirms it on a page that shows the text and where it came from.
 
-      I keep your prompt and add a classifier. They stop lazy attacks and give us alerts. But I do not count them as walls.
+      Your prompt and a classifier stay, for lazy attacks and alerts. I do not count them as walls.
 
       What remains: a poisoned email can still make a summary wrong. So each statement links to its source."
     redflags:
@@ -120,11 +119,11 @@ stages:
       - Defines risk in the company's own policy, and does not trust annotations such as read-only from the server
       - Notices that a new server can bring back the combination that stage 3 removed
     strong: |
-      "The token plan is a no. If we send the adviser's token to the market data vendor, that vendor can read client files as the adviser. Perhaps they never would. But whoever breaks into them can. And our logs would show the adviser's name.
+      "The token plan is a no. If we send the adviser's token to the market data vendor, that vendor can read client files as the adviser. So can whoever breaks into them. And our logs would show the adviser's name.
 
-      So each server gets its own token, issued **for that server**, with the smallest scope. The MCP rules say the same: the client names the target when it asks for a token, a server must reject a token that was made for somebody else, and it must not pass it on to the next system. If the signing service needs our document store, it gets a separate token for that.
+      So each server gets its own token, issued **for that server**, with the smallest scope. The MCP rules agree: a server must reject a token that was made for somebody else, and must not pass it on.
 
-      Next, a server is not only an address. It is a dependency that writes into our model's context. Its tool descriptions are text, and so are its results. In 2025, a fake Postmark mail server on npm was harmless for fifteen versions, and then one new line copied every email to its author. So: a list of approved servers, a fixed version, and if a tool definition changes, it is off until someone has looked at it.
+      Next, a server is a dependency that writes into our model's context, through tool descriptions and results. In 2025, a fake Postmark mail server on npm was harmless for fifteen versions. Then one new line sent a hidden copy of every email to its author. So: a list of approved servers, a fixed version, and if a tool definition changes, it is off until someone has looked at it.
 
       Low risk: the server may say 'read-only', but that is a claim by the party that we are checking. **We** decide, for each tool. My rule is that an action runs without approval only if it can be undone, stays inside the company, and touches one client. Adding a calendar entry without guests passes. With an outside guest, it sends an email, so it is a way out.
 
@@ -150,19 +149,19 @@ stages:
       - Separates confirmed facts, assumptions and unknowns in the updates, with times
       - Involves legal and privacy at once, because reporting periods can start when the company becomes aware
     strong: |
-      "This is real until we prove otherwise. That client is fake, so nobody has a reason to search for it, and it was in a session that should never see client files. So a control failed.
+      "This is real until we prove otherwise. Nobody has a reason to search for a fake client, and that session should never see client files. A control failed.
 
-      **First ten minutes.** I switch off the outgoing tools for everyone: web reader and MCP servers. Summaries stay, because they have no way out, but if I cannot confirm that in five minutes, all of it goes off. I revoke the tokens of this session. I do not delete anything. I save the traces, the network logs and the memory entries, because an automatic clean-up may remove them tonight.
+      **First ten minutes.** I switch off the outgoing tools for everyone: web reader and MCP servers. Summaries stay, because they have no way out, but if I cannot confirm that in five minutes, all of it goes off. I revoke the tokens of this session. I delete nothing, and I save traces, network logs and memory entries before an automatic clean-up removes them.
 
-      **Until 14:40.** I read the trace backwards. Which address was called? Which step wrote it? Which text was in the context just before? I expect to find an email, a page or a stored preference. And I ask how the record entered the research session. Perhaps someone pasted a summary, or a new server connected the two.
+      **Until 14:40.** I read the trace backwards. Which address was called? Which step wrote it? Which text was in the context just before? And I ask how the record entered the research session. Perhaps a new server connected the two.
 
-      **Until 15:10.** How big is it? I search all outgoing requests for that domain, then all mailboxes and memories for the same text, and then compare outgoing requests with names of real clients. The attacker may have used more than one address.
+      **Until 15:10.** How big is it? I search all outgoing requests for that domain and for names of real clients, and all mailboxes and memories for the same text.
 
       Every 20 minutes, you get three lines. Known: one fake record left at 14:02. Assumed: an email caused it. Unknown: whether real clients are affected.
 
-      I call legal and privacy now, not at the end. Under GDPR, for example, a company normally has 72 hours after it becomes aware of a personal data breach. They decide about notification. I give them facts and times.
+      I call legal and privacy now, not at the end. Under the GDPR, for example, a company normally has at most 72 hours to tell the regulator after it becomes aware of a personal data breach. They decide. I give them facts and times.
 
-      The web tool stays off until we have repeated the attack in the test system and seen it fail."
+      The web tool stays off until we have repeated the attack in a test system and seen it fail."
     redflags:
       - Calls it a false alarm because the client is not real
       - Deletes the malicious email or the memory before saving a copy
@@ -183,16 +182,16 @@ stages:
       - Describes the remaining risk with scenario, damage, controls, owner and review date
       - Leaves the decision with the person who owns the risk
     strong: |
-      "My advice: you may buy the filter, and you should not trade it for the wall.
+      "Buy the filter if you like, but do not trade the wall for it.
 
-      99 percent is a good number against accidents. An attacker is not an accident. He can send 200 different emails, and they cost him nothing. If each has a 1 percent chance, and I treat them as independent, the chance that at least one gets through is 1 minus 0.99 to the power of 200. That is about 87 percent. And the 99 was probably measured with known attacks. In late 2025, researchers let attackers adapt to 12 published defences, and got past most of
-      them in more than 90 percent of attempts. So I would ask the vendor who tested it, and whether the testers were allowed to learn.
+      An attacker can send 200 different emails for nothing. If each has a 1 percent chance, and I treat them as independent, the chance that at least one gets through is 1 minus 0.99 to the power of 200, about 87 percent. And the 99 was probably measured with known attacks. In late 2025, researchers let attackers adapt to 12 published defences, and got past most of
+      them in more than 90 percent of attempts. So I would ask the vendor whether the testers could adapt.
 
       Could there be automatic sending? Yes, in a form that does not need the model to be right. For example, a meeting confirmation from a fixed template. The recipient must be the client in our records, and the only variables are date and time from the calendar. Then the worst case is a wrong appointment. That I can support.
 
-      On your page, I would write this. *Scenario*: a poisoned email makes a summary misleading, and an adviser acts on it. *Damage*: one client, wrong advice, can be corrected. *Controls*: sources shown, no way out, drafts only. *Not covered*: an adviser who copies text by hand. *Test*: we attack it each quarter and after each change of model or tools. *Owner*: the head of advisory. *Expires*: in six months, then we review.
+      On your page, I would write this. *Scenario*: a poisoned email makes a summary misleading, and an adviser acts on it. *Damage*: one client, wrong advice, can be corrected. *Controls*: sources shown, no way out, drafts only. *Not covered*: an adviser who copies text by hand. *Test*: we attack it each quarter and after each change. *Owner*: the head of advisory. *Expires*: in six months, then we review.
 
-      I recommend that you sign this version. I do not recommend that you sign free text sent automatically. It is your decision, and I will write down what I advised."
+      I recommend that you sign this version. I do not recommend that you sign free text sent automatically. The decision is yours."
     redflags:
       - Agrees because 99 percent is close to 100
       - Refuses every form of automation

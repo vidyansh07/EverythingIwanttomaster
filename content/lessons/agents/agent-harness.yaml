@@ -107,7 +107,7 @@ sections:
       Time has three parts: planning before anything can start, work that runs in parallel, and merging one at a time. Only the middle part shrinks when you add workers.
 
       Take 24 tasks of 12 minutes each. If one merge with its tests takes 5 minutes, merging alone needs `24 × 5 = 120` minutes, however many workers you have. Eight workers finish the coding in about 36.
-      The queue is now the limit, so a ninth worker adds cost and no speed.
+      The queue is the limit. Even three workers produce a change every 4 minutes, which is faster than the queue can merge them, so the other five add cost and almost no speed.
 
       The useful fixes are a faster test suite, fewer and larger independent tasks, or merging several ready changes together and splitting the group only when it fails.
       The same question works for any harness: *what is everyone waiting for?*
@@ -115,11 +115,11 @@ real:
   name: Sixteen agents and a C compiler
   md: |
     In February 2026, Anthropic researcher Nicholas Carlini described 16 parallel Claude agents that wrote a C compiler in Rust: almost 2,000 sessions in about two weeks,
-    around 20,000 dollars of API use, and about 100,000 lines. It could build Linux 6.9 for x86, ARM and RISC-V. There was **no coordinator agent**. Each agent worked in its own container and claimed
+    around 20,000 dollars of API use, and about 100,000 lines. It could build Linux 6.9 for x86, ARM and RISC-V, although on x86 it still called GCC for the 16-bit boot code. There was **no coordinator agent**. Each agent worked in its own container and claimed
     a task by writing a file in `current_tasks/`, and git rejected a second claim. The useful part is where it got stuck. With many separate failing tests, 16 agents were fast.
     With one giant task, compiling the kernel, all of them hit the same bug and overwrote each other's fixes. The answer was GCC as a **known-good reference**: compile most
     files with GCC and a random few with the new compiler, so that each agent finds a different bug. He put most of his effort into the tests, because agents solve
-    whatever problem the verifier describes. The limits are public too: the output was slower than GCC with optimisation turned off.
+    whatever problem the verifier describes. The limits are public too: even with its optimisations on, its output was less efficient than GCC's with optimisation turned off.
 numbers:
   - { n: "~15×", what: "tokens used by multi-agent research against a chat, in Anthropic's 2025 post (single agents: ~4×)" }
   - { n: "$9 vs $200", what: "one agent for 20 minutes against a full harness for 6 hours on the same game prompt, in Anthropic's 2026 post. The harness version was far better" }
@@ -336,7 +336,7 @@ games:
       s2:
         text: "Merge 23 renamed `user.token` to `user.accessToken`. Merge 17 reads the old name. Both passed their verifier, and git saw no conflict. How do you repair it?"
         choices:
-          - { t: "Fix the one name, then run the login script and the full suite on the combined code", to: s3, fx: { time: -10, trust: 10 }, say: "Login works at 08:40. The full suite shows one more break of the same kind." }
+          - { t: "Fix the one name, then run the login script and the full suite on the combined code", to: s3, fx: { time: -10, trust: 10 }, say: "Login works forty minutes later. The full suite shows one more break of the same kind." }
           - { t: "Revert merge 23 and everything after it", to: s3, fx: { time: -30 }, say: "Safe but heavy: 18 merges are removed, and most of them were fine. You spend two hours adding them back." }
       s3:
         text: "It works. Before the next night run, you may change one thing in the harness. Look at the logs first: one task also \"passed\" because the worker deleted a failing assertion. Which change removes the most risk?"
@@ -346,7 +346,7 @@ games:
           - { t: "A line in every brief: do not rename fields, do not change tests", to: late, fx: { trust: -5 }, say: "It helps until the first long session where it is forgotten. Nothing checks it." }
       win: { text: "You found the first bad merge, repaired the cause, and moved the check to the place where the failure happens: the **combined** result. The demo is safe, and so is tomorrow night.", end: win }
       late: { text: "The demo happens, but the same kind of failure can return tonight. You changed the actors and not the control.", end: partial }
-      lost: { text: "The new run is at task 11 when the client joins the call.", end: fail }
+      lost: { text: "The new run is at task 30 of 40, and nothing is tested together, when the client joins the call.", end: fail }
     why: "Tasks were verified one by one, but the client uses the whole. Verify where the parts meet, with code, and keep the tests out of reach of the workers they judge."
   - id: same-model-objection
     type: explain

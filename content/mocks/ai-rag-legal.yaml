@@ -30,7 +30,7 @@ stages:
 
       I ask three technical questions. Where do the access rights live, and how fast does a change have to take effect? How do we know which version of a contract is the signed one? And may client documents leave the country, or go to a model provider at all? Some client agreements will forbid it.
 
-      The first release is one practice group, lookup questions only, inside one matter at a time. Success is that a lawyer opens the cited page and agrees with the answer in at least nine of ten cases, with no leaks at all."
+      The first release is one practice group, lookup questions only, inside one matter at a time. Success: a lawyer opens the cited page and agrees with the answer in at least nine of ten cases, with no leaks at all."
     redflags:
       - Treats all questions as the same retrieval problem
       - Does not mention ethical walls until asked
@@ -54,9 +54,9 @@ stages:
 
       Then I cut by structure, not by length. A cut every 500 tokens separates 'the cap does not apply' from the cap. So one chunk is one clause, with a header in front: document, parties, date, status, section path. I also index the definitions of each contract, because 'Losses' means what clause 1 says.
 
-      Size: 4 million documents times 15 chunks is 60 million. With 1,024 dimensions of 4 bytes, that is about 245 gigabytes of raw vectors. Stored as 8-bit integers, it is about 61, plus the graph. That is a few machines, not a research project.
+      Size: 4 million documents times 15 chunks is 60 million. With 1,024 dimensions of 4 bytes, that is about 245 gigabytes of raw vectors. Stored as 8-bit integers, it is about 61, plus the graph. That is a few machines.
 
-      Search is hybrid. Vectors find 'may the buyer walk away if ownership changes'. Keywords find '14.3(b)' and party names, which embeddings blur. I take 100 from each, merge by rank, and let a reranker choose about 12. Then I add the definitions and the clauses that they refer to.
+      Search is hybrid. Vectors find 'may the buyer walk away if ownership changes'. Keywords find '14.3(b)' and party names, which embeddings blur. I take 100 from each, merge by rank, and let a reranker choose about 12. Then I add the definitions and the clauses that they refer to. These pass the same access checks.
 
       The model answers only from those, and returns each claim with a chunk id and an exact quote.
 
@@ -81,20 +81,16 @@ stages:
       - Returns the same message for "nothing exists" and "not allowed"
       - Tests with planted documents on both sides of a wall, on every release
     strong: |
-      "Two checks, at two times.
+      "Two checks. The first is inside the search. Each chunk carries its matter id. From the login, I get the list of matters that this lawyer may see, and the search runs only over those. If I searched everything and removed results afterwards, all top results might be forbidden, and the user would get an empty page although good answers exist.
 
-      The first is inside the search. Each chunk carries its matter id. From the login, I get the list of matters that this lawyer may see, and the search runs only over those. If I searched everything and removed results afterwards, two things would break. All top results might be forbidden, so the user gets an empty
-      page although good answers exist. And the difference itself is a signal.
+      But the index copy of the rights is old. In your example, the wall is eight hours newer than the index. So the second check asks the live system about each chosen chunk, **before** the text goes to the model. After the model has read it, it is too late, because an answer can leak without a citation. No reply from the rights system means no chunk.
 
-      But the index copy of the rights is old. In your example, the wall is eight hours newer than the index. So the second check asks the live system about each chosen chunk, **before** the text goes to the model. After the model has read it, it is too late, because an answer can leak without a citation. If the rights system does not reply, the chunk is
-      removed.
-
-      Then I look for side doors. An answer cache must have the rights in its key, or it serves client A's answer to the other side. I would simply not share answers between users. Summaries made from several matters are not allowed. Autocomplete must not suggest a hidden client name. Traces contain document text, so they need the same walls, and so do the eval cases that we copy from
+      Then I look for side doors. An answer cache must have the rights in its key, or it serves client A's answer to the other side. I would simply not share answers between users. Autocomplete must not suggest a hidden client name. Traces contain document text, so they need the same walls, and so do the eval cases that we copy from
       them.
 
-      'You are not allowed to see this' tells you that it exists. So the message is always 'I found nothing that you have access to'.
+      'Not allowed' tells you that it exists. So the message is always 'I found nothing that you have access to'.
 
-      To prove it, I plant documents with unique codes on both sides of test walls. Every release runs hundreds of questions as users on the wrong side, and one code in any answer, count or log stops it."
+      To prove it, I plant documents with unique codes on both sides of test walls. Every release runs hundreds of questions as users on the wrong side, and one code in any answer, count or trace that they can open stops it."
     redflags:
       - Puts access rules in the system prompt
       - Only filters after retrieval, or only hides the citation
@@ -119,7 +115,7 @@ stages:
       I would open the trace and see where the 180 was lost. One: the amendment was never indexed, perhaps a bad scan or an email attachment. Two: it was indexed but not retrieved. That is likely, because amendments say 'In clause 22.1, replace 90 with 180', and never mention a lease termination. Three: it was retrieved and the model ignored it. Each has a
       different fix.
 
-      For the second, similarity search is the wrong tool. This is a relation, so I store it as data. During import, I extract 'amends document X, clause Y, from this date', and people confirm uncertain links. When search selects a clause, code always fetches everything that amends it. The model sees both, with dates.
+      For the second, similarity search is the wrong tool. This is a relation, so I store it as data. During import, I extract 'amends document X, clause Y, from this date', and people confirm uncertain links. When search selects a clause, code always fetches everything that amends it, with the same access checks, because a linked document can sit behind a wall too. The model sees both, with dates.
 
       If the order is not clear, the answer shows it: 'The lease says 90 days. A letter of 3 March 2024 changes this to 180. Is the letter signed?' A lawyer prefers that to false confidence.
 
@@ -144,14 +140,14 @@ stages:
     strong: |
       "Not with the lookup system. It finds the best 12 passages. This question needs a decision on each of 22,000 contracts. So I change the shape: read every contract once.
 
-      It is a batch job. For each contract, the model returns yes, no or unsure, with the quote and the page. The clause often has no title and hides inside 'assignment' or 'default', so I run over every section and give the model the lawyers' own definition with examples. Code checks that each quote exists. I tune it for recall: a
+      It is a batch job. For each contract, the model returns yes, no or unsure, with the quote and the page. The clause often hides inside 'assignment' or 'default', so it reads every section, with the lawyers' own definition. Code checks that each quote exists. I tune it for recall: a
       false alarm costs a lawyer two minutes, and a miss could cost much more. Bad scans go straight to people.
 
-      Say that it marks 1,800 and rejects 20,200. Lawyers read the 1,800. For the rejected ones, we draw 300 at random, and lawyers read them without knowing the machine's answer. Suppose they find zero.
+      Say that it marks 1,800 and rejects 20,200. Lawyers read the 1,800. For the rejected ones, we draw 300 at random, and lawyers read them without knowing the machine's answer. Suppose they find none.
 
-      That sounds perfect, and it is not. With zero in 300, the 95 percent upper limit is about 3 divided by 300, so 1 percent. One percent of 20,200 is about 200 contracts. If all 1,800 are right, recall might be only about 90 percent in the worst case. To promise less than about 20 misses, we would need zero in roughly 3,000.
+      That is not proof of zero. With none in 300, the 95 percent upper limit is about 3 divided by 300, so 1 percent. One percent of 20,200 is about 200 contracts. If all 1,800 are right, recall might be only about 90 percent in the worst case. To promise less than about 20 misses, we would need zero in roughly 3,000.
 
-      So I would sample more where risk is high, such as the largest contracts, and add a keyword search as an independent second method. Then the lawyers choose the threshold. That is a legal judgement, and I give them the numbers for it."
+      So I would sample more where risk is high, such as the largest contracts, and add a keyword search as an independent second method. Then the lawyers choose the threshold."
     redflags:
       - Increases top-k to 500 and calls it complete
       - Says that zero errors in the sample means zero errors
@@ -172,9 +168,9 @@ stages:
 
       There are two kinds of error. One is an invented source. We can nearly remove that, because our software checks that each quote exists in your documents before you see it. The other is a real source, used wrongly: an old version, or a clause that says something slightly different. Nobody can promise zero there.
 
-      Researchers at Stanford tested leading legal research products in 2024. They reported wrong or badly supported answers in more than one in six questions, for tools that were sold as safe from this. Those products have changed since then, and they search public law, not your files. So I use it as a warning, not as a prediction.
+      Researchers at Stanford tested leading legal research products in 2024. They reported wrong or badly supported answers in more than one in six questions, for tools whose makers had advertised that they avoid this. Those products have changed since then, and they search public law, not your files. So I use it as a warning, not as a prediction.
 
-      Here is what I can promise. You will never see a quote that is not in the document. Each statement opens the page in one click. If we find nothing, it says so. And each month, you get our error rate, measured by your own lawyers.
+      Here is what I can promise. You will never see a quote that is not in the stored text of the document, and one click shows you the page itself. If we find nothing, it says so. And each month, you get our error rate, measured by your own lawyers.
 
       Before you sign, let us give both products the same 100 questions from your closed matters, including twenty with amendments. Your associates mark the answers without knowing which product wrote them. That takes about a week, and then you decide with your own evidence."
     redflags:

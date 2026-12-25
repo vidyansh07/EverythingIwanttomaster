@@ -1,0 +1,195 @@
+id: fde-hospital
+title: "FDE case: the hospital with no free beds"
+round: fde-case
+level: 5
+minutes: 60
+brief: |
+  The interviewer plays the chief operating officer (COO) of a hospital with 420 beds in the United States. The hospital is made up for this round. Patients wait on trolleys in the emergency department because no bed is free upstairs.
+
+  You are the forward deployed engineer (FDE) from an AI company. This is your first meeting. You have sixteen weeks on site and one other engineer. The hospital runs a large commercial records system, and its data centre is on the premises.
+
+  Ask questions. The client answers only what you ask. Use a whiteboard for the design.
+interviewer: "Plays the COO, a former nurse with 20 years of experience. Warm, always short of time, tired of vendors. Later switches to the security chief and the chief nurse, and tells you when."
+stages:
+  - minutes: 8
+    ask: |
+      "Thank you for coming. I will be direct. My emergency department is full because my wards are full. My wards are full because doctors take hours to write discharge summaries, so patients sit in bed waiting for paper. I have seen your demo. I want your AI to write the summaries. How fast can you start?"
+    nudges:
+      - "I told you the problem already. Why do you need more questions?"
+      - "The doctors complain about the paperwork every single day. Is that not proof?"
+      - "What would you need to see to believe me?"
+    listen:
+      - Repeats the goal as free beds, and separates it from the requested tool
+      - Asks what happens between "medically ready to leave" and "bed empty", step by step
+      - Asks for today's number and for the time of day when beds are most needed
+      - Asks to follow real discharges on a ward before naming a solution
+      - Treats the COO's theory with respect, as a guess that can be tested quickly
+      - Ends with a short next step that has a date
+    strong: |
+      "I can start tomorrow, and I would like to start on the right thing. Let me check that I understood. The goal is a free bed earlier in the day, so that a patient can leave the emergency department. The summary is your best guess about what blocks that bed. Is that right?
+
+      Then may I ask three things? First, when a doctor says a patient is ready, how long until the bed is empty? Do you have that number, or only a feeling? Second, what has to happen in between: medicines, transport, a place in a nursing home, cleaning? And who does each one? Third, at what hour do you run out of beds? A bed that is free at eight in the evening may not help you at two in the afternoon.
+
+      You may be right about the summaries. Doctors complain because the work is painful. But painful and slow are not always the same step. If the patient is really waiting for medicines, I could give you beautiful summaries and not one extra bed.
+
+      So here is my offer. Give me four working days on two wards with a charge nurse. Together those wards discharge about 14 patients a day, so I can follow 50 discharges, and write down what each patient was waiting for. After that I will show you the list, and we will choose together. If it is the summaries, we build summaries."
+    redflags:
+      - Accepts the summary tool and starts to talk about prompts or models
+      - Tells the COO that they are wrong, with no evidence
+      - Asks a long list of questions with no reason behind them
+  - minutes: 10
+    ask: |
+      "Fine, you had your four days. Here is what you found. We discharge 60 patients on a weekday. On average, a patient is medically ready at 10 in the morning and leaves at 4 in the afternoon. For your 50 patients, the last thing they waited for was: pharmacy 22, transport 9, a place in another facility 8, the summary 4, and other reasons 7. Tell me what this means, and what you would build."
+    nudges:
+      - "Turn the six hours into beds for me. My board thinks in beds."
+      - "You only looked at 50 patients on two wards. Why should I trust that?"
+      - "So what are you refusing to build?"
+    listen:
+      - Calculates 60 times 6, which is 360 bed-hours a day, or about 15 beds
+      - Says plainly that the summary was the last blocker for only 4 of 50 patients
+      - Notes that 15 beds is the ceiling and does not promise all of it
+      - Sees that the work is coordination, and proposes to show blockers early to the person who can act
+      - Names what is out of scope and why, including placement in other facilities
+      - Sets one main measure, a safety measure and a pilot size
+    strong: |
+      "First, the size. Sixty patients times six hours is 360 bed-hours a day. Divide by 24, and it is like 15 beds occupied by people who could go home. We will never get all 15, because safe discharge takes some time. If we save 90 minutes per patient, that is 90 bed-hours, or just under 4 beds.
+
+      Second, the cause. The summary was the last blocker for 4 of 50. Pharmacy and transport together were 31. Fifty patients is a small sample, so I do not trust the exact shares. But the gap between 22 and 4 is too large to be luck, and I would check two other wards for a day.
+
+      What I saw is that nobody knows what the patient waits for until someone calls. Pharmacy learns at 11 about a patient who was known to be leaving the evening before. So I would build a discharge board: each patient who may leave in the next 24 hours, what is still missing, and who owns it. It appears in the evening, when there is still time.
+
+      I would not build the summary writer now, and I would not touch placement, which depends on other organisations. Two wards, six weeks. Main measure: hours from ready to empty. Safety measure: patients who return within seven days. If we do not save 45 minutes, we stop and talk."
+    redflags:
+      - Builds the summary tool anyway because the client asked for it
+      - Promises 15 beds
+      - Cannot turn hours per patient into beds
+      - Proposes to predict length of stay with machine learning, when the blockers are already recorded or known by staff
+  - minutes: 14
+    ask: |
+      "Good. Now the technical part, and my integration lead gave me the details, so be precise. The records system sends HL7 version 2 messages when a patient is admitted, moved or discharged. It has a FHIR interface that we may read from. Pharmacy is a separate system with a reporting database that updates every ten minutes. Transport is requested by phone and written on a paper list. Half of what matters is in the nurses' notes. Draw me the system."
+    nudges:
+      - "A patient is discharged by mistake and the nurse cancels it. What does your board show?"
+      - "Which part needs a language model, and which part does not?"
+      - "Your service stops at 7 in the morning. What do my nurses do?"
+      - "How does transport get into it, if it is on paper?"
+    listen:
+      - Uses the message feed for location and events, and FHIR or the reporting database for detail, all read-only
+      - Handles duplicate, late and cancelled messages, with an identifier for each message and a periodic comparison with the source
+      - Gives the model one narrow job, which is to find blockers in notes, with the sentence it used as evidence
+      - Gets known facts such as the medicine order status from structured data and rules
+      - Shows the age of each data source on the board, and has a printed or simple fallback
+      - Replaces the paper transport list with the smallest possible form, agreed with the transport team
+      - Controls access by role and ward, and logs who viewed which patient
+    strong: |
+      "Three inputs, one store, one screen. Everything is read-only, so we can never damage the record.
+
+      The HL7 messages go into a durable queue first, and then a small service applies them. A01 is an admission, A02 a transfer, A03 a discharge, and A13 cancels a discharge. So the board must be able to bring a patient back. I keep each message id, because feeds repeat messages after a reconnect. Each night I compare our list with the census in the records system and alert on any difference. A board that shows a patient in the wrong bed loses the nurses in one day.
+
+      Pharmacy status comes from their reporting database every ten minutes, and the board says 'pharmacy, 8 minutes old'. For transport, I would not integrate paper. I would sit with the dispatcher and give them a form with four fields.
+
+      Rules decide everything that is already a fact. The language model has one job: read recent notes and suggest a blocker, such as 'daughter collects him after 5', from a fixed list, with the exact sentence next to it. The nurse accepts or removes it. No quote, no suggestion.
+
+      All this sits in one PostgreSQL database and a web page inside the sign-in they already use, limited to their ward, with a log of views. If we go down, the page shows the last state with its time in large letters, and each ward has a printed list from 6 in the morning."
+    redflags:
+      - Writes back into the patient record in the first version
+      - Sends every message through a language model
+      - Assumes that the feed is clean, ordered and complete
+      - Forgets what the ward does when the tool is down
+  - minutes: 10
+    ask: |
+      "Let me switch. I am now the chief information security officer. It is week three, and your pilot starts in two weeks. I have just learned that you plan to send nurses' notes to a language model in the cloud. The answer is no. A hospital near us was closed for a month by ransomware. No patient data leaves this building. I do not care about your contract."
+    nudges:
+      - "Just remove the names from the notes, then. Would that satisfy you?"
+      - "Everyone says 'the vendor does not train on our data'. Why should I be impressed?"
+      - "The COO will overrule me if you ask her. Will you ask her?"
+    listen:
+      - Does not argue or go around the security chief, and asks which threat worries them most
+      - Admits that they should have been in the room in week one
+      - Separates the pilot from the model, and sees that pharmacy, transport and summary status cover 35 of the 50 cases without any notes
+      - Explains why removing names from free text is not a quick or complete fix
+      - Offers real options with costs, such as a model on the premises or a service in a cloud account that the hospital controls under a business associate agreement
+      - Asks what evidence would turn the no into a yes, and agrees a date for the review
+    strong: |
+      "Thank you for telling me now and not in two weeks. You should have seen this design in week one, and that is my mistake. So let me plan as if your no is final.
+
+      The pilot does not need the notes. Pharmacy, transport and summary status were the last blocker for 35 of our 50 patients, and all three are structured data that can stay in this building. So we start on time without any language model. We lose the hidden cases, such as the family who can only come at five. For those, the nurse picks a reason from a list. That is a smaller product, but it answers the main question: does an early list free beds?
+
+      I would not offer you name removal as a trick. Notes contain names of relatives, places and rare conditions. No tool finds all of them.
+
+      If the pilot works, we can look at the notes again, and you choose the terms. One option is an open model on a server in your own data centre: more cost, and we must test its quality. Another is a model service in a cloud account that you control, with a signed business associate agreement, a private connection, no storage of the text, and your own logs. Even encrypted data needs that agreement.
+
+      Which threat matters most to you: the data leaving, or a new door into the network? My board service is a new door too. Could we review that together on Wednesday?"
+    redflags:
+      - Asks the COO to overrule the security chief
+      - Says "it is encrypted" or "we are compliant" and expects that to end the discussion
+      - Delays the whole pilot, because the model was seen as the product
+      - Hides the smaller scope from the COO
+  - minutes: 8
+    ask: |
+      "Now I am the chief nurse. My people already get alarms from everything. Three years ago a vendor gave us a prediction score that fired all day. We stopped looking at it. Now you want them to look at one more screen. Tell me why I should say yes, and what you will do when they ignore it."
+    nudges:
+      - "What will you take away from their day, if you add this?"
+      - "Your board says a patient is waiting for transport, and that is wrong. What happens next?"
+      - "Can managers use this to see which nurse is slow?"
+    listen:
+      - Accepts that ignoring a noisy tool is reasonable behaviour, and asks what they learned from the last one
+      - Removes an existing task, such as a round of phone calls or the morning bed meeting list
+      - Sends no interruptions to nurses, and sends work to the person who can clear the blocker
+      - Gives a one-click way to correct errors, and shows that corrections are used
+      - Refuses to rank individual nurses, and agrees that in writing
+      - Lets the chief nurse stop the pilot, with a clear condition
+    strong: |
+      "They were right. A score that fires all day and gives nothing to do is noise. A well-known sepsis score was tested by researchers in Michigan and published in 2021. It alerted on 18 percent of hospital patients and still missed two thirds of the sepsis cases.
+
+      So there are three differences. First, we send no alarms to nurses at all. If a patient waits for medicines, the list goes to pharmacy. It is their work, not yours. Second, we take something away. I watched your charge nurse make eleven phone calls before the ten o'clock bed meeting. The goal is that this meeting reads the board, and those calls stop. If they do not stop, we failed. Third, every line says why it is there, and one click removes it when it is wrong. I will read all corrections every day of the pilot.
+
+      People will ignore it if it is wrong or slow, so I will sit on the ward for the first two weeks. And if they still do not use it after we fix the obvious problems, I will tell you that it is not good enough.
+
+      It will never show results per nurse. I would like to write that into the pilot rules, with your name on them.
+
+      May I ask for one thing? One charge nurse for an hour a week, who can tell me the truth. And if you say stop, we stop the same day."
+    redflags:
+      - Says that training or a message from management will solve adoption
+      - Defends prediction scores in general, or dismisses the bad experience
+      - Offers performance reports about nurses as a feature
+  - minutes: 10
+    ask: |
+      "I am the COO again. Six weeks are over. On your two wards, the time from ready to empty went from 6.0 hours to 5.1. My finance chief sees 54 minutes, multiplies by 60 patients, and wants to announce more than two extra beds. On the wards without your board, the time also fell, from 6.1 to 5.8. Your two wards discharge 14 patients a day. What do I tell him, and what happens when you leave?"
+    nudges:
+      - "Just give me one number for the board meeting."
+      - "Why did the other wards improve at all?"
+      - "Your threshold was 45 minutes. Do we continue or stop?"
+      - "Who will fix it at 7 in the morning, when you are gone?"
+    listen:
+      - Subtracts the change on the other wards and gets about 0.6 hours, or 36 minutes
+      - Calculates 8.4 bed-hours a day today, and at most about 1.5 beds if the same effect holds for all 60 patients
+      - Says honestly that this is below the agreed 45 minutes, and offers a clear choice
+      - Checks readmissions, the hour of the day, and whether staff changed how they record "ready"
+      - Names an owner on the ward side, one on the IT side, and a person for the pharmacy list
+      - Describes handover as staff running it alone while the FDE watches, with a runbook and alerts
+    strong: |
+      "Please do not announce two beds. Your wards improved by 0.9 hours, but the others improved by 0.3 without us. Perhaps the season, perhaps the attention. So our part is about 0.6 hours, 36 minutes.
+
+      On these two wards, that is 14 times 0.6, or 8.4 bed-hours a day. If it held for all 60 patients, it would be 36 bed-hours, about one and a half beds. That is the number for him, with the word 'if' in front of it.
+
+      We agreed on 45 minutes, and we are below. So this is a real decision, and I will not hide it. Before we make it, I would check three things: did returns within seven days rise, did the beds become free before two o'clock, and do nurses still click 'ready' at the same moment as before? If they click later, the time looks shorter and no bed is free any earlier.
+
+      If those are fine, I suggest four more weeks on four wards, with one change. Pharmacy is still the largest wait, so they start preparing the evening before. If the effect stays below 45 minutes, we stop.
+
+      For the handover, the board needs three owners: your bed manager for the rules, a named person in IT for the feeds, and the pharmacy lead for their list. In my last two weeks they run it, and I only watch. They restart it once, on purpose, from the runbook. If they still need to call me, we are not finished."
+    redflags:
+      - Reports 54 minutes, or two extra beds, without looking at the other wards
+      - Quietly changes the success threshold after seeing the result
+      - Sees handover as a document and a training session
+debrief: |
+  This round tests whether you can **move from the requested tool to the real constraint without insulting the person who asked.** The COO wants free beds. The summary writer was a guess, and 4 patients of 50 is the evidence.
+
+  Three moments decide the result:
+
+  - **Stage 2.** Say `60 × 6 ÷ 24 = 15 beds` aloud, and call it a ceiling. Many candidates talk about delay and never reach the unit that the client uses.
+  - **Stage 4.** The veto is easy if you notice that the pilot never needed the notes: `22 + 9 + 4 = 35` of 50 cases are visible in structured data. Candidates who sell the model as the product have nothing left.
+  - **Stage 6.** `(6.0 − 5.1) − (6.1 − 5.8) = 0.6` hours. Comparing with other wards is called *difference in differences*. It is not perfect with so few wards, so say that too.
+
+  Know the legal minimum. In the United States, a cloud provider that stores patient data for a hospital is a *business associate* and needs a signed agreement, even if the data is encrypted and the provider holds no key. The health department says this in its cloud guidance.
+
+  To practise again, change the veto: the security chief agrees, but the records vendor quotes five months to open the interface. What can you prove without it?

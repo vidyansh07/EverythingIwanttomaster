@@ -55,12 +55,19 @@ sections:
       |---|---|---|
       | Claim | "This root is right unless someone proves otherwise" | "This root is right, and here is a proof" |
       | Security needs | One honest challenger who can act in time | Sound proof system and correct circuit |
-      | Native withdrawal | About 7 days | When the proof is verified: minutes to hours |
+      | Native withdrawal | About 7 days | After the proof is verified: usually hours |
       | Main cost | Capital waits | Proving hardware and complexity |
       | Examples | Arbitrum One, OP Mainnet | ZKsync, Starknet, Scroll |
 
       A dispute does not run the whole block on Ethereum. The two sides **bisect**: they compare a midpoint, find which half they
       disagree about, and repeat until one instruction is left. Ethereum runs that single step.
+
+      The table shows the pure forms. Some rollups now mix them. Base, for example, checks two kinds of proof and can release a withdrawal
+      after about one day when both agree.
+
+      A proof is also only as good as its cryptography. On 6 December 2026 Ethereum Foundation researchers warned that **BN254**, a curve
+      used in many ZK verifiers on Ethereum, should be treated as insecure. Linea, Base, Mantle and Taiko answered that a forged proof
+      alone could not move funds on their chains. Ask any ZK vendor which curve the final proof uses, and what stands behind it.
 
       Users rarely wait 7 days. A liquidity provider pays them at once on L1 and takes the slow exit itself, for a fee. Note what
       that service sells: time and risk, not speed.
@@ -68,11 +75,13 @@ sections:
     md: |
       Before March 2024 rollups paid for permanent calldata. EIP-4844 added **blobs**: 128 KiB pieces that nodes keep for about 18
       days. Contracts cannot read them, only a commitment to them. That is enough, because challengers need the data only until
-      disputes end. Blobs have their own fee market, so a busy token launch on L1 does not directly raise their price.
+      disputes end. Blobs have their own fee market, so blob demand sets most of their price. Since the
+      Fusaka upgrade that price also has a floor tied to the normal gas price (EIP-7918), so very busy times on L1 can raise it.
 
-      Blob capacity grew in steps. The target per block went from 3 to 6 (May 2025), then to 14 with a maximum of 21 (7 January 2026).
+      Blob capacity grew in steps. The target per block went from 3 to 6 (May 2025), to 10
+      (December 2025), and to 14 with a maximum of 21 (7 January 2026).
 
-      The step to 14 needed **PeerDAS**, added by the Fusaka upgrade in December 2025. Each blob is extended with an erasure code and
+      The last two steps needed **PeerDAS**, added by the Fusaka upgrade in December 2025. Each blob is extended with an erasure code and
       split into 128 columns. Any 64 of them rebuild everything. An ordinary node downloads a small random sample instead of all data.
     reveal:
       q: "A node checks 8 random columns out of 128. An attacker publishes 63, one short of what is needed. How likely is it that the node is fooled?"
@@ -90,7 +99,8 @@ sections:
       - **Sidechain.** It has its own validators and a bridge. If enough of them collude, they can take the bridge deposits.
   - h: Read the training wheels
     md: |
-      Most rollups can still be changed by a small group. L2BEAT rates this in stages.
+      Most rollups can still be changed by a small group. The tracker L2BEAT, renamed ETHBEAT in 2026,
+      rates this in stages.
 
       - **Stage 0:** the operators are in control.
       - **Stage 1:** proofs work and users can exit on their own. A security council can override with a high threshold.
@@ -106,13 +116,13 @@ real:
     Base, the rollup started by Coinbase, announced in February 2026 that it would leave the shared OP Stack upgrade path. Azul was
     its first independent upgrade. It introduced a **multiproof** system: one proof from a trusted hardware enclave and one
     zero-knowledge proof made with SP1. Two different systems check the same state, so a bug in one shows up as a conflict that can
-    be detected on chain. Its own documentation says that central guard rails still reduce the risk today. Base was still described
+    be detected on chain. When both agree, a withdrawal can finish in about one day. Its own documentation says that central guard rails still reduce the risk today. Base was still described
     as Stage 1. This is the direction of the field: replace trust in a council, step by step, with independent proofs.
 numbers:
   - { n: 128 KiB, what: "size of one blob" }
   - { n: "14 / 21", what: "blob target and maximum per block since 7 January 2026" }
   - { n: "64 of 128", what: "columns needed to rebuild the data under PeerDAS" }
-  - { n: about 7 days, what: "usual native withdrawal time from an optimistic rollup" }
+  - { n: about 7 days, what: "usual native withdrawal time from a purely optimistic rollup" }
   - { n: 30 days, what: "minimum time to exit before an unwanted upgrade at Stage 2" }
 say: |
   "A rollup moves execution off Ethereum but keeps data and settlement on it. The sequencer gives a fast promise, the batch in blobs
@@ -129,7 +139,7 @@ cards:
   - { q: "Validity versus availability: what does each one guarantee?", a: "Validity: the state is correct. Availability: anyone can get the data to rebuild it and exit." }
   - { q: "Why can blobs be deleted after about 18 days?", a: "Challengers and syncing nodes need them only until disputes end. Others can archive them." }
   - { q: "How does a fraud proof avoid re-running a whole block on L1?", a: "The parties bisect the execution until one instruction is disputed. L1 runs only that one." }
-  - { q: "Rollup or validium?", a: "Both post validity to L1. A validium keeps its data elsewhere, so the operator can freeze funds." }
+  - { q: "Rollup or validium?", a: "A rollup keeps its data on L1. A validium proves its state on L1 but keeps the data elsewhere, so the operator can freeze funds." }
   - { q: "What is forced inclusion?", a: "A user submits through an L1 contract and the rollup must include it after a delay. It limits censorship by the sequencer." }
   - { q: "What does Stage 2 require beyond Stage 1?", a: "The council may act only on bugs proven on chain, and users get at least 30 days to exit before other upgrades." }
 links:
@@ -140,7 +150,7 @@ games:
   - id: blob-throughput
     type: estimate
     title: How many payments fit in the blobs?
-    level: 4
+    level: 3
     prompt: |
       Ethereum targets **14 blobs** per 12-second block. One blob holds **131,072 bytes**. After compression, one simple transfer takes
       about **100 bytes**. If all rollups together use exactly the target, how many transfers per second can they publish?
@@ -160,7 +170,7 @@ games:
     prompt: "Each line reports what a hostile operator managed to do. Which design is it? Assume that the contracts are correct and nobody can upgrade them."
     buckets: [Rollup, Validium, Sidechain]
     items:
-      - { t: "It ignored a user for a day, but the user's exit through the L1 contract still went through", b: 0, why: "Forced inclusion and public data limit the operator to delay." }
+      - { t: "It ignored a user and refused to share any data, but the user rebuilt their balance from Ethereum and left through the L1 contract", b: 0, why: "Forced inclusion and public data limit the operator to delay." }
       - { t: "It could not post a false balance, yet nobody can prove their real one", b: 1, why: "Validity held. The data needed for withdrawal proofs was withheld." }
       - { t: "Five of eight validators signed a withdrawal of every bridge deposit", b: 2, why: "The bridge trusts signatures of a separate validator set." }
       - { t: "It switched all its servers off. A new team rebuilt every balance using only Ethereum data and archived blobs", b: 0, why: "Anyone can replay the published data." }
@@ -309,7 +319,7 @@ games:
       Which statement is correct?
     options:
       - { t: "At least one proof system has a bug, and the council's power still keeps this below Stage 2", ok: true, why: "The same block has one correct result, so a conflict is evidence of a bug. Stage 2 lets a council act on such evidence, but not upgrade at will with no exit window." }
-      - { t: "The ZK proof is mathematical, so its root is right and the bridge should accept that one", why: "Circuits, verifiers and keys can have bugs. The maths holds only if the implementation matches the EVM." }
+      - { t: "The ZK proof is mathematical, so its root is right and the bridge should accept that one", why: "Circuits, verifiers and even the underlying curve can fail. The maths holds only if the implementation matches the EVM." }
       - { t: "The rollup is Stage 2, because it has two independent proof systems", why: "Independent proofs help to reach Stage 2. The deciding condition is the limit on the council's power." }
       - { t: "This is a normal reorg, and the root with more signatures wins", why: "A state root is the result of a deterministic run on fixed data. It is not a vote." }
     why: "Requiring both proofs means an attacker must break both. The price is liveness: a failure of either one stops withdrawals. The council is there to resolve that, and its limits decide how much you must trust it."

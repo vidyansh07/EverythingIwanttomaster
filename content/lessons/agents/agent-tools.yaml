@@ -127,13 +127,13 @@ real:
     In 2024, Princeton researchers built SWE-agent around one idea: a language model is a new kind of user, so it needs its own interface.
     They kept the model (GPT-4 Turbo) and changed the tools. A file viewer showed 100 lines at a time in place of the whole file.
     Search returned a short list. The edit command ran a linter and **refused** an edit that broke the syntax, with a message saying why.
-    On the 300-task SWE-bench Lite set, the paper reports 10.7 percentage points more solved tasks than the same model with only a Linux shell.
+    On the 300-task SWE-bench Lite set, the paper reports 18.0 percent of tasks solved, against 11.0 percent for the same model with only a Linux shell.
     Removing the linter alone dropped the score from 18.0 to 15.0 percent.
 numbers:
   - { n: "~55K tokens", what: "definitions for a typical five-service setup, before any work (Anthropic docs, 2026)" }
   - { n: "30–50 tools", what: "where selection accuracy starts to fall, according to the same docs" }
   - { n: "206 → 72", what: "tokens for a detailed and a concise Slack result, in Anthropic's tool-writing guide" }
-  - { n: "+10.7 points", what: "SWE-agent against shell only on SWE-bench Lite, same model" }
+  - { n: "11% → 18%", what: "SWE-bench Lite tasks solved with shell only and with SWE-agent's interface, same model" }
 say: |
   "I design tools for the caller I have. A model reads the docs on every call, pays for every token I return, and retries when it is unsure.
   So I start from tasks, not endpoints, and I keep the set small. Descriptions say when to use a tool and when not to. Results hold what the next decision needs,
@@ -166,7 +166,7 @@ games:
     items:
       - { t: "It calls `search_docs` for customer records in half the runs. `search_crm` is described as \"Searches\"", b: 0, why: "It cannot choose well between two tools when one of them does not say what it searches." }
       - { t: "It finds the right order, then asks the user \"Which customer is cus_8Fk2?\"", b: 1, why: "The result had an internal id and no name." }
-      - { t: "It sends `date: \"12/25\"` four times in a row. Each time it gets \"400\"", b: 2, why: "It would correct itself if the error stated the expected format." }
+      - { t: "The description asks for an ISO date. It sends `12/25` four times in a row, and each time it gets only \"400\"", b: 2, why: "The format is already documented, so the missing help is after the failure. An error that repeats the format fixes the next call." }
       - { t: "Every single run calls `get_user`, then `get_team`, then `get_calendar`, in that order, to do one thing", b: 3, why: "Steps that always happen together, with no decision between them, should be one tool." }
       - { t: "After one log search, the agent forgets the task. The result was 60,000 tokens", b: 1, why: "The output needs a limit, filters and a summary of what was cut." }
       - { t: "It fills `user` with a name in some runs and an id in others", b: 0, why: "The parameter name is unclear. `user_id` or `user_email` removes the doubt." }
@@ -203,7 +203,8 @@ games:
     why: |
       The key looks stable, and it would be if the *harness* repeated the same call. But here the **model** retries, and each new request from the
       model has a new tool call id. The provider sees two different refunds. A key based on case, order and amount is the same both times.
-      The error text is right: it is honest that the outcome is unknown.
+      The error text is right: it is honest that the outcome is unknown. One limit to mention: two *intended* refunds of the same amount in one case
+      would also share this key, so a real system adds an id for each approved refund.
     hint: Who does the retry after a timeout, and what is different about the second call?
   - id: log-search-tax
     type: estimate
@@ -219,7 +220,7 @@ games:
     calc: "18000*20 - (1000*(22+21+20) + 2*12000)"
     answer: 273000
     unit: tokens
-    within: 1.12
+    within: 1.05
     steps:
       - "Before: `18,000 × 20 = 360,000` tokens for that one result."
       - "After: the first small result is sent on 22 requests, the second on 21 and the third on 20: `1,000 × 63 = 63,000`."
@@ -255,6 +256,7 @@ games:
       - A person approves refunds above the limit
       - Answer policy questions from the current policy
       - No action outside the job
+      - A person can take over when the agent is stuck
     parts:
       - { id: wrappers, name: All 140 API endpoints, cost: 180, note: Generated from the OpenAPI spec }
       - { id: find, name: orders_find, cost: 6, note: "By email, date or description. Returns 5 matches with names" }
@@ -266,7 +268,7 @@ games:
       - { id: sql, name: run_sql, cost: 2, note: "Read and write access to the order database" }
       - { id: escalate, name: hand_to_human, cost: 3, note: Passes a summary to a support person }
     checks:
-      - { label: Finds an order from vague words, all: [find], why: "Listing every order fills the context and leaves the matching to luck." }
+      - { label: Finds an order from vague words with a small result, all: [find], none: [listall], why: "Listing every order fills the context and leaves the matching to luck. It is also a second way to do the same job." }
       - { label: Refunds survive a retry, all: [preview, commit], why: "The preview token ties the commit to one intent, so a repeat has no second effect." }
       - { label: Approval cannot be skipped, none: [quick, sql], why: "A second path to the same action removes the control. The easiest path wins, so there must be only one." }
       - { label: Policy answers are current, all: [policy], why: "Without it, the model answers from training data or from guesses." }

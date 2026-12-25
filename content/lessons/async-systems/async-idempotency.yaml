@@ -20,7 +20,7 @@ layers:
     again, you may get two cakes. So you write "cake order number 7" on both letters. The baker sees number 7 twice and bakes one.
   client: |
     Networks sometimes lose the reply, so our system must be allowed to ask twice. Each payment carries its own number. If the same
-    number arrives again, we give the first answer back instead of charging again. A retry is always safe, for you and your customer.
+    number arrives again, we give the first answer back instead of charging again. So a retry is safe for as long as we remember the number, and we keep it longer than any retry can take.
   engineer: |
     Delivery can be at most once or at least once. Exactly-once **effects** come from at-least-once delivery plus an idempotent
     receiver: a stable operation id, chosen by the caller, claimed atomically and committed with the effect. When the effect is in
@@ -119,7 +119,7 @@ real:
     Each event has a `messageId`, and Kafka is partitioned so that the same id always reaches the same worker. That worker keeps the ids it has
     seen in RocksDB, an embedded database on local disk, where Bloom filters avoid most disk reads for ids that are new. After a crash the
     worker reads its own Kafka **output** topic to learn what it really published. The output is the truth, and the local database is only an index
-    of it. Deduplication has a limited window, so "exactly once" here means "once within the window".
+    of it. The post describes a window of four weeks, so "exactly once" here means "once within the window".
 numbers:
   - { n: 24 h, what: "minimum age before Stripe may remove a v1 idempotency key" }
   - { n: 5 min, what: "deduplication interval of an SQS FIFO queue, for repeated sends" }
@@ -237,7 +237,7 @@ games:
     lang: python
     prompt: |
       Finance finds a few double payouts each week, always during network trouble. The provider handles idempotency keys correctly. `payout.update()` saves the row and raises
-      `payout.version` by one. Operators can correct a payout before it is sent, and that also raises the version. Which line is at fault?
+      `payout.version` by one. Audit rules demand that every attempt is counted in the row before it is sent. Operators can correct a payout before it is sent, and that also raises the version. Which line is at fault?
     code: |
       def send_payout(payout):
           for attempt in range(4):
@@ -302,14 +302,14 @@ games:
         options: ["Returns the first result and moves no money", "Makes a second refund", "Rejects it because the ledger has no entry"]
         why: "Same key, same parameters, inside 24 hours. The provider replays its stored answer. Total moved: 40 euros."
       - q: "The worker dies after step 3 and before step 4. How many provider calls does the next delivery make?"
-        a: ["0", "zero", "none"]
+        a: ["0", "zero", "none", "0 calls", "no calls"]
         why: "The row says `done`. The worker only acknowledges. The ledger entry and the state were committed together, so `done` can be trusted."
       - q: "A colleague suggests skipping step 1, \"because the provider deduplicates anyway\". With steps 2 to 4 only, how much money moves in the first crash case (dies after 2, back in two minutes)?"
         a: ["40 euros"]
         options: ["40 euros", "80 euros", "0 euros"]
         why: "The colleague is right about this case. The provider's key alone protects the money within 24 hours. Step 1 matters for what comes next: it leaves evidence that a call may have been made."
       - q: "The worker dies after step 2. The message lands in the dead-letter queue and an engineer replays it **three days** later. Following the steps exactly, how many euros have been refunded in total?"
-        a: ["80", "80 euros", "€80"]
+        a: ["80", "80 euros", "80 euro", "80 EUR", "€80", "80€", "80 €", "eighty"]
         why: "The row says `started`, so step 2 runs again. The provider forgot the key two days ago. It is a new refund to them: 40 + 40."
       - q: Which rule fixes the three-day case and does not block refunds that never reached the provider?
         a: ["If `started` is older than 24 hours, look up `r-7` at the provider before calling step 2"]

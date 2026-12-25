@@ -58,7 +58,7 @@ sections:
       | A crash (bad memory access) kills | One process | The whole process | The whole process |
       | Typical number | Tens | Hundreds | Hundreds of thousands |
 
-      On Linux, both processes and threads are *tasks*, created by the same system call, `clone`. Flags decide what they share. `fork`
+      On Linux, both processes and threads are *tasks*, created by the same mechanism, the `clone` family of system calls. Flags decide what they share. `fork`
       gives the child a copy of the parent's memory map. That copy is cheap at first, and the next lesson shows why.
 
       Choose processes for isolation, threads for parallel work on shared memory, and coroutines for many connections that mostly wait.
@@ -110,7 +110,7 @@ sections:
 
       In standard Python the **GIL** lets one thread run Python bytecode at a time. Threads still help with I/O, and with libraries such as NumPy that release
       it during heavy work. For pure Python computing, use processes. The build without a GIL has been officially supported since Python 3.14
-      (October 2025), but it is a separate, optional build. Node.js has one JavaScript thread, so 200 ms of JSON parsing blocks every client for 200 ms.
+      (October 2025), but it is a separate, optional build. Node.js runs your JavaScript on one thread unless you start workers, so 200 ms of JSON parsing blocks every client for 200 ms.
 
       **Where the rule breaks:** sharing memory brings races. `count += 1` is a read, an add and a write, and another thread can run between them.
 real:
@@ -191,7 +191,7 @@ games:
       - { q: "Now v is A 0, B 0, C 2, so V is about 0.67. Is C eligible?", a: ["No"], options: ["Yes", "No"], why: "2 is greater than 0.67. C has had more than its share, so its early deadline does not matter now. A runs for 6 ms." }
       - { q: "Now v is A 6, B 0, C 2, so V is about 2.67. Deadlines: B 6, C 4. Who runs?", a: ["C"], options: ["A", "B", "C"], why: "B and C are both eligible, and C's deadline is earlier. The old CFS rule, least virtual runtime, would have chosen B." }
       - { q: "Now v is A 6, B 0, C 4, so V is about 3.33. Who runs?", a: ["B"], options: ["A", "B", "C"], why: "Only B is eligible. B runs for 6 ms." }
-      - { q: "Now v is A 6, B 6, C 4, so V is about 5.33. C is the only eligible task and runs. How many milliseconds has each task received in total?", a: ["6"], why: "All three are at 6 after 18 ms. C got its time in three short turns, A and B in one long turn each." }
+      - { q: "Now v is A 6, B 6, C 4, so V is about 5.33. C is the only eligible task and runs. How many milliseconds has each task received in total?", a: ["6", "6 ms", "6ms", "six"], why: "All three are at 6 after 18 ms. C got its time in three short turns, A and B in one long turn each." }
       - { q: "What did C gain by asking for a 2 ms slice?", a: ["It waited less between turns, with the same share"], options: ["It waited less between turns, with the same share", "It received more CPU time than A and B", "It could never be delayed by A", "It used fewer context switches"], why: "Eligibility protects fairness, and the deadline gives responsiveness. The price is more context switches." }
     why: "The rule separates *how much* from *how soon*. CFS had one number for both, which is why latency-sensitive tasks were hard to express."
   - id: lost-wakeup
@@ -239,7 +239,7 @@ games:
       - { l: "p99 has a bump near 100 ms, average CPU is 40%, and `nr_throttled` keeps rising", r: "Threads use up the container's CPU quota early in each period" }
       - { l: "Load average is 90 on 16 cores, the CPUs are idle, and many tasks are in state D", r: "Tasks are stuck in uninterruptible disk or network file system I/O" }
       - { l: "All 16 cores are at 100%, `vmstat` shows a run queue of 160, and most switches are involuntary", r: "Far more CPU-hungry threads than cores" }
-      - { l: "CPU is at 0%, and two thread dumps each show one lock held and the other wanted", r: "Deadlock: locks were taken in opposite orders" }
+      - { l: "CPU is at 0%, and a thread dump shows two threads, each holding the lock that the other wants", r: "Deadlock: locks were taken in opposite orders" }
       - { l: "Eight threads run pure Python code, and exactly one core is busy", r: "The global interpreter lock lets one of them run at a time" }
       - { l: "A Node service's `/health` check times out whenever one client uploads 80 MB of JSON", r: "One long synchronous task blocks the event loop" }
       - { l: "New processes cannot start, memory is free, and `ps` shows thousands of entries in state Z", r: "A parent never collects the exit status of its children" }
@@ -283,13 +283,13 @@ games:
         text: "The 99th percentile response time went from 40 ms to 180 ms after the move. Pods have a limit of 2 CPUs and average 45% CPU. The machines have 64 cores and are mostly idle. The CTO says: \"CPU is clearly fine, so it is your code.\" What do you do first?"
         choices:
           - { t: "Read `cpu.stat` in one pod and compare throttled periods with all periods", to: s2, fx: { trust: 10 }, say: "38% of periods were throttled. Now you have a number instead of an opinion." }
-          - { t: "Double the number of pods, because the machines have room", to: s1b, fx: { trust: -10, health: 5 }, say: "The bill doubles and p99 is still 170 ms. Each single request still freezes." }
+          - { t: "Double the number of pods, because the machines have room", to: s1b, fx: { trust: -10, health: 5 }, say: "The bill doubles, and p99 falls only to 150 ms. Requests still freeze whenever a few arrive together." }
           - { t: "Collect a CPU profile and look for slow functions", to: s1c, fx: { trust: -5 }, say: "The profile looks the same as before the move. It samples only threads that are running." }
       s1b:
-        text: "The CTO asks why he pays twice for the same problem. Low load per pod did not help, so queueing between requests is not the cause."
+        text: "The CTO asks why he pays twice and still has most of the problem. You halved the average load per pod and it barely helped, so average load is not the cause."
         choices:
           - { t: "Say what this rules out, and check for throttling inside a pod", to: s2, fx: { trust: 5 }, say: "A failed test that removes a theory is still progress, if you say so. 38% of periods are throttled." }
-          - { t: "Double the pods once more", to: lost, fx: { trust: -40 }, say: "Four times the cost, the same freeze." }
+          - { t: "Double the pods once more", to: lost, fx: { trust: -40 }, say: "Four times the original cost, and short bursts still freeze." }
       s1c:
         text: "The profile is clean: about 90 ms of CPU time per request, as before, spread over many workers. That should finish well within 40 ms, but slow requests take 180. Where does the rest go?"
         choices:
@@ -314,7 +314,7 @@ games:
       s3:
         text: "p99 is 55 ms. The CTO asks: \"So why did my CPU graph say 45%?\""
         choices:
-          - { t: "\"It shows an average over a minute. Your pods sprinted for 5 ms, then stood still for 95. I have added a throttling graph with an alert.\"", to: win, fx: { trust: 25 }, say: "He repeats it to his team in his own words. That is the sign that it landed." }
+          - { t: "\"It shows an average over a minute. When a few queries arrived together, your pods sprinted for a few milliseconds, then stood still for the rest of each tenth of a second. I have added a throttling graph with an alert.\"", to: win, fx: { trust: 25 }, say: "He repeats it to his team in his own words. That is the sign that it landed." }
           - { t: "\"The CFS bandwidth controller enforces cfs_quota_us per period, so utilisation is not informative.\"", to: partial, fx: { trust: -10 }, say: "It is accurate, and nobody in the room can use it." }
       win: { text: "You measured before you changed anything, fixed the cause rather than the budget, and left behind a graph that will catch it next time.", end: win }
       partial: { text: "The system is healthy, but the client still does not know what happened. He will call you for the next one too.", end: partial }

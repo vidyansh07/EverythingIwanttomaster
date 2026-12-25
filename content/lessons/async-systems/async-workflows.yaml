@@ -46,7 +46,7 @@ diagram:
     - { from: w1, to: pay, label: "key claim-17" }
     - { from: w2, to: pay, label: "same key", dashed: true }
   steps:
-    - { focus: [client, engine, history], say: "Starting the workflow writes the first event. The workflow id, `claim-17`, stops a second start for the same claim." }
+    - { focus: [client, engine, history], say: "Starting the workflow writes the first event. The workflow id, `claim-17`, stops a second run for the same claim while this one is open." }
     - { focus: [engine, w1, pay], say: "Worker 1 takes the pay task and calls the provider with the idempotency key `claim-17`." }
     - { focus: [w1], say: "The provider pays. Worker 1 dies **before** reporting the result. The engine knows only that the task started." }
     - { focus: [engine, history, w2], say: "The task times out. Worker 2 takes over and rebuilds its variables by replaying the history." }
@@ -81,7 +81,7 @@ sections:
       - **Version branch** (Temporal calls it a patch). Runs whose history has already passed this point take the old path. All others take
         the new one. You delete the old branch when no old run is left.
       - **Pin old runs to old workers.** This is simple when runs last minutes. It is painful when they last months.
-      - **Restart the run** with its state as input, if every earlier step is safe to repeat.
+      - **Restart the run** with its state as input, if every earlier step can be skipped or safely repeated.
 
       Test this before each deploy: download real histories and replay them against the new code in CI.
 
@@ -158,7 +158,7 @@ links:
   - { t: "Netflix: How Temporal Powers Reliable Cloud Operations", u: "https://netflixtechblog.com/how-temporal-powers-reliable-cloud-operations-at-netflix-73c69ccb5953" }
   - { t: "AWS Architecture Blog: Exponential Backoff And Jitter", u: "https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/" }
   - { t: "Google SRE book: Handling Overload", u: "https://sre.google/sre-book/handling-overload/" }
-  - { t: "Temporal: system limits", u: "https://docs.temporal.io/cloud/limits" }
+  - { t: "Temporal: Workflow Execution limits", u: "https://docs.temporal.io/workflow-execution/limits" }
 games:
   - id: replay-output
     type: output
@@ -195,12 +195,12 @@ games:
 
       print(" ".join(calls))
     answer: reserve charge charge email
-    why: "`reserve` was recorded, so replay skips it. `charge` ran, but the worker died before its result was recorded, so it runs again. This is why a recorded step runs once and an unrecorded step runs *at least* once. The payment needs an idempotency key."
+    why: "`reserve` was recorded, so replay skips it. `charge` ran, but the worker died before its result was recorded, so it runs again. A step with a recorded result is never run again, but a step that was only *started* may be. So real work runs **at least** once. The payment needs an idempotency key."
     hint: Look at what happens first inside `activity`, the call or the record.
   - id: key-per-attempt
     type: bug
     title: Two payments, one claim
-    level: 4
+    level: 3
     lang: python
     prompt: |
       This Temporal activity pays an insurance claim. Each claim is paid once in its life. The provider honours idempotency keys
@@ -279,7 +279,7 @@ games:
                       raise
                   time.sleep(wait)
                   attempt += 1
-    blanks: [[claim_id], [deadline], [CardDeclined], ["0"], [attempt]]
+    blanks: [[claim_id], [deadline], [CardDeclined], ["0", "0.0"], [attempt]]
     bank: ["uuid4()", cap, ConnectionError, base, cents, "time.time()"]
     why: "The key names the claim, so attempts are recognised as one payment. A new `uuid4()` would be made on every call to `pay`, so a caller that tries again after a crash would pay twice. The timeout shrinks to the time that is left. A declined card is final. Jitter starts at 0, which spreads callers over the whole interval, and the exponent grows with each attempt."
   - id: provider-returns

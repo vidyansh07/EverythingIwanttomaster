@@ -150,13 +150,15 @@ games:
     level: 5
     prompt: "Follow Ben's phone, the server and one lost acknowledgement."
     setup: |
-      One conversation. The server has given out numbers up to **57**. Ben's phone acknowledges **the highest number below which it has everything**, so "ack 53" means 1 to 53 are all stored. The server deletes up to that number and, after a reconnect, sends again everything above it.
+      One conversation. The server has given out numbers up to **57**. Ben's phone acknowledges **the highest number up to which it has everything**, so "ack 53" means 1 to 53 are all stored. The server deletes up to that number and, after a reconnect, sends again everything above it.
 
       Ben has stored 1 to 53, and the server has received ack 53. The server sends 54, 55, 56, 57. **55 is lost** when the connection moves from Wi-Fi to mobile. The other three arrive and are stored.
+
+      In this version, the phone recognises a copy only by its **sequence number**. It does not compare the sender's message id.
     steps:
       - { q: "Which number does Ben's phone acknowledge now?", a: ["54"], why: "55 is missing, so the complete part ends at 54. An \"ack 57\" would tell the server to delete 55, and it would be lost for ever." }
       - { q: "That ack is lost as well. After the reconnect, which is the first message the server sends?", a: ["54"], why: "The last ack the server knows is 53, so it starts from 54." }
-      - { q: "The server sends 54 to 57 again. How many new messages appear on Ben's screen?", a: ["1"], why: "Only 55 is new. The phone knows the ids of 54, 56 and 57 and ignores the copies." }
+      - { q: "The server sends 54 to 57 again. How many new messages appear on Ben's screen?", a: ["1", "one"], why: "Only 55 is new. The phone already has numbers 54, 56 and 57 and ignores the copies." }
       - { q: "Which number does the phone acknowledge after that?", a: ["57"], why: "There is no gap any more." }
       - { q: "While offline, Ana had sent a message with id 9f. The server stored it as 58, but her phone never got the confirmation. She sends 9f again. What number should it get?", a: ["58"], options: ["58", "59", "none, reject it"], why: "The server recognises the id and repeats the first answer. A new number would create a duplicate. An error would make her phone show a failure for a message that Ben has." }
       - { q: "The server remembers ids for only 1 hour. Ana's phone was offline for 3 hours before it retried. What happens?", a: ["Ben sees the message twice"], options: ["Ben sees the message twice", "The message is lost", "Nothing, 58 is reused"], why: "The server has forgotten 9f, gives it number 59, and delivers it. Keep ids for as long as clients may retry, or let Ben's phone compare the sender's id as well as the number." }
@@ -214,7 +216,7 @@ games:
     title: Build the message path
     level: 5
     prompt: "A hospital group wants staff chat for 200,000 people with phones and ward laptops. Choose the parts."
-    budget: 12
+    budget: 11
     unit: complexity points
     needs:
       - "A message with one tick is never lost, even if a server dies"
@@ -238,7 +240,7 @@ games:
       - { label: Live delivery, all: [gw], why: "Without open connections, devices would have to poll." }
       - { label: Same order everywhere, any: [seq, global], why: "Phone clocks disagree. Someone must hand out numbers. A global order does it too, but costs far more than is needed." }
       - { label: Locked phones wake up, all: [push], why: "Phone systems suspend apps in the background. Only the platform's push service can wake them." }
-      - { label: Status within a minute, any: [ttl, durpres], why: "An expiring heartbeat is enough. It also handles phones that disappear without a goodbye." }
+      - { label: Status within a minute, all: [ttl], why: "Only an expiring heartbeat notices a phone that disappears without a goodbye. A stored history of changes would show it as online until the next change." }
     model: [devinbox, gw, seq, push, ttl]
     why: "These five cost 10. The global order and the presence history are the tempting extras. They solve problems that nobody in the hospital has. For a real hospital you would also ask about audit and retention rules before you delete anything after delivery."
     hint: "Follow one message to a laptop that was switched off when the phone acknowledged it."
@@ -247,7 +249,7 @@ games:
     title: The answer that came before the question
     level: 4
     prompt: |
-      In a busy group, some users see "Yes, 3 p.m. works" **above** "Can we meet at 3 p.m.?". Messages are sorted by the time on the sender's phone. Two engineers disagree about the fix. Which change is right?
+      In a busy group, some users see "Yes, 3 p.m. works" **above** "Can we meet at 3 p.m.?". Messages are sorted by the time on the sender's phone. Two engineers disagree about the fix. Which change fixes the order at the lowest cost?
     options:
       - { t: "Send all messages of a conversation through one owner that gives each the next number, and sort by it", ok: true, why: "The reply was written after its author had received the question. So the question already had a number, and the reply must get a higher one." }
       - { t: "Use the time of the gateway that receives the message, because servers run NTP and phones often do not", why: "It is better than phone time, but two gateways can differ by some milliseconds, and equal or reversed times still happen in a fast chat." }

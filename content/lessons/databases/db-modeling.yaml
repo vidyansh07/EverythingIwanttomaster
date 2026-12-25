@@ -4,7 +4,7 @@ title: "Data modelling: relational, document, wide-column, graph"
 minutes: 40
 hook: |
   A startup stores each product as one document, with its reviews inside. It is lovely: one read, one page. Two years later a phone case has 41,000 reviews. Every new review rewrites
-  a 12 MB document, the product page takes four seconds, and next month the document reaches MongoDB's limit of 16 MB and writes will simply fail.
+  a 12 MB document, the product page takes four seconds, and in a few months the document will reach MongoDB's limit of 16 MB. Then writes will simply fail.
   **The database did what it was told. The model said that a list with no end belongs inside its parent.**
 predict:
   q: |
@@ -43,7 +43,7 @@ diagram:
     - { focus: [truth, stream], say: "Committed changes flow out in order. Nothing else is allowed to write to the read shapes." }
     - { focus: [doc], say: "The product page is one document: title, price, first ten reviews. One read builds the page." }
     - { focus: [wide], say: "\"What did this user do last week?\" is one partition, already sorted by time." }
-    - { focus: [edges], say: "\"Which accounts share a device?\" needs only pairs of ids, indexed in both directions." }
+    - { focus: [edges], say: "\"Which accounts share a device?\" needs only pairs of account id and device id, indexed in both directions." }
     - { focus: [truth, doc, wide, edges], say: "Each copy can be a little behind, and each can be **deleted and rebuilt** from the truth. If you cannot rebuild it, it is not a copy. It is a second truth." }
 sections:
   - h: Start with questions, not with entities
@@ -96,9 +96,11 @@ sections:
       For one or two hops, an ordinary table does the job:
 
       ```sql
-      CREATE TABLE shares_device (a bigint, b bigint, PRIMARY KEY (a, b));
-      CREATE INDEX ON shares_device (b, a);
+      CREATE TABLE uses_device (account_id bigint, device_id bigint, PRIMARY KEY (account_id, device_id));
+      CREATE INDEX ON uses_device (device_id, account_id);
       ```
+
+      Store the link between account and device, not every pair of accounts. A device with 1,000 accounts is 1,000 links, but about 500,000 pairs.
 
       What hurts in both worlds is **fan-out**. With 50 neighbours each, three hops touch `50³ = 125,000` paths. One *supernode*, such as a device id shared by a whole call centre, ruins the average. Limit the degree, or exclude such nodes, before you buy a new database.
   - h: What every copy costs
@@ -221,7 +223,7 @@ games:
       - { q: "Load the newest 50 messages of `#busy`. How many partitions?", a: ["1"], why: "The current bucket holds far more than 50, already sorted. This is the case the model was built for." }
       - { q: "Load the newest 50 messages of `#team`. How many partitions?", a: ["3"], why: "20 + 10 = 30, still short. The third bucket gives the last 20. That is fine if they are read in parallel." }
       - { q: "Load the newest 50 messages of `#old`. About how many partitions?", a: ["About 37"], options: ["1", "About 4", "About 37", "About 365"], why: "365 ÷ 10 means 36 or 37 empty or nearly empty buckets before the first message. A quiet channel is slower than the busiest one." }
-      - { q: "What is the cheapest fix for `#old`?", a: ["Store each channel's newest message id"], options: ["Store each channel's newest message id", "Add more nodes", "Make buckets one day long", "Cache empty results for an hour"], why: "One small row tells the app where to start. Shorter buckets make it ten times worse. A cached empty result could hide a new message." }
+      - { q: "What is the cheapest fix for `#old`?", a: ["Store each channel's newest message id"], options: ["Store each channel's newest message id", "Add more nodes", "Make buckets one day long", "Cache the empty screen for an hour"], why: "One small row tells the app where to start. Shorter buckets make it ten times worse. A cached empty screen makes the first visit just as slow, and it could hide a new message." }
       - { q: "A user edits a message. You have only the channel id and message id. How many partitions must you read to find it?", a: ["1"], why: "The id contains the creation time, so the app computes the bucket. A random UUID would force a search through every bucket." }
       - { q: "\"Show everything Maria wrote, in all channels.\" What does this table need?", a: ["A second table keyed by author"], options: ["A second table keyed by author", "Only a larger LIMIT", "A different clustering order", "Nothing, it is one partition"], why: "Maria's messages are scattered over every channel partition. In this model a new question means a new table, plus a backfill for the old data." }
     why: "The model is excellent for the planned question, weak for sparse data, and helpless for an unplanned question. Check all three before you commit to a key."
@@ -233,7 +235,7 @@ games:
       A payments client has 8 million accounts in PostgreSQL. For each payment they want to know: **does this account share a card or device with a blocked account, directly or through one other account?** The answer must arrive within 100 ms, inside the payment flow, and must
       include links created seconds ago. Their architect wants to buy a graph database. One device id, a kiosk in a call centre, is linked to 60,000 accounts. What do you recommend?
     options:
-      - { t: "An edge table in PostgreSQL, indexed both ways, written in the same transaction. Two joins, with devices above a set number of accounts excluded and flagged", ok: true, why: "Two hops are two index lookups per path. Links are current because they commit with the payment. The real danger is the 60,000-way device, and this handles it openly." }
+      - { t: "A table of account-to-device links in PostgreSQL, indexed both ways and written with the payment. A fixed set of joins, with devices above a set number of accounts excluded and flagged", ok: true, why: "Going from one account to the next is two index lookups: account to device, then device to account. At most two such hops are needed, so the work has a fixed shape. Links are current because they commit with the payment. The real danger is the 60,000-way device, and this handles it openly." }
       - { t: "A graph database fed from PostgreSQL by a change stream, because link traversal is its main strength and the query becomes much shorter to write", why: "Traversal is its strength, but the path is only two hops. You add a second system to run, and the stream's lag can miss a link made seconds ago. The kiosk is a supernode there too." }
       - { t: "A recursive CTE in PostgreSQL that follows shared cards and devices until no new accounts are found, so that no hidden link can be missed", why: "It answers a larger question than was asked. Through the kiosk, one payment would pull in 60,000 accounts and all their links. The time has no limit." }
       - { t: "A document per account with all linked account ids embedded, so that each payment check needs a single read by primary key", why: "Linking one new account to the kiosk would have to update 60,000 documents. The lists have no limit, and two hops still need many reads." }
@@ -267,7 +269,7 @@ games:
     checks:
       - { label: Orders and stock are always correct, all: [pg], why: "Charging once and guarding stock need a transaction over several rows, with constraints." }
       - { label: Parts can have different attributes, any: [jsonb, docdb], why: "Hundreds of nullable columns do not work. Either `jsonb` or a document store handles attributes that vary." }
-      - { label: Sensor writes have room, all: [wide], why: "A year is about 1.5 trillion rows. Daily partitions make deletion cheap, but one server must still absorb every write, next to the payments." }
+      - { label: Sensor writes have room, all: [wide], why: "A year is about 1.5 trillion rows, which is tens of terabytes. Daily partitions make deletion cheap, but one server must still absorb every write, next to the payments." }
       - { label: Sensor load cannot slow the payments, none: [pgpart], why: "50,000 inserts a second would share the log, memory and vacuum with the orders." }
       - { label: Bought-together works, any: [pairs, graph], why: "One hop, once a night, is a self-join on order lines. The result is a small lookup table." }
     model: [pg, jsonb, wide, pairs]

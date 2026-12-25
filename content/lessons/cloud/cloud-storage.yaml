@@ -89,7 +89,7 @@ sections:
 
       - **Durability is not availability.** Your bytes can be safe and unreachable for four hours.
       - **Durability is not backup.** A bug that deletes a key is executed very durably. Use versioning, and a retention lock
-        (S3 Object Lock, Bucket Lock, immutable blobs) that even an administrator cannot shorten.
+        (S3 Object Lock, Bucket Lock, immutable blobs) in its strict mode, which even an administrator cannot shorten.
       - **Replication is not backup** either. It copies an overwrite faithfully.
     reveal:
       q: Two workers read `manifest.json` from S3, each add a line, and each write it back. S3 is strongly consistent. Is anything lost?
@@ -100,7 +100,7 @@ sections:
         has ETags for the same purpose.
   - h: Getting speed out of it
     md: |
-      The first byte takes tens of milliseconds, so one connection is slow and a thousand are fast. **Parallelism is the design.**
+      The first byte takes tens of milliseconds, and often 100 or more, so one connection is slow and a thousand are fast. **Parallelism is the design.**
 
       - **Large objects:** upload in parts (multipart, block blobs, resumable uploads) and read byte ranges in parallel.
       - **Request rate:** S3 supports at least 3,500 writes and, since late 2026, 11,000 reads a second *per partitioned prefix*.
@@ -169,7 +169,7 @@ games:
       - { t: "The data directory of a self-managed PostgreSQL server", b: 1, why: "Small in-place writes and a fast fsync on one host." }
       - { t: "4 PB of Parquet files read by hundreds of query workers", b: 0, why: "Files never change after writing, and reads are massively parallel." }
       - { t: "An old CMS on eight web servers that all edit the same upload folder and use file locks", b: 2, why: "Shared, mutable files with locks are exactly the POSIX contract." }
-      - { t: "A SQLite database used by one process on one virtual machine, with 2,000 small commits a second", b: 1, why: "Commits need a fast fsync. SQLite on a network file system is slow, and its locking is a known source of corruption there." }
+      - { t: "A SQLite database used by one process on one virtual machine, with 200 small commits a second", b: 1, why: "Commits need a fast fsync. SQLite on a network file system is slow, and its locking is a known source of corruption there." }
       - { t: "Training checkpoints: each of 500 GPU servers writes its own 20 GB file every ten minutes and reads it back whole after a crash", b: 0, why: "It looks like shared files, but no file has two writers and none is edited. Whole-object writes in parallel fit well." }
       - { t: "Home folders for 300 data scientists who open the same notebooks from different machines", b: 2, why: "Many machines need one directory tree with in-place edits." }
       - { t: "Versioned model weights downloaded by each GPU server when it starts", b: 0, why: "Immutable, large and read in parallel ranges." }
@@ -177,7 +177,7 @@ games:
   - id: prefix-math
     type: estimate
     title: Feed the training cluster
-    level: 4
+    level: 3
     prompt: |
       A training job must read 500 million images, each its own S3 object, in one hour. S3 serves 11,000 GETs a second per
       partitioned prefix. Assume perfect spreading and no retries. How many **partitioned prefixes** must already exist?
@@ -193,7 +193,7 @@ games:
   - id: lost-manifest-line
     type: bug
     title: The manifest that forgets
-    level: 5
+    level: 4
     lang: python
     prompt: |
       Forty workers register finished files in one manifest. About one entry in 200 disappears, with no errors in any log.
@@ -223,7 +223,8 @@ games:
     why: |
       The loop looks careful, but the condition is never sent, so the precondition can never fail. Workers A and B read the
       same manifest. A writes, then B overwrites A's entry with a copy that never had it. Strong consistency does not help,
-      because both reads were correct when they happened. With forty busy writers, the next improvement is one small object
+      because both reads were correct when they happened. S3 can also answer 409 when two
+      conditional writes collide, so treat that as a retry too. With forty busy writers, the next improvement is one small object
       per entry and a separate compaction step.
     hint: Follow the variable `etag`. Who uses it?
   - id: direct-upload
@@ -243,7 +244,7 @@ games:
   - id: erasure-walk
     type: trace
     title: Lose a zone, then a disk
-    level: 5
+    level: 4
     prompt: "Follow one object through a very bad day."
     setup: |
       A teaching model, not a real provider's layout. A 400 MB object is stored with a **4 + 2** erasure code: 4 data fragments
@@ -270,7 +271,7 @@ games:
       - Survive the loss of a whole region
       - A stolen administrator account cannot destroy the scans
     parts:
-      - { id: instant, name: Object storage with an instant cold tier, cost: 3, note: "Millisecond first byte, a fee per GB read" }
+      - { id: instant, name: Object storage with an instant cold tier, cost: 3, note: "New scans in the standard class, older ones in a cold class with a millisecond first byte" }
       - { id: archive, name: Offline archive tier, cost: 1, note: "Lowest price per GB, hours to restore" }
       - { id: shared, name: Shared file system for everything, cost: 9, note: "Folders and locks, priced for active data" }
       - { id: pack, name: Pack each study into one indexed object, cost: 2, note: "Slices are read by byte range" }

@@ -75,13 +75,16 @@ sections:
       | Step | What you do | What you find |
       |---|---|---|
       | 1 | Search for the fixed text | `errmsg("deadlock detected")` in `storage/lmgr/deadlock.c`, inside `DeadLockReport` |
-      | 2 | Search for callers | `lock.c` calls it after a wait for a lock has failed |
+      | 2 | Search for callers | `lock.c` calls it from two places. The main one is after a wait for a lock has failed |
       | 3 | Read what failed | `WaitOnLock` calls `ProcSleep` in `proc.c` |
       | 4 | Ask when the check runs | `ProcSleep` starts a timer with `DeadlockTimeout`, which is `1000` ms by default |
-      | 5 | Find a runnable example | `src/test/isolation/specs/deadlock-simple.spec` |
+      | 5 | Find a runnable example | `src/test/isolation/specs/deadlock-hard.spec` |
 
-      Five searches and perhaps 200 lines. Now you can explain something useful: PostgreSQL does **not** look for deadlocks when a
+      Five searches and perhaps 200 lines. Now you can explain something useful: PostgreSQL does **not** run its full deadlock check when a
       wait starts. It waits one second first, because the check is expensive and most waits end on their own.
+
+      Now read the second caller. It handles one easy case with no delay: two sessions that both hold a lock on the same object, and both ask
+      for a stronger one. The file `deadlock-simple.spec` tests it. If you had stopped at the first caller, your answer would have been almost right.
     reveal:
       q: "You search for the full text \"Order 8841 is on hold for customer 17\" and find nothing. What do you search for instead?"
       a: |
@@ -125,14 +128,14 @@ sections:
 real:
   name: How Google's developers search code
   md: |
-    A 2015 study by Sadowski, Stolee and Elbaum, *How Developers Search for Code: A Case Study*, combined a survey of 27 Google
-    developers with search logs. Developers ran an average of **five search sessions with 12 queries in total each workday**.
+    A 2015 study by Sadowski, Stolee and Elbaum, *How Developers Search for Code: A Case Study*, combined survey answers with the search
+    logs of 27 Google developers over two weeks. Developers ran an average of **five search sessions with 12 queries in total each workday**.
     They mostly searched code they already partly knew, and they were often looking for an example, or for where
     something is and what it does. Search is not a sign that you are new. It is how people work in a codebase that no one can hold in memory.
 numbers:
   - { n: about 1.8M, what: "lines in PostgreSQL's .c and .h files, counted in December 2026" }
   - { n: "5 sessions, 12 queries", what: "average code searching per developer per workday at Google, in a 2015 study" }
-  - { n: 1 second, what: "how long PostgreSQL waits for a lock before it checks for a deadlock, by default" }
+  - { n: 1 second, what: "how long PostgreSQL waits for a lock before it runs the full deadlock check, by default" }
   - { n: 20 minutes, what: a sensible limit for the first map before you follow one path }
 say: |
   "I do not try to understand a million lines. I start with one question and one visible symptom. I search for the fixed part of
@@ -293,7 +296,7 @@ games:
       - { t: "The source has a template, and the number and zone are filled in at run time", ok: true, why: "The most common cause. Search for a fixed fragment such as `carrier rejected zone`." }
       - { t: "The text comes from another service, and this code only passes it on", ok: true, why: "Look at the raw response from the carrier's API. The words may belong to that system." }
       - { t: "The message is stored in a database table that administrators can edit", ok: true, why: "Common in older business systems. Search the data as well as the code." }
-      - { t: "The line that raises the error has never been committed with a test", why: "Tests have no effect on whether the text is in the source. It would still be found." }
+      - { t: "The file that raises the error is in `.gitignore`, so plain `grep` skipped it", why: "Plain `grep` does not read `.gitignore`. `rg` skips ignored files, and `git grep` searches only tracked files, so this trap is real with those tools, but not here." }
       - { t: "The function that builds the text is reached only through a function pointer", why: "That hides the **caller**, not the text. A text search still finds the string." }
       - { t: "Production runs a different version from the branch that you checked out", ok: true, why: "Check the deployed commit before you spend an hour on the wrong code." }
     why: "A failed search is evidence. It tells you that the text is assembled, stored elsewhere, or from another version. Indirect calls make it hard to walk *up* from the line, but they do not hide the line."
@@ -359,8 +362,8 @@ games:
     model: |
       "I start from a question. For example, I wanted to know when PostgreSQL decides that there is a deadlock. I searched for the error
       text and found it in deadlock dot c. I walked up the callers to the function that puts a process to sleep while it waits for a
-      lock. There I saw a timer of one second, so the check does not run at once. That was my theory. To test it, I would run the
-      two-session deadlock test that ships with the source, set the timeout to five seconds, and see the error arrive later. If a line looks strange, I look
+      lock. There I saw a timer of one second, so the full check does not run at once. That was my theory. To test it, I would open
+      two sessions, let each lock one table and then ask for the other's, set the timeout to five seconds, and see the error arrive later. If a line looks strange, I look
       for the commit that added it. I am careful with function pointers and registries, because search does not show those calls. Then I write
       a short map with file names, so the next person starts where I finished."
     why: "Interviewers listen for a method that has a start, a check and an end. \"I read the docs and ask questions\" has none of them."

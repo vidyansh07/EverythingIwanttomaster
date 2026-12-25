@@ -73,6 +73,9 @@ sections:
         No. The first push gives one route, not the best one. In the diagram, T is first pushed at 10 and its answer is 6. Stop when the target is **popped**.
   - h: When a cost can be negative
     md: |
+      What goes wrong depends on the code. If popped nodes are closed for good, or you stop at the target, the answer can be **wrong**. The loop above has no closed set, so it pushes an improved node again and repairs itself. But it may then need exponential time, and with a reachable
+      negative cycle it never ends.
+
       **Bellman-Ford** makes no promise about order. It relaxes every edge, V − 1 times. After round `i`, each node's value is at most the cost of the best route with `i` edges. A cheapest route without a
       cycle has at most V − 1 edges, so the values are then final. The time is `O(V × E)`.
 
@@ -108,9 +111,10 @@ sections:
       | All pairs, V up to about 400 | Floyd-Warshall, `O(V³)`, three short loops |
       | All pairs, sparse, some negative costs | Johnson: one Bellman-Ford gives potentials, then Dijkstra from each node |
 
-      Every change must keep the promise that extending a route never makes it better. If you can say that sentence about your new cost, Dijkstra is safe.
+      Dijkstra is safe with a new kind of cost if you can make **two** promises. Extending a route never makes it better. And if one route to a node is at least as good as another, it stays at least as good after both are extended by the same road.
+      The second promise fails when leaving later can mean arriving earlier.
 
-      One modern fact for a curious interviewer: Dijkstra outputs nodes in sorted order, so people long believed that sorting time was a natural limit on sparse graphs. In 2025 Duan, Mao, Mao, Shu and Yin gave an algorithm for directed graphs in
+      One modern fact for a curious interviewer: Dijkstra outputs nodes in sorted order, so people long believed that sorting time was a natural limit on sparse graphs. In 2025 Duan, Mao, Mao, Shu and Yin gave an algorithm for directed graphs with non-negative costs in
       `O(m log^(2/3) n)`. It does not settle nodes one by one in sorted order. It is a theoretical result, so the heap is still what you write.
 real:
   name: Continental road networks
@@ -158,8 +162,8 @@ games:
     steps:
       - { q: "Pop B and relax its roads. How many entries does the heap hold now?", a: ["3"], why: "`(5, A)` stays, and `(3, A)` and `(11, C)` are pushed. A is in the heap twice." }
       - { q: "Pop the next entry and relax. What is the best known cost of C?", a: ["7"], why: "`(3, A)` is popped, and 3 + 4 = 7 is better than 11." }
-      - { q: "What must the code do with the entry popped after that?", a: ["Skip it, because 5 is more than the known cost of A"], options: ["Skip it, because 5 is more than the known cost of A", "Relax A's roads again with cost 5", "Set the cost of A back to 5", "Report C as final with cost 11"], why: "It is `(5, A)`, an old copy. Relaxing it again would not change results here, but it wastes time, and on large graphs the waste is large." }
-      - { q: "Now the product team adds `S→E 4` and `E→B −3`. The code never opens a popped node again. What cost does it report for B?", a: ["2"], why: "B is popped at 2, before E is popped at 4. The promise \"popped means final\" no longer holds." }
+      - { q: "What should the code do with the entry popped after that?", a: ["Skip it, because 5 is more than the known cost of A"], options: ["Skip it, because 5 is more than the known cost of A", "Relax A's roads again with cost 5", "Set the cost of A back to 5", "Report C as final with cost 11"], why: "It is `(5, A)`, an old copy. Relaxing it again would not change results here, but it wastes time, and on large graphs the waste is large." }
+      - { q: "Now the product team adds `S→E 4` and `E→B −3`. This code closes a node when it is popped, and never changes its cost after that. What cost does it report for B?", a: ["2"], why: "B is popped at 2, before E is popped at 4. The promise \"popped means final\" no longer holds." }
       - { q: "What is the true cheapest cost of C on the new map?", a: ["6"], why: "S→E→B costs 1, then A costs 2, then C costs 6. The error at B spreads to everything behind it. The code still says 7." }
       - { q: "Someone adds 3 to every road, so that no cost is negative, and runs Dijkstra again. Which route to B does it choose?", a: ["S→B"], options: ["S→B", "S→E→B", "S→A→B", "Both cost the same"], why: "S→B becomes 5. S→E→B becomes 7 + 0 = 7. The true best route has two roads, so it pays the extra 3 twice and loses." }
       - { q: "Which potential h makes every changed cost `w − h(u) + h(v)` non-negative?", a: ["h(v) = −(true cheapest cost from S to v)"], options: ["h(v) = −(true cheapest cost from S to v)", "h(v) = +(true cheapest cost from S to v)", "h(v) = 3 for every node", "h(v) = the number of roads from S to v"], why: "With d for the true cost, the changed cost is w + d(u) − d(v). It is never negative, because d(v) ≤ d(u) + w. Johnson's algorithm uses this idea: one Bellman-Ford run finds suitable numbers. A constant h changes nothing." }
@@ -188,7 +192,7 @@ games:
     level: 4
     lang: python
     prompt: |
-      The function returns the lowest price from `src` to `dst` with at most `stops` stops between them. The test asks for 0 to 2 with `stops = 0`. With the flights listed as `0→2 €500`, `1→2 €100`, `0→1 €100` it returns 500, which is right.
+      The function returns the lowest price from `src` to `dst` with at most `stops` stops between them. The test asks for city 0 to city 2 with `stops = 0`. With the flights listed as `0→2 €500`, `1→2 €100`, `0→1 €100` it returns 500, which is right.
       Then the airline feed is sorted by price. The same flights arrive as `0→1`, `1→2`, `0→2`, and it returns 200. Which line is at fault?
     code: |
       def cheapest(n, flights, src, dst, stops):

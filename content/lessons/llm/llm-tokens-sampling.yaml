@@ -121,7 +121,8 @@ sections:
   - h: Which knob for which job
     md: |
       1. **Extraction and classification:** greedy or low temperature, plus a schema. Constrained decoding sets the
-         logits of illegal tokens to minus infinity, so the *shape* is guaranteed and the *content* is not.
+         logits of illegal tokens to minus infinity, so the *shape* is guaranteed (unless the
+         output is cut off at the length limit) and the *content* is not.
       2. **Writing and brainstorming:** moderate temperature with top-p or min-p.
       3. **Several candidates, then pick the best:** you *need* variety. Ten greedy samples are one answer paid for ten times.
       4. **Newer hosted models:** the knob may be gone. The Claude Opus 5.6 guide says to omit `temperature`, `top_p` and
@@ -130,11 +131,13 @@ sections:
 real:
   name: "Anthropic, August 2025: the most likely token went missing"
   md: |
-    Anthropic's postmortem of 17 September 2025 describes a sampler bug on its TPU servers. The model computed
-    probabilities in 16-bit precision, while a compiler setting let some operations run in 32-bit. Two steps then
-    disagreed about which token scored highest. An *approximate* top-k operation, deployed on 25 August, could then
-    drop the most likely token entirely. Claude Haiku 3.5 was confirmed as affected. The fix was to roll back,
-    then move to **exact** top-k and run key operations in 32-bit, accepting a small loss in efficiency. The model weights were fine throughout.
+    Anthropic's postmortem of 17 September 2025 describes two sampler bugs on its TPU servers, one hiding the other. In December
+    2024 the most likely token was sometimes dropped at temperature 0. Probabilities were computed in 16-bit precision, but a compiler
+    setting let some operations run in 32-bit, so two steps could disagree about which token scored highest. A workaround hid this.
+    In late August 2025 the team fixed the precision problem and removed the workaround. That exposed the second bug: an
+    *approximate* top-k operation that sometimes returned completely wrong results, but only for certain batch sizes and model
+    configurations. Claude Haiku 3.5 was confirmed as affected. The team rolled back, then moved to **exact** top-k and ran
+    more operations in 32-bit, accepting a small loss in efficiency. The fault was in the sampler, not in what the model had learned.
 numbers:
   - { n: "~128K", what: "entries in the Llama 3 vocabulary, so also the logits produced per step" }
   - { n: "up to 15×", what: "token count gap for the same text across languages (Petrov et al., 2023)" }
@@ -157,7 +160,7 @@ cards:
   - { q: "What does top-p 0.9 keep?", a: "The smallest set of top tokens whose probabilities add up to at least 0.9, including the token that crosses the line." }
   - { q: "Why can temperature 0 give two different outputs?", a: "Batch size and hardware change the floating-point arithmetic. The logits shift slightly, and a near-tie flips." }
   - { q: "In what order does BPE apply merges when encoding?", a: "Earliest-learned merge first, not left to right and not longest match." }
-  - { q: "What does constrained decoding guarantee?", a: "The output's form. Illegal tokens get a logit of minus infinity. The values can still be wrong." }
+  - { q: "What does constrained decoding guarantee?", a: "The output's form, if the output is not cut off by the length limit. Illegal tokens get a logit of minus infinity. The values can still be wrong." }
   - { q: "How do top-p and min-p differ when the model is unsure?", a: "Top-p keeps adding tokens until the total reaches p, so the pool can be huge. Min-p sets a floor relative to the best token." }
 links:
   - { t: "Anthropic: A postmortem of three recent issues", u: "https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues" }
@@ -185,10 +188,10 @@ games:
         a: ["3", "three"]
         why: "The floor is `0.25 × 0.50 = 0.125`. A, B and C are above it. D at 0.10 is not."
       - q: "Now set temperature 0.5. What are the odds of A against B (answer as x, for x to 1)?"
-        a: ["6.25", "6.25:1", "6.25 to 1"]
+        a: ["6.25", "6.25:1", "6.25 to 1", "6.25x", "25/4"]
         why: "The odds were `0.50 / 0.20 = 2.5`. Halving the temperature squares them: `2.5² = 6.25`."
       - q: "At temperature 0.5 the squares are 0.25, 0.04, 0.0225, 0.01 and 0.0025, which total 0.325. What is A's probability, to two decimals?"
-        a: ["0.77", ".77", "77%"]
+        a: ["0.77", ".77", "77%", "0.769", "76.9%"]
         why: "`0.25 / 0.325 = 0.769`."
       - q: "Temperature 0.5, top-p 0.8. How many tokens stay now?"
         a: ["2", "two"]
@@ -277,8 +280,8 @@ games:
     level: 5
     lang: python
     prompt: |
-      A custom top-p sampler works in creative writing. In JSON extraction with `p=0.9` it crashes: `multinomial` reports
-      invalid probabilities (NaN). The logits are finite and `temperature` is 0.7. Which line causes it?
+      A custom top-p sampler runs with `p=0.9`. In creative writing it crashes only now and then. In JSON extraction it crashes on almost
+      every request: `multinomial` reports invalid probabilities (NaN). The logits are finite and `temperature` is 0.7. Which line causes it?
     code: |
       def sample_top_p(logits, p, temperature):
           probs = torch.softmax(logits / temperature, dim=-1)
@@ -298,8 +301,8 @@ games:
       The first token has zero mass before it, so it always survives.
     why: |
       After `{"name"` the model may be 99 percent sure of `:`. The first cumulative value is 0.99, which is above 0.9, so *every*
-      token is dropped. The sum is 0, and 0 / 0 is NaN. In creative writing no token exceeds 0.9, so it does not
-      crash, but it silently drops the token that crosses the line and samples from a smaller pool than you asked for.
+      token is dropped. The sum is 0, and 0 / 0 is NaN. In creative writing few steps are that certain, so crashes are
+      rarer. On the other steps it silently drops the token that crosses the line and samples from a smaller pool than you asked for.
     hint: "Work through it with probabilities 0.99 and 0.01."
   - id: which-layer
     type: sort
@@ -316,7 +319,7 @@ games:
       - { t: "Fine-tuned with one set of role markers, served with another. It now ignores the system prompt", b: 1, why: "The model learned that instructions sit between specific markers. It no longer sees them." }
       - { t: "With greedy decoding, product descriptions repeat one sentence until the length limit", b: 2, why: "Repetition feeds itself under greedy. Some sampling breaks the loop." }
       - { t: "It quotes the refund period that applied before last month's policy change", b: 3, why: "Stale knowledge. This is a retrieval problem." }
-      - { t: "A template string ends in a space, and completions often start mid-word. Removing the space fixes it", b: 0, why: "The usual next token already contains the space, so a trailing space pushes the model off its normal path." }
+      - { t: "A plain completion prompt for a base model ends in a space, and outputs often start mid-word. Removing the space fixes it", b: 0, why: "The usual next token already contains the space, so a trailing space pushes the model off its normal path." }
     why: "Ask what would fix it. If changing how text is cut fixes it, it is tokenisation. If changing markers fixes it, it is the template. If no decoding change can fix it, look at the context."
   - id: audit-flip
     type: choice

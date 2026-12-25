@@ -59,7 +59,7 @@ diagram:
 sections:
   - h: Find the first stage that lost the evidence
     md: |
-      The previous lesson called RAG a funnel. Diagnosis walks down that funnel with **one failed question** and stops at the first loss.
+      The lesson on the RAG pipeline describes a funnel. Diagnosis walks down that funnel with **one failed question** and stops at the first loss.
 
       | First loss | Typical signs | Repair |
       |---|---|---|
@@ -81,14 +81,15 @@ sections:
       1. **Oracle.** Send only the correct passage. Still wrong means misreading, or a task that text alone cannot solve, such as adding 40 amounts.
       2. **Remove one.** Send everything except the suspect passage. If the answer becomes right, you have found a rival: an old version, a draft, a
          policy for another country.
-      3. **Closed book.** Send no passages. If the wrong answer is the same, the model used its memory and ignored the evidence.
+      3. **Closed book.** Send no passages. If the wrong answer is the same, the model probably used its memory and ignored the evidence.
 
       The last test also catches the opposite case. If the model is *right* without any passage, then your test question does not test retrieval at all.
     reveal:
-      q: "The oracle test passes, and removing single passages never helps. What is left?"
+      q: "The oracle test passes, and removing single passages never helps. What is left to check?"
       a: |
-        The total. Many weakly related passages can bury the right one, although none of them is the rival. Test with the top 5 instead of the top 40.
-        If that repairs it, your cut-off is too generous, and the reranker needs a minimum score instead of a fixed count.
+        Two things. First, there may be several rivals that repeat the same wrong claim, such as the 2021 and 2022 versions. Remove them together.
+        Second, the total. Many weakly related passages can bury the right one, although none of them is the rival. Test with the top 5 instead of the top 40,
+        with the right passage among them. If that repairs it, your cut-off is too generous, and the reranker needs a minimum score instead of a fixed count.
   - h: Faithful is not the same as correct
     md: |
       **Faithful** means that the passages support the answer. **Correct** means that it is true. You need both, and one can fail alone.
@@ -96,7 +97,7 @@ sections:
       | | Correct | Wrong |
       |---|---|---|
       | **Supported by the passages** | Good | The *source* is wrong or old |
-      | **Not supported** | Luck: the model remembered it | Invented |
+      | **Not supported** | Luck: the model remembered it | Invented or misread |
 
       A faithfulness score alone gives the HR answer from the start of this lesson full marks. The policy did say 20 weeks. A correctness score alone misses the lucky answer, which will fail
       as soon as the fact changes.
@@ -178,7 +179,7 @@ games:
   - id: five-traces
     type: trace
     title: Read five traces
-    level: 5
+    level: 4
     prompt: "The first stage returns 150 candidates and the reranker keeps 10. For each question you ran the checks. Name the cause."
     setup: |
       ```text
@@ -195,9 +196,9 @@ games:
       - { q: "What is the cause for Q2?", a: ["Rival passage"], options: ["Search miss", "Rival passage", "Model misreads the evidence", "Content gap"], why: "Right alone and wrong in company. The citation names the rival: a 2022 file. Filter by version." }
       - { q: "Q3 is wrong even with the right passage alone. What is the best repair?", a: ["Let code add the amounts"], options: ["Let code add the amounts", "Add keyword search", "Send more passages", "Rerank with a stronger model"], why: "The evidence was perfect, so search is not the problem. Adding 38 numbers is a job for code." }
       - { q: "Q4 has two faults. One is the missing document. What is the other?", a: ["It did not decline"], options: ["It did not decline", "The chunks are too large", "The reranker dropped it", "The question was ambiguous"], why: "Even with a content gap, the correct behaviour is to say that the documents do not cover this." }
-      - { q: "Q5 is right. What should you write next to it?", a: ["Correct without evidence"], options: ["Correct without evidence", "Pass, nothing to do", "Rival passage", "Assembly loss"], why: "The passage was never sent, so the model answered from memory. When the fact changes, this answer will be wrong, and your score counts it as a success of retrieval." }
+      - { q: "Q5 is right. What should you write next to it?", a: ["Correct without evidence"], options: ["Correct without evidence", "Pass, nothing to do", "Rival passage", "Assembly loss"], why: "The passage was never sent, so the model answered from memory or from a passage that nobody marked as evidence. A closed-book run tells you which. If it was memory, the answer will be wrong when the fact changes, and your score counts it as a success of retrieval." }
       - { q: "You increase the candidates from 150 to 300. How many of these five get a new passage in the prompt that they needed?", a: ["0"], options: ["0", "1", "2", "3"], why: "Q1 needs 412 and Q5 needs 611. Q4 has no passage at all. Measure the ranks before you pay for a bigger number." }
-    why: "Four cheap checks give five different repairs. \"Improve the prompt\" helps with at most one of them."
+    why: "Four cheap checks give five different repairs. \"Improve the prompt\" is the main repair for only one of them, Q4."
   - id: first-loss
     type: code
     title: Count where the evidence is lost
@@ -323,7 +324,7 @@ games:
     title: Two settings, one Monday launch
     level: 5
     prompt: |
-      You tested 1,000 real support questions. A wrong answer costs the client about $60. A declined question goes to a person and costs $4.
+      You tested two settings on 1,000 real support questions. A wrong answer costs the client about $60. A declined question goes to a person and costs $4.
 
       | Setting | Right | Wrong | Declined |
       |---|---|---|---|
@@ -335,7 +336,7 @@ games:
       - { t: "Careful, because the total cost of its errors and handovers is the lowest of the three", ok: true, why: "`40 × $60 + 260 × $4 = $3,440`. Bold costs `200 × $60 = $12,000`. People for everything cost $4,000." }
       - { t: "Bold, because it answers 800 of 1,000 correctly, and no other setting reaches that", why: "It has the most right answers and by far the highest cost: $12,000 for each 1,000 questions, against $3,440." }
       - { t: "People for everything, because a rate of 40 wrong answers in 1,000 is still too high to launch", why: "It costs $4,000, more than Careful at $3,440. This comparison also gives people a perfect record, which is generous to them." }
-      - { t: "Careful, but stricter still, so that the number of wrong answers falls to zero before launch", why: "Each question that you decline costs $4, including right ones. At zero answers you are back at $4,000. The aim is the lowest cost, not zero errors." }
+      - { t: "Careful, but made stricter first, because wrong answers cost so much that zero must be cheapest", why: "Not shown by the data. Reaching zero also declines right answers, at $4 each, and it beats $3,440 only if fewer than 860 questions are declined. Nobody has measured such a setting. Test it next, but do not launch it unmeasured." }
     why: "Accuracy says Bold, fear says people, and the costs say Careful. The margin over people is only $560, so state it honestly: the launch is worth it if the $60 estimate is right. Above about $74 per wrong answer, people are cheaper."
   - id: parental-leave
     type: sim
@@ -360,7 +361,7 @@ games:
           - { t: "Say that the first repair was a guess, and open the trace", to: s2, fx: { known: 30, trust: 5 }, say: "\"Thank you for saying so,\" she answers. \"What did it read?\"" }
           - { t: "Make the assistant refuse all questions about leave", to: refuse, fx: { trust: -25 }, say: "No wrong answers about leave now, and no right ones." }
       s2:
-        text: "The prompt held two passages: \"20 weeks\" from the 2022 policy at rank 1, and \"16 weeks\" from the 2025 policy at rank 4. Both are marked as current. How do you test your theory?"
+        text: "The prompt held 10 passages, and two of them disagree: \"20 weeks\" from the 2022 policy at rank 1, and \"16 weeks\" from the 2025 policy at rank 4. Both are marked as current. How do you test your theory?"
         choices:
           - { t: "Remove only the 2022 passage and run the question ten times", to: s3, fx: { known: 35 }, say: "\"16 weeks\", ten times out of ten. The old version was the rival." }
           - { t: "Send 40 passages instead of 10, so that the new policy has more weight", to: s2b, fx: { known: 5, trust: -5 }, say: "More passages bring more old versions." }

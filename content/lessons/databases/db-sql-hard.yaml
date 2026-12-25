@@ -142,7 +142,7 @@ real:
     GitLab groups contain subgroups, and permission checks need all ancestors or descendants. The first version walked the tree with recursive
     CTEs. GitLab's developer documentation describes the replacement: each namespace has a `traversal_ids` array with every id from the root down
     to itself. All descendants of `[1, 2, 3]` have arrays that begin with `1, 2, 3`, so one ordinary condition finds them. The cost is keeping the
-    arrays correct when a group moves, and GitLab's plan listed that as a risk. It trades cheaper reads for more expensive moves.
+    arrays correct when a group moves, because every descendant must be updated. It trades cheaper reads for more expensive moves.
 numbers:
   - { n: "RANGE … CURRENT ROW", what: the default frame when a window has ORDER BY. It includes ties }
   - { n: "date − row_number", what: constant inside an island of consecutive days }
@@ -223,8 +223,8 @@ games:
       A parts list must not contain cycles, so also enforce that when it is written, or add a `CYCLE` clause.
     why: |
       Both arms produce the same row, `(motor, 1)`. `UNION` treats the second as a duplicate and drops it, so everything below the right arm is lost.
-      Developers often choose `UNION` as protection against infinite loops. Here it silently changes the arithmetic. The fault stays hidden while the two arms use different motors
-      or different quantities.
+      Developers often choose `UNION` as protection against infinite loops. Here it silently changes the arithmetic. The fault stays hidden while the two routes give different rows, for example
+      when one arm needs one motor and the other needs two.
     hint: "Follow the row for the motor through the left arm, and then through the right arm. Are the two rows different?"
   - id: null-count
     type: output
@@ -282,7 +282,7 @@ games:
     title: Latest reading per device, at scale
     level: 5
     prompt: |
-      `readings` has 2 billion rows from 5,000 devices, with an index on `(device_id, ts DESC)`. `devices` lists all 5,000. About 300 devices have been silent for
+      `readings` has 2 billion rows from 5,000 devices, with an index on `(device_id, ts DESC)` that is cached in memory. `devices` lists all 5,000. About 300 devices have been silent for
       months. A dashboard needs the latest reading of **every** device in under 100 ms, always fresh. Which query do you choose in PostgreSQL?
     options:
       - { t: "devices CROSS JOIN LATERAL (readings of that device, ORDER BY ts DESC LIMIT 1)", ok: true, why: "It makes 5,000 index seeks, one for each device. Silent devices cost the same as active ones." }

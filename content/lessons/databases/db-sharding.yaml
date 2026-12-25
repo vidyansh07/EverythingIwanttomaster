@@ -100,8 +100,8 @@ sections:
       2. Copy the rows as of that position. Build indexes after the bulk load, since that is much faster.
       3. Replay changes until lag is under a second.
       4. Compare. Recheck each difference after a moment, because some are only lag.
-      5. Pause writes, **fence** the old copy, drain the last changes, change the map, resume.
-      6. Replicate backwards, new to old, so that you can return without losing writes.
+      5. Pause writes, **fence** the old copy, and drain the last changes.
+      6. Start replicating backwards, new to old, so that you can return without losing writes. Then change the map and resume.
 
       Why fence? Some router somewhere has an old map in memory. If the old node still accepts its writes, they vanish. The old node must reject them, so that the router refreshes its map and retries.
     reveal:
@@ -123,7 +123,7 @@ numbers:
 say: |
   "I shard only when writes or data size outgrow one machine, because I lose cross-shard joins and transactions. I choose the key from the busiest query and check the largest tenant, not the average. For a SaaS product that is usually the tenant id,
   so a tenant's joins and transactions stay on one shard, with an exception for giants. I hash into a few hundred logical shards and map those to nodes, so growth moves whole logical shards. To move one live, I start change capture, copy, replay, and compare.
-  Then I pause writes for seconds, fence the old copy, drain, switch the map, and replicate backwards so that I can roll back. If one key is hot, more shards will not help, so I split or cache that key."
+  Then I pause writes for seconds, fence the old copy, drain, start replicating backwards so that I can roll back, and switch the map. If one key is hot, more shards will not help, so I split or cache that key."
 traps:
   - "Proposing shards for a read bottleneck. The interviewer wants to hear replicas and caching first."
   - "Choosing a key by even spread alone. A random key spreads perfectly and turns every query into a fan-out."
@@ -195,7 +195,7 @@ games:
           """, row)
 
       def copy_range(old, new, lo, hi):
-          rows = old.query("SELECT id, body, deleted, version FROM docs WHERE id >= %s AND id < %s", (lo, hi))
+          rows = old.query("SELECT id, body, deleted, version FROM docs WHERE id >= %s AND id < %s ORDER BY id", (lo, hi))
           for batch in chunks(rows, 500):
               new.executemany("""
                   INSERT INTO docs (id, body, deleted, version) VALUES (%s, %s, %s, %s)
@@ -220,7 +220,7 @@ games:
     type: order
     title: Move a shard without losing a write
     level: 4
-    prompt: "Put the steps in the order that loses no write and still lets you go back afterwards."
+    prompt: "Put the steps in the order that loses no write and still lets you go back afterwards. The two directions of replication must never overlap, or a change could travel in a circle."
     items:
       - "Record the source's log position and start capturing every change from there"
       - "Copy the existing rows from a snapshot taken at that position"
@@ -228,7 +228,7 @@ games:
       - "Compare both copies, and recheck differences after a moment to rule out lag"
       - "Make the source reject writes for this shard"
       - "Wait until the target has applied the source's final log position"
-      - "Start replicating from the target back to the source"
+      - "Now that the target is level, start replicating from it back to the source"
       - "Point the shard map at the target and let writes continue"
       - "After a quiet week, stop the reverse stream and delete the old rows"
     why: |
@@ -269,11 +269,11 @@ games:
       s3:
         text: "The next night, every recheck is clean. You pause writes. The target is 40 seconds behind and the gap is **not** shrinking. The pause was announced as 30 seconds."
         choices:
-          - { t: "Resume writes on the old node, then look for what blocks the stream", to: s4, fx: { data: 10, trust: 5 }, say: "Users saw a short delay. You find a nightly export that holds a long transaction on the target. The apply process was waiting for its lock." }
+          - { t: "Resume writes on the old node, then look for what blocks the stream", to: s4, fx: { data: 10, trust: 5 }, say: "Users saw a short delay. You find a clean-up job on the target that has updated thousands of these rows in one open transaction. The apply process is waiting for its row locks." }
           - { t: "Switch now, and let the last 40 seconds arrive on the new node afterwards", to: lost, fx: { data: -50, trust: -30 }, say: "New edits arrive first. Then the old changes land on top of them or are refused as conflicts." }
-          - { t: "Keep writes paused until it has drained, since the hard part is done", to: long, fx: { trust: -30 }, say: "The export finishes after 26 minutes. No data is lost, but nobody could save for 26 minutes." }
+          - { t: "Keep writes paused until it has drained, since the hard part is done", to: long, fx: { trust: -30 }, say: "The clean-up job finishes after 26 minutes. No data is lost, but nobody could save for 26 minutes." }
       s4:
-        text: "You stop the export. Lag falls to 0.2 seconds. You pause, drain, switch and resume in 4 seconds. The manager is pleased and asks to delete the old copy tonight, to save cost."
+        text: "You stop the clean-up job. Lag falls to 0.2 seconds. You pause, drain, switch and resume in 4 seconds. The manager is pleased and asks to delete the old copy tonight, to save cost."
         choices:
           - { t: "Suggest keeping it for one week with reverse replication on, and name the cost", to: win, fx: { data: 10, trust: 15 }, say: "\"It costs one more week of one server. It means that any surprise is a four-second return and not a restore.\" He writes down the date." }
           - { t: "Agree, because the comparison was clean and the switch went well", to: noway, fx: { data: -20 }, say: "Two days later a monthly query times out on the new node. You have no quick way back." }
@@ -287,7 +287,7 @@ games:
   - id: fewest-moves
     type: code
     title: Rebalance with the fewest moves
-    level: 4
+    level: 3
     prompt: |
       Each node holds a number of equal-sized logical shards. Some nodes are **draining** and must end with zero. All other nodes, including new empty ones, must end balanced: their
       counts may differ by **at most 1**.

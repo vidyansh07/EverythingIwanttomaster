@@ -1,0 +1,197 @@
+id: fde-bank-fraud
+title: "FDE case: the bank that wants AI to stop scams"
+round: fde-case
+level: 5
+minutes: 60
+brief: |
+  The interviewer plays the head of fraud at a large bank in the United Kingdom with fifteen million customers. The bank is made up for this round. Its problem is **authorised push payment (APP) scams**: a criminal convinces a customer to send the money, so the password, the phone and the customer are all real.
+
+  Under UK rules, the bank must refund most of these victims, up to £85,000 per claim. The cost is split equally between the bank that sent the money and the one that received it.
+
+  You are the forward deployed engineer. The payment system runs on a mainframe. You have six months. Numbers are given when you ask for them.
+interviewer: "Plays the head of fraud, a former police detective. Sharp and impatient, and knows criminals better than statistics. Gives you numbers only when you ask."
+stages:
+  - minutes: 8
+    ask: |
+      "We are losing to scammers. We have rules, and the criminals learn them in a week. My chief executive has read about AI agents. She wants an agent that watches every payment in real time and blocks the scams. I have budget and I have your attention for an hour. Where do we begin?"
+    nudges:
+      - "A scam is a scam. Why do you need to know which type?"
+      - "What do you want to know about my rules?"
+      - "Why not simply block more?"
+    listen:
+      - Asks for scam types, volumes and losses, and asks which types hurt customers most
+      - Asks how the bank learns that a payment was a scam, and how long that takes
+      - Asks what happens today between an alert and a decision, and how many alerts the team can handle
+      - Asks what a wrong block costs the customer and the bank
+      - Separates the goal, which is less money lost, from the requested "agent"
+      - Asks who can approve a new control, such as model risk, legal and payments operations
+    strong: |
+      "Let us begin with one real case. Take last week's worst one. When did the customer first talk to the criminal, when did they pay, what did your rules see, and when did you find out? That story will show me where we had a chance to stop it.
+
+      Then I need four numbers. How many payments leave each day, and how many turn out to be scams? How many does your team stop now? How many alerts can they really work through in a day? And how long does it take until a victim reports it? The last one matters, because a model learns from old cases. If reports arrive after three weeks, the newest three weeks look safer than they were.
+
+      I would also like to split the scams by type. A purchase scam for 80 pounds and a false investment for 40,000 need different answers. For the first, a clear warning may be enough. For the second, someone must talk to the customer, because the criminal has told them to lie to you.
+
+      One word about the agent. You need a decision in a fraction of a second, for every payment, that you can explain to a customer and to a regulator. That is a job for a scoring model and clear rules. A language model could help your investigators afterwards. I would not put it in front of the money. Can you give me the four numbers?"
+    redflags:
+      - Agrees to an agent that blocks payments on its own
+      - Never asks how labels are created or how late they arrive
+      - Treats a wrongly blocked payment as free
+  - minutes: 10
+    ask: |
+      "Here are your numbers. Two million outgoing payments a day. About 200 of them are scams, including those we stop. Our rules stop 45. My team can properly handle 800 alerts a day. Another vendor was here last month. They promise 80 percent of scams caught with a false alarm rate of only half a percent. That sounds excellent. Should I buy it?"
+    nudges:
+      - "Half a percent is almost nothing, is it not?"
+      - "So what should I ask that vendor?"
+      - "What result would be good, with my team of today?"
+    listen:
+      - Calculates about 10,000 false alarms a day against 160 real scams
+      - Gives the precision, about 1.6 percent, or roughly one real case in 63 alerts
+      - Compares about 10,160 alerts with the capacity of 800
+      - Changes the question to how many scams are caught within 800 alerts
+      - Proposes to measure by money and by scam type as well as by count
+      - Suggests lighter actions for medium scores, so that not every alert needs a person
+    strong: |
+      "Let us put their numbers into your day. Eighty percent of 200 is 160 scams caught. Good. Now the false alarms. Half a percent of two million is 10,000. So your team would get about 10,160 alerts and could handle 800. And only one alert in about 63 would be real. After a week, nobody would read them carefully.
+
+      The number is not dishonest. It is the wrong number for a rare event. When one payment in 10,000 is bad, a tiny false alarm rate is still a flood.
+
+      So I would ask every vendor, and us, one question: if you may send only 800 alerts, how many scams are in them? Suppose one in ten alerts is real. Then 800 alerts contain 80 scams, against the 45 that you stop now. That sounds modest, and it would be a large improvement. It needs a false alarm rate of about 0.04 percent, more than ten times stricter than their offer.
+
+      I would also rank by money at risk, because 80 cases of 50 pounds are not 80 cases of 20,000.
+
+      And not each alert needs a person. A medium score can bring a specific question in the app: 'Did someone tell you to move this money to keep it safe?' A high score holds the payment, and a person calls. So 800 is the limit for calls, not for protection. Can I test this on your last six months of payments?"
+    redflags:
+      - Is impressed by 80 percent and half a percent
+      - Uses accuracy as the measure when 99.99 percent of payments are honest
+      - Suggests that the bank should simply hire more people for 10,000 alerts
+  - minutes: 14
+    ask: |
+      "All right. Design it. The payment hub is on the mainframe. It gives an outside check 300 milliseconds, and then it must answer. If you break payments, I lose my job before you do. Show me what happens from the moment the customer presses Send."
+    nudges:
+      - "Your service does not answer in 300 milliseconds. Does the payment go or stop?"
+      - "Where do you get 'how often has this customer paid this person' in time?"
+      - "The customer is on the phone with the criminal. What does your warning say?"
+      - "Where, if anywhere, is a language model?"
+    listen:
+      - Separates the fast path, which scores in milliseconds, from the slow path, where people investigate
+      - Prepares customer and payee history in advance from a stream of events, and reads it with one quick lookup
+      - Decides with the client what happens on a timeout, and falls back to the existing rules
+      - Has several actions, such as allow, specific warning, hold and call, with thresholds owned by the bank
+      - Saves the score, inputs, versions and reasons for each decision, exactly as they were at that moment
+      - Runs in shadow mode first, and then on a small share, with a quick switch to turn it off
+      - Uses a language model only for the investigator's summary, if at all
+    strong: |
+      "The customer presses Send. The hub calls our scoring service over a private connection and waits at most 300 milliseconds. I give us 100, so there is room for the network.
+
+      We cannot calculate six months of history in that time. So each payment and login also goes into a stream, and a job keeps small counters ready: has this customer ever paid this account, is the amount normal for them, how many of our customers paid this account for the first time today, was the phone on a call? One lookup, then a gradient-boosted tree model, which is fast and can give the main reasons for each score. Your rules also run. They catch what we already know.
+
+      There are four results. Allow. Warn, with a question about the specific scam. Hold, and a person calls. Or refuse, which only a person may do. You own the thresholds, in a table with a history of changes.
+
+      If we are late, the hub uses your existing rules alone. So on a bad day you have today's protection, not zero, and payments continue. I would test that by switching our service off in the first week.
+
+      Each decision is saved with its inputs, the model version and the top reasons. We need it for complaints and for training. When an investigator opens a held case, a language model can summarise the history, with links to the records. It never sees the fast path.
+
+      Four weeks in shadow: we score and do nothing. Then 5 percent."
+    redflags:
+      - Calls a language model in the payment path
+      - Has no answer for a timeout, or lets the new service stop all payments
+      - Calculates history from the main database for each payment
+      - Goes live for all customers in one step
+  - minutes: 10
+    ask: |
+      "You trained the first model on six months of history. Your colleague sends me the result, and it is almost perfect. In the 800 highest scores a day it finds 180 of the 200 scams. I want to turn it on for everyone on Monday. My chief executive has already heard. You look at the list of inputs, and the strongest one is called payee risk flag. What do you do?"
+    nudges:
+      - "Why are you not happy? You are the one who built it."
+      - "Who writes that flag, and when?"
+      - "After you remove it, the model finds 74. What do you tell my chief executive?"
+      - "What about the payments that my rules stopped? Were they scams?"
+    listen:
+      - Suspects that information from after the scam has leaked into the training data
+      - Checks when the flag was set and compares it with the time of the payment
+      - Explains that the model must see only what was known at the moment of payment, and rebuilds history that way
+      - Tests on a later time period, and gives recent scams enough time to be reported
+      - Notes that stopped payments have uncertain labels, so the past rules shape the data
+      - Tells the client quickly, gives the lower number, and moves the Monday launch
+    strong: |
+      "I stop Monday. When a hard problem looks solved in the first month, I look for the mistake, and I think I see it. Who sets the payee risk flag? If your investigators set it after a victim calls, our model has read the answer. In the history, the account is flagged. On the day of the payment, it was not.
+
+      I can prove it this afternoon. I take 100 scams and compare the time of the flag with the time of the payment. If the flag is mostly later, it is a leak. Then I must check every input in the same way, because a table that is overwritten each night always shows today's truth, not the truth of that day. We rebuild the history as it was at each payment, train on the first four months, and test on a later one that is old enough for victims to have reported.
+
+      There is a second, quieter problem. The payments that your rules stopped are marked as scams, but some of those customers were honest. I would have your team review a sample.
+
+      If the honest result is 74 instead of 180, I will call your chief executive with you today. I would say: 'The first result was wrong, and we found it before a customer did. The new one finds 74 with the same team, against 45 today. We will confirm it in four weeks of shadow running, before it touches a payment.'"
+    redflags:
+      - Celebrates the result and agrees to Monday
+      - Removes the flag, but does not check the other inputs or how the table is stored
+      - Splits the data at random and not by time
+      - Leaves the client to discover the lower number later
+  - minutes: 8
+    ask: |
+      "Two months later. The system is live for 20 percent of customers. A young couple wanted to send 40,000 pounds to their solicitor on a Friday, to complete the purchase of their home. Your model held it. My team called back three hours later. They missed the completion, and a newspaper is calling. My chief executive asks: 'Did your machine do this?' You are in the room."
+    nudges:
+      - "Yes or no, please. Did the machine do it?"
+      - "Will you raise the threshold today, so that it cannot happen again?"
+      - "But first payments of that size to a new account are exactly what criminals want, are they not?"
+    listen:
+      - Answers directly that the system held the payment, and that the delay in the call made it harmful
+      - Puts the couple first, with a call, help with their costs and a named contact
+      - Reads the saved record of the decision before explaining the cause
+      - Does not change the threshold for everyone because of one case, and gives the reason
+      - Fixes the process, for example with a time limit on holds and priority for urgent, high-value payments
+      - Adds wrong holds and waiting time to the dashboard, next to scams stopped
+    strong: |
+      "Yes. Our system held the payment, and then we took three hours to call. Both are our responsibility.
+
+      First, the couple. Someone senior should call them in the next hour, release the payment if it is confirmed, and ask what the delay has cost them. The newspaper gets a short and true answer after that, not before.
+
+      Then the cause. I have the record of the decision here: first payment to this account, very large, and none of our other customers had ever paid that account. The painful part is that a fake solicitor's account looks exactly like this. So I would not raise the threshold today. If we do, the next couple may lose 40,000 pounds to a criminal, and that call is worse.
+
+      The hold was defensible. The three hours were not. If we stop a payment, the clock is ours. I propose this for Monday: a held payment above 10,000 pounds goes to the top of the queue, and we call within 15 minutes. Until we can do that, we hold only as many as we can call in time. The app says at once that the payment is on hold, why, and how to reach us.
+
+      I also want to look at all large holds from the last month. How many were honest, and how long did they wait? If this is the fifth case, my view changes. From today, that number stands on the same page as the scams we stop, so that we always see both."
+    redflags:
+      - Says that the model only gives a score and that people decide
+      - Turns the system off, or loosens it for everyone, before looking at any data
+      - Explains the statistics before mentioning the couple
+  - minutes: 10
+    ask: |
+      "Last part. My finance director wants the value. Suppose that the full system stops 80 scams a day and the old rules stopped 45. The average scam payment is 2,000 pounds. He has written '25 million pounds saved per year' on a slide. Is he right? And tell me how my team keeps this working after you go, because the criminals will change on the day you leave."
+    nudges:
+      - "35 times 2,000 times 365. What is wrong with that?"
+      - "Is money saved for the customer the same as money saved for the bank?"
+      - "How would you prove it, if you cannot leave some customers without protection?"
+      - "How will my team notice that the model is getting worse?"
+    listen:
+      - Confirms the arithmetic, about £25.6 million, and names it as payments stopped and not as savings
+      - Applies the equal split of refunds, so that the bank's own share is at most about half
+      - Reduces it for customers who pay the criminal later in another way, and subtracts the running cost
+      - Proposes a fair test, such as a staged rollout by groups with random order, with the old rules always on
+      - Gives the bank's team the ownership of thresholds, retraining and a weekly review of missed scams
+      - Knows that reports arrive late, so the team also watches signals that move sooner
+    strong: |
+      "The arithmetic is right. 35 more scams, times 2,000, times 365, is about 25.6 million pounds. The word 'saved' is wrong.
+
+      That is money that did not leave on the first attempt. Some customers will pay the same criminal the next day, by card or from another bank. We can follow the 35 cases for 30 days and count. Say 40 percent still lose the money. Then about 15 million is really protected, for customers. The bank refunds only half of a covered claim, because the receiving bank pays the other half. So the bank's own saving is below 8 million, before our costs. I would show him both lines: customers protected, and bank costs avoided.
+
+      To prove it, we use the rollout. Customer groups move to the new system in a random order, and nobody loses the old rules. For some weeks we can compare groups fairly.
+
+      Now your team. Each Monday, two investigators take ten scams that we missed and ask why. That becomes a rule this week, and an input for the model later. They own the thresholds. A new model must beat the old one in shadow before it goes live, and your model risk group signs.
+
+      Reports arrive weeks late, so watch earlier signs: the share of alerts that are real, a change in the scores, new accounts receiving many first payments. In my last month, your team trains and releases one version without me. That is the exam, and I hope to be bored."
+    redflags:
+      - Accepts £25 million as savings for the bank
+      - Suggests leaving a group of customers with no fraud protection as a comparison
+      - Plans to retrain once a year, or automatically with no check
+debrief: |
+  The theme of this round is **rare events and late truth.** One payment in 10,000 is a scam, and you learn about it weeks later. Almost every mistake here comes from forgetting one of these two facts.
+
+  Learn the calculation in stage 2 until you can say it without paper: `0.5% × 2,000,000 = 10,000` false alarms, `80% × 200 = 160` real ones, so `160 ÷ 10,160 ≈ 1.6%` of alerts are real. Then give the better question: *how many scams are in the 800 alerts we can handle?*
+
+  In stage 4, the word to use is **leakage**: the training data contains something that was not known at the moment of the decision. Strong candidates are suspicious before the interviewer tells them. In stage 5, watch the order: people, honest answer, evidence, process.
+
+  Facts worth knowing, as of December 2026. The refund rules began on 7 October 2024, cover Faster Payments and CHAPS transfers inside the UK, and have a limit of £85,000 per claim. The bank may deduct up to £100 from most claims. Since 30 October 2024, UK law also lets a bank delay a payment by up to four business days in total, but only with *reasonable grounds* to suspect fraud. Whether a model score is enough for that is a question for the bank's lawyers. Saying so is better than guessing.
+
+  The scam count in this case is high on purpose, to keep the arithmetic easy. 200 a day is 73,000 a year. The trade body UK Finance counted about 248,000 cases for the whole country in 2025.
+
+  To practise again, move the case to the bank that *receives* the money. Now you look for customers whose accounts are used by criminals. What data do you have, and what does a wrong decision cost?

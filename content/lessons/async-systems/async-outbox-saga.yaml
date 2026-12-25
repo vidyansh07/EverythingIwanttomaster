@@ -33,7 +33,7 @@ diagram:
     - { id: app, label: Order service, x: 0, y: 1, kind: service }
     - { id: orders, label: orders table, x: 1, y: 0, kind: store }
     - { id: outbox, label: outbox table, x: 1, y: 2, kind: store }
-    - { id: wal, label: Write-ahead log, sub: commit order, x: 2, y: 1, kind: store }
+    - { id: wal, label: Write-ahead log, sub: decoded in commit order, x: 2, y: 1, kind: store }
     - { id: relay, label: CDC connector, sub: saves its position, x: 3, y: 1, kind: compute }
     - { id: kafka, label: Kafka topic, sub: key = order id, x: 4, y: 1, kind: queue }
     - { id: ship, label: Shipping service, x: 4, y: 2, kind: service }
@@ -49,8 +49,8 @@ diagram:
     - { from: ship, to: inbox, label: seen before? }
   steps:
     - { focus: [app, orders, outbox], say: "The service writes the order **and** the event row in one local transaction. Both exist, or neither does." }
-    - { focus: [orders, outbox, wal], say: "PostgreSQL puts both changes in its write-ahead log. Only committed work comes out, in commit order." }
-    - { focus: [wal, relay], say: "Change data capture (CDC) reads that log. It never queries the table, so it adds little load." }
+    - { focus: [orders, outbox, wal], say: "PostgreSQL puts both changes in its write-ahead log. Logical decoding hands out only committed work, in commit order." }
+    - { focus: [wal, relay], say: "Change data capture (CDC) reads that log. After one first snapshot it does not query the table, so it adds little load." }
     - { focus: [relay, kafka], say: "The connector publishes, then saves its position. A crash between the two means it publishes again. That is a **duplicate**, not a loss." }
     - { focus: [kafka, ship, inbox], say: "The consumer stores the event id in the same transaction as its own work. A repeated id is skipped." }
 sections:
@@ -134,16 +134,16 @@ sections:
       One more trap: a *cancel* can arrive before the action it cancels, because the first message was delayed. Record the
       cancel, and refuse the action when it finally turns up. Otherwise you hold a room that nobody will ever release.
 real:
-  name: Shopify's change capture from 100+ MySQL shards
+  name: Shopify's change capture from sharded MySQL
   md: |
-    Shopify's core ran on more than 100 MySQL shards. An older tool copied data out with batch queries. In a
+    Shopify's core application stores its data in many MySQL shards. An older tool copied data out with batch queries. In a
     2021 engineering post, the team describes moving to log-based CDC, with one Debezium connector for each shard writing to
-    Kafka. They report a p99 delay under 10 seconds from the MySQL insert to the record being available in Kafka.
+    Kafka: about 150 connectors on 12 Kubernetes pods. They report a p99 delay under 10 seconds from the MySQL insert to the record being available in Kafka.
 
     Why does reading the log matter? A periodic query sees only the latest state. If a row changes three times between two
     queries, two changes vanish, and a deleted row simply stops appearing. The log contains every change.
 numbers:
-  - { n: "100+", what: "MySQL shards, one Debezium connector each, in Shopify's 2021 post" }
+  - { n: "~150", what: "Debezium connectors, one for each MySQL shard, in Shopify's 2021 post" }
   - { n: "< 10 s", what: "p99 from MySQL insert to Kafka, in the same post" }
   - { n: "-1", what: "PostgreSQL's default for max_slot_wal_keep_size: a dead slot may keep the log without limit" }
 say: |
@@ -215,7 +215,7 @@ games:
       WHERE published_at IS NULL ORDER BY id LIMIT 500;
       ```
       After `flush()`, set `published_at` for exactly those ids. A partial index on `published_at IS NULL` keeps it fast.
-      Log-based CDC avoids the problem, because the log is in commit order.
+      Log-based CDC avoids the problem, because logical decoding hands over transactions in commit order.
     why: |
       The sequence gives out ids at insert time. A transaction takes id 90 and then waits on a lock. Another takes 91 and
       commits. The relay reads 91 and saves cursor 91. When 90 commits, `id > 91` never matches it.
@@ -231,6 +231,7 @@ games:
       `steps` is a list of `[name, kind]` in order. `kind` is `"comp"` (can be undone), `"pivot"` or `"retry"` (after the pivot).
       `log` is a list of `[name, event]`, oldest first. Events are `start`, `ok`, `fail` (a definite refusal, no effect),
       `timeout` (the result is unknown), `undo-start` and `undone`. Every action is idempotent.
+      An undo is never refused: it logs only `undo-start`, `timeout` or `undone`.
 
       Return `"do:<name>"`, `"undo:<name>"`, `"done"` or `"aborted"`.
 
@@ -300,7 +301,7 @@ games:
       Put the steps in the order that keeps the cost of a failure lowest. Facts:
 
       - Every step needs the booking id. The card is authorised for the price that the seat hold returns.
-      - The seat hold and the card authorisation are free to undo. Cancelling the hotel costs 10 euros.
+      - The seat hold and the card authorisation are free to undo. The hotel may be full, and cancelling a room costs 10 euros.
       - The airline may refuse to sell the ticket. Once sold, it cannot be refunded.
       - Capturing a valid authorisation can be retried until it works, but refunding a captured payment costs 3 percent.
       - The email contains the capture receipt.
@@ -312,7 +313,7 @@ games:
       - "Buy the non-refundable ticket"
       - "Capture the authorised payment"
       - "Email the itinerary and receipt"
-    why: "Free-to-undo steps come first, then the 10 euro one, then the pivot. After the ticket is bought, only steps that can be retried until they succeed remain. The tempting mistake is to capture before buying the ticket, \"to be sure of the money\". The authorisation already gives you that, and a refused ticket would then cost a refund fee."
+    why: "Free-to-undo steps come first, then the 10 euro one, then the pivot. The hotel comes before the ticket, because a full hotel after the ticket is bought would waste the ticket. After the ticket is bought, only steps that can be retried until they succeed remain. The tempting mistake is to capture before buying the ticket, \"to be sure of the money\". The authorisation already gives you that, and a refused ticket would then cost a refund fee."
   - id: cancel-in-the-middle
     type: choice
     title: The cancelled order that keeps the credit

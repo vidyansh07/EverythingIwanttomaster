@@ -57,6 +57,10 @@ sections:
          `zlib`, and `hashlib` on larger inputs.
       2. **It is asked to.** When another thread is waiting, the running thread is asked to release the lock after 5 ms by default.
 
+      The lock really belongs to an *interpreter*, and a process normally has one. Python 3.14 added `concurrent.interpreters` and
+      `InterpreterPoolExecutor`, which run several interpreters, each with its own GIL, in one process. Many C extensions do not support this yet, so
+      processes are still the usual choice.
+
       The GIL does **not** make your code thread-safe. `counter += 1` is a read, an add and a write, and a switch may happen in between. It only
       keeps the interpreter from corrupting itself.
 
@@ -114,7 +118,7 @@ real:
   name: Instagram turns off the garbage collector
   md: |
     Instagram ran Django with a master process that loads the code and then forks workers. Forked processes share memory pages until one of them writes to a
-    page, which is then copied (*copy-on-write*). In CPython, even **reading** an object changes its reference count, and that is a write.
+    page, which is then copied (*copy-on-write*). In CPython, even **reading** an object usually changes its reference count, and that is a write.
 
     In 2017 the team found that a big part of the copying came from the cyclic garbage collector, because it writes to the header of every object that it tracks. They
     disabled it with `gc.set_threshold(0)`, since a library was turning collection back on after `gc.disable()`. They reported about 10 percent better
@@ -142,7 +146,7 @@ cards:
   - { q: "Where does FastAPI run `def` and `async def` endpoints?", a: "`def` in a thread pool (40 by default), `async def` on the event loop." }
   - { q: "How do you calculate the number of processes?", a: "Requests per second × CPU seconds per request, divided by target utilisation. Check memory too." }
   - { q: "What is event loop lag?", a: "How late a scheduled callback runs. High lag with modest CPU means that something blocks the loop." }
-  - { q: "Why does forked memory grow in Python although nothing is modified?", a: "Reading an object updates its reference count. That write copies the page." }
+  - { q: "Why does forked memory grow in Python although nothing is modified?", a: "Reading an object usually updates its reference count. That write copies the page." }
   - { q: "`gather` or `TaskGroup` when one task fails?", a: "TaskGroup cancels the others and waits for them. By default, gather raises and leaves the others running." }
 links:
   - { t: "Python docs: Developing with asyncio", u: "https://docs.python.org/3/library/asyncio-dev.html" }
@@ -224,7 +228,7 @@ games:
         a: ["A process pool with two workers"]
         options: ["Four threads instead of two", "A process pool with two workers", "Marking the parser as `async def`"]
         why: "Each process has its own GIL and its own core. Writing `async def` before computing code changes nothing, because it never waits."
-    why: "There are two separate problems: a **blocked loop** (moved by any thread) and **limited cores** (solved only by processes, code that releases the GIL, or a free-threaded build). Name which one you are fixing."
+    why: "There are two separate problems: a **blocked loop** (moved by any thread) and **limited cores** (solved only by more interpreters or processes, code that releases the GIL, or a free-threaded build). Name which one you are fixing."
   - id: private-semaphore
     type: bug
     title: The limit that does not limit
@@ -312,7 +316,7 @@ games:
           - { t: "Run it in `asyncio.to_thread`", to: c2, fx: { time: -10, trust: 5 }, say: "A one-line change. Small requests are quick again, but large contracts still share one core." }
           - { t: "Add `await asyncio.sleep(0)` before the call, to let others run", to: b2, fx: { time: -10 }, say: "Others run once, and then the parse blocks the loop as before." }
       b2:
-        text: "p99 has not moved. A single pause before the parse does not split the 1.5 seconds. 45 minutes may remain."
+        text: "p99 has not moved. A single pause before the parse does not split the 1.5 seconds. The demo is getting close."
         choices:
           - { t: "Move the parse off the loop, into a process pool", to: c, fx: { time: -25 }, say: "Now the loop never runs that code." }
           - { t: "Put more `sleep(0)` calls inside the parser's loops", to: late, fx: { time: -40, trust: -10 }, say: "It helps a little, slows the parser, and breaks a test that you have no time to understand." }
@@ -322,11 +326,11 @@ games:
           - { t: "Replace the thread with a process pool of 3 workers", to: c, fx: { time: -20, trust: 5 }, say: "Threads cured the freeze. Processes give you the cores." }
           - { t: "Raise the thread pool to 64", to: slow, fx: { time: -10, trust: -10 }, say: "More threads share the same GIL. Every contract now becomes slow together." }
       c:
-        text: "p99 is 1.6 seconds in a test. A 60-page contract makes memory jump, and one pool worker is killed. The pool now raises `BrokenProcessPool` for every request. It is 14:35."
+        text: "p99 is 1.6 seconds in a test. A 60-page contract makes memory jump, and one pool worker is killed. The pool now raises `BrokenProcessPool` for every request. The demo is close."
         choices:
-          - { t: "Limit upload size and parses in flight, recreate the pool when it breaks, and test again with ten large files", to: win, fx: { time: -15, trust: 15 }, say: "You bounded the work, and you know how it fails." }
-          - { t: "Raise the pool to 12 workers so that one death matters less", to: slow, fx: { time: -5, trust: -15 }, say: "Twelve parsers use twelve times the memory. The machine starts to kill processes." }
-          - { t: "Leave it. The board will not upload a file like that", to: slow, fx: { trust: -25 }, say: "The chairman uploads the largest contract that he can find." }
+          - { t: "Cap upload size and parses in flight, rebuild a broken pool, and test with ten large files", to: win, fx: { time: -15, trust: 15 }, say: "You bounded the work, and you know how it fails." }
+          - { t: "Raise the pool to 12 workers, so that one death matters less and ten contracts run together", to: slow, fx: { time: -5, trust: -15 }, say: "Twelve parsers use twelve times the memory. The machine starts to kill processes." }
+          - { t: "Restart the service now, and ask the client to avoid contracts over 50 pages today", to: slow, fx: { trust: -25 }, say: "The message does not reach the board. The chairman uploads the largest contract that he can find." }
       win: { text: "The demo runs. You tell the client the next step: a job queue, so that parsing scales separately from the API and survives a deploy.", end: win }
       slow: { text: "Part of the demo hangs. The cause was known, but the limits were not in place.", end: partial }
       late: { text: "The demo runs on the old version, and it freezes twice. You chose a project where a small move was enough.", end: fail }

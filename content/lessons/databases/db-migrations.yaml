@@ -60,6 +60,8 @@ sections:
 
       If it fails, the queue behind it empties at once, and a script retries a little later. `lock_timeout` is off by default. It limits only waiting for locks. `statement_timeout` limits the total run time, so it would also kill a long but harmless index build.
 
+      One exception: `CREATE INDEX CONCURRENTLY` waits for older transactions, and those waits count as lock waits. A short `lock_timeout` can cancel it and leave a broken index. Its waits block nobody, so switch the timeout off for that statement.
+
       Two more habits: look for long transactions before you begin, and never put a slow step in the same transaction as one that holds a strong lock, because locks are held until **commit**.
   - h: What each change really does
     md: |
@@ -67,7 +69,7 @@ sections:
 
       | Change | Effect | Safe way |
       |---|---|---|
-      | Add a column, with no default or a constant one | Catalogue only (since version 11) | Run it with `lock_timeout` |
+      | Add a column, with no default or a constant one | Catalogue only (for a default, since version 11) | Run it with `lock_timeout` |
       | Add a column with `gen_random_uuid()` as default | **Rewrites the table** | Add it empty, set the default, backfill |
       | `CREATE INDEX` | Blocks writes during the whole build | `CREATE INDEX CONCURRENTLY` |
       | Add a foreign key or check | Scans all rows under a lock | `NOT VALID`, then `VALIDATE CONSTRAINT` |
@@ -126,6 +128,7 @@ traps:
   - "Testing on an idle copy and calling the result proof. Nothing was competing for the lock."
   - "Shipping the migration and the code that needs it as one step, with no thought for the old pods still running."
   - "Relying on a down migration. It cannot bring back data written to a dropped column."
+  - "Leaving a short `lock_timeout` on during `CREATE INDEX CONCURRENTLY`. One old transaction can cancel the build and leave an invalid index."
   - "Starting the backfill before the application writes both columns. Rows created in between are missed."
 cards:
   - { q: "Why does a waiting ALTER TABLE block plain SELECTs?", a: "New requests also conflict with locks that are waiting ahead of them in the queue, not only with locks already held." }
@@ -173,9 +176,9 @@ games:
     steps:
       - { q: "What is B doing at 10:00:06?", a: ["Waiting for A to finish"], options: ["Waiting for A to finish", "Rewriting the table", "Already finished", "Waiting for C to finish"], why: "A's read holds `ACCESS SHARE`. B needs `ACCESS EXCLUSIVE`, which conflicts with it. B has not begun its work." }
       - { q: "What happens to C, which only reads one row?", a: ["It waits behind B"], options: ["It runs, because readers do not block readers", "It waits behind B", "It fails with a deadlock error", "It reads an older version of the row"], why: "C is compatible with A, but not with B, and B is ahead in the queue. MVCC does not help: it avoids row conflicts, not table locks." }
-      - { q: "How many **seconds** after B starts are all 100 connections stuck?", a: ["0.5", "half", "0.5 s", "0.5 seconds"], why: "200 requests a second fill 100 connections in half a second. Then requests that never touch the database wait too, if they need a connection." }
+      - { q: "How many **seconds** after B starts are all 100 connections stuck?", a: ["0.5", ".5", "1/2", "half", "half a second", "0.5 s", "0.5 seconds"], why: "200 requests a second fill 100 connections in half a second. From then on, even a request for a different table would wait, because no connection is free." }
       - { q: "Which session do you cancel to recover fastest and lose the least?", a: ["B"], options: ["A", "B", "C", "All of them"], why: "Cancelling B frees the queue at once and loses nothing, as B had not started. Cancelling A also works, but it throws away the analyst's report. Then your ALTER runs in the middle of an incident." }
-      - { q: "Replay it with `lock_timeout = '2s'` in B. For how many seconds does C wait?", a: ["1", "1 s", "1 second", "one"], why: "B starts at :05 and gives up at :07. C arrived at :06. The timeout puts a limit on the damage, which is why it should be short." }
+      - { q: "Replay it with `lock_timeout = '2s'` in B. For how many seconds does C wait?", a: ["1", "1 s", "1 sec", "1 second", "one", "one second"], why: "B starts at :05 and gives up at :07. C arrived at :06. The timeout puts a limit on the damage, which is why it should be short." }
       - { q: "B now fails every time, because reports run all morning. What is the best next step?", a: ["Retry with pauses, and run it when no long reads are active"], options: ["Raise lock_timeout to 10 minutes", "Retry with pauses, and run it when no long reads are active", "Use statement_timeout instead", "Turn off MVCC for the table"], why: "A long timeout brings back the original outage. The change needs only a few milliseconds without long readers, so look for that moment." }
     why: "Your ALTER needs milliseconds of work. The outage came from its *place in the queue*. That is why lock_timeout and retry belong in every migration."
   - id: split-a-column
@@ -235,7 +238,7 @@ games:
     level: 4
     lang: sql
     prompt: |
-      Add NOT NULL on `region` and a unique constraint on `ref`, on a busy table. It must also work on PostgreSQL 16. The first setting must limit **waiting**, but must not cancel the long check.
+      Add NOT NULL on `region` and a unique constraint on `ref`, on a busy table. It must also work on PostgreSQL 16. The first setting must limit **waiting**, but must not cancel the long check. It is switched off for the index build, whose own waits block nobody.
     text: |
       SET ___1___ = '2s';
 
@@ -245,12 +248,15 @@ games:
       ALTER TABLE orders ALTER COLUMN region SET NOT NULL;
       ALTER TABLE orders DROP CONSTRAINT region_present;
 
+      RESET ALL;   -- the build waits for old transactions
       CREATE UNIQUE INDEX ___4___ orders_ref_key ON orders (ref);
+
+      -- the first setting is switched on again here
       ALTER TABLE orders ADD CONSTRAINT orders_ref_key UNIQUE ___5___ INDEX orders_ref_key;
     blanks: [[lock_timeout], [NOT VALID, not valid], [VALIDATE, validate], [CONCURRENTLY, concurrently], [USING, using]]
     bank: [statement_timeout, DEFERRABLE, ENABLE, IF NOT EXISTS]
     why: |
-      The check is added instantly and then proved under a weak lock. `SET NOT NULL` finds the proof and skips its scan. The index is built while writes continue, and then *adopted* as a constraint, which takes a moment. From PostgreSQL 18 you can write `ADD CONSTRAINT ... NOT NULL region NOT VALID` and validate it directly.
+      The check is added instantly and then proved under a weak lock. `SET NOT NULL` finds the proof and skips its scan. The index is built while writes continue, and then *adopted* as a constraint, which takes a moment. The timeout is off during the build, because `CREATE INDEX CONCURRENTLY` waits for older transactions, and a two-second limit could cancel it and leave an invalid index. From PostgreSQL 18 you can write `ADD CONSTRAINT ... NOT NULL region NOT VALID` and validate it directly.
     hint: "Each long task is separated from its short, strongly locked part."
   - id: ids-run-out
     type: sim

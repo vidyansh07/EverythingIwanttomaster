@@ -1,0 +1,875 @@
+pattern: Graphs and trees
+items:
+  - id: router-blast-radius
+    type: code
+    title: How many sites go dark if this router fails?
+    level: 5
+    prompt: |
+      A company network has `n` routers, numbered 0 to `n − 1`. Router 0 is the only gateway to the internet. Each link `[a, b]` works in both directions. There may be several links between the same two routers.
+
+      For **every** router `v`, answer this: if only `v` fails, how many *other* routers lose their path to router 0? Do not count `v` itself, and do not count routers that have no path to router 0 today. If router 0 fails, all the other connected routers lose their path.
+
+      Return a list of `n` numbers.
+
+      Limits: up to 100,000 routers and 300,000 links. One search per failed router is about 40 billion steps. The network can be one long chain, so recursion 100,000 calls deep will crash.
+
+      **Example:** `blastRadius(5, [[0,1],[1,2],[2,3],[3,1],[3,4]])` returns `[4, 3, 0, 1, 0]`. Router 2 is on a loop, so nobody else needs it.
+    fn: blastRadius
+    starter: |
+      // n: number, links: [a, b][]
+      function blastRadius(n, links) {
+        return new Array(n).fill(0)
+      }
+    tests:
+      - {"in": [5, [[0, 1], [1, 2], [2, 3], [3, 1], [3, 4]]], "out": [4, 3, 0, 1, 0]}
+      - {"in": [4, [[0, 1], [1, 2], [2, 3]]], "out": [3, 2, 1, 0]}
+      - {"in": [4, [[0, 1], [1, 2], [2, 3], [3, 0]]], "out": [3, 0, 0, 0]}
+      - {"in": [1, []], "out": [0]}
+      - {"in": [5, [[0, 1], [2, 3], [3, 4]]], "out": [1, 0, 0, 0, 0]}
+      - {"in": [3, [[0, 1], [0, 1], [1, 2], [1, 2]]], "out": [2, 1, 0]}
+      - {"in": [6, [[0, 1], [1, 2], [2, 3], [3, 1], [1, 4], [4, 5], [5, 0]]], "out": [5, 2, 0, 0, 0, 0]}
+      - {"in": [2, []], "out": [0, 0]}
+      - {"in": [60, [[1, 0], [2, 0], [3, 0], [4, 1], [5, 4], [6, 5], [7, 4], [8, 4], [9, 7], [10, 9], [11, 9], [12, 10], [13, 10], [14, 9], [15, 11], [16, 13], [17, 16], [18, 14], [19, 14], [20, 16], [21, 17], [22, 18], [23, 20], [24, 22], [25, 23], [26, 22], [27, 25], [28, 23], [29, 28], [30, 29], [31, 26], [32, 27], [33, 32], [34, 33], [35, 34], [36, 33], [37, 36], [38, 36], [39, 35], [40, 38], [41, 39], [42, 37], [43, 38], [44, 42], [45, 42], [46, 41], [47, 44], [48, 47], [49, 44], [50, 48], [51, 47], [52, 49], [53, 52], [54, 50], [55, 50], [56, 55], [57, 52], [58, 57], [59, 55], [20, 27], [28, 35], [36, 43], [44, 51]]], "out": [59, 56, 0, 0, 55, 1, 0, 51, 0, 50, 40, 1, 0, 38, 6, 0, 37, 1, 4, 0, 34, 0, 3, 0, 0, 0, 1, 0, 2, 1, 0, 0, 0, 21, 0, 3, 20, 16, 1, 2, 0, 1, 15, 0, 13, 0, 0, 6, 5, 4, 4, 0, 3, 0, 0, 2, 0, 1, 0, 0]}
+    solution: |
+      function blastRadius(n, links) {
+        const near = Array.from({ length: n }, () => [])
+        for (const [a, b] of links) { near[a].push(b); near[b].push(a) }
+
+        const seen = new Array(n).fill(-1)               // visit number
+        const low = new Array(n).fill(0)                 // earliest router reachable from this subtree
+        const size = new Array(n).fill(1), parent = new Array(n).fill(-1), next = new Array(n).fill(0)
+        const lost = new Array(n).fill(0), stack = [0]
+        let clock = 0
+        seen[0] = low[0] = clock++
+
+        while (stack.length) {
+          const v = stack[stack.length - 1]
+          if (next[v] < near[v].length) {
+            const u = near[v][next[v]++]
+            if (seen[u] < 0) { parent[u] = v; seen[u] = low[u] = clock++; stack.push(u) }
+            else if (u !== parent[v]) low[v] = Math.min(low[v], seen[u])
+            continue
+          }
+          stack.pop()                                    // v is finished, so report to its parent
+          const p = parent[v]
+          if (p < 0) continue
+          low[p] = Math.min(low[p], low[v])
+          size[p] += size[v]
+          if (low[v] >= seen[p]) lost[p] += size[v]      // no way around p
+        }
+        return lost
+      }
+    python: |
+      def blastRadius(n, links):
+          near = [[] for _ in range(n)]
+          for a, b in links:
+              near[a].append(b)
+              near[b].append(a)
+          seen, low, size = [-1] * n, [0] * n, [1] * n
+          parent, lost = [-1] * n, [0] * n
+          todo = [iter(x) for x in near]
+          seen[0], clock, stack = 0, 1, [0]
+          while stack:
+              v = stack[-1]
+              u = next(todo[v], None)
+              if u is None:
+                  stack.pop()
+                  p = parent[v]
+                  if p >= 0:
+                      low[p] = min(low[p], low[v])
+                      size[p] += size[v]
+                      if low[v] >= seen[p]:
+                          lost[p] += size[v]
+              elif seen[u] < 0:
+                  parent[u] = v
+                  seen[u] = low[u] = clock
+                  clock += 1
+                  stack.append(u)
+              elif u != parent[v]:
+                  low[v] = min(low[v], seen[u])
+          return lost
+    hints:
+      - "Run one depth-first search from router 0. If `v` fails, only routers below `v` in the search tree can lose their path. Which of them have another way out?"
+      - "In a depth-first search of an undirected graph, every link that is not in the tree connects a router to one of its ancestors. So look for links that jump **above** `v`."
+      - "For each router, keep `low`: the earliest visit number that its subtree can reach with one such link. Compare it with the visit number of the parent."
+      - "If a child subtree cannot reach above `v`, all of it goes dark. Keep subtree sizes and add them up."
+    complexity: "O(n + links) time and memory. One search per router can pass these small tests, but not the stated limits."
+    say: |
+      "Testing each failure with its own search is too slow, so I find all critical routers in one depth-first search from the gateway. For each router I keep its visit number and the low value: the earliest router its subtree can reach with one link outside the tree.
+      When a child finishes, I compare its low value with the visit number of the parent. If the child cannot get above the parent, the parent is its only way out, so the whole child subtree goes dark, and I add its size. This is Tarjan's method for cut vertices, with subtree sizes added.
+      I use my own stack, because a chain of a hundred thousand routers would overflow the call stack. For the client I would sort the result. The top five routers are where a second link gives the most value."
+    why: "The comparison must be `low[child] >= seen[parent]`, not `>`. A child that can climb back only *to* `v` is still lost when `v` itself fails. (The test with `>` belongs to a different question: which single **links** are critical.) Subtrees that can climb above `v` survive, so you cannot simply use the size of everything below `v`."
+
+  - id: folder-permissions
+    type: code
+    title: Answer access checks in a very deep folder tree
+    level: 4
+    prompt: |
+      Folders form a tree. `parent[f]` is the parent of folder `f`, and folder 0 is the root, with parent `-1`. A parent can have a higher number than its child.
+
+      - `rules` holds `[folder, user, "allow" or "deny"]`. A rule applies to its folder and to everything below it.
+      - The **nearest** rule for the user wins, going up from the folder. If one folder has both an allow and a deny for the same user, deny wins.
+      - `isolated` lists folders that inherit **nothing** from above. Their own rules still work, and folders below them inherit from there.
+      - Without any rule that applies, access is denied.
+
+      `queries` holds `[folder, user]`. Return a list of `true` or `false`, in the order of the queries.
+
+      Limits: up to 100,000 folders, rules and queries each. The tree can be 100,000 levels deep, so climbing to the root for each query is up to 10 billion steps.
+
+      **Example:** folder 0 allows Ana, its child 1 denies her, and folder 2 below 1 allows her again. She can open 0 and 2, but not 1, and not any other folder below 1 that has no rule of its own.
+    fn: checkAccess
+    starter: |
+      // parent: number[], rules: [folder, user, effect][], isolated: number[], queries: [folder, user][]
+      function checkAccess(parent, rules, isolated, queries) {
+        return queries.map(() => false)
+      }
+    tests:
+      - {"in": [[-1, 0, 1, 1], [[0, "ana", "allow"], [1, "ana", "deny"], [2, "ana", "allow"]], [], [[0, "ana"], [1, "ana"], [2, "ana"], [3, "ana"], [2, "bo"]]], "out": [true, false, true, false, false]}
+      - {"in": [[-1, 0, 0], [[1, "ana", "allow"], [2, "bo", "allow"]], [], [[1, "ana"], [2, "ana"], [0, "ana"], [1, "bo"], [2, "bo"]]], "out": [true, false, false, false, true]}
+      - {"in": [[-1, 0], [[0, "ana", "deny"], [0, "ana", "allow"]], [], [[0, "ana"], [1, "ana"]]], "out": [false, false]}
+      - {"in": [[-1, 0], [[0, "ana", "allow"], [0, "ana", "deny"]], [], [[1, "ana"]]], "out": [false]}
+      - {"in": [[-1, 0, 1, 2], [[0, "ana", "allow"], [1, "bo", "allow"]], [1], [[0, "ana"], [1, "ana"], [2, "ana"], [1, "bo"], [3, "bo"]]], "out": [true, false, false, true, true]}
+      - {"in": [[-1, 2, 0], [[2, "ana", "allow"]], [0], [[1, "ana"], [2, "ana"], [0, "ana"]]], "out": [true, true, false]}
+      - {"in": [[-1], [], [0], [[0, "ana"]]], "out": [false]}
+      - {"in": [[-1, 36, 39, 2, 12, 31, 33, 16, 33, 24, 24, 27, 3, 37, 28, 2, 32, 1, 27, 15, 9, 36, 10, 38, 35, 4, 17, 14, 25, 14, 25, 17, 5, 13, 37, 16, 11, 20, 8, 0], [[3, "ana", "allow"], [38, "cy", "allow"], [6, "bo", "allow"], [5, "cy", "deny"], [28, "bo", "allow"], [4, "cy", "allow"], [30, "bo", "deny"], [26, "ana", "allow"], [17, "bo", "allow"], [11, "ana", "allow"], [34, "ana", "allow"], [37, "bo", "allow"], [16, "cy", "allow"], [21, "cy", "allow"], [26, "bo", "deny"], [31, "bo", "deny"], [30, "cy", "allow"], [31, "ana", "deny"], [24, "bo", "allow"], [29, "bo", "allow"], [10, "cy", "allow"], [38, "bo", "allow"]], [25, 31, 10, 18], [[35, "ana"], [39, "bo"], [3, "ana"], [1, "cy"], [36, "ana"], [23, "bo"], [31, "cy"], [3, "ana"], [9, "bo"], [39, "ana"], [27, "cy"], [31, "ana"], [30, "ana"], [6, "bo"], [23, "ana"], [15, "cy"], [20, "ana"], [2, "cy"], [6, "cy"], [6, "ana"], [30, "bo"], [4, "cy"], [1, "cy"], [35, "ana"], [39, "ana"], [10, "cy"], [16, "cy"], [28, "bo"], [1, "cy"], [8, "ana"], [28, "bo"], [28, "bo"], [35, "bo"], [30, "cy"], [37, "ana"], [18, "bo"], [18, "bo"], [2, "ana"], [32, "bo"], [17, "bo"]]], "out": [false, false, true, false, true, true, false, true, true, false, false, false, false, true, false, false, false, false, true, false, false, true, false, false, false, true, true, true, false, false, true, true, false, true, false, false, false, false, false, true]}
+    solution: |
+      function checkAccess(parent, rules, isolated, queries) {
+        const n = parent.length, lists = () => Array.from({ length: n }, () => [])
+        const kids = lists(), asked = lists(), here = Array.from({ length: n }, () => new Map())
+        parent.forEach((p, f) => { if (p >= 0) kids[p].push(f) })
+        queries.forEach(([f], i) => asked[f].push(i))
+        for (const [f, user, effect] of rules) {
+          here[f].set(user, effect === 'allow' && here[f].get(user) !== false)
+        }
+        const cut = new Set(isolated), out = new Array(queries.length).fill(false)
+
+        const active = new Map()                          // user -> { ok, depth } of the nearest rule
+        const stack = [{ f: 0, depth: 0, wall: 0 }]       // rules above depth `wall` do not count
+        while (stack.length) {
+          const step = stack.pop()
+          if (step.undo) { for (const [user, old] of step.undo) active.set(user, old); continue }
+          const { f, depth } = step, wall = cut.has(f) ? depth : step.wall
+
+          const undo = []
+          for (const [user, ok] of here[f]) { undo.push([user, active.get(user)]); active.set(user, { ok, depth }) }
+          for (const i of asked[f]) {
+            const rule = active.get(queries[i][1])
+            out[i] = !!rule && rule.depth >= wall && rule.ok
+          }
+          stack.push({ undo })                            // runs after all folders below f
+          for (const k of kids[f]) stack.push({ f: k, depth: depth + 1, wall })
+        }
+        return out
+      }
+    python: |
+      def checkAccess(parent, rules, isolated, queries):
+          n = len(parent)
+          kids, asked = [[] for _ in range(n)], [[] for _ in range(n)]
+          here = [{} for _ in range(n)]
+          for f, p in enumerate(parent):
+              if p >= 0:
+                  kids[p].append(f)
+          for i, (f, _) in enumerate(queries):
+              asked[f].append(i)
+          for f, user, effect in rules:
+              here[f][user] = effect == "allow" and here[f].get(user, True)
+          cut, out, active = set(isolated), [False] * len(queries), {}
+
+          stack = [(0, 0, 0, None)]
+          while stack:
+              f, depth, wall, undo = stack.pop()
+              if undo is not None:
+                  active.update(undo)
+                  continue
+              if f in cut:
+                  wall = depth
+              old = {user: active.get(user, (False, -1)) for user in here[f]}
+              for user, ok in here[f].items():
+                  active[user] = (ok, depth)
+              for i in asked[f]:
+                  ok, level = active.get(queries[i][1], (False, -1))
+                  out[i] = ok and level >= wall
+              stack.append((f, depth, wall, old))
+              for k in kids[f]:
+                  stack.append((k, depth + 1, wall, None))
+          return out
+    hints:
+      - "You know all queries in advance, so you may answer them in any order. In which order do you visit folders so that the rules above you are always known?"
+      - "Walk the tree depth-first and keep one map: for each user, the nearest rule on the path from the root to here. What must happen when you leave a folder?"
+      - "Do not copy the map for each folder. Save only the entries that this folder replaces, and put them back when you leave."
+      - "For isolated folders, do not clear the map. Store the depth of each rule, and remember the depth of the nearest isolated folder above. A rule from above that line does not count."
+    complexity: "O(folders + rules + queries) time and memory"
+    say: |
+      "All queries are known, so I answer them during one depth-first walk. I keep a map from user to the nearest rule on the current path. When I enter a folder, I overwrite the entries for its own rules and save the old values. When I leave, I put them back. Each rule is applied once and undone once.
+      An isolated folder should hide everything above it. Clearing the map would be expensive, so I store the depth of each rule and carry the depth of the nearest isolated folder. A rule counts only if it is at or below that line.
+      For live traffic I would not have the queries in advance. Then I would cache decisions per folder and user. The hard part there is invalidation, because one change near the root affects the whole tree. For security, a stale allow is much worse than a stale deny."
+    why: "Every shortcut here gives somebody the wrong access. Letting *any* deny above win breaks a legitimate allow further down. Letting the last rule in the list win makes access depend on list order. Forgetting to undo leaks a permission from one folder into its **sibling**, which no test on a single path will catch."
+
+  - id: seed-the-rollout
+    type: code
+    title: Seed a config rollout through gossip
+    level: 4
+    prompt: |
+      You push a new config to a few servers, and they forward it. Each `[a, b]` in `forwards` means that `a` sends everything it knows to `b`. It does **not** mean that `b` sends to `a`. Servers are numbered 0 to `n − 1`.
+
+      Return the servers you must push to, so that every server gets the config in the end. The set must be as small as possible. If several smallest sets exist, choose the one that is smallest when you compare the sorted lists from left to right. Return it in ascending order.
+
+      Limits: up to 100,000 servers and 300,000 forwarding pairs. Loops are common, and paths can be 100,000 servers long.
+
+      **Example:** `seedServers(4, [[0,1],[1,2],[3,2]])` returns `[0, 3]`. Server 1 gets the config from 0, and 2 gets it from both sides.
+    fn: seedServers
+    starter: |
+      // n: number, forwards: [from, to][]
+      function seedServers(n, forwards) {
+        return []
+      }
+    tests:
+      - {"in": [4, [[0, 1], [1, 2], [3, 2]]], "out": [0, 3]}
+      - {"in": [3, [[0, 1], [1, 2], [2, 0]]], "out": [0]}
+      - {"in": [5, [[4, 2], [2, 4], [2, 0], [0, 1], [1, 0], [3, 1]]], "out": [2, 3]}
+      - {"in": [3, []], "out": [0, 1, 2]}
+      - {"in": [2, [[1, 0]]], "out": [1]}
+      - {"in": [6, [[5, 3], [3, 5], [4, 4], [3, 1], [1, 2], [2, 1]]], "out": [0, 3, 4]}
+      - {"in": [4, [[3, 2], [2, 1], [1, 0], [1, 0]]], "out": [3]}
+      - {"in": [1, []], "out": [0]}
+      - {"in": [70, [[59, 47], [34, 17], [23, 0], [43, 64], [59, 10], [42, 5], [48, 21], [57, 54], [20, 21], [30, 6], [14, 16], [64, 8], [49, 13], [37, 26], [28, 53], [11, 34], [26, 50], [35, 43], [5, 25], [0, 52], [7, 48], [62, 17], [3, 30], [54, 14], [0, 15], [42, 1], [10, 17], [69, 2], [64, 10], [63, 68], [25, 53], [8, 50], [24, 11], [18, 22], [5, 6], [34, 19], [34, 4], [15, 51], [30, 20], [64, 5], [46, 66], [11, 44], [14, 46], [57, 26], [51, 25], [2, 48], [42, 0], [55, 14], [27, 28], [56, 34], [41, 11], [39, 36], [13, 66], [7, 3], [48, 54], [63, 44], [31, 8], [54, 29], [12, 51], [65, 47], [47, 17], [37, 21], [33, 3], [6, 22], [33, 21], [15, 18], [1, 6], [7, 57], [26, 49], [37, 1], [45, 36], [18, 61], [35, 17], [11, 37], [15, 8], [53, 57]]], "out": [7, 9, 12, 23, 24, 27, 31, 32, 33, 35, 38, 39, 40, 41, 42, 45, 55, 56, 58, 59, 60, 62, 63, 65, 67, 69]}
+    solution: |
+      function seedServers(n, forwards) {
+        const out = Array.from({ length: n }, () => []), into = Array.from({ length: n }, () => [])
+        for (const [a, b] of forwards) { out[a].push(b); into[b].push(a) }
+
+        // 1. Order servers by when a depth-first search finishes them.
+        const seen = new Array(n).fill(false), next = new Array(n).fill(0), finished = []
+        for (let s = 0; s < n; s++) {
+          if (seen[s]) continue
+          seen[s] = true
+          const stack = [s]
+          while (stack.length) {
+            const v = stack[stack.length - 1]
+            if (next[v] === out[v].length) { finished.push(stack.pop()); continue }
+            const u = out[v][next[v]++]
+            if (!seen[u]) { seen[u] = true; stack.push(u) }
+          }
+        }
+
+        const spread = (start, near, marked, visit) => {
+          marked[start] = true
+          const stack = [start]
+          while (stack.length) {
+            const v = stack.pop()
+            visit(v)
+            for (const u of near[v]) if (!marked[u]) { marked[u] = true; stack.push(u) }
+          }
+        }
+
+        // 2. Last finished first: a server that is not reached yet is in a group nobody feeds.
+        const reached = new Array(n).fill(false), grouped = new Array(n).fill(false), seeds = []
+        for (const s of finished.reverse()) {
+          if (reached[s]) continue
+          spread(s, out, reached, () => {})
+          let smallest = s
+          spread(s, into, grouped, v => { smallest = Math.min(smallest, v) })   // the group of s
+          seeds.push(smallest)
+        }
+        return seeds.sort((a, b) => a - b)
+      }
+    python: |
+      def seedServers(n, forwards):
+          out, into = [[] for _ in range(n)], [[] for _ in range(n)]
+          for a, b in forwards:
+              out[a].append(b)
+              into[b].append(a)
+
+          seen, finished = [False] * n, []
+          todo = [iter(x) for x in out]
+          for s in range(n):
+              if seen[s]:
+                  continue
+              seen[s], stack = True, [s]
+              while stack:
+                  u = next(todo[stack[-1]], None)
+                  if u is None:
+                      finished.append(stack.pop())
+                  elif not seen[u]:
+                      seen[u] = True
+                      stack.append(u)
+
+          def spread(start, near, marked):
+              marked[start], found = True, [start]
+              for v in found:                      # the list grows while we read it
+                  for u in near[v]:
+                      if not marked[u]:
+                          marked[u] = True
+                          found.append(u)
+              return found
+
+          reached, grouped, seeds = [False] * n, [False] * n, []
+          for s in reversed(finished):
+              if not reached[s]:
+                  spread(s, out, reached)
+                  seeds.append(min(spread(s, into, grouped)))
+          return sorted(seeds)
+    hints:
+      - "A server that nobody forwards to must be a seed. Is that enough? Think of three servers that forward in a circle, with no input from outside."
+      - "Servers that can all reach each other act as one unit. Such a group is called a strongly connected component. Between groups there are no loops."
+      - "You need exactly one seed in each group that receives nothing from another group."
+      - "In a depth-first search over the whole graph, the server that finishes **last** is always in a group nobody feeds. Mark all it can reach. Then take the unmarked server that finished latest, and repeat."
+    complexity: "O(n + pairs) time and memory"
+    say: |
+      "Loops are the difficulty. If servers can all reach each other, seeding one of them seeds them all, so I treat each such group as one node. The graph of groups has no loops, and every group with no incoming edge needs exactly one seed. All other groups get the config from those.
+      I find them with the idea behind Kosaraju's algorithm. I run a depth-first search and record the finish order. Then I go from last finished to first. Any server not yet reached must belong to a source group, so I mark everything it can reach. Walking backwards from it gives exactly its group, and I take the smallest id.
+      This is the minimum with no failures. In production I would push to at least two servers per source group, because one dead seed would leave part of the fleet on the old config."
+    why: "Choosing the servers with no incoming pair misses closed loops: in the circle 0 → 1 → 2 → 0, every server has an input, but nobody ever gets the config. Trying servers in number order and keeping those not reached yet is also wrong: with the single pair `1 → 0`, it chooses both 0 and 1. The finish order is what makes one greedy pass correct."
+
+  - id: minimal-versions
+    type: code
+    title: Resolve versions the way Go does
+    level: 3
+    prompt: |
+      Go modules use **minimal version selection**. A module lists the *minimum* version it needs of each dependency. This is a simplified version of the rule:
+
+      1. Start from the app and follow every requirement, and the requirements of those module versions, and so on.
+      2. For each module name, choose the **highest** version that you met anywhere on the way.
+
+      `requires` maps `"name@version"` to a list of `[name, minimumVersion]`. Versions are whole numbers. A key that is missing has no requirements. `root` is the key of the app, and nothing requires the app itself.
+
+      Return the chosen versions as `[name, version]`, sorted by name, without the app.
+
+      Note: a module version that you met still counts in step 1, even if a higher version of the same module is chosen in step 2. Requirements can form loops. Limits: up to 100,000 module versions and 300,000 requirements.
+
+      **Example:** the app needs `web 1` and `db 1`, `web@1` needs `log 3`, and `db@1` needs `log 2`. The result is `[["db",1],["log",3],["web",1]]`.
+    fn: buildList
+    starter: |
+      // requires: { [key: string]: [name, version][] }, root: string
+      function buildList(requires, root) {
+        return []
+      }
+    tests:
+      - {"in": [{"app@1": [["web", 1], ["db", 1]], "web@1": [["log", 3]], "db@1": [["log", 2]]}, "app@1"], "out": [["db", 1], ["log", 3], ["web", 1]]}
+      - {"in": [{"app@1": [["a", 1], ["b", 1]], "a@1": [["b", 2]], "b@1": [["old", 4]], "b@2": []}, "app@1"], "out": [["a", 1], ["b", 2], ["old", 4]]}
+      - {"in": [{"app@1": [["a", 1]], "a@1": [["b", 1]], "b@1": [["a", 2]], "a@2": [["b", 1], ["c", 5]]}, "app@1"], "out": [["a", 2], ["b", 1], ["c", 5]]}
+      - {"in": [{}, "app@1"], "out": []}
+      - {"in": [{"app@7": [["x", 3]], "x@9": [["y", 1]]}, "app@7"], "out": [["x", 3]]}
+      - {"in": [{"app@1": [["a", 9], ["a", 10]], "a@9": [["z", 1]], "a@10": [["z", 2]]}, "app@1"], "out": [["a", 10], ["z", 2]]}
+      - {"in": [{"app@1": [["m0", 1]], "m0@1": [["a0", 1], ["b0", 1]], "a0@1": [["m1", 1]], "b0@1": [["m1", 1]], "m1@1": [["a1", 1], ["b1", 1]], "a1@1": [["m2", 1]], "b1@1": [["m2", 1]], "m2@1": [["a2", 1], ["b2", 1]], "a2@1": [["m3", 1]], "b2@1": [["m3", 1]], "m3@1": [["a3", 1], ["b3", 1]], "a3@1": [["m4", 1]], "b3@1": [["m4", 1]], "m4@1": [["a4", 1], ["b4", 1]], "a4@1": [["m5", 1]], "b4@1": [["m5", 1]], "m5@1": [["a5", 1], ["b5", 1]], "a5@1": [["m6", 1]], "b5@1": [["m6", 1]], "m6@1": [["a6", 1], ["b6", 1]], "a6@1": [["m7", 1]], "b6@1": [["m7", 1]], "m7@1": [["a7", 1], ["b7", 1]], "a7@1": [["m8", 1]], "b7@1": [["m8", 1]], "m8@1": [["a8", 1], ["b8", 1]], "a8@1": [["m9", 1]], "b8@1": [["m9", 1]], "m9@1": [["a9", 1], ["b9", 1]], "a9@1": [["m10", 1]], "b9@1": [["m10", 1]], "m10@1": [["a10", 1], ["b10", 1]], "a10@1": [["m11", 1]], "b10@1": [["m11", 1]], "m11@1": [["a11", 1], ["b11", 1]], "a11@1": [["m12", 1]], "b11@1": [["m12", 1]], "m12@1": [["a12", 1], ["b12", 1]], "a12@1": [["m13", 1]], "b12@1": [["m13", 1]], "m13@1": [["a13", 1], ["b13", 1]], "a13@1": [["m14", 1]], "b13@1": [["m14", 1]], "m14@1": [["a14", 1], ["b14", 1]], "a14@1": [["m15", 1]], "b14@1": [["m15", 1]], "m15@1": [["a15", 1], ["b15", 1]], "a15@1": [["m16", 1]], "b15@1": [["m16", 1]], "m16@1": [["a16", 1], ["b16", 1]], "a16@1": [["m17", 1]], "b16@1": [["m17", 1]], "m17@1": [["a17", 1], ["b17", 1]], "a17@1": [["m18", 1]], "b17@1": [["m18", 1]], "m18@1": [["a18", 1], ["b18", 1]], "a18@1": [["m19", 1]], "b18@1": [["m19", 1]], "m19@1": [["a19", 1], ["b19", 1]], "a19@1": [["m20", 1]], "b19@1": [["m20", 1]], "m20@1": [["a20", 1], ["b20", 1]], "a20@1": [["m21", 1]], "b20@1": [["m21", 1]], "m21@1": [["a21", 1], ["b21", 1]], "a21@1": [["m22", 1]], "b21@1": [["m22", 1]], "m22@1": [["a22", 1], ["b22", 1]], "a22@1": [["m23", 1]], "b22@1": [["m23", 1]], "m23@1": [["a23", 1], ["b23", 1]], "a23@1": [["m24", 1]], "b23@1": [["m24", 1]], "m24@1": [["a24", 1], ["b24", 1]], "a24@1": [["m25", 1]], "b24@1": [["m25", 1]], "m25@1": [["a25", 1], ["b25", 1]], "a25@1": [["m26", 1]], "b25@1": [["m26", 1]], "m26@1": [["a26", 1], ["b26", 1]], "a26@1": [["m27", 1]], "b26@1": [["m27", 1]], "m27@1": [["a27", 1], ["b27", 1]], "a27@1": [["m28", 1]], "b27@1": [["m28", 1]], "m28@1": [["a28", 1], ["b28", 1]], "a28@1": [["m29", 1]], "b28@1": [["m29", 1]], "m29@1": [["a29", 1], ["b29", 1]], "a29@1": [["m30", 1]], "b29@1": [["m30", 1]], "m30@1": [["a30", 1], ["b30", 1]], "a30@1": [["m31", 1]], "b30@1": [["m31", 1]], "m31@1": [["a31", 1], ["b31", 1]], "a31@1": [["m32", 1]], "b31@1": [["m32", 1]], "m32@1": [["a32", 1], ["b32", 1]], "a32@1": [["m33", 1]], "b32@1": [["m33", 1]], "m33@1": [["a33", 1], ["b33", 1]], "a33@1": [["m34", 1]], "b33@1": [["m34", 1]], "m34@1": [["a34", 1], ["b34", 1]], "a34@1": [["m35", 1]], "b34@1": [["m35", 1]], "m35@1": [["a35", 1], ["b35", 1]], "a35@1": [["m36", 1]], "b35@1": [["m36", 1]], "m36@1": [["a36", 1], ["b36", 1]], "a36@1": [["m37", 1]], "b36@1": [["m37", 1]], "m37@1": [["a37", 1], ["b37", 1]], "a37@1": [["m38", 1]], "b37@1": [["m38", 1]], "m38@1": [["a38", 1], ["b38", 1]], "a38@1": [["m39", 1]], "b38@1": [["m39", 1]], "m39@1": [["a39", 1], ["b39", 1]], "a39@1": [["m40", 1]], "b39@1": [["m40", 1]]}, "app@1"], "out": [["a0", 1], ["a1", 1], ["a10", 1], ["a11", 1], ["a12", 1], ["a13", 1], ["a14", 1], ["a15", 1], ["a16", 1], ["a17", 1], ["a18", 1], ["a19", 1], ["a2", 1], ["a20", 1], ["a21", 1], ["a22", 1], ["a23", 1], ["a24", 1], ["a25", 1], ["a26", 1], ["a27", 1], ["a28", 1], ["a29", 1], ["a3", 1], ["a30", 1], ["a31", 1], ["a32", 1], ["a33", 1], ["a34", 1], ["a35", 1], ["a36", 1], ["a37", 1], ["a38", 1], ["a39", 1], ["a4", 1], ["a5", 1], ["a6", 1], ["a7", 1], ["a8", 1], ["a9", 1], ["b0", 1], ["b1", 1], ["b10", 1], ["b11", 1], ["b12", 1], ["b13", 1], ["b14", 1], ["b15", 1], ["b16", 1], ["b17", 1], ["b18", 1], ["b19", 1], ["b2", 1], ["b20", 1], ["b21", 1], ["b22", 1], ["b23", 1], ["b24", 1], ["b25", 1], ["b26", 1], ["b27", 1], ["b28", 1], ["b29", 1], ["b3", 1], ["b30", 1], ["b31", 1], ["b32", 1], ["b33", 1], ["b34", 1], ["b35", 1], ["b36", 1], ["b37", 1], ["b38", 1], ["b39", 1], ["b4", 1], ["b5", 1], ["b6", 1], ["b7", 1], ["b8", 1], ["b9", 1], ["m0", 1], ["m1", 1], ["m10", 1], ["m11", 1], ["m12", 1], ["m13", 1], ["m14", 1], ["m15", 1], ["m16", 1], ["m17", 1], ["m18", 1], ["m19", 1], ["m2", 1], ["m20", 1], ["m21", 1], ["m22", 1], ["m23", 1], ["m24", 1], ["m25", 1], ["m26", 1], ["m27", 1], ["m28", 1], ["m29", 1], ["m3", 1], ["m30", 1], ["m31", 1], ["m32", 1], ["m33", 1], ["m34", 1], ["m35", 1], ["m36", 1], ["m37", 1], ["m38", 1], ["m39", 1], ["m4", 1], ["m40", 1], ["m5", 1], ["m6", 1], ["m7", 1], ["m8", 1], ["m9", 1]]}
+    solution: |
+      function buildList(requires, root) {
+        const seen = new Set([root]), todo = [root], chosen = new Map()
+        while (todo.length) {
+          for (const [name, version] of requires[todo.pop()] ?? []) {
+            chosen.set(name, Math.max(version, chosen.get(name) ?? version))
+            const key = `${name}@${version}`
+            if (!seen.has(key)) { seen.add(key); todo.push(key) }   // follow this exact version once
+          }
+        }
+        return [...chosen].sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      }
+    python: |
+      def buildList(requires, root):
+          seen, todo, chosen = {root}, [root], {}
+          while todo:
+              for name, version in requires.get(todo.pop(), []):
+                  chosen[name] = max(version, chosen.get(name, version))
+                  key = f"{name}@{version}"
+                  if key not in seen:
+                      seen.add(key)
+                      todo.append(key)
+          return [[name, chosen[name]] for name in sorted(chosen)]
+    hints:
+      - "What is a node in this graph: a module, or a module at one exact version?"
+      - "Many modules require the same things. If you follow the same node each time you meet it, how often do you visit the bottom of 40 stacked diamonds?"
+      - "The version choice and the walk are separate. Update the highest version when you see a requirement, and decide whether to follow it only by whether you have already visited that exact version."
+    complexity: "O(versions + requirements) for the walk, plus O(m log m) to sort m names"
+    say: |
+      "The nodes are exact module versions, not module names. I walk everything that the app can reach, visit each node once, and keep the highest version seen for each name.
+      No backtracking is needed, because requirements are only minimums. A dependency cannot say 'below version 3', so the highest of the minimums always satisfies everyone. In package managers that allow upper limits and one version per package, resolution is NP-complete, and they need a real solver.
+      The second benefit is repeatable builds. A new release of a library changes nothing until somebody asks for it. The price is that you do not get security fixes automatically, so you need a tool that proposes upgrades."
+    why: "Two mistakes hide here. If you mark **names** as visited, you miss the requirements of a second version. If you follow only the highest version, the answer can lose a module that an older version required. The real `go` command has pruned parts of this graph since Go 1.17, but the choice rule is the same: the highest of the minimums."
+
+  - id: when-did-they-lose-contact
+    type: code
+    title: When did these two sites lose contact?
+    level: 5
+    prompt: |
+      After a storm you know the order in which cables broke. For the outage report, you must say when each pair of sites lost contact.
+
+      There are `n` sites, numbered from 0, and two-way `links` `[a, b]`. `cuts` lists the **indexes** of the links that broke, in order, each at most once. Links that are not listed never broke.
+
+      For each pair `[a, b]` in `pairs`, return:
+      - `k`, if the sites could still reach each other after `k − 1` cuts, but not after `k` cuts
+      - `0`, if they had no connection even before the first cut
+      - `-1`, if they are still connected after all cuts
+
+      A site can always reach itself. Limits: up to 100,000 sites, 200,000 links and 200,000 pairs. Searching the network again after every cut is billions of steps.
+
+      **Example:** the links are `[[0,1],[1,2],[2,3]]` and `cuts = [1, 0]`, so link 1–2 breaks first, and then 0–1. The pair `[0,3]` gives 1, `[0,1]` gives 2, and `[2,3]` gives -1.
+    fn: lostContact
+    starter: |
+      // n: number, links: [a, b][], cuts: number[], pairs: [a, b][]
+      function lostContact(n, links, cuts, pairs) {
+        return pairs.map(() => -1)
+      }
+    tests:
+      - {"in": [4, [[0, 1], [1, 2], [2, 3]], [1, 0], [[0, 3], [0, 1], [2, 3], [1, 1]]], "out": [1, 2, -1, -1]}
+      - {"in": [3, [[0, 1], [1, 2], [2, 0]], [0, 1], [[0, 1], [1, 2], [0, 2]]], "out": [2, 2, -1]}
+      - {"in": [4, [[0, 1]], [], [[0, 1], [2, 3]]], "out": [-1, 0]}
+      - {"in": [2, [[0, 1], [0, 1]], [1, 0], [[0, 1]]], "out": [2]}
+      - {"in": [3, [], [], [[0, 2], [2, 2]]], "out": [0, -1]}
+      - {"in": [5, [[0, 1], [1, 2], [3, 4], [2, 3], [0, 4]], [4, 2, 3], [[0, 4], [3, 4], [2, 3], [0, 2], [1, 3]]], "out": [2, 2, 3, -1, 3]}
+      - {"in": [30, [[1, 0], [2, 1], [3, 2], [4, 1], [5, 1], [6, 5], [7, 1], [8, 3], [9, 2], [10, 2], [11, 1], [12, 8], [13, 3], [14, 11], [15, 4], [16, 0], [17, 13], [18, 4], [19, 0], [20, 8], [21, 4], [22, 2], [23, 8], [24, 14], [25, 23], [26, 13], [27, 4], [28, 25], [29, 28], [8, 11], [27, 7], [15, 28], [24, 17], [18, 13], [21, 11], [28, 13], [20, 10], [20, 3], [11, 26], [19, 25], [20, 8], [22, 14], [17, 19], [23, 4], [14, 21], [23, 14], [17, 5], [9, 6], [5, 16]], [22, 16, 23, 29, 47, 38, 17, 25, 8, 36, 31, 35, 15, 39, 12, 46, 40, 4, 13, 20, 45, 14, 34, 0, 33, 30, 1, 7, 43, 37, 27, 32, 5, 24, 11, 19, 28, 44], [[6, 22], [27, 20], [11, 16], [22, 21], [4, 28], [22, 19], [7, 23], [15, 6], [27, 19], [1, 18], [22, 18], [1, 11], [18, 23], [18, 10], [5, 9], [6, 5], [25, 21], [17, 3], [28, 7], [5, 2], [13, 20], [19, 17], [25, 17], [22, 1], [14, 26], [10, 20], [2, 16], [0, 4], [9, 3], [13, 9]]], "out": [18, 27, 18, 38, 29, 24, 29, 18, 24, 15, 15, -1, 15, 15, 9, 33, 27, 24, 29, 18, 15, -1, 24, 27, 8, 30, 18, 24, 9, 9]}
+    solution: |
+      function lostContact(n, links, cuts, pairs) {
+        const never = cuts.length + 1
+        const up = Array.from({ length: n }, (_, i) => i)
+        const size = new Array(n).fill(1)
+        const until = new Array(n).fill(0)               // the link to up[x] holds until this cut; 0 = root
+
+        const find = x => { while (up[x] !== x) x = up[x]; return x }   // no path compression
+        const join = ([a, b], cut) => {
+          a = find(a); b = find(b)
+          if (a === b) return
+          if (size[a] > size[b]) [a, b] = [b, a]
+          up[a] = b                                      // the smaller tree goes under the larger one
+          size[b] += size[a]
+          until[a] = cut
+        }
+
+        const broken = new Set(cuts)
+        links.forEach((link, i) => { if (!broken.has(i)) join(link, never) })
+        for (let k = cuts.length; k >= 1; k--) join(links[cuts[k - 1]], k)   // repair, last cut first
+
+        return pairs.map(([a, b]) => {
+          let answer = never
+          while (a !== b) {
+            if (until[a] < until[b]) [a, b] = [b, a]     // climb the link that lasts longer
+            if (until[a] === 0) return 0                 // two different roots
+            answer = until[a]
+            a = up[a]
+          }
+          return answer === never ? -1 : answer
+        })
+      }
+    python: |
+      def lostContact(n, links, cuts, pairs):
+          never = len(cuts) + 1
+          up, size, until = list(range(n)), [1] * n, [0] * n
+
+          def find(x):
+              while up[x] != x:
+                  x = up[x]
+              return x
+
+          def join(link, cut):
+              a, b = find(link[0]), find(link[1])
+              if a == b:
+                  return
+              if size[a] > size[b]:
+                  a, b = b, a
+              up[a] = b
+              size[b] += size[a]
+              until[a] = cut
+
+          broken = set(cuts)
+          for i, link in enumerate(links):
+              if i not in broken:
+                  join(link, never)
+          for k in range(len(cuts), 0, -1):
+              join(links[cuts[k - 1]], k)
+
+          def ask(a, b):
+              answer = never
+              while a != b:
+                  if until[a] < until[b]:
+                      a, b = b, a
+                  if until[a] == 0:
+                      return 0
+                  answer = until[a]
+                  a = up[a]
+              return -1 if answer == never else answer
+
+          return [ask(a, b) for a, b in pairs]
+    hints:
+      - "Taking links away is hard for most structures. Adding links is easy. Can you run the storm backwards?"
+      - "Start with the links that never broke, then repair the cuts from last to first. A pair lost contact at the cut whose repair first connects it again."
+      - "Union-find tells you *whether* two sites are connected now. To know *when*, write the cut number on each link that you add between two roots."
+      - "Always hang the smaller tree under the larger one, and do not compress paths. Then the depth is at most log2(n), and going up a path you meet links in the order you added them."
+    complexity: "O((n + links + pairs) × log n) time, O(n + links) memory. No path compression, because it would destroy the recorded history."
+    say: |
+      "Union-find cannot delete links, so I process time backwards. I join all links that survived, then repair the cuts from last to first. If repairing cut number k connects two sites, then cut k is the moment they lost contact.
+      I do not want to check every pair after every repair, so I store the history in the structure itself. When one root goes under another, I write the cut number on that link. I use union by size without path compression, so every tree has depth at most log n. To answer a pair, I climb from both sides, always over the link that was added earlier. The last link I use before the sides meet is the answer.
+      The same trick works for any 'when did it break' question if I have the full history. For live monitoring, where links fail and come back, I would need a dynamic connectivity structure, or simply a fast search again if the network is small."
+    why: "Two ideas work together: **reverse time**, so that deletions become insertions, and **keep the history** in the union-find tree. Path compression is the trap. It is a good habit elsewhere, but here it replaces a path of dated links with one link and loses the dates. Also note that a cut on a loop does not separate anybody, which is why the cut number of a link is not automatically an answer."
+
+  - id: satellite-relay
+    type: code
+    title: The earliest time a message can reach the ground
+    level: 4
+    prompt: |
+      Satellites and ground stations can talk only while they see each other. Such a **contact** is `[from, to, open, close, delay]`: a message may leave `from` at any whole second `s` with `open ≤ s ≤ close`, and it arrives at `to` at `s + delay`. A contact works in one direction. A node can store a message and wait as long as it likes.
+
+      A message is ready at node `src` at time `t0`. Nodes are numbered 0 to `n − 1`. Return the earliest time at which it can be at node `dst`, or `-1` if it can never get there.
+
+      Limits: up to 100,000 nodes and 300,000 contacts, with `delay ≥ 1`. The same two nodes can have many contacts. Contacts are in no particular order.
+
+      **Example:** with contacts `[0,1,0,10,5]` and `[1,2,3,20,2]`, a message ready at node 0 at time 0 reaches node 1 at 5 and node 2 at 7.
+    fn: earliestArrival
+    starter: |
+      // n: number, contacts: [from, to, open, close, delay][], src, dst, t0: number
+      function earliestArrival(n, contacts, src, dst, t0) {
+        return -1
+      }
+    tests:
+      - {"in": [3, [[0, 1, 0, 10, 5], [1, 2, 3, 20, 2]], 0, 2, 0], "out": 7}
+      - {"in": [3, [[0, 2, 100, 200, 1], [0, 1, 5, 10, 3], [1, 2, 20, 30, 4]], 0, 2, 0], "out": 24}
+      - {"in": [3, [[0, 1, 0, 10, 5], [1, 2, 0, 4, 1]], 0, 2, 0], "out": -1}
+      - {"in": [2, [[0, 1, 5, 8, 2]], 0, 1, 8], "out": 10}
+      - {"in": [2, [[0, 1, 5, 8, 2]], 0, 1, 9], "out": -1}
+      - {"in": [2, [], 1, 1, 42], "out": 42}
+      - {"in": [3, [[1, 2, 0, 100, 1], [0, 1, 50, 60, 1]], 0, 2, 0], "out": 52}
+      - {"in": [2, [[1, 0, 0, 9, 1]], 0, 1, 0], "out": -1}
+      - {"in": [2, [[0, 1, 0, 5, 30], [0, 1, 10, 20, 4]], 0, 1, 0], "out": 14}
+      - {"in": [25, [[5, 13, 107, 117, 5], [15, 6, 121, 133, 9], [5, 16, 135, 138, 1], [0, 11, 149, 155, 2], [4, 24, 59, 73, 4], [22, 1, 111, 122, 7], [19, 14, 8, 13, 9], [15, 22, 29, 39, 6], [0, 4, 22, 23, 1], [14, 5, 141, 152, 6], [12, 15, 38, 40, 1], [15, 7, 19, 31, 4], [6, 21, 148, 159, 2], [3, 17, 121, 129, 7], [6, 10, 37, 51, 9], [13, 9, 93, 100, 9], [12, 10, 124, 130, 5], [0, 2, 40, 51, 8], [0, 15, 17, 25, 9], [7, 18, 81, 89, 2], [5, 21, 43, 53, 6], [10, 11, 78, 81, 2], [5, 2, 44, 56, 7], [11, 5, 9, 19, 9], [21, 7, 104, 118, 3], [23, 18, 3, 17, 6], [15, 16, 96, 106, 4], [7, 5, 143, 144, 8], [13, 24, 123, 123, 5], [1, 8, 74, 74, 7], [7, 5, 100, 101, 6], [20, 4, 38, 49, 8], [1, 8, 35, 45, 9], [23, 15, 7, 10, 6], [4, 11, 109, 116, 8], [9, 4, 136, 145, 5], [4, 24, 2, 8, 3], [22, 0, 67, 76, 6], [20, 7, 149, 155, 5], [21, 12, 35, 37, 3], [3, 12, 24, 26, 1], [20, 14, 36, 37, 2], [20, 9, 32, 36, 9], [10, 12, 126, 140, 4], [19, 5, 46, 48, 7], [6, 22, 140, 152, 1], [19, 22, 129, 142, 1], [0, 12, 118, 131, 2], [12, 24, 145, 147, 4], [8, 22, 80, 91, 1], [7, 12, 39, 43, 5], [16, 17, 125, 134, 2], [17, 19, 15, 23, 6], [16, 9, 74, 85, 9], [24, 17, 48, 49, 6], [6, 11, 16, 21, 7], [3, 2, 18, 28, 8], [16, 19, 5, 15, 8], [15, 16, 131, 137, 7], [2, 7, 6, 6, 7], [1, 7, 70, 81, 7], [23, 13, 116, 128, 4], [12, 10, 124, 127, 2], [1, 15, 44, 51, 6], [22, 19, 55, 67, 8], [20, 24, 67, 70, 8], [15, 12, 78, 87, 7], [16, 22, 1, 3, 6], [6, 9, 100, 111, 3], [2, 17, 44, 45, 9], [9, 19, 96, 107, 8], [3, 5, 110, 113, 6], [11, 20, 148, 158, 4], [8, 2, 7, 12, 9], [8, 4, 129, 132, 4], [19, 22, 71, 82, 7], [5, 12, 119, 125, 7], [14, 19, 71, 81, 3], [21, 12, 69, 70, 4], [6, 1, 89, 101, 6], [0, 2, 128, 137, 1], [12, 19, 112, 123, 8], [7, 0, 139, 141, 2], [9, 6, 116, 121, 1], [11, 5, 34, 43, 7], [16, 1, 79, 82, 7], [12, 17, 62, 65, 8], [0, 21, 149, 150, 2], [13, 23, 48, 50, 1], [15, 16, 137, 146, 8], [15, 21, 86, 88, 5], [4, 11, 73, 77, 1], [2, 21, 17, 19, 9], [3, 21, 48, 53, 5], [11, 1, 41, 41, 8], [8, 21, 102, 104, 1], [3, 7, 91, 99, 5], [13, 6, 49, 60, 9], [13, 2, 83, 96, 4], [6, 16, 10, 21, 6], [19, 17, 44, 44, 6], [15, 5, 113, 125, 1], [8, 21, 14, 17, 9], [19, 3, 79, 85, 4], [14, 22, 93, 93, 6], [5, 19, 67, 76, 1], [24, 12, 41, 43, 9], [16, 13, 52, 55, 9], [17, 9, 115, 126, 6], [2, 7, 103, 112, 3]], 0, 24, 3], "out": 63}
+    solution: |
+      function earliestArrival(n, contacts, src, dst, t0) {
+        const from = Array.from({ length: n }, () => [])
+        for (const c of contacts) from[c[0]].push(c)
+        const best = new Array(n).fill(Infinity), heap = []      // heap of [time, node]
+        const push = x => {
+          let i = heap.push(x) - 1
+          for (let p; i > 0 && heap[p = (i - 1) >> 1][0] > x[0]; i = p) heap[i] = heap[p]
+          heap[i] = x
+        }
+        const pop = () => {
+          const top = heap[0], x = heap.pop()
+          if (heap.length) {
+            let i = 0
+            for (let c; (c = 2 * i + 1) < heap.length; i = c) {
+              if (c + 1 < heap.length && heap[c + 1][0] < heap[c][0]) c++
+              if (heap[c][0] >= x[0]) break
+              heap[i] = heap[c]
+            }
+            heap[i] = x
+          }
+          return top
+        }
+
+        best[src] = t0
+        push([t0, src])
+        while (heap.length) {
+          const [now, v] = pop()
+          if (v === dst) return now
+          if (now > best[v]) continue                            // an old, worse entry
+          for (const [, to, open, close, delay] of from[v]) {
+            const leave = Math.max(now, open)                    // wait until the contact opens
+            if (leave > close || leave + delay >= best[to]) continue
+            best[to] = leave + delay
+            push([best[to], to])
+          }
+        }
+        return -1
+      }
+    python: |
+      from heapq import heappop, heappush
+
+      def earliestArrival(n, contacts, src, dst, t0):
+          out = [[] for _ in range(n)]
+          for a, b, opens, closes, delay in contacts:
+              out[a].append((b, opens, closes, delay))
+          best = [float("inf")] * n
+          best[src], heap = t0, [(t0, src)]
+          while heap:
+              now, v = heappop(heap)
+              if v == dst:
+                  return now
+              if now > best[v]:
+                  continue
+              for to, opens, closes, delay in out[v]:
+                  leave = max(now, opens)
+                  if leave <= closes and leave + delay < best[to]:
+                      best[to] = leave + delay
+                      heappush(heap, (best[to], to))
+          return -1
+    hints:
+      - "Forget the shortest path in number of hops. What single fact about each node do you want to know?"
+      - "If the message can be at a node at 10:00, is it ever useful to arrive there later? A node may wait."
+      - "This is Dijkstra's algorithm, where the \"distance\" of a node is a clock time. The cost of a contact depends on when you get to it."
+      - "For one contact, the best moment to leave is `max(now, open)`. Check it against `close` before you use it."
+    complexity: "O(n + c log c) time for c contacts, O(n + c) memory"
+    say: |
+      "I want the earliest arrival time at each node, so I run Dijkstra with clock time as the distance. From a node at time now, a contact can be used at the later of now and its opening time, as long as it has not closed.
+      Dijkstra is valid only because arriving earlier is never worse. A node can always store the message and wait, so anything a late arrival can do, an early arrival can do too. If waiting were not allowed, I would lose that property and would need to search over pairs of node and time.
+      Space networks work in a similar way: contact plans are computed in advance, and nodes store and forward. In a real plan I would add the transfer time for the message size, limited storage on board, and a backup route in case a contact fails."
+    why: "The proof depends on storage. **Earlier is never worse** because the node can wait. Sorting contacts by opening time and doing one pass looks attractive, but it fails when a long contact opens first and is used last. The fewest hops can also lose: a direct contact that opens tomorrow is slower than two hops today."
+
+  - id: fewest-collectors
+    type: code
+    title: Place the fewest telemetry collectors
+    level: 5
+    prompt: |
+      An industrial network has `n` devices, numbered from 0. Its `n − 1` cables `[a, b]` connect all devices without loops, so it is a tree. You install collectors **on devices**. Every device must have a collector at most `k` cables away. A device with a collector covers itself.
+
+      Return the smallest number of collectors.
+
+      Limits: `1 ≤ n ≤ 100,000` and `0 ≤ k ≤ n`. The network can be one long line, so avoid deep recursion. Choosing the device that covers the most uncovered devices, again and again, is **not** always optimal.
+
+      **Example:** a line of 7 devices with `k = 1` needs 3 collectors.
+    fn: fewestCollectors
+    starter: |
+      // n: number, links: [a, b][], k: number
+      function fewestCollectors(n, links, k) {
+        return n
+      }
+    tests:
+      - {"in": [7, [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6]], 1], "out": 3}
+      - {"in": [5, [[0, 1], [0, 2], [0, 3], [0, 4]], 1], "out": 1}
+      - {"in": [1, [], 3], "out": 1}
+      - {"in": [4, [[0, 1], [1, 2], [2, 3]], 0], "out": 4}
+      - {"in": [4, [[3, 2], [2, 1], [1, 0]], 4], "out": 1}
+      - {"in": [6, [[0, 1], [1, 2], [0, 3], [3, 4], [4, 5]], 2], "out": 2}
+      - {"in": [7, [[0, 1], [1, 2], [1, 3], [0, 4], [4, 5], [4, 6]], 1], "out": 2}
+      - {"in": [7, [[0, 1], [0, 2], [0, 3], [1, 4], [2, 5], [3, 6]], 1], "out": 3}
+      - {"in": [35, [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [1, 14], [14, 15], [15, 16], [2, 17], [17, 18], [3, 19], [5, 20], [20, 21], [21, 22], [6, 23], [23, 24], [7, 25], [9, 26], [26, 27], [27, 28], [10, 29], [29, 30], [11, 31], [13, 32], [32, 33], [33, 34]], 1], "out": 14}
+      - {"in": [35, [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [1, 14], [14, 15], [15, 16], [2, 17], [17, 18], [3, 19], [5, 20], [20, 21], [21, 22], [6, 23], [23, 24], [7, 25], [9, 26], [26, 27], [27, 28], [10, 29], [29, 30], [11, 31], [13, 32], [32, 33], [33, 34]], 2], "out": 7}
+    solution: |
+      function fewestCollectors(n, links, k) {
+        const near = Array.from({ length: n }, () => [])
+        for (const [a, b] of links) { near[a].push(b); near[b].push(a) }
+        const parent = new Array(n).fill(-1), order = [0]
+        for (let i = 0; i < order.length; i++) {           // parents always come before children
+          for (const u of near[order[i]]) if (u !== parent[order[i]]) { parent[u] = order[i]; order.push(u) }
+        }
+
+        const far = new Array(n).fill(0)                   // distance to the farthest uncovered device below
+        const close = new Array(n).fill(Infinity)          // distance to the nearest collector below
+        let count = 0
+        for (let i = n - 1; i >= 0; i--) {                 // leaves first
+          const v = order[i], p = parent[v]
+          if (far[v] + close[v] <= k) far[v] = -Infinity   // everything below is covered
+          else if (far[v] === k || p < 0) {                // last chance to cover the farthest one
+            count++
+            close[v] = 0
+            far[v] = -Infinity
+          }
+          if (p >= 0) {
+            far[p] = Math.max(far[p], far[v] + 1)
+            close[p] = Math.min(close[p], close[v] + 1)
+          }
+        }
+        return count
+      }
+    python: |
+      def fewestCollectors(n, links, k):
+          inf = float("inf")
+          near = [[] for _ in range(n)]
+          for a, b in links:
+              near[a].append(b)
+              near[b].append(a)
+          parent, order = [-1] * n, [0]
+          for v in order:                         # the list grows while we read it
+              for u in near[v]:
+                  if u != parent[v]:
+                      parent[u] = v
+                      order.append(u)
+
+          far, close, count = [0] * n, [inf] * n, 0
+          for v in reversed(order):
+              p = parent[v]
+              if far[v] + close[v] <= k:
+                  far[v] = -inf
+              elif far[v] == k or p < 0:
+                  count += 1
+                  close[v], far[v] = 0, -inf
+              if p >= 0:
+                  far[p] = max(far[p], far[v] + 1)
+                  close[p] = min(close[p], close[v] + 1)
+          return count
+    hints:
+      - "Look at the deepest device. Some collector must cover it. Which position covers it and also reaches as much of the rest as possible?"
+      - "Work from the leaves to the root and be lazy: install a collector only when the farthest uncovered device below you is exactly `k` cables away."
+      - "Two numbers per device are enough: the distance to the farthest uncovered device below, and the distance to the nearest collector below."
+      - "A collector in one branch can cover devices in **another** branch. At the point where they meet, compare the sum of the two distances with `k`."
+      - "What if you reach the root and something is still uncovered?"
+    complexity: "O(n) time and memory"
+    say: |
+      "I root the tree and work from the leaves up. The rule is to wait as long as possible: the deepest uncovered device needs a collector within k, and the highest position that still reaches it covers everything that a lower position would cover in the rest of the tree. So placing it there is never worse. That is the exchange argument.
+      Each device needs two numbers: how far the farthest uncovered device below is, and how near the closest collector below is. If their sum is at most k, that collector already covers all of them. If the farthest one is exactly k away, I must install one here. At the root, anything still uncovered costs one more.
+      It takes linear time, and I use a visit order instead of recursion because the network may be one long line. The tree is what makes it easy. With loops this becomes a dominating set problem, which is NP-hard, and I would use an integer programming solver or a heuristic."
+    why: "The hard part is coverage **across** branches. Without the nearest-collector number, you place extra collectors for devices that a neighbour branch already covers. Placing collectors at every `k`-th level is another wrong answer, because branches have different depths. Taking the device with the best coverage fails on a centre with three arms of two devices: the centre covers four, but then each arm still needs one, so 4 in place of 3. For `k = 0`, each device needs its own, and the same code gives `n`."
+
+  - id: cheapest-shutdown
+    type: code
+    title: Free memory with the least damage
+    level: 5
+    prompt: |
+      A node is running out of memory, and you must stop some services. Services depend on each other as a tree: `parent[i]` is the service that `i` needs, or `-1` if it needs none. If you stop a service, **everything below it stops too**. There may be several services with parent `-1`, and a parent can have a higher number than its child.
+
+      Service `i` uses `memory[i]` units, and stopping it costs the business `value[i]`. Both are whole numbers, 0 or more. Stopping a service frees its memory and the memory of everything below it, and you lose the value of all of them.
+
+      Return the smallest total value you must lose to free **at least** `need` units, or `-1` if that is impossible.
+
+      Limits: up to 2,000 services and `need` up to 2,000. The tree can be 2,000 levels deep. There are far too many sets of services to try.
+
+      **Example:** `parent = [-1,0,0,-1]`, `memory = [4,3,2,5]`, `value = [10,2,2,6]` and `need = 5` give 4: stop services 1 and 2 and keep the rest. Stopping service 0 would free 9 units, but you would lose 14.
+    fn: cheapestShutdown
+    starter: |
+      // parent: number[], memory: number[], value: number[], need: number
+      function cheapestShutdown(parent, memory, value, need) {
+        return -1
+      }
+    tests:
+      - {"in": [[-1, 0, 0, -1], [4, 3, 2, 5], [10, 2, 2, 6], 5], "out": 4}
+      - {"in": [[-1, 0, 0, -1], [4, 3, 2, 5], [10, 2, 2, 6], 8], "out": 8}
+      - {"in": [[-1, 0], [3, 4], [5, 1], 7], "out": 6}
+      - {"in": [[-1, 0], [3, 4], [5, 1], 8], "out": -1}
+      - {"in": [[-1], [5], [9], 0], "out": 0}
+      - {"in": [[2, 2, -1], [6, 1, 0], [8, 0, 0], 6], "out": 8}
+      - {"in": [[-1, -1, -1], [6, 5, 5], [7, 6, 6], 10], "out": 12}
+      - {"in": [[-1, 0, 1], [1, 0, 3], [0, 0, 4], 3], "out": 4}
+      - {"in": [[3, 3, 0, -1, 1], [2, 2, 6, 1, 5], [1, 1, 9, 1, 2], 7], "out": 3}
+      - {"in": [[-1, 13, -1, 15, 10, 6, 10, 9, 9, 0, 8, -1, 14, 0, -1, -1], [7, 8, 3, 4, 7, 3, 7, 4, 8, 4, 1, 1, 1, 4, 4, 1], [0, 2, 11, 6, 1, 10, 8, 9, 1, 6, 7, 10, 2, 8, 6, 7], 45], "out": 50}
+    solution: |
+      function cheapestShutdown(parent, memory, value, need) {
+        const n = parent.length, kids = Array.from({ length: n }, () => []), stack = []
+        parent.forEach((p, i) => (p < 0 ? stack : kids[p]).push(i))
+        const order = []                                     // parent first, then its whole subtree
+        while (stack.length) { const v = stack.pop(); order.push(v); stack.push(...kids[v]) }
+
+        const count = new Array(n).fill(1), mem = [...memory], val = [...value]
+        for (let i = n - 1; i >= 0; i--) {                   // add each subtree to its parent
+          const v = order[i], p = parent[v]
+          if (p >= 0) { count[p] += count[v]; mem[p] += mem[v]; val[p] += val[v] }
+        }
+
+        // loss[i][m] = least value lost to free m units with the services order[i], order[i + 1], ...
+        const loss = Array.from({ length: n + 1 }, () => new Array(need + 1).fill(Infinity))
+        loss[n][0] = 0
+        for (let i = n - 1; i >= 0; i--) {
+          const v = order[i], keep = loss[i + 1], stop = loss[i + count[v]]
+          for (let m = 0; m <= need; m++) {
+            loss[i][m] = Math.min(keep[m], val[v] + stop[Math.max(0, m - mem[v])])
+          }
+        }
+        return loss[0][need] === Infinity ? -1 : loss[0][need]
+      }
+    python: |
+      def cheapestShutdown(parent, memory, value, need):
+          n, inf = len(parent), float("inf")
+          kids, stack = [[] for _ in range(n)], []
+          for i, p in enumerate(parent):
+              (stack if p < 0 else kids[p]).append(i)
+          order = []
+          while stack:
+              v = stack.pop()
+              order.append(v)
+              stack.extend(kids[v])
+
+          count, mem, val = [1] * n, memory[:], value[:]
+          for v in reversed(order):
+              p = parent[v]
+              if p >= 0:
+                  count[p] += count[v]
+                  mem[p] += mem[v]
+                  val[p] += val[v]
+
+          loss = [None] * n + [[0] + [inf] * need]
+          for i in range(n - 1, -1, -1):
+              v = order[i]
+              keep, stop = loss[i + 1], loss[i + count[v]]
+              loss[i] = [min(keep[m], val[v] + stop[max(0, m - mem[v])]) for m in range(need + 1)]
+          return -1 if loss[0][need] == inf else loss[0][need]
+    hints:
+      - "Without the tree this is the knapsack problem: for each amount of memory, keep the least value lost. What does the tree change?"
+      - "For each service there are two choices: stop it with its whole subtree, or keep it and decide about its children one by one."
+      - "Write the services in depth-first order, parent first. Then every subtree is one consecutive block."
+      - "If you stop service `i`, jump over its block. If you keep it, go to the next position. That gives a table indexed by position and memory still needed."
+      - "Freeing more than you need is allowed, so never let the remaining need go below 0."
+    complexity: "O(n × need) time and memory: about 4 million cells here"
+    say: |
+      "It is a knapsack problem on a tree. If I stop a service, its whole subtree goes, so I first add up memory and value for each subtree.
+      Then I write the services in depth-first order. Each subtree becomes one block. At position i I have two choices. I keep the service and go to i plus one, or I stop it and jump over its block. My table holds the least value lost for each position and each amount of memory still needed. It has n times need cells, and each takes constant time.
+      Sorting by value per unit of memory is fast but can be wrong, because the last large item may free much more than I need. During a real incident I might still use that heuristic, because a good answer now is better than a perfect one later. I would run the exact version offline, to define the shutdown priorities before anything goes wrong."
+    why: "The depth-first order is the trick: *stop this whole subtree* becomes *jump forward by its size*. The usual tree solution combines the tables of all children, which is longer to write and costs `need²` per child if you are careless. A common bug is to count a child twice, once alone and once with its parent. The jump makes that impossible."
+
+  - id: deduplicate-config-trees
+    type: code
+    title: Store a config tree without copies
+    level: 4
+    prompt: |
+      A company keeps the config of all its environments in one large tree, and much of it is copied. A content-addressed store, like the one inside Git, keeps equal subtrees only once.
+
+      Node `i` has the text `labels[i]` and the parent `parent[i]`, which is `-1` for the only root. A parent can have a higher number than its child. Two subtrees are **equal** if their labels are equal and their children can be paired so that each pair is equal. The **order** of children does not matter, but their number does.
+
+      Return `[stored, largest]`:
+      - `stored`: how many nodes remain if each different subtree is kept once
+      - `largest`: the number of nodes in the largest subtree that occurs at least twice, or 0 if there is none
+
+      Limits: up to 100,000 nodes. Labels have up to 50 characters and can contain any character. The tree can be 100,000 levels deep, so writing every subtree out as text can need billions of characters.
+
+      **Example:** a root has two `env` children, one with `cpu` and `ram`, the other with `ram` and `cpu`. The answer is `[4, 3]`: keep root, one `env`, one `cpu` and one `ram`.
+    fn: dedupeTree
+    starter: |
+      // parent: number[], labels: string[]
+      function dedupeTree(parent, labels) {
+        return [labels.length, 0]
+      }
+    tests:
+      - {"in": [[-1, 0, 0, 1, 1, 2, 2], ["root", "env", "env", "cpu", "ram", "ram", "cpu"]], "out": [4, 3]}
+      - {"in": [[-1, 0, 0], ["a", "b", "c"]], "out": [3, 0]}
+      - {"in": [[-1], ["x"]], "out": [1, 0]}
+      - {"in": [[-1, 0, 0, 1, 1, 2], ["r", "n", "n", "v", "v", "v"]], "out": [4, 1]}
+      - {"in": [[-1, 0, 1, 2], ["a", "a", "a", "a"]], "out": [4, 0]}
+      - {"in": [[-1, 0, 0, 1, 2, 2], ["r", "n", "n", "p,q", "p", "q"]], "out": [6, 0]}
+      - {"in": [[-1, 0, 0, 1], ["r", "x", "x,0", "y"]], "out": [4, 0]}
+      - {"in": [[-1, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5], ["r", "x", "x,0", "x,0", "x,1", "x,1", "p", "q", "p", "q", "p", "q"]], "out": [8, 1]}
+      - {"in": [[2, 2, -1, 0, 1, 0, 1], ["s", "s", "r", "a", "a", "b", "c"]], "out": [6, 1]}
+      - {"in": [[-1, 30, 10, 42, 0, 1, 48, 24, 29, 16, 33, 54, 40, 12, 4, 25, 56, 0, 55, 5, 9, 58, 2, 42, 0, 20, 34, 53, 40, 25, 12, 25, 51, 0, 56, 26, 25, 17, 47, 50, 42, 13, 0, 45, 23, 1, 12, 3, 28, 9, 17, 17, 36, 28, 33, 56, 12, 12, 40, 5], ["b", "b", "b", "a", "b", "b", "b", "b", "a", "b", "b", "a", "b", "b", "b", "b", "b", "a", "b", "b", "a", "b", "a", "a", "b", "b", "b", "b", "b", "b", "a", "a", "a", "b", "b", "b", "b", "b", "a", "b", "a", "b", "b", "b", "b", "b", "a", "a", "a", "b", "a", "b", "a", "b", "a", "b", "a", "a", "b", "b"]], "out": [24, 2]}
+    solution: |
+      function dedupeTree(parent, labels) {
+        const n = parent.length, kids = Array.from({ length: n }, () => [])
+        parent.forEach((p, i) => { if (p >= 0) kids[p].push(i) })
+        const order = [parent.indexOf(-1)]
+        for (let i = 0; i < order.length; i++) for (const k of kids[order[i]]) order.push(k)
+
+        const ids = new Map()                             // content of a subtree -> small id
+        const id = new Array(n), size = new Array(n).fill(1)
+        let largest = 0
+        for (let i = n - 1; i >= 0; i--) {                // children before parents
+          const v = order[i]
+          for (const k of kids[v]) size[v] += size[k]
+          const key = JSON.stringify([labels[v], kids[v].map(k => id[k]).sort((a, b) => a - b)])
+          if (ids.has(key)) largest = Math.max(largest, size[v])
+          else ids.set(key, ids.size)
+          id[v] = ids.get(key)
+        }
+        return [ids.size, largest]
+      }
+    python: |
+      def dedupeTree(parent, labels):
+          n = len(parent)
+          kids = [[] for _ in range(n)]
+          for i, p in enumerate(parent):
+              if p >= 0:
+                  kids[p].append(i)
+          order = [parent.index(-1)]
+          for v in order:                         # the list grows while we read it
+              order.extend(kids[v])
+
+          ids, node_id, size, largest = {}, [0] * n, [1] * n, 0
+          for v in reversed(order):
+              size[v] += sum(size[k] for k in kids[v])
+              key = (labels[v], tuple(sorted(node_id[k] for k in kids[v])))
+              if key in ids:
+                  largest = max(largest, size[v])
+              node_id[v] = ids.setdefault(key, len(ids))
+          return [len(ids), largest]
+    hints:
+      - "Two subtrees can be equal only if their children are equal. In which order should you process nodes, so that the children are already compared?"
+      - "Give each different subtree a small number. Then a subtree is described by its label and the numbers of its children. How long is that description?"
+      - "The order of children does not matter. What can you do to the list of numbers, so that `[3, 7]` and `[7, 3]` give the same key?"
+      - "Labels can contain commas and brackets. Build a key that cannot be confused, for example with `JSON.stringify`."
+    complexity: "O(n log n) time because of the sorting, O(n) memory. All keys together hold one label per node and one number per edge."
+    say: |
+      "I process the tree from the leaves up and give each different subtree a small id. The key of a subtree is its label plus the sorted ids of its children. If I have seen the key, it is a copy. If not, it gets the next id. The number of ids is the number of nodes to store.
+      The ids keep it fast. If I wrote each subtree as full text, a deep chain would take quadratic space. With ids, every edge appears in exactly one key. I sort the ids because the order of children has no meaning here.
+      Git does the same with hashes instead of counters, which is called a Merkle tree. Hashes have one big advantage: two machines can compare them without sharing a table. That is how a store can sync by sending only the subtrees that the other side does not have."
+    why: "Joining the label and the ids with a simple separator is a real bug, because a label may contain that separator, and two different trees then look equal. Removing repeated child ids is another bug: a node with two equal children is not the same as a node with one. The small-id idea has a name, **hash consing**, and some compilers use it to share equal expressions."

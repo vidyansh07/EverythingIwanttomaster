@@ -64,7 +64,7 @@ sections:
       - Feed opens: 3 billion a day, about 35,000 a second, perhaps 100,000 at peak.
       - Posts: 150 million a day, about 1,700 a second. Tiny.
       - Pushes: `1,700 × 200`, about **350,000 inserts a second**, and three times that at peak.
-      - Inbox memory: 800 ids × 16 bytes × 300 million users is about 4 TB before replicas. That fits in a cluster of memory stores.
+      - Inbox memory: 800 ids × 16 bytes × 300 million users is about 4 TB of raw ids. Replicas and the overhead of the data structure multiply that several times. It still fits in a cluster of memory stores.
 
       The conclusion: storing posts is easy. *Moving ids* is the system.
   - h: Push, pull, and where to put the line
@@ -115,7 +115,7 @@ real:
     writes. Each home timeline was a list of up to 800 entries in Redis, kept on 3 machines, and new tweets were pushed in by a fan-out service. For a user with 31 million followers, delivery could take up to **5 minutes**. Replies
     could then arrive before the tweet they answered. The described answer was to stop pushing for such accounts, and to merge their tweets when a timeline is read. These figures are historical, but the reasoning still decides the design.
 numbers:
-  - { n: 300K vs 6K, what: "timeline reads against tweets written a second, Twitter, 2013" }
+  - { n: 300K vs 6K, what: "timeline reads against write requests a second, Twitter, 2013" }
   - { n: "800", what: "entries kept per home timeline, Twitter, 2013" }
   - { n: 20 to 1, what: "work saved by push over pull for our average user" }
   - { n: up to 5 min, what: "time to reach 31 million followers by push, Twitter, 2013" }
@@ -164,7 +164,7 @@ games:
       - { t: "A teacher with 340 followers posts twice a week", b: 0, why: "Cheap to push, and each of those followers gets a one-read feed." }
       - { t: "A news account with 25 million followers posts 80 times a day", b: 1, why: "Pushing costs 2 billion inserts a day for one account. One cached list serves everybody." }
       - { t: "A follower who has not opened the app for three months", b: 2, why: "Every copy would be wasted. Rebuild their feed once if they return." }
-      - { t: "A singer with 60 million followers announces a tour", b: 1, why: "A push would hold the workers for many minutes, exactly when followers are refreshing." }
+      - { t: "A singer with 60 million followers posts several times a day, and is about to announce a tour", b: 1, why: "A push would hold the workers for many minutes, exactly when followers are refreshing." }
       - { t: "A local shop with 9,000 followers posts daily", b: 0, why: "9,000 inserts is a fraction of a second of work." }
       - { t: "An inbox shard died, and its 2 million owners are not all online", b: 2, why: "Rebuild each inbox as its owner opens the app. Rebuilding them all at once would flood the post store." }
       - { t: "A new user follows 30 ordinary accounts, then opens an empty feed", b: 2, why: "Those posts were pushed before the follow. Build the first inbox once from the 30 authors' recent posts." }
@@ -337,5 +337,5 @@ games:
       win: { text: "You found the shape of the work before adding power, moved one author to the other strategy, and isolated large jobs from small ones.", end: win }
       half: { text: "The incident is over, but the cure is a permanent tax on each read. The threshold must follow cost, not fear.", end: partial }
       slow: { text: "The outage lasted the whole match. More power or more work in the same queue never fixed the shape of the problem.", end: fail }
-      lost: { text: "Those jobs were the only record of which inboxes still needed the posts. Feeds have silent holes, and a full rebuild takes the night.", end: fail }
+      lost: { text: "Those jobs were the only record of which deliveries were still missing. Feeds have silent holes, and rebuilding every inbox from the post store and the follow graph takes the night.", end: fail }
     why: "A queue with one giant job and many small ones is a fairness problem, not a capacity problem. Fix the mix first. Then follow the load to where you moved it."

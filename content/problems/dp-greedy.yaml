@@ -1,0 +1,946 @@
+pattern: Dynamic programming and greedy choice
+items:
+  - id: offline-cache-floor
+    type: code
+    title: The best any cache could have done
+    level: 3
+    fn: offlineCache
+    prompt: |
+      Your team argues about replacing LRU in a block cache. Before anyone writes a new policy, you want the **floor**: the
+      fewest misses that any policy could get on yesterday's trace. You have the whole trace, so you may look into the future.
+
+      Write `offlineCache(capacity, requests)`. `requests` is a list of block numbers in the order they were read.
+
+      - The cache starts empty and holds `capacity` blocks, all the same size.
+      - A read of a block that is not cached is a miss. The block is then loaded, and one block is evicted first if the cache is full.
+      - With `capacity` 0 nothing can be stored: every read is a miss and there are no evictions.
+      - You choose which block to evict each time. A missed block must always be loaded; you cannot skip the cache.
+
+      Return the lowest possible number of misses.
+
+      **Limits:** up to 20,000 reads, `capacity` up to 500, block numbers 0 to 1,000,000.
+
+      **Example:** `offlineCache(2, [1, 2, 3, 1, 2])` returns `4`: one of the last two reads can be saved.
+      LRU would miss all five reads.
+    starter: |
+      function offlineCache(capacity, requests) {
+        // return the lowest possible number of misses
+        return requests.length
+      }
+    tests:
+      - in: [2, [1, 2, 3, 1, 2]]
+        out: 4
+      - in: [3, []]
+        out: 0
+      - in: [0, [5, 5, 5]]
+        out: 3
+      - in: [1, [7, 7, 8, 7]]
+        out: 3
+      - in: [2, [9, 4, 6, 6, 6]]
+        out: 3
+      - in: [3, [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]]
+        out: 7
+      - in: [4, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4]]
+        out: 7
+      - in: [6,[1,13,4,4,16,19,8,0,13,5,2,20,2,7,6,1,5,7,4,8,6,8,2,0,4,3,2,8,1,12,20,2,2,6,0,3,4,2,3,3,0,2,4,5,8,0,0,8,6,7,16,1,13,1,4,1,8,19,5,8,7,6,2,3,6,7,18,0,2,1,4,3,11,2,4,0,1,1,12,7,3,0,1,2,20,17,3,0,2,11]]
+        out: 34
+    solution: |
+      function offlineCache(capacity, requests) {
+        // next[i] = when the block read at i is read again
+        const next = new Array(requests.length), seen = new Map()
+        for (let i = requests.length - 1; i >= 0; i--) {
+          next[i] = seen.has(requests[i]) ? seen.get(requests[i]) : Infinity
+          seen.set(requests[i], i)
+        }
+        const cache = new Map() // block -> time of its next read
+        let misses = 0
+        requests.forEach((block, i) => {
+          if (!cache.has(block)) {
+            misses++
+            if (capacity === 0) return
+            if (cache.size === capacity) {
+              let victim = null, far = -1
+              for (const [b, t] of cache) {
+                if (t > far) { victim = b; far = t }
+              }
+              cache.delete(victim)
+            }
+          }
+          cache.set(block, next[i])
+        })
+        return misses
+      }
+    python: |
+      def offlineCache(capacity, requests):
+          never = len(requests)
+          nxt, seen = [never] * len(requests), {}
+          for i in range(len(requests) - 1, -1, -1):
+              nxt[i] = seen.get(requests[i], never)
+              seen[requests[i]] = i
+
+          cache, misses = {}, 0                   # cache: block -> time of its next read
+          for i, block in enumerate(requests):
+              if block not in cache:
+                  misses += 1
+                  if capacity == 0:
+                      continue
+                  if len(cache) == capacity:
+                      del cache[max(cache, key=cache.get)]    # needed farthest in the future
+              cache[block] = nxt[i]
+          return misses
+    hints:
+      - Which cached block hurts you least if it is gone? Think about when each one is needed again.
+      - Walk the trace backwards once to learn, for every position, when that same block is read next.
+      - On a hit you must also update the stored next-read time. Forgetting this is the usual bug.
+    complexity: O(n · capacity) time with a scan for the victim, O(n) memory. A max-heap with stale entries skipped makes it O(n log n).
+    why: |
+      This is Belady's rule: evict the block whose next use is **farthest away**. The proof is an exchange argument. Take any
+      optimal schedule that evicts a different block, swap its choice for the farthest one, and show that misses never rise:
+      the farthest block is not needed until after the other one is.
+
+      You cannot run this in production, because you do not know the future. It is a **yardstick**. If LRU gets 71% hits and
+      the best possible is 73%, a new policy is not worth a quarter of work. The rule also depends on equal sizes: once blocks
+      differ in size or in cost to reload, "farthest" is no longer optimal.
+    say: |
+      I would compute the offline optimum with Belady's rule, which evicts the block whose next use is farthest in the
+      future. One backward pass gives each read its next-use time. Then I replay the trace with a map from block to next use.
+      On a miss with a full cache, I drop the largest value. An exchange argument shows it is optimal for equal sizes. In practice I
+      use it as a bound: the gap between LRU and this number tells me whether a smarter policy can pay off at all.
+
+  - id: gpu-static-batches
+    type: code
+    title: Pad less, batch better
+    level: 4
+    fn: minBatchCost
+    prompt: |
+      A nightly job runs offline inference on one GPU with **static batching**. Every prompt in a batch is padded to the longest
+      prompt in that batch. The time for one batch, in milliseconds, is:
+
+      `overhead + (number of prompts) × (longest prompt in the batch)`
+
+      Write `minBatchCost(lengths, maxBatch, overhead)`. Put every prompt in exactly one batch of at most `maxBatch` prompts, in
+      **any grouping you like** (input order does not matter), and return the lowest total time.
+
+      **Limits:** up to 5,000 prompts, lengths 1 to 100,000, `maxBatch` 1 to 64, `overhead` 0 to 1,000,000. An empty list costs 0.
+
+      **Example:** `minBatchCost([100, 900, 110, 880], 2, 50)` returns `2120`: batches {100, 110} and {880, 900} cost 270 and 1,850.
+      Batching in arrival order costs 3,660.
+    starter: |
+      function minBatchCost(lengths, maxBatch, overhead) {
+        // return the lowest total time in ms
+        return 0
+      }
+    tests:
+      - in: [[100, 900, 110, 880], 2, 50]
+        out: 2120
+      - in: [[], 8, 100]
+        out: 0
+      - in: [[10, 10, 10, 1000], 4, 50]
+        out: 1130
+      - in: [[7, 3, 5], 3, 0]
+        out: 15
+      - in: [[5, 5, 5, 5, 5], 2, 100]
+        out: 325
+      - in: [[1, 100, 101, 102, 103], 4, 1000]
+        out: 2413
+      - in: [[1, 2, 3, 50, 51, 52, 53], 4, 60]
+        out: 341
+      - in: [[187,124,157,33,72,125,165,49,43,79,29,117,3780,3436,160,37,131,92,50,2303,199,103,124,137,65,27,2847,1895,83,111,118,3841,79,172,3210,117,122,79,1874,2441,537,139,166,1088,71,114,141,83,3227,2471,138,1665,141,175,55,114,176,3188,50,172],16,1500]
+        out: 57824
+    solution: |
+      function minBatchCost(lengths, maxBatch, overhead) {
+        const a = [...lengths].sort((x, y) => x - y)
+        const best = [0] // best[i] = lowest time for the i shortest prompts
+        for (let i = 1; i <= a.length; i++) {
+          best[i] = Infinity
+          for (let size = 1; size <= Math.min(maxBatch, i); size++) {
+            best[i] = Math.min(best[i], best[i - size] + overhead + size * a[i - 1])
+          }
+        }
+        return best[a.length]
+      }
+    python: |
+      def minBatchCost(lengths, maxBatch, overhead):
+          a = sorted(lengths)
+          best = [0]                                  # best[i]: lowest time for the i shortest prompts
+          for i, longest in enumerate(a, start=1):
+              best.append(min(best[i - size] + overhead + size * longest
+                              for size in range(1, min(maxBatch, i) + 1)))
+          return best[-1]
+    hints:
+      - "Two batches overlap in length: one holds 100 and 900, the other 110 and 880. Can swapping prompts between them ever hurt?"
+      - After sorting, some best answer uses only runs of neighbours. The last batch is then decided by its size alone.
+      - Filling every batch is not always right. Three prompts of 10 should not be padded to 1,000 to save one overhead.
+    complexity: O(n log n + n · maxBatch) time, O(n) memory.
+    why: |
+      There are two steps, and people often skip the first. **Greedy step:** some optimal plan uses consecutive prompts in sorted order. Take
+      two batches with longest prompts `a ≤ b`. Give the shorter prompts to the first, keeping both sizes. The first
+      maximum cannot rise and the second stays `b`, so the cost does not rise.
+
+      **DP step:** the last batch contains the longest remaining prompt, so only its size is open. Try all sizes up to `maxBatch`.
+
+      The tempting answer is to sort and fill every batch. That ignores the trade between padding and overhead. Real servers
+      now mostly use continuous batching for live traffic, which removes most of this padding, but bucketing by length still
+      matters for offline embedding, reranking and training jobs.
+    say: |
+      Padding makes a batch cost its size times its longest prompt, so similar lengths belong together. I first prove that
+      sorting is safe: moving the shorter prompts into the batch with the smaller maximum never raises either maximum. Now
+      batches are runs of the sorted list. I define best of i as the cheapest way to process the i shortest prompts, and I try
+      each size for the last batch. That is n times max batch size. Always filling batches is wrong, because one long outlier
+      would pad many short prompts.
+
+  - id: gpu-booking-revenue
+    type: code
+    title: Rent out one GPU node
+    level: 4
+    fn: maxRevenue
+    prompt: |
+      You sell time on one GPU node. Customers have asked for fixed slots and you can accept or refuse each one. When the node passes from
+      one customer to a **different** one, it must be wiped first, which takes `reset` minutes. If two accepted slots in a row
+      belong to the **same** customer, no wipe is needed, even if the node sits idle between them.
+
+      Write `maxRevenue(slots, reset)`. Each slot is `[customer, start, end, price]`, and occupies the node from `start` up to but not
+      including `end`. Return the highest total price of a set of slots that the node can really serve.
+
+      **Limits:** up to 10,000 slots in any order, `0 ≤ start < end ≤ 10^9`, `0 ≤ reset ≤ 10^6`, `1 ≤ price ≤ 10^6`. No slots gives 0.
+      Comparing every pair of slots is too slow at this size.
+
+      **Example:** with `reset` 2 and slots `["acme",0,4,50]`, `["beta",4,7,60]`, `["acme",4,6,40]`, `["acme",9,12,30]` the answer is `120`: take all three
+      acme slots. Beta cannot start at 4 after acme, because the wipe lasts until 6.
+    starter: |
+      function maxRevenue(slots, reset) {
+        // slots: [customer, start, end, price][]
+        return 0
+      }
+    tests:
+      - in: [[["acme",0,4,50],["beta",4,7,60],["acme",4,6,40],["acme",9,12,30]], 2]
+        out: 120
+      - in: [[], 5]
+        out: 0
+      - in: [[["a",0,5,10],["b",5,9,10]], 0]
+        out: 20
+      - in: [[["a",0,5,10],["b",5,9,11]], 1]
+        out: 11
+      - in: [[["a",0,10,100],["b",10,20,5],["a",20,30,100]], 3]
+        out: 200
+      - in: [[["a",0,3,10],["b",1,4,25],["a",3,6,10],["a",6,9,10],["b",8,12,4]], 1]
+        out: 35
+      - in: [[["x",50,60,7],["x",0,100,20],["y",0,40,9],["x",70,90,6]], 10]
+        out: 22
+      - in: [[["dune",201,220,29],["beta",179,210,49],["core",103,134,56],["core",131,150,25],["beta",270,275,58],["acme",49,64,76],["beta",7,17,35],["acme",229,235,51],["dune",326,350,82],["core",321,352,25],["core",209,215,30],["acme",249,287,51],["core",377,415,87],["dune",195,200,35],["core",105,144,57],["dune",67,95,42],["acme",332,369,54],["core",39,69,80],["core",232,271,37],["dune",164,200,76],["dune",70,96,25],["core",264,303,48],["beta",332,350,32],["core",98,105,75],["beta",321,334,23],["core",197,204,56],["dune",238,262,83],["beta",183,197,68],["beta",334,370,44],["core",157,167,42],["dune",339,358,41],["beta",363,390,24],["dune",361,367,53],["acme",329,366,85],["beta",63,76,45],["beta",283,295,88],["acme",122,143,61],["dune",41,52,73],["dune",347,364,34],["acme",171,200,13],["dune",89,117,36],["beta",237,270,25],["core",113,144,68],["dune",108,146,42],["acme",356,389,62]],8]
+        out: 887
+    solution: |
+      function maxRevenue(slots, reset) {
+        const byEnd = [...slots].sort((a, b) => a[2] - b[2])
+        const makeTrack = () => ({ ends: [], best: [] })
+        // best chain whose last slot ended at or before time t
+        const bestBy = (track, t) => {
+          let lo = 0, hi = track.ends.length
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (track.ends[mid] <= t) lo = mid + 1
+            else hi = mid
+          }
+          return lo ? track.best[lo - 1] : 0
+        }
+        const add = (track, end, value) => {
+          const top = track.best.length ? track.best[track.best.length - 1] : 0
+          track.ends.push(end)
+          track.best.push(Math.max(top, value))
+        }
+        const all = makeTrack(), own = new Map()
+        for (const [customer, start, end, price] of byEnd) {
+          if (!own.has(customer)) own.set(customer, makeTrack())
+          const mine = own.get(customer)
+          const value = price + Math.max(bestBy(all, start - reset), bestBy(mine, start))
+          add(all, end, value)
+          add(mine, end, value)
+        }
+        return all.best.length ? all.best[all.best.length - 1] : 0
+      }
+    python: |
+      from bisect import bisect_right
+      from collections import defaultdict
+
+      def maxRevenue(slots, reset):
+          def best_by(track, t):                      # best chain that ended at or before t
+              i = bisect_right(track[0], t)
+              return track[1][i - 1] if i else 0
+
+          def add(track, end, value):
+              track[0].append(end)
+              track[1].append(max(value, track[1][-1] if track[1] else 0))
+
+          everyone, own = ([], []), defaultdict(lambda: ([], []))
+          for customer, start, end, price in sorted(slots, key=lambda s: s[2]):
+              value = price + max(best_by(everyone, start - reset), best_by(own[customer], start))
+              add(everyone, end, value)
+              add(own[customer], end, value)
+          return everyone[1][-1] if everyone[1] else 0
+    hints:
+      - Without the wipe this is weighted interval scheduling. Sort by end time and ask for the best plan that ends before this slot starts.
+      - '"Best plan up to time t" is not enough now. You also need to know who used the node last.'
+      - "Let `value` be the best plan that **ends with this exact slot**. The slot before it is either anyone's, ending by `start - reset`, or the same customer's, ending by `start`."
+      - Keep one running-best list for everyone and one per customer. Both are sorted by end time, so binary search works.
+    complexity: O(n log n) time, O(n) memory.
+    why: |
+      The twist breaks the usual state. "Most money by time t" forgets the last customer, and that decides whether the next slot
+      needs a wipe. The state that works is **best plan ending with this slot**.
+
+      A full table of (time, last customer) would be correct but large. You avoid it because the predecessor falls into only two
+      groups: any customer with a gap of `reset`, or the same customer with no gap. Including the same customer in the first
+      group is harmless, since a longer gap is also legal for them. So one global prefix maximum and one per customer are enough.
+
+      Picking the highest price first, or the earliest finish first, can lose money: one long expensive slot may block several others.
+    say: |
+      This is weighted interval scheduling with a changeover cost that depends on the previous customer. So my state is the
+      best revenue of a plan that ends with a given slot. I process slots by end time. The previous slot either belongs to anyone and ended a full reset before
+      my start, or belongs to the same customer and ended by my start. I keep prefix maximums for both groups
+      and binary search them, so it is n log n. The mistake I avoid is storing only the best total by time, because that
+      loses who had the node last.
+
+  - id: pipeline-tier-budget
+    type: code
+    title: Pick a model tier for each stage
+    level: 4
+    fn: chooseTiers
+    prompt: |
+      An AI pipeline has several stages: route, retrieve, draft, check. Each stage can use one of several model tiers. Evaluation gave
+      every tier a cost per request (in hundredths of a cent) and a number of quality points. Points add up across stages.
+
+      Write `chooseTiers(stages, budget)`. `stages[s]` is a list of `[cost, points]` tiers. Choose **exactly one** tier for every stage with total cost at most `budget`.
+      Return the chosen tier index for each stage.
+
+      1. Get the most points.
+      2. Among those, spend the least.
+      3. If there is still a tie, return the list that is smallest when compared from left to right.
+
+      Return `[]` if no choice fits the budget.
+
+      **Limits:** 1 to 50 stages, 1 to 6 tiers each, costs 0 to 10,000, points 0 to 1,000, `budget` 0 to 10,000. All whole numbers.
+      Trying every combination is not possible.
+
+      **Example:** `chooseTiers([[[1, 10], [5, 30]], [[2, 10], [6, 35]]], 8)` returns `[0, 1]`: 45 points for 7. Taking the
+      upgrade on the first stage gives only 40.
+    starter: |
+      function chooseTiers(stages, budget) {
+        // stages[s][t] = [cost, points]
+        return stages.map(() => 0)
+      }
+    tests:
+      - in: [[[[1, 10], [5, 30]], [[2, 10], [6, 35]]], 8]
+        out: [0,1]
+      - in: [[[[4, 1]], [[5, 1]]], 8]
+        out: []
+      - in: [[[[3, 7], [2, 7], [2, 7]]], 10]
+        out: [1]
+      - in: [[[[0, 0], [0, 5]], [[0, 1], [3, 1]]], 0]
+        out: [1,0]
+      - in: [[[[1, 5], [2, 10]], [[1, 5], [2, 10]], [[1, 5], [2, 10]]], 5]
+        out: [0,1,1]
+      - in: [[[[10, 60], [20, 100], [30, 120]], [[10, 60], [20, 100], [30, 120]], [[10, 60], [30, 125]]], 60]
+        out: [0,1,1]
+      - in: [[[[56,20],[50,48],[165,33],[212,88]],[[30,17],[100,20],[156,63],[108,40]],[[60,25],[112,26],[108,36],[88,96]],[[37,19],[88,50],[159,33],[104,52]],[[40,21],[96,44],[87,45],[192,96]],[[20,19],[58,50],[123,69],[168,44]],[[54,12],[110,36],[105,60],[156,76]],[[46,21],[78,42],[87,36],[176,88]],[[35,23],[44,44],[156,69],[112,48]],[[40,25],[98,38],[93,39],[156,80]],[[48,10],[116,22],[117,66],[176,80]],[[41,24],[110,44],[84,54],[80,96]]],1000]
+        out: [1,0,3,3,2,1,2,1,1,3,2,3]
+    solution: |
+      function chooseTiers(stages, budget) {
+        const n = stages.length
+        // points[s][b], spend[s][b]: best result for stages s..n-1 with b left
+        const points = [], spend = []
+        points[n] = new Array(budget + 1).fill(0)
+        spend[n] = new Array(budget + 1).fill(0)
+        for (let s = n - 1; s >= 0; s--) {
+          points[s] = new Array(budget + 1).fill(-1) // -1 = impossible
+          spend[s] = new Array(budget + 1).fill(0)
+          for (let b = 0; b <= budget; b++) {
+            for (const [cost, gain] of stages[s]) {
+              if (cost > b || points[s + 1][b - cost] < 0) continue
+              const p = gain + points[s + 1][b - cost]
+              const c = cost + spend[s + 1][b - cost]
+              if (p > points[s][b] || (p === points[s][b] && c < spend[s][b])) {
+                points[s][b] = p
+                spend[s][b] = c
+              }
+            }
+          }
+        }
+        if (points[0][budget] < 0) return []
+        const picks = []
+        let b = budget
+        for (let s = 0; s < n; s++) {
+          const t = stages[s].findIndex(([cost, gain]) =>
+            cost <= b && points[s + 1][b - cost] >= 0 &&
+            gain + points[s + 1][b - cost] === points[s][b] &&
+            cost + spend[s + 1][b - cost] === spend[s][b])
+          picks.push(t)
+          b -= stages[s][t][0]
+        }
+        return picks
+      }
+    python: |
+      def chooseTiers(stages, budget):
+          # table[s][b] = (points, -spend) for stages s.. with b left, or None if impossible
+          table = [[(0, 0)] * (budget + 1)]
+          for tiers in reversed(stages):
+              after, row = table[0], []
+              for b in range(budget + 1):
+                  options = [(gain + after[b - cost][0], after[b - cost][1] - cost)
+                             for cost, gain in tiers if cost <= b and after[b - cost]]
+                  row.append(max(options, default=None))
+              table.insert(0, row)
+          if table[0][budget] is None:
+              return []
+
+          picks, b = [], budget
+          for s, tiers in enumerate(stages):
+              for t, (cost, gain) in enumerate(tiers):
+                  rest = table[s + 1][b - cost] if cost <= b else None
+                  if rest and (gain + rest[0], rest[1] - cost) == table[s][b]:
+                      picks.append(t)
+                      b -= cost
+                      break
+          return picks
+    hints:
+      - Buying the most points per unit of cost fails because you must take whole tiers. Look for the state that a later stage needs from the earlier ones.
+      - 'Only the money left matters. Define the best result for stages `s` to the end with `b` left.'
+      - Build the table from the last stage to the first. Then you can walk forward and always take the lowest index that still reaches the best result.
+      - Mark impossible states clearly. Zero points can be a real result, so 0 cannot mean "impossible".
+    complexity: O(stages · tiers · budget) time and O(stages · budget) memory, because the picks must be rebuilt.
+    why: |
+      This is a **grouped knapsack**: one item from each group. The direction of the table is the part to notice. If you fill it from the
+      last stage back, the forward walk can settle ties in stage order by taking the first index that still matches the best
+      (points, spend) pair. Filled the other way, the left-to-right tie rule becomes awkward.
+
+      The tempting shortcut is greedy: start cheap, then buy the upgrade with the best points per unit of cost. That is guaranteed only if
+      you can buy part of an upgrade. Here a good-ratio upgrade can block a larger one.
+
+      Say the modelling limit aloud as well. Adding points assumes that stages are independent. If a bad retrieval ruins the draft, you need
+      end-to-end evaluation of combinations.
+    say: |
+      I choose one tier per stage under one budget, so it is a grouped knapsack. The state is the stage and the money left,
+      and the value is a pair: most points, then least spend. I fill it from the last stage backwards, so I can rebuild the
+      picks from the front and break ties on the lowest index. Time is stages times tiers times budget, about three million steps here.
+      I would also tell the client that this treats stage quality as additive, so I would confirm the winning setup with an
+      end-to-end evaluation.
+
+  - id: chunk-with-overlap
+    type: code
+    title: Cut a document into even chunks
+    level: 4
+    fn: chunkCost
+    prompt: |
+      You split documents for a retrieval index. Chunks are runs of whole sentences. To keep context, every chunk
+      **except the first** also repeats the one sentence just before it. That repeated sentence counts towards the chunk's size.
+
+      Write `chunkCost(tokens, cutPenalty, maxTokens)`:
+
+      - `tokens[i]` is the size of sentence `i`.
+      - `cutPenalty[i]` is the cost of starting a new chunk at sentence `i`: 0 at a heading, high in the middle of a paragraph. `cutPenalty[0]` is always 0.
+      - No chunk may hold more than `maxTokens`, including its repeated sentence.
+      - A chunk of size `t` costs `(maxTokens − t)²`. The last chunk pays too, because a tiny final chunk also retrieves badly.
+      - Every chunk must contain at least one new sentence.
+
+      Return the lowest total cost (chunk costs plus cut penalties), or `-1` if no legal split exists. An empty document costs 0.
+
+      **Limits:** up to 5,000 sentences, sizes 1 to 2,000, `maxTokens` 1 to 2,000, penalties 0 to 1,000,000.
+
+      **Example:** `chunkCost([40, 30, 50, 20], [0, 5, 200, 0], 100)` returns `1100`. Cut before sentence 2. The first chunk holds 70
+      (cost 900). The second repeats 30 and holds exactly 100 (cost 0). The cut costs 200.
+    starter: |
+      function chunkCost(tokens, cutPenalty, maxTokens) {
+        // return the lowest total cost, or -1
+        return 0
+      }
+    tests:
+      - in: [[40, 30, 50, 20], [0, 5, 200, 0], 100]
+        out: 1100
+      - in: [[], [], 100]
+        out: 0
+      - in: [[101], [0], 100]
+        out: -1
+      - in: [[60, 60], [0, 0], 100]
+        out: -1
+      - in: [[60, 40], [0, 0], 100]
+        out: 0
+      - in: [[50, 50, 50, 50], [0, 0, 0, 0], 100]
+        out: 0
+      - in: [[30, 30, 30, 30, 30, 30], [0, 900, 900, 0, 900, 900], 120]
+        out: 900
+      - in: [[90, 5, 5, 90, 5], [0, 0, 0, 0, 0], 100]
+        out: 0
+      - in: [[32,10,44,14,36,43,39,19,33,40,38,45,41,24,24,41,35,44,43,35,23,44,20,18,42,28,13,28,35,31,8,37,11,33,36,31,39,43,21,30,32,21,9,15,45,24,36,34,38,33,12,32,18,40,39,12,35,40,34,19,35,23,11,29,12,16,16,28,10,11,41,27,36,15,14,24,16,34,28,44],[0,222,761,843,306,0,882,226,519,820,777,879,754,0,855,882,0,668,869,0,0,542,532,522,524,0,598,0,328,526,0,274,413,751,368,470,401,0,527,315,531,322,0,397,412,0,533,652,852,752,0,717,0,870,0,406,605,733,540,482,381,359,584,568,590,828,0,293,0,553,304,206,0,423,220,0,494,221,773,750],200]
+        out: 12772
+    solution: |
+      function chunkCost(tokens, cutPenalty, maxTokens) {
+        const n = tokens.length
+        // best[i] = lowest cost to place sentences 0..i-1
+        const best = new Array(n + 1).fill(Infinity)
+        best[0] = 0
+        for (let end = 1; end <= n; end++) {
+          let fresh = 0 // tokens in the new sentences only
+          for (let start = end - 1; start >= 0; start--) {
+            fresh += tokens[start]
+            const size = fresh + (start > 0 ? tokens[start - 1] : 0)
+            if (size > maxTokens) break
+            const cost = best[start] + cutPenalty[start] + (maxTokens - size) ** 2
+            if (cost < best[end]) best[end] = cost
+          }
+        }
+        return best[n] === Infinity ? -1 : best[n]
+      }
+    python: |
+      def chunkCost(tokens, cutPenalty, maxTokens):
+          n, INF = len(tokens), float("inf")
+          best = [0] + [INF] * n                      # best[i]: lowest cost to place the first i sentences
+          for end in range(1, n + 1):
+              fresh = 0                               # tokens in the new sentences only
+              for start in range(end - 1, -1, -1):
+                  fresh += tokens[start]
+                  size = fresh + (tokens[start - 1] if start else 0)
+                  if size > maxTokens:
+                      break
+                  best[end] = min(best[end], best[start] + cutPenalty[start] + (maxTokens - size) ** 2)
+          return -1 if best[n] == INF else best[n]
+    hints:
+      - Packing each chunk as full as possible leaves the bad cuts and the tiny last chunk for later. You need to compare all last chunks.
+      - 'Let `best[i]` be the lowest cost for the first `i` sentences. Where did the last chunk start?'
+      - The overlap looks as if it needs more state, but the repeated sentence is always `start - 1`. The start position already tells you its size.
+    complexity: O(n · w) time, where w is the most sentences that fit in one chunk, and O(n) memory.
+    why: |
+      The cost of a chunk depends only on **where it starts and ends**, even with overlap, because the repeated sentence is always
+      the one before the start. So the state stays one-dimensional.
+
+      Two details decide correctness. First, a split can be impossible even when every sentence fits alone: two neighbours of 60
+      with a limit of 100 cannot be split, because the second chunk must carry both. Second, "impossible" needs its own value, such as infinity,
+      because a total cost of 0 is a real result. Stopping the inner loop at the first oversized chunk is
+      safe, because moving the start left never makes a chunk smaller.
+
+      Greedy packing is the common production choice, and it is often fine. This version is worth it when cut quality matters:
+      headings are free, mid-paragraph cuts are expensive, and squared slack avoids one tiny chunk beside several full ones.
+    say: |
+      I treat it like line breaking. Best of i is the cheapest way to chunk the first i sentences, and I try every legal start
+      for the last chunk. The overlap adds no state, because the repeated sentence is always the one just before the start.
+      I add squared empty space and the penalty for that cut, and I stop extending when the chunk is over the limit. So
+      the time is n times the sentences per chunk. I also handle the case with no legal split, which overlap can cause even when
+      every sentence fits alone.
+
+  - id: decode-then-embed
+    type: code
+    title: Keep the GPU fed
+    level: 4
+    fn: pipelineMakespan
+    prompt: |
+      Files go through two steps. One CPU worker decodes a file, then one GPU embeds it. Each machine handles one file at a time and never pauses a file
+      once it has started. The GPU cannot start a file before the CPU has finished it. Decoded files can wait on disk for as long as needed.
+
+      Write `pipelineMakespan(files)`. Each file is `[cpuMs, gpuMs]`. You choose the order. Return the earliest time at which **every** file can be fully embedded.
+
+      **Limits:** up to 100,000 files, each time a whole number from 0 to 10,000. No files gives 0.
+
+      **Example:** `pipelineMakespan([[4, 1], [1, 5], [3, 3]])` returns `10`. Run the second file first so that the GPU gets work after 1 ms.
+      In the given order it takes 13.
+    starter: |
+      function pipelineMakespan(files) {
+        // files: [cpuMs, gpuMs][]
+        let cpu = 0, gpu = 0
+        for (const [c, g] of files) {
+          cpu += c
+          gpu = Math.max(gpu, cpu) + g
+        }
+        return gpu
+      }
+    tests:
+      - in: [[[4, 1], [1, 5], [3, 3]]]
+        out: 10
+      - in: [[]]
+        out: 0
+      - in: [[[7, 2]]]
+        out: 9
+      - in: [[[5, 0], [0, 5]]]
+        out: 5
+      - in: [[[2, 9], [3, 8], [9, 1], [8, 2]]]
+        out: 23
+      - in: [[[3, 3], [3, 3], [1, 1], [6, 6]]]
+        out: 19
+      - in: [[[5, 6], [5, 100], [1, 2]]]
+        out: 112
+      - in: [[[10, 9], [10, 1], [10, 5], [1, 10]]]
+        out: 32
+      - in: [[[18,43],[53,58],[17,56],[19,37],[11,58],[23,60],[55,32],[37,10],[7,46],[36,16],[31,35],[60,14],[28,1],[36,5],[8,24],[5,60],[56,41],[25,10],[5,19],[31,42],[48,34],[23,18],[50,1],[43,39],[1,50],[52,19],[38,52],[46,53],[50,41],[56,40],[44,17],[42,2],[15,50],[29,18],[29,55],[41,44],[57,58],[20,5],[51,51],[41,34],[14,4],[36,34],[54,39],[3,10],[19,53],[16,16],[44,31],[28,7],[32,2],[55,22],[16,8],[3,59],[8,20],[40,45],[38,42],[36,58],[48,50],[17,42],[15,43],[5,52]]]
+        out: 1986
+    solution: |
+      function pipelineMakespan(files) {
+        const feeders = files.filter(([c, g]) => c < g).sort((a, b) => a[0] - b[0])
+        const drainers = files.filter(([c, g]) => c >= g).sort((a, b) => b[1] - a[1])
+        let cpu = 0, gpu = 0
+        for (const [c, g] of [...feeders, ...drainers]) {
+          cpu += c
+          gpu = Math.max(gpu, cpu) + g
+        }
+        return gpu
+      }
+    python: |
+      def pipelineMakespan(files):
+          feeders = sorted((f for f in files if f[0] < f[1]), key=lambda f: f[0])
+          drainers = sorted((f for f in files if f[0] >= f[1]), key=lambda f: -f[1])
+          cpu = gpu = 0
+          for c, g in feeders + drainers:
+              cpu += c
+              gpu = max(gpu, cpu) + g
+          return gpu
+    hints:
+      - The CPU is never idle in a sensible plan. All waste is GPU idle time, at the start and in gaps.
+      - Which files build up a queue of decoded work for the GPU, and which ones use the queue up?
+      - Put files with less CPU than GPU time first. How should you sort inside that group? Then think about the other group as the same problem seen backwards in time.
+    complexity: O(n log n) time for the sort, O(n) memory.
+    why: |
+      This is **Johnson's rule** (1954) for a two-machine flow shop. Files with `cpu < gpu` go first, shortest CPU time first,
+      because they build a buffer. The rest go last, longest GPU time first, because they drain it.
+
+      The proof compares neighbours. If file `i` runs just before file `j`, swapping them can help only when `min(cpu_i, gpu_j) > min(cpu_j, gpu_i)`. Sorting by
+      total time or by CPU time alone looks reasonable and fails.
+
+      The rule needs exactly two steps with one worker each. With three steps in a row the general problem is NP-hard. A better order only
+      removes GPU gaps. The total can never be lower than the sum of all CPU times, or the sum of all GPU times. When you are close to the larger of the two,
+      stop reordering and speed up that step: more decode workers for the CPU, larger batches or a second GPU for the GPU.
+    say: |
+      This is a two-machine flow shop, so I would use Johnson's rule. Files that need less CPU than GPU go first, in rising CPU time,
+      because they quickly build a queue for the GPU. The others go last, in falling GPU time. I justify it by swapping
+      neighbours. Then one pass simulates both machines. The cost is one sort. I would add that it holds only for two steps with one worker
+      each. With more steps it becomes NP-hard, and I would use a heuristic and measure which step is the bottleneck.
+
+  - id: fine-tune-promises
+    type: code
+    title: Accept jobs you can finish
+    level: 5
+    fn: acceptJobs
+    prompt: |
+      One training cluster runs fine-tuning jobs one at a time, without pausing them. All jobs are available from hour 0. Some are already
+      under contract and **must** finish by their deadline. The others are optional: accept one only if it will also finish on time.
+
+      Write `acceptJobs(jobs)`. Each job is `[hours, deadline, signed]`, where `signed` is 1 for a contract and 0 for optional. Return
+      `[count, busy]`:
+
+      - `count` is the largest number of jobs (signed and optional together) that can all finish by their deadlines, with every signed job included.
+      - `busy` is the smallest total number of hours among the plans with that count.
+
+      Return `[-1, -1]` if the signed jobs alone cannot all be on time.
+
+      **Limits:** up to 100,000 jobs, `1 ≤ hours ≤ 10^4`, `1 ≤ deadline ≤ 10^9`. No jobs gives `[0, 0]`.
+      A table over jobs and hours is too large.
+
+      **Example:** `acceptJobs([[4, 5, 0], [3, 6, 0], [2, 8, 0], [5, 10, 1]])` returns `[3, 10]`. The signed job needs 5 hours by hour 10, so
+      the 4-hour job is dropped.
+    starter: |
+      function acceptJobs(jobs) {
+        // jobs: [hours, deadline, signed][]
+        return [0, 0]
+      }
+    tests:
+      - in: [[[4, 5, 0], [3, 6, 0], [2, 8, 0], [5, 10, 1]]]
+        out: [3,10]
+      - in: [[]]
+        out: [0,0]
+      - in: [[[5, 4, 0]]]
+        out: [0,0]
+      - in: [[[5, 4, 1], [1, 9, 0]]]
+        out: [-1,-1]
+      - in: [[[2, 2, 0], [2, 3, 0], [9, 12, 1]]]
+        out: [2,11]
+      - in: [[[3, 3, 0], [3, 6, 0], [3, 9, 0], [8, 10, 1]]]
+        out: [1,8]
+      - in: [[[6, 6, 1], [1, 7, 0], [1, 7, 0], [1, 8, 0]]]
+        out: [3,8]
+      - in: [[[10, 10, 0], [2, 11, 0], [2, 12, 0], [2, 13, 0], [5, 14, 0]]]
+        out: [4,11]
+      - in: [[[25,418,0],[23,286,0],[7,285,0],[19,159,0],[30,255,0],[9,105,0],[6,68,1],[28,245,1],[19,409,0],[8,127,1],[20,180,0],[14,295,0],[6,344,0],[4,333,0],[5,276,0],[5,402,1],[14,260,0],[8,58,0],[21,58,0],[24,187,0],[6,394,1],[22,296,0],[12,209,0],[19,96,1],[28,322,0],[5,207,0],[21,175,0],[23,99,0],[30,354,0],[14,153,1],[24,114,0],[24,184,0],[30,345,0],[6,316,0],[8,154,0],[13,313,0],[18,167,0],[28,379,0],[21,156,1],[28,139,0],[20,117,0],[1,90,0],[27,374,0],[14,249,0],[30,196,1],[17,101,0],[9,134,0],[27,339,0],[24,275,0],[9,399,0]]]
+        out: [32,406]
+    solution: |
+      function acceptJobs(jobs) {
+        const heap = [] // max-heap with the hours of accepted optional jobs
+        const push = x => {
+          let i = heap.push(x) - 1
+          while (i > 0) {
+            const up = (i - 1) >> 1
+            if (heap[up] >= heap[i]) break
+            ;[heap[up], heap[i]] = [heap[i], heap[up]]
+            i = up
+          }
+        }
+        const pop = () => {
+          const top = heap[0], last = heap.pop()
+          if (!heap.length) return top
+          heap[0] = last
+          for (let i = 0; ;) {
+            const l = 2 * i + 1, r = l + 1
+            let m = i
+            if (l < heap.length && heap[l] > heap[m]) m = l
+            if (r < heap.length && heap[r] > heap[m]) m = r
+            if (m === i) return top
+            ;[heap[m], heap[i]] = [heap[i], heap[m]]
+            i = m
+          }
+        }
+        let busy = 0, signedCount = 0
+        for (const [hours, deadline, signed] of [...jobs].sort((a, b) => a[1] - b[1])) {
+          busy += hours
+          if (signed) signedCount++
+          else push(hours)
+          while (busy > deadline) {
+            if (!heap.length) return [-1, -1]
+            busy -= pop()
+          }
+        }
+        return [signedCount + heap.length, busy]
+      }
+    python: |
+      import heapq
+
+      def acceptJobs(jobs):
+          optional, signed_count, busy = [], 0, 0     # optional: max-heap of accepted hours, stored negated
+          for hours, deadline, signed in sorted(jobs, key=lambda j: j[1]):
+              busy += hours
+              if signed:
+                  signed_count += 1
+              else:
+                  heapq.heappush(optional, -hours)
+              while busy > deadline:
+                  if not optional:
+                      return [-1, -1]
+                  busy += heapq.heappop(optional)     # drop the longest optional job
+          return [signed_count + len(optional), busy]
+    hints:
+      - If a set of jobs can be done on time at all, running it in order of deadline works. So you only choose the set, not the order.
+      - Go through jobs by deadline and accept each one for now. What do you do when the total passes the current deadline?
+      - Dropping the longest optional job frees the most time and costs one job, the same as dropping any other.
+      - A long signed job can force more than one drop. Use a loop, not an `if`.
+    complexity: O(n log n) time, O(n) memory. Each job enters and leaves the heap at most once.
+    why: |
+      This is a **greedy with regret**: accept first, undo the worst choice later. After each deadline the kept set has two properties:
+      as many jobs as possible, and the fewest total hours for that number. When the total is too long, something must go.
+      Every drop costs exactly one job, so drop the longest.
+
+      Signed jobs change two things. They never enter the heap, and one long signed job can push out several optional jobs. An
+      empty heap with time still over the deadline proves failure, because at that point only signed jobs are left.
+
+      The rule works because every job counts the same. If each job had its own price, dropping the longest could lose
+      the most valuable one, and you would need a knapsack-style DP.
+    say: |
+      First, deadline order is always enough: if a set is feasible, running it by earliest deadline works. So I go through jobs in
+      that order and accept each one provisionally. If total hours pass the current deadline, I drop the longest optional
+      job, found with a max-heap. All jobs count equally, so losing the longest is always the best loss. Signed jobs
+      never enter the heap, and if I am still late with an empty heap, the contracts cannot be met. It takes n log n. If jobs had
+      different prices, this greedy would be wrong and I would use DP.
+
+  - id: warm-fleet-cost
+    type: code
+    title: Stay warm or scale down
+    level: 5
+    fn: minFleetCost
+    prompt: |
+      You run model replicas and know the hourly demand forecast. `demand[h]` is the number of replicas that must be running in hour `h`.
+
+      - Each running replica costs `hourly` for each hour, busy or idle.
+      - Starting a replica costs `startup` (image pull, loading weights, warm-up). Stopping is free.
+      - Nothing runs before hour 0. You may run more replicas than demand to avoid a later start.
+
+      Write `minFleetCost(demand, hourly, startup)` and return the lowest total cost.
+
+      **Limits:** up to 100,000 hours, demand 0 to 10,000, `hourly` and `startup` 0 to 1,000. All whole numbers. A loop over hours and replica
+      counts would take up to a billion steps, so look for something close to linear.
+
+      **Example:** `minFleetCost([3, 1, 3], 4, 6)` returns `54`. Needed hours cost 7 × 4 = 28. Three starts cost 18. Keeping two replicas idle for
+      one hour costs 8, which is less than two new starts at 12.
+    starter: |
+      function minFleetCost(demand, hourly, startup) {
+        // return the lowest total cost
+        return 0
+      }
+    tests:
+      - in: [[3, 1, 3], 4, 6]
+        out: 54
+      - in: [[], 4, 6]
+        out: 0
+      - in: [[0, 0, 5, 0, 0], 2, 10]
+        out: 60
+      - in: [[3, 0, 0, 3], 4, 6]
+        out: 60
+      - in: [[5, 2, 4, 1, 5], 3, 7]
+        out: 108
+      - in: [[2, 2, 2], 0, 9]
+        out: 18
+      - in: [[4, 0, 4], 5, 0]
+        out: 40
+      - in: [[10000, 1, 1, 1, 9000, 0, 10000], 10, 25]
+        out: 880005
+      - in: [[24,35,34,57,50,42,45,58,54,56,43,48,32,35,16,18,17,14,18,1,16,4,14,14,26,24,29,42,46,43,48,43,54,50,47,43,39,25,32,26,27,13,20,0,7,2,2,21,11,33,31,38,53,44,58,63,55,56,61,41,47,53,47,39,17,14,18,6,0,0,7,20,2,12,29,18,45,45,48,42,61,48,61,48,57,48,37,41,19,31,10,13,7,15,0,3,0,6,18,14,18,28,50,35,55,57,47,57,60,53,39,36,40,40,34,18,5,5,14,0],7,40]
+        out: 38645
+    solution: |
+      function minFleetCost(demand, hourly, startup) {
+        const stack = [] // [hour, height], heights strictly fall from bottom to top
+        let total = 0
+        demand.forEach((need, hour) => {
+          total += need * hourly
+          let covered = 0 // replica levels already explained for this hour
+          const reuse = (last, upTo) => {
+            const idleHours = hour - last - 1
+            total += (upTo - covered) * Math.min(idleHours * hourly, startup)
+            covered = upTo
+          }
+          while (stack.length && stack[stack.length - 1][1] <= need) {
+            const [last, height] = stack.pop()
+            reuse(last, height)
+          }
+          if (stack.length) reuse(stack[stack.length - 1][0], need)
+          else total += (need - covered) * startup
+          stack.push([hour, need])
+        })
+        return total
+      }
+    python: |
+      def minFleetCost(demand, hourly, startup):
+          stack = []                                  # (hour, height), heights fall from bottom to top
+          total = 0
+          for hour, need in enumerate(demand):
+              total += need * hourly
+              covered = 0                             # replica levels already handled this hour
+              while covered < need:
+                  if not stack:                       # these levels were never used before
+                      total += (need - covered) * startup
+                      break
+                  last, height = stack[-1]
+                  level = min(height, need)
+                  idle = (hour - last - 1) * hourly
+                  total += (level - covered) * min(idle, startup)
+                  covered = level
+                  if height > need:
+                      break
+                  stack.pop()
+              while stack and stack[-1][1] <= need:
+                  stack.pop()
+              stack.append((hour, need))
+          return total
+    hints:
+      - Number the replicas and always use the lowest numbers first. When does replica 7 have to run?
+      - Replica `k` must run in every hour with demand at least `k`. Between two such hours it either waits or stops and starts again. Those choices are independent.
+      - One gap of `g` idle hours costs `min(g × hourly, startup)`. Now stop handling replicas one by one.
+      - For the current hour, which earlier hour last needed replica `k`? As `k` grows, that hour moves back in time. A stack with falling heights holds exactly those hours.
+    complexity: O(hours) time, since each hour is pushed and popped at most once, and O(hours) memory.
+    why: |
+      The key is to turn one hard decision (how many replicas each hour) into many easy ones. Stack the replicas in layers. Layer `k` is needed
+      exactly when demand is at least `k`, and each gap is a rent-or-restart choice: `min(idle time, startup)`.
+      The layers do not affect each other, because the fleet cost is a sum over layers.
+
+      The second step is speed. Neighbouring layers share the same gap, so a **monotonic stack** handles them in blocks, the same
+      shape as "trapping rain water".
+
+      A per-hour DP over fleet size is correct and is a good first answer. Say its cost, then improve. The
+      real system does not know the future. If it keeps a replica idle until idle cost equals the startup cost, it pays at most twice the
+      best cost for that gap (the ski rental argument).
+    say: |
+      I number replicas and always use the lowest first, so replica k is needed exactly when demand reaches k. Between two needed periods
+      it either idles or restarts, whichever is cheaper. Those choices are independent, so the total is a sum over gaps.
+      To avoid looping over replicas, I keep a stack of earlier hours with falling demand. It tells me, in blocks, when each
+      level was last used. That is linear time. Online we do not know the future, so I would idle until the idle cost
+      equals one startup, which is never worse than twice the optimal cost for a gap.
+
+  - id: provider-route-plan
+    type: code
+    title: Move between providers without flapping
+    level: 5
+    fn: providerPlan
+    prompt: |
+      Your gateway sends all traffic to one model provider at a time. You have a forecast of what each provider would cost in each hour, including
+      retries and spot prices. Moving to another provider costs `switchCost` (cache warm-up, checks). To stop flapping, policy says
+      that every stay on a provider must last **at least** `minStay` hours in a row. This includes the first stay and the last one.
+
+      Write `providerPlan(costs, switchCost, minStay)`. `costs[h][p]` is the cost of using provider `p` for hour `h`. Return the lowest total cost to cover every hour,
+      or `-1` if no plan is legal. The first provider is chosen for free.
+
+      **Limits:** 1 to 5,000 hours, 1 to 50 providers, `1 ≤ minStay ≤ 5,000`, costs and `switchCost` from 0 to 1,000,000. The number of steps should not depend on `minStay`.
+
+      **Example:** costs `[[1,9],[1,9],[9,1],[9,1],[1,9]]`, `switchCost` 2, `minStay` 2 returns `15`. Use provider 0 for two hours and provider 1 for
+      three. Going back for the last hour would be cheaper, but a one-hour stay is not allowed.
+    starter: |
+      function providerPlan(costs, switchCost, minStay) {
+        // costs[h][p] = cost of provider p in hour h
+        return costs.reduce((sum, row) => sum + Math.min(...row), 0)
+      }
+    tests:
+      - in: [[[1,9],[1,9],[9,1],[9,1],[1,9]], 2, 2]
+        out: 15
+      - in: [[[4,3,5]], 100, 1]
+        out: 3
+      - in: [[[1,2],[2,1]], 0, 3]
+        out: -1
+      - in: [[[1,2],[2,1],[1,2]], 0, 1]
+        out: 3
+      - in: [[[5],[6],[7]], 9, 2]
+        out: 18
+      - in: [[[1,50,9],[50,1,9],[50,1,9],[1,50,9]], 0, 3]
+        out: 36
+      - in: [[[0,10],[0,10],[0,10],[10,0],[10,0],[10,0]], 31, 3]
+        out: 30
+      - in: [[[27,41,43,41],[14,36,50,52],[21,18,21,34],[19,20,54,8],[59,59,56,58],[34,9,6,22],[56,15,37,60],[6,28,60,26],[21,35,1,40],[25,7,37,13],[38,29,7,35],[60,26,60,59],[30,2,2,33],[11,46,34,40],[60,50,21,59],[3,22,1,7],[59,25,12,26],[41,48,1,13],[29,8,3,59],[29,45,34,5],[36,19,6,33],[46,15,60,1],[12,10,25,7],[28,23,46,33],[9,44,48,59],[5,24,46,20],[31,37,14,56],[47,17,33,60],[4,58,7,11],[43,45,58,59],[53,57,7,33],[31,40,48,11],[11,40,45,18],[56,58,48,45],[23,26,40,3],[44,53,36,34],[17,40,30,40],[46,47,15,52],[30,59,38,56],[11,18,22,43],[58,59,26,18],[51,58,12,24],[47,12,13,31],[58,18,4,49],[9,44,4,12],[56,15,44,44],[31,11,6,23],[15,10,23,3],[55,3,36,56],[45,13,13,58],[28,36,45,54],[56,6,55,4],[6,5,3,57],[32,21,33,22],[29,32,32,32],[18,2,23,22],[1,51,29,7],[51,51,18,50],[14,28,59,21],[49,43,49,49]],25,4]
+        out: 1353
+    solution: |
+      function providerPlan(costs, switchCost, minStay) {
+        const n = costs.length, m = costs[0].length
+        // prefix[h][p] = cost of provider p for hours 0..h-1
+        const prefix = [new Array(m).fill(0)]
+        for (let h = 0; h < n; h++) prefix.push(costs[h].map((c, p) => prefix[h][p] + c))
+
+        // closed[p] = best plan for the first h hours, now on p, with the stay long enough
+        let closed = new Array(m).fill(Infinity)
+        const best = new Array(n + 1).fill(Infinity) // lowest closed value at each h
+        for (let h = 1; h <= n; h++) {
+          const from = h - minStay
+          closed = closed.map((soFar, p) => {
+            const stay = soFar + costs[h - 1][p]
+            if (from < 0) return stay
+            const before = from === 0 ? 0 : best[from] + switchCost
+            return Math.min(stay, before + prefix[h][p] - prefix[from][p])
+          })
+          best[h] = Math.min(...closed)
+        }
+        return best[n] === Infinity ? -1 : best[n]
+      }
+    python: |
+      def providerPlan(costs, switchCost, minStay):
+          n, m, INF = len(costs), len(costs[0]), float("inf")
+          prefix = [[0] * m]
+          for row in costs:
+              prefix.append([a + b for a, b in zip(prefix[-1], row)])
+
+          closed = [INF] * m                          # on p now, and allowed to leave it
+          best = [INF] * (n + 1)                      # lowest closed value after h hours
+          for h in range(1, n + 1):
+              start = h - minStay
+              for p in range(m):
+                  closed[p] += costs[h - 1][p]        # stay one more hour
+                  if start >= 0:                      # or: a new stay of exactly minStay hours ends now
+                      before = 0 if start == 0 else best[start] + switchCost
+                      closed[p] = min(closed[p], before + prefix[h][p] - prefix[start][p])
+              best[h] = min(closed)
+          return -1 if best[n] == INF else best[n]
+    hints:
+      - A simple state is (hour, provider, hours stayed so far). It is correct, but how many states is that?
+      - After `minStay` hours, the exact length of the stay no longer matters. You only need to know that you may leave.
+      - Do not step through the first `minStay` hours of a stay. Add them as one block, using prefix sums.
+      - Do you need the best plan that ends on a *different* provider? Compare "switch from p to p" with simply staying on p.
+    complexity: O(hours · providers) time and memory. The number of steps does not depend on minStay.
+    why: |
+      Two ideas shrink the state. **Collapse:** once a stay is long enough, its length has no effect on the future, so one flag replaces a counter.
+      **Jump:** the forced part of a stay is a fixed block, so prefix sums add it in one step.
+
+      After that each entry has two sources: stay one more hour, or finish a fresh block of exactly `minStay` hours that began after the best closed plan.
+
+      Many people then track the best and second-best providers, to avoid "switching" from a provider to itself. It is not needed here:
+      with a non-negative switch cost, a fake switch to the same provider is never cheaper than staying, so it cannot win.
+      Picking the cheapest provider each hour ignores both the switch cost and the lock-in.
+    say: |
+      The direct state is hour, provider and how long I have stayed, but that grows with the minimum stay. After the minimum, the length
+      does not matter, so I keep only plans that are free to leave. For each hour and provider there are two choices: extend by one hour, or
+      close a new block of exactly the minimum length, priced with prefix sums, on top of the best earlier plan plus the
+      switch cost. That is hours times providers. I do not need the second-best provider, because a fake switch to the same one never beats staying.
+      In production I would replan each hour, since the prices are a forecast.

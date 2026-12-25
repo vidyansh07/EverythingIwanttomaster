@@ -102,7 +102,7 @@ sections:
       | Yesterday's news was read a million times | Good: it ages out | Bad: the old count protects it for a long time |
       | New entry that will become popular | Good | Bad: it is the first victim |
 
-      Real systems mix the two. They let counts fade over time, or give new entries a small trial area first. Redis does not keep a full list at all: by default it samples five keys and evicts the best candidate among them, because pointers for each key cost memory.
+      Real systems mix the two. They let counts fade over time, or give new entries a small trial area first. Redis does not keep a full list at all, because pointers for each key cost memory. With an LRU or LFU policy switched on, it samples a few keys (five by default), remembers good candidates from earlier samples, and evicts the best one.
   - h: The follow-up about threads
     md: |
       A hit changes the list, so it needs an exclusive lock. A reader-writer lock does not help, because `get` is a writer. Useful answers all make the order a little less exact:
@@ -116,11 +116,11 @@ real:
   name: How memcached stopped moving entries on every read
   md: |
     Early memcached had one LRU list for each size class, and reads moved entries to the front under a lock. To reduce this, an entry was moved at most once every 60 seconds (`ITEM_UPDATE_INTERVAL` in its source code). The later design splits each list into HOT, WARM and COLD parts. New entries start in HOT. An entry is active if it was hit at least twice.
-    Most reads take no list lock. They leave a mark, and entries are moved later, when they reach the end of a part, largely by a background thread. Its design notes name two goals. The first is to protect active entries from scans that read many things once. The second is lower latency, because most reads no longer wait for the lock.
+    Most reads take no list lock. They leave a mark, and most entries are moved later, when they reach the end of a part, largely by a background thread. Its design notes name two goals. The first is to protect active entries from scans that read many things once. The second is lower latency, because most reads no longer wait for the lock.
 numbers:
   - { n: "4", what: "pointer writes to insert a node into a doubly linked list; removing one takes 2" }
   - { n: "60 seconds", what: "memcached's minimum time between two moves of the same entry in the classic design" }
-  - { n: "5", what: "keys that Redis samples by default for each eviction" }
+  - { n: "5", what: "keys in one Redis eviction sample by default (`maxmemory-samples`)" }
 say: |
   "I use a hash map from key to node, and a doubly linked list in order of use. Get unlinks the node and pushes it at the recent end. Put does the same, and if we are over capacity it removes the node next to the head sentinel. The node stores its key so I can also delete the map entry. Everything is O(1).
   With many threads, the problem is that every hit changes the list. I would first shard by key, then move an entry only if it has not been moved recently. We lose exact LRU order, which nobody needs, and reads stop waiting for each other."
@@ -161,15 +161,15 @@ games:
               moved.next = ___3___
               before.next = ___4___
           return ___5___
-    blanks: [[tail], [moved], [before.next], [moved], [dummy.next]]
-    bank: [before, tail.next, head, dummy]
+    blanks: [[tail], [moved, tail.next], [before.next], [moved], [dummy.next]]
+    bank: [before, moved.next, head, dummy]
     why: |
       `tail` never changes, but it moves back one place in each round. The tempting error in blank 3 is `tail`: it is right in the first round only. After that, the front of the section is `before.next`, not `tail`. Returning `head` fails when `left` is 1, because the head has changed. That is the reason for the dummy node.
     hint: "Draw 1 → 2 → 3 → 4 with left = 2 and right = 4. Do two rounds on paper."
   - id: evicts-the-new-one
     type: bug
     title: The cache that forgets new entries
-    level: 4
+    level: 3
     lang: python
     prompt: |
       Tests that never fill the cache pass. Once it is full, each newly added key is a miss on the next read, and the keys that should have been evicted are still found. Which line is at fault? (`get` is not shown and is correct.)
@@ -196,7 +196,7 @@ games:
       del self.map[oldest.key]
       ```
     why: |
-      The list correctly drops the oldest node, but the map drops the *new* key. So the new entry stays in the list and cannot be found, while the old key still leads to a node that is no longer in the list. A later `get` of that old key would unlink it a second time and damage the list.
+      The list correctly drops the oldest node, but the map drops the *new* key. So the new entry stays in the list and cannot be found, while the old key still leads to a node that is no longer in the list. A later `get` of that old key would unlink it a second time and can damage the list.
       List and map must always hold the same keys. This is why every node stores its key.
     hint: "At eviction, which two structures must change, and for which key?"
   - id: lfu-trace
@@ -220,11 +220,11 @@ games:
     title: 64 threads and one list
     level: 5
     prompt: |
-      An in-process LRU cache has a hash map, a linked list and one mutex. 95 percent of the calls are hits. With 64 threads, a profile shows that most of the time is spent waiting for the mutex. An eviction order that is only *roughly* least recently used is acceptable.
+      An in-process LRU cache has a hash map, a linked list and one mutex. 95 percent of the calls are hits. With 64 threads, a profile shows that most of the time is spent waiting for the mutex. An eviction order that is only *roughly* least recently used is acceptable, and you may swap the map for one that is safe for concurrent reads without the mutex.
       Which changes really reduce the waiting and stay correct? Select all that apply.
     options:
       - { t: "Split it into 64 independent caches by hash of the key, each with its own mutex", ok: true, why: "Threads that use different keys rarely meet. One very hot key still sends everyone to one shard, so say that too." }
-      - { t: "Keep a timestamp in each entry, and move the entry in the list only if its last move was over a minute ago", ok: true, why: "A popular entry is moved once a minute instead of on every read. The other hits need only a safe map lookup, for example under a shared lock." }
+      - { t: "Keep a timestamp in each entry, and move the entry in the list only if its last move was over a minute ago", ok: true, why: "A popular entry is moved once a minute instead of on every read. The other hits need only the concurrent map lookup and never take the mutex." }
       - { t: "Write each hit to a small buffer for the thread, and let one thread apply the buffers in batches", ok: true, why: "One lock covers many moves. If a buffer is full, you may even drop hits, because the order is approximate anyway." }
       - { t: "Replace the mutex with a reader-writer lock, and take the read lock in get", why: "`get` unlinks and pushes a node. Two threads that do this under a shared lock corrupt the list." }
       - { t: "Replace the hand-written list with a library's ordered map that supports move-to-end", why: "It is less code, but each hit still changes one shared order and still needs the exclusive lock." }

@@ -50,7 +50,7 @@ diagram:
     - { focus: [search, shards], say: "Every shard holds part of the documents. Each returns its own best matches, and the service merges them." }
     - { focus: [search, rank], say: "Only about 300 candidates reach the slow, clever ranking model." }
     - { focus: [db, cdc, shards], say: "The database stays the source of truth. Changes flow to the index within seconds, and old versions are ignored." }
-    - { focus: [logs, sug], say: "What people searched for becomes tomorrow's suggestions, after filtering out rare and harmful text." }
+    - { focus: [logs, sug], say: "What people searched for becomes the next hour's suggestions, after filtering out rare and harmful text." }
 sections:
   - h: Two systems, two clocks
     md: |
@@ -151,7 +151,7 @@ cards:
   - { q: "Why is deep offset paging expensive?", a: "Every shard must return from + size entries, because all of them could be on one shard." }
   - { q: "Where must permission filters run?", a: "Inside the query, so that ranking, page size and counts include only visible documents." }
   - { q: "How do you change an analyzer without downtime?", a: "Build a new index, backfill, replay changes, compare quality, then switch the alias in one step." }
-  - { q: "What two effects does BM25 add to counting words?", a: "Repeated mentions add less and less, and matches in short fields count more. Rare terms also weigh more." }
+  - { q: "How is BM25 better than just counting matching words? Name three effects.", a: "Rare terms weigh more, repeated mentions add less and less, and matches in short fields count more." }
 links:
   - { t: "Facebook: The Life of a Typeahead Query", u: "https://engineering.fb.com/2010/05/17/web/the-life-of-a-typeahead-query/" }
   - { t: "Elastic: Size your shards", u: "https://www.elastic.co/docs/deploy-manage/production-guidance/optimize-performance/size-shards" }
@@ -175,7 +175,7 @@ games:
     title: What a hedged request buys you
     level: 5
     prompt: |
-      A query must wait for all **40 shards**. The product owner accepts that at most **5 percent of searches** are slow. Each shard has two replicas.
+      A query must wait for all **40 shards**. The product owner accepts that at most **5 percent of searches** are slow. Each shard has two copies.
       You **hedge**: if the first replica is late, you ask the second, so a shard is slow only when **both** replicas are slow. Assume that replicas are slow independently.
 
       What is the largest **percentage** of slow answers that a single replica may have?
@@ -213,7 +213,7 @@ games:
     fix: |
       Remember the number **before** the first `await`:
       ```ts
-      const mine = ++seq
+      const mine = ++seq              // replaces `seq += 1`
       const res = await fetch(...)
       ```
       Also cancel the older request with an `AbortController`, so that it does not use the slow network.
@@ -227,8 +227,7 @@ games:
     level: 4
     prompt: "You must add accent handling to a live index of 50 million documents that receives constant updates. Order the steps. Test only on complete data."
     items:
-      - "Create index v2 with the new analyzer, while alias `products` still points to v1"
-      - "Record the current position in the change stream"
+      - "Create an empty index v2 with the new analyzer, and record the current position in the change stream"
       - "Bulk-load a database snapshot, taken after that position, into v2"
       - "Replay changes into v2 from the recorded position, ignoring older versions, until it has caught up"
       - "Run the judged query set on both indexes, and compare quality and latency"

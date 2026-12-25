@@ -245,7 +245,7 @@ games:
     prompt: "Each latency chart has one pattern. Match it to the most likely cause."
     pairs:
       - { l: "Only the first messages after the open are slow, once per memory region", r: "Pages are touched for the first time" }
-      - { l: "Every thread slows down as more threads update their own separate counters", r: "Counters share a cache line" }
+      - { l: "Every thread slows down as more threads update their own separate counters", r: "Cores fight over one 64-byte block of memory" }
       - { l: "The first message after each quiet period is slow, at any time of day", r: "The core entered a deep sleep state" }
       - { l: "Pauses of some milliseconds in a Java service, more often when message rates rise", r: "Garbage is created on the hot path" }
       - { l: "Everything is steadily slower on half of the servers, which have the network card in another slot", r: "The thread runs on the socket far from the card" }
@@ -281,7 +281,7 @@ games:
       # kernel boot line: keep the scheduler and the timer tick away from cores 2 and 3
       ___1___=2,3 nohz_full=2,3 rcu_nocbs=2,3
 
-      # which NUMA node is the card attached to?
+      # which NUMA node is the card attached to? (prints 0, and core 3 is on node 0)
       cat /sys/class/net/eth2/device/___2___
 
       # move the interrupts of the card's other queues to an ordinary core
@@ -291,4 +291,4 @@ games:
       numactl --membind=0 ___4___ -c 3 chrt --fifo 80 ./strategy
     blanks: [[isolcpus], [numa_node], [irq], [taskset]]
     bank: [cgroups, cpu_count, softirqs, nice, maxcpus]
-    why: "Isolation needs all four. `isolcpus` stops the scheduler from placing other threads there, and `taskset` puts yours there. Interrupts ignore `isolcpus` for devices already routed to that core, so move them. Memory on the far socket would slow every miss."
+    why: "Isolation needs all four. `isolcpus` stops the scheduler from placing other threads there, and `taskset` puts yours there. `isolcpus` alone does not move device interrupts away from those cores, so route them elsewhere yourself. Memory on the far socket would slow every miss."

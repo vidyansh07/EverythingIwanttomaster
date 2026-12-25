@@ -100,7 +100,7 @@ sections:
       Inference also moves into space. In March 2026 Planet's Pelican-4 took a picture of an airport and found the aircraft in it with an onboard NVIDIA Jetson. Planet called its models early-stage. The reason to do it is not compute but the **downlink**: send "12 aircraft at this position" in
       seconds, and the full image later. The cost is a model that you must update over a thin link, and raw data that you may never see.
 
-      Volume keeps growing. NASA planned for about 85 TB a day from the radar mission NISAR. In July 2026 its scientists spoke of dozens of terabytes a day, distributed from the cloud.
+      Volume keeps growing. Before launch, NASA planned for about 85 TB a day from the radar mission NISAR. The first calibrated data went public in July 2026, free and served from the cloud.
 real:
   name: "Sentinel-2, 25 January 2022: the shift of 1,000"
   md: |
@@ -155,16 +155,17 @@ games:
     fix: |
       Apply the scale **and** the offset from each item's metadata (offset −1000 since baseline 04.00, 0 before it):
       ```python
-      off = item.properties_offset          # -1000 or 0, read from the product metadata
+      off = item.radiometric_offset          # -1000 or 0, read from the product metadata
       red, nir = (red + off) / 10_000, (nir + off) / 10_000
       ```
+      Use the processing baseline of each product, not the image date: older images that ESA reprocessed also carry the offset.
       Check first whether your data provider has already applied it. Some do, and subtracting twice is the same mistake in the other direction.
     why: "Dividing by 10,000 cancels in a ratio, so it looks harmless. An added constant does not cancel: `(n − r) / (n + r + 2000)` is always closer to zero. The mask is correct: classes 4 and 5 are vegetation and bare soil, and a class map must be resampled with nearest."
     hint: "Scaling both bands cannot change NDVI. What can?"
   - id: range-read-savings
     type: estimate
     title: A field at the worst possible corner
-    level: 4
+    level: 3
     prompt: |
       A band is 10,980 × 10,980 pixels with 2 bytes each. It is stored in 512 × 512 blocks, without compression to keep the sum simple. A small field lies exactly where **four blocks meet**. Your client reads a 16 KB header, then the
       blocks it needs. How many times less data is that than downloading the whole band?
@@ -183,7 +184,8 @@ games:
     title: The agency reprocessed its archive
     level: 4
     prompt: |
-      A space agency publishes a better version of ten years of images. Your crop index has paying customers, and some contracts refer to its values. A full recalculation is expensive. Customers must never see a series that mixes both versions. Order the migration.
+      A space agency publishes a better version of ten years of images. Your crop index has paying customers, and some contracts refer to its values. A full recalculation is expensive. Customers must never see a series that mixes both versions. No comparison may start until you can say what the published values were built from,
+      and nobody may pay for the full recalculation until customers have agreed. Order the migration.
     items:
       - "Record which input version each value that you have already published was built from"
       - "Calculate a small sample with both versions, including deserts and forests that should not change"

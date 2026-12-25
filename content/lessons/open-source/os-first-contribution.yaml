@@ -225,7 +225,7 @@ games:
       - { t: "`test_retry_header` fails on your branch and passes on main, five runs out of five", b: 0, why: "It is repeatable, and the only difference is your change." }
       - { t: "`test_upload_s3` fails with a DNS timeout. It also failed on three pull requests by other people today", b: 1, why: "Link those runs in a short comment. That saves the maintainer the search." }
       - { t: "No jobs have started. The page says \"workflows awaiting approval\"", b: 2, why: "GitHub can hold the workflows of first-time contributors until a maintainer approves them." }
-      - { t: "The type checker reports that `delay` in `retry.py` can be `None`", b: 0, why: "This is a real finding in your file, even if all the tests pass." }
+      - { t: "The type checker reports that `delay` in `retry.py` can be `None`. Main has no such report", b: 0, why: "This is a real finding in your file, even if all the tests pass." }
       - { t: "The lint job fails on `legacy.py`, which you did not touch. The same job is red on main", b: 1, why: "Say so, and do not fix it in this pull request. An unrelated change makes the review harder." }
       - { t: "Tests pass on Python 3.13 and 3.14 but fail on 3.10, on syntax in your new test. The project supports 3.10", b: 0, why: "The supported versions are part of the contract. Write it in older syntax." }
       - { t: "The licence bot asks whether your employer's CLA is on file. Your employer signed last week", b: 2, why: "The remaining step is on the project's side. Give them the facts and wait." }
@@ -233,27 +233,33 @@ games:
   - id: regression-test
     type: fill
     title: Write the test that proves the bug
-    level: 4
+    level: 5
     prompt: |
-      `parse_delay` crashes when the server sends no `Retry-After` header. The agreed behaviour: a missing header means the default of 1.0 second, and a header of `"0"` still means **zero**. Complete the
-      smallest fix and the test.
+      The client crashes when a 429 response has no `Retry-After` header. Agreed behaviour: a missing header means a wait of 1.0 second, and a header of `"0"` still means **no wait**. Complete the smallest fix and a test that
+      does not really sleep. Look closely at how `sleep` is imported.
     lang: python
     text: |
-      def parse_delay(header, default=1.0):
-          if header ___1___:
-              return default
-          return float(header)
+      # client/retry.py
+      from time import sleep
 
-      def test_missing_header_uses_default():
-          assert parse_delay(___2___) == 1.0
+      def wait_before_retry(headers, default=1.0):
+          raw = headers.get("Retry-After")
+          sleep(default if raw ___1___ else float(raw))
 
-      def test_zero_is_not_missing():
-          assert parse_delay("0") == ___3___
+      # tests/test_retry.py
+      from client.retry import wait_before_retry
 
-      # The first test must ___4___ on the main branch, before the fix.
-    blanks: [["is None"], ["None"], ["0.0", "0"], ["fail"]]
-    bank: ["== 0", "is not None", "\"\"", "1.0", "pass"]
-    why: "`is None` tests exactly the case that was agreed. The second test protects a neighbouring case that a careless fix could break: zero is a real value, not a missing one. And if the first test passes on main, it does not cover the bug."
+      def test_missing_header_waits_for_default(monkeypatch):
+          slept = []
+          monkeypatch.setattr("___2___", slept.append)
+          wait_before_retry({})
+          assert slept == ___3___
+
+      # Before you open the pull request, run this test on the main branch. It must ___4___.
+    blanks: [["is None", "== None"], ["client.retry.sleep"], ["[1.0]", "[1]"], ["fail"]]
+    bank: ["== \"0\"", "is not None", "time.sleep", "tests.test_retry.sleep", "[]", "[None]", "pass"]
+    why: "`from time import sleep` copies the name into `client.retry` at import time. So you must replace it **where it is looked up**. If you patch `time.sleep`, the test really sleeps, and `slept` stays empty. `is None` covers the agreed case and leaves `\"0\"` alone. And a test that passes on main does not cover the bug."
+    hint: "Which module's name does the line `sleep(...)` read when it runs?"
   - id: review-thread
     type: sim
     title: "Review: \"I am not sure we want this\""

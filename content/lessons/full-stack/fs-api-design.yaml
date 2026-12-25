@@ -233,7 +233,7 @@ games:
   - id: graphql-limit
     type: choice
     title: Ten requests a second took down the database
-    level: 5
+    level: 4
     prompt: |
       Your public GraphQL API lets thousands of outside developers write **their own queries**. The limit is 100 requests a second per key. One developer sends 10 a second, each asking for 100 shops, with 100 products each, with 100 reviews each. The database is overloaded. Loaders already batch the reads.
       What is the best lasting protection?
@@ -269,7 +269,7 @@ games:
       # The server could have recognised the repeat if both of her requests had carried
       ___5___: "ann-save-a1f3"
     blanks: [[ETag], [If-Match], ["412 Precondition Failed", "412"], ["428 Precondition Required", "428"], [Idempotency-Key]]
-    bank: [Last-Id, If-None-Match, "410 Gone", "304 Not Modified", Retry-After]
+    bank: [Last-Modified, If-None-Match, "410 Gone", "304 Not Modified", Retry-After]
     why: "`If-Match` means \"only if it is still this version\", so it protects against *other people*. It cannot tell Ann's retry from Ben's conflict. The idempotency key does that: the server finds the stored result and returns the original 200. The 428 matters because an optional protection is skipped by exactly the script that needs it."
   - id: partner-outage
     type: sim
@@ -296,8 +296,13 @@ games:
         text: "Only 14 orders have the new status. Your team can put a filter for this partner live in 10 minutes. The partner's own fix needs a release, at least a day. What now?"
         choices:
           - { t: "For this partner's key only, return the old value `refunded` for these orders, and tell them exactly which 14 are affected", to: s2c, fx: { orders: 20, trust: 5 }, say: "Before you ship it, their lead asks what their system does with `refunded`." }
-          - { t: "Roll back the whole release for everybody", to: s3, fx: { orders: 60, trust: 5 }, say: "It works, but the other clients that launched with the new status this morning now fail. You have moved the outage." }
+          - { t: "Roll back the whole release for everybody", to: moved, fx: { orders: 40, trust: 5 }, say: "This partner's sync runs again, but two other clients that launched with the new status this morning now fail." }
           - { t: "Help them to add the sixth status to their code right now", to: missed, fx: { orders: -5, trust: -10 }, say: "Their release process needs a day. The trucks leave at nine, empty." }
+      moved:
+        text: "You have moved the outage to two other clients. The filter for this partner alone is still 10 minutes of work. What now?"
+        choices:
+          - { t: "Release again for everybody, with the filter on for this partner only, and first ask what their system does with each old value", to: s2c, fx: { orders: -5, trust: 5 }, say: "The other clients recover. The partner's lead checks how their system reads `refunded`." }
+          - { t: "Stay on the old release until this partner has shipped its own fix", to: stuck, fx: { trust: -10 }, say: "The partner needs a day. The other two clients call every hour." }
       s2c:
         text: "In their system, `refunded` cancels the shipment. These 14 orders were refunded for one item only, and the rest must still ship. Which old value do you return?"
         choices:
@@ -309,6 +314,7 @@ games:
           - { t: "\"From now on, new status values ship only in a new dated version. You stay pinned to yours. I will send you a test order with an unknown status, so that we can check your handling together this week.\"", to: win, fx: { trust: 35 }, say: "\"Good. Put that in writing.\" You do." }
           - { t: "\"We will be more careful, and announce changes by email.\"", to: soft, fx: { trust: -5 }, say: "They have 300 unread emails from suppliers." }
       win: { text: "You restored the business first, asked what a value *does* on their side before you mapped it, and changed the rule that allowed the failure.", end: win }
+      stuck: { text: "One partner ships and two clients are down. A global switch is the wrong tool for a problem that one client has.", end: partial }
       soft: { text: "The outage is over and the cause is still there. A promise to be careful is not a mechanism.", end: partial }
       wrongmap: { text: "No errors, and wrong shipments. A translation must keep the consequence, not the word.", end: partial }
       missed: { text: "The right long-term fix, too slow for a truck that leaves at nine.", end: fail }

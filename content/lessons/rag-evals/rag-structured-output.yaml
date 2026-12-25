@@ -96,7 +96,8 @@ sections:
       - **Add `other` to an enum**, with a second field for the original text. Then count how often it appears.
       - **Ask for evidence.** A `quote` field lets your code check the value against the page.
       - **Put evidence before the verdict.** Output is written from left to right. A verdict written first cannot use evidence
-        written after it.
+        written after it. Check your provider's rule on order. In December 2026, Claude's JSON output keeps your order for required
+        fields only. Optional fields, and all arguments of a strict tool, can come in any order.
       - **Describe units and formats**: `total_cents`, not `total`.
 
       Does strict format harm reasoning? A 2024 study by Tam and colleagues found that it did on reasoning tasks. The team behind
@@ -108,6 +109,7 @@ sections:
       Run the cheap checks first, and stop at the first failure.
 
       1. **Stop reason.** Was the output finished? A cut-off reply needs a higher limit. A refusal needs a different path.
+         In rare cases the constraint itself fails. Newer Claude models then report `schema_enforcement_failed`.
       2. **Schema.** Validate again with Pydantic or Zod. This also covers the rules the provider ignores.
       3. **Business rules.** Lines add up to the total. The due date is not before the issue date. The supplier exists.
       4. **Evidence.** The value, or the quoted sentence, appears in the source.
@@ -190,12 +192,12 @@ games:
       - { q: "Which token is chosen in step 2?", a: [ject], options: [view, ject, "<end>"], why: "`review` is not an allowed value, so `view` is masked. `re` alone is not a value either, so the output cannot end." }
       - { q: "What was the model trying to say?", a: ["That the case needs review"], options: ["That the case needs review", "That the case is rejected", "That the case is approved"], why: "`re` followed by `view` at 0.80 means \"review\". The mask changed a request for help into a rejection." }
       - { q: "What will your JSON validator report?", a: ["Nothing. The output is valid"], options: ["Nothing. The output is valid", "An unknown value", "Low confidence", "A cut-off response"], why: "`reject` is on the list. The harm cannot be seen after this point, unless you also check evidence or examples." }
-      - { q: "Which change repairs the cause?", a: ["Add `needs_review` to the allowed values and say when to use it"], options: ["Add `needs_review` to the allowed values and say when to use it", "Set the temperature to 0", "Retry three times and take the majority", "Make the field optional"], why: "The model needs a permitted way to express doubt. The other changes keep the same three choices, or let the field vanish without a reason." }
+      - { q: "Which change repairs the cause?", a: ["Add `needs_review` to the allowed values and say when to use it"], options: ["Add `needs_review` to the allowed values and say when to use it", "Set the temperature to 0 so that the same letter always gets the same answer", "Retry three times and take the majority answer", "Make the field optional so that the model can leave it out"], why: "The model needs a permitted way to express doubt. The other changes keep the same three choices, or let the field vanish without a reason." }
     why: "Constrained decoding always finds a legal answer. Your job is to make an honest answer legal."
   - id: allowed-tokens
     type: code
     title: Build the mask for an enum
-    level: 5
+    level: 4
     prompt: |
       Write `allowedTokens(values, prefix, vocab)`. `values` are the permitted strings, `prefix` is the output so far, and `vocab`
       is the list of tokens. Return the tokens that may come next, in `vocab` order. A token may come next if the output after it
@@ -287,7 +289,7 @@ games:
       - { t: "The JSON ends in the middle of line item 14", b: 0, why: "The token limit was reached. Parsing would also fail, but the stop reason says why and what to do." }
       - { t: "`quantity` holds the word \"twelve\"", b: 1, why: "The schema asks for an integer, so a string is not allowed." }
       - { t: "The three lines add to 940.00 and the total is 490.00", b: 2, why: "Every type is right. Only arithmetic shows that two digits were swapped." }
-      - { t: "The bank account has a valid checksum and is not printed anywhere on the invoice", b: 3, why: "It passes every rule about form. Only the page shows that it was invented." }
+      - { t: "The supplier is new, with no bank details on file. The bank account passes its checksum but was invented by the model", b: 3, why: "The checksum passes, and there is no record to look up. Only the page shows that the number was never printed." }
       - { t: "`supplier_id` is a well-formed UUID that is not in the supplier table", b: 2, why: "Form is right, existence is not. A lookup finds it." }
       - { t: "The reply is an apology that it cannot help with this document", b: 0, why: "A refusal has its own stop reason and takes priority over the schema." }
       - { t: "`status` is \"Aproved\" and the enum has \"Approved\"", b: 1, why: "An enum permits only exact values." }

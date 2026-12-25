@@ -4,8 +4,8 @@ title: Sorted sets, streams, HyperLogLog and when each wins
 minutes: 40
 hook: |
   A game studio stores its leaderboard in PostgreSQL. "What is my rank?" means counting everyone above you, among 8 million players, on
-  every screen load. The database is at its limit. Somebody moves it to one Redis sorted set, and the query becomes one command. The team is delighted, until two
-  players with equal points swap places at random, **because of a rounding error nobody looked for.** The right structure solves the problem. Knowing its limits keeps it solved.
+  every screen load. The database is at its limit. Somebody moves it to one Redis sorted set, and the query becomes one command. The team is delighted, until
+  players with equal points appear in the wrong order, **because of a rounding error nobody looked for.** The right structure solves the problem. Knowing its limits keeps it solved.
 predict:
   q: |
     You want to count how many different people viewed a page. One million people did. A set of their ids needs tens of megabytes. Could any structure
@@ -67,7 +67,7 @@ sections:
       The score is a **64-bit floating point number**. It holds whole numbers exactly only up to `2^53`, about 9.007 quadrillion. A common trick packs two values in one score,
       such as "points, then earliest first". If the packed number needs more than 53 bits, the low bits are rounded away silently. The low bits are your tie-break.
 
-      When scores are equal, Redis orders members **by their bytes**. So with no tie-break, the player called `aaron` always beats `zoe`. Players notice.
+      When scores are equal, Redis orders members **by their bytes**. On a board that reads highest first (`ZREVRANGE`), that order is reversed too. So with no tie-break, `zoe` always ranks above `aaron`. Players notice.
   - h: Streams are a log with receipts
     md: |
       A list used as a queue (`LPUSH`, `BRPOP`) deletes the job at the moment it is handed over. If the worker crashes, the job is gone. A stream keeps the entry and
@@ -128,7 +128,7 @@ cards:
   - { q: "What does the id `>` mean in XREADGROUP?", a: "Entries never delivered to this group. A consumer reads its own pending entries with an explicit id such as 0." }
   - { q: "How do two HyperLogLogs merge?", a: "Take the maximum of each register. The result is a union, without double counting." }
   - { q: "Why is \"visited A and B\" unreliable with HyperLogLog?", a: "It needs |A| + |B| − |A∪B|, and errors on large counts can exceed a small overlap." }
-  - { q: "How are ties ordered in a sorted set?", a: "By comparing the member names byte by byte." }
+  - { q: "How are ties ordered in a sorted set?", a: "By comparing the member names byte by byte. A highest-first read reverses that order too." }
   - { q: "When does a bitmap beat a set?", a: "When ids are dense integers and a good share of them are present. It costs 1 bit per possible id." }
 links:
   - { t: "Redis streams documentation", u: "https://redis.io/docs/latest/develop/data-types/streams/" }
@@ -163,7 +163,7 @@ games:
     steps:
       - { q: "Which entry is still on the pending list?", a: [B], why: "c1 received A and B. c2 received C and D. A, C and D are acknowledged." }
       - { q: "`c2` now reads with `>` and COUNT 5. Which entry does it receive?", a: [E], why: "`>` gives only entries that were never delivered. B was delivered to c1, so c2 does not see it." }
-      - { q: "B has been idle for 30 seconds. `c3` runs `XAUTOCLAIM` with a minimum idle time of 60,000 ms. How many entries does it get?", a: ["0", zero, none], why: "30 seconds is less than 60. The threshold protects workers that are only slow." }
+      - { q: "`c2` finishes E and acknowledges it. B has now been idle for 30 seconds. `c3` runs `XAUTOCLAIM` with a minimum idle time of 60,000 ms. How many entries does it get?", a: ["0", zero, none], why: "30 seconds is less than 60. The threshold protects workers that are only slow." }
       - { q: "At 90 seconds `c3` tries again, gets B, processes it, and sends `XACK`. How many entries does that `XACK` report as acknowledged?", a: ["1", one], why: "B was pending, now under c3. The acknowledgement removes it." }
       - { q: "Now `c1` wakes up, finishes B as well, and sends `XACK` for B. What number does it get back?", a: ["0", zero], why: "B is no longer pending. The reply 0 is a sign that somebody else finished it." }
       - { q: "How many times was the work for B done?", a: ["2", two, twice], why: "This is at-least-once delivery. If B charged a card, the customer paid twice, unless the handler is idempotent." }

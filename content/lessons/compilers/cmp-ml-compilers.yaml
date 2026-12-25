@@ -66,7 +66,7 @@ sections:
 
       - **Tracing** (JAX's `jit`): run the function once with placeholder values and record the operations. A `print` runs only at trace time. An `if` on a tensor's *value* fails,
         because there is no value yet, so you use `lax.cond`.
-      - **Bytecode capture** (`torch.compile`): read the Python bytecode, take what is understood, and fall back to Python for the rest. It never refuses, but it can become slow without telling you.
+      - **Bytecode capture** (`torch.compile`): read the Python bytecode, take what is understood, and fall back to Python for the rest. By default it does not refuse, but it can become slow without telling you.
 
       Your enemy is the **graph break**. `.item()`, a `print`, or a branch on a tensor value cuts the graph in two. No fusion can cross the cut, and the GPU has to finish before
       Python can continue. Use `fullgraph=True` in tests, to turn a silent slowdown into an error.
@@ -128,7 +128,7 @@ cards:
   - { q: "How do you find silent graph breaks in tests?", a: "Compile with `fullgraph=True`, which raises an error at the first one." }
 links:
   - { t: "PyTorch 2 paper (ASPLOS 2024)", u: "https://pytorch.org/assets/pytorch2-2.pdf" }
-  - { t: "PyTorch docs: dynamic shapes in torch.compile", u: "https://docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html" }
+  - { t: "PyTorch docs: dynamic shapes in torch.compile", u: "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html" }
   - { t: "vLLM docs: torch.compile integration", u: "https://docs.vllm.ai/en/latest/design/torch_compile.html" }
 games:
   - id: fusion-traffic
@@ -283,7 +283,7 @@ games:
     say: |
       "I count consumers, then walk once in dependency order. An element-wise op joins its producer if nobody else needs that result, so the intermediate never has to be written to memory. The single-consumer rule also prevents
       cycles: nothing outside the kernel can depend on a value in the middle of it. It is a greedy method. Real compilers also use a cost model, may compute a cheap op twice to fuse in two places, and limit kernel size because of registers."
-    why: "The last test looks like an attention block. `n` cannot fuse, because two matrix multiplies read it, and `sc` cannot host `o`, because the reduce also reads it. Shared values are what stops fusion."
+    why: "The last test looks like an attention block. `n` cannot fuse, because two matrix multiplies read it, and `sc` cannot host `o`, because the reduce also reads it. Shared values are what stops fusion. Note that starting order is not always a valid running order: in the fifth test, `[l, g]` starts first but needs the result of `[r]`. A real compiler sorts the kernels again after fusion."
   - id: fast-in-the-notebook
     type: sim
     title: "Fast in the notebook, slow in production"
@@ -320,7 +320,7 @@ games:
       c:
         text: "Load tests look good, except for the first requests after each deploy, which still take 9 seconds. What do you change in the rollout?"
         choices:
-          - { t: "Run every expected shape at start-up, and report ready only when that is done. Keep the compile cache between deploys", to: d, fx: { users: 15, trust: 10 }, say: "Start-up takes 40 seconds, and 12 with a filled cache. No customer sees a compile." }
+          - { t: "Run every expected shape at start-up, and report ready only when that is done. Keep the compile cache between deploys", to: d, fx: { users: 15, trust: 10 }, say: "Start-up takes up to 40 seconds, and far less with a filled cache. No customer sees a compile." }
           - { t: "Nothing. A few slow requests per deploy are normal", to: part, fx: { users: -10 }, say: "They deploy six times a day, on twenty servers." }
           - { t: "Raise the client's timeout to 15 seconds", to: part, fx: { trust: -15 }, say: "The errors turn into waiting. The contract says 200 ms." }
       d:

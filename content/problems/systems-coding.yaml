@@ -1,0 +1,1606 @@
+pattern: Small systems driven by a list of operations
+items:
+  - id: lru-with-ttl
+    type: code
+    title: LRU cache with expiry
+    level: 3
+    fn: lruTtl
+    prompt: |
+      Build a cache that holds at most `capacity` keys. Entries leave it in two ways: they get too old, or the cache needs room.
+
+      Write `lruTtl(capacity, ops)`. Run the operations in order and return one result per operation. Times `t` are in ms and never go backwards.
+
+      | Operation | Result |
+      |---|---|
+      | `["put", t, key, value, ttl]` | the key evicted by the LRU rule, or `null` |
+      | `["get", t, key]` | the value, or `null` if missing or expired |
+      | `["size", t]` | the number of keys that have not expired |
+
+      - An entry written at `t` with `ttl` is alive before `t + ttl` and expired from exactly `t + ttl`.
+      - Both `put` and a successful `get` make a key the most recently used. `get` does **not** extend its life.
+      - Putting a key that is still alive replaces its value and expiry and evicts nothing.
+      - When a new key needs room, remove **all expired entries first**. Only if the cache is still full, evict the least recently used key.
+        Removing expired entries does not count as an eviction, so it is never reported.
+
+      **Limits:** up to 10,000 operations, `capacity` 1 to 500, `ttl` at least 1. Values are whole numbers, and 0 is a legal value.
+
+      **Example:** with capacity 2, `put a` (ttl 100) at 0, `put b` (ttl 10) at 1, `get a` at 5, then `put c` at 11 returns `null` for the last put. b has
+      expired, so nothing alive had to go.
+    starter: |
+      function lruTtl(capacity, ops) {
+        // return one result per operation
+        return ops.map(() => null)
+      }
+    tests:
+      - in: [2, [["put",0,"a",1,100],["put",1,"b",2,10],["get",5,"a"],["put",11,"c",3,50],["get",12,"b"],["size",12]]]
+        out: [null,null,1,null,null,2]
+      - in: [2, [["put",0,"a",1,100],["put",1,"b",2,100],["get",2,"a"],["put",3,"c",3,100],["get",4,"b"],["get",4,"a"]]]
+        out: [null,null,1,"b",null,1]
+      - in: [1, [["put",0,"a",0,10],["get",9,"a"],["get",10,"a"],["size",10],["put",10,"b",5,10],["put",11,"c",6,10]]]
+        out: [null,0,null,0,null,"b"]
+      - in: [2, [["put",0,"a",1,5],["put",0,"b",2,50],["put",4,"a",9,50],["get",20,"a"],["put",21,"c",3,9],["get",22,"b"]]]
+        out: [null,null,null,9,"b",null]
+      - in: [2, [["put",0,"a",1,5],["put",1,"b",2,90],["put",6,"a",3,90],["put",7,"c",4,90],["size",8]]]
+        out: [null,null,null,"b",2]
+      - in: [3, [["put",0,"a",1,90],["put",1,"b",2,3],["put",2,"c",3,3],["get",3,"b"],["put",8,"d",4,90],["put",8,"e",5,90],["size",8],["put",9,"f",6,90]]]
+        out: [null,null,null,2,null,null,3,"a"]
+      - in: [2, [["get",0,"x"],["size",0]]]
+        out: [null,0]
+      - in: [5,[["put",3,"k1",34,21],["put",5,"k4",12,28],["put",5,"k7",89,22],["put",5,"k1",79,26],["put",7,"k2",95,13],["get",8,"k4"],["get",12,"k6"],["get",12,"k3"],["get",14,"k7"],["size",16],["get",20,"k6"],["put",24,"k5",70,7],["get",26,"k4"],["put",28,"k5",30,38],["put",29,"k1",25,8],["put",33,"k6",29,11],["put",36,"k6",6,26],["get",37,"k3"],["get",40,"k2"],["put",41,"k4",65,7],["size",43],["get",45,"k4"],["put",48,"k8",3,28],["size",48],["get",50,"k6"],["get",54,"k0"],["put",56,"k1",33,34],["get",56,"k5"],["get",57,"k1"],["get",61,"k0"],["size",65],["get",69,"k5"],["get",70,"k6"],["put",71,"k6",70,30],["put",73,"k7",82,21],["put",73,"k8",61,8],["get",74,"k4"],["put",75,"k0",36,11],["get",77,"k4"],["put",77,"k3",34,8],["get",77,"k2"],["put",81,"k2",67,5],["put",84,"k1",28,10],["get",88,"k0"],["get",90,"k3"],["put",90,"k5",8,10],["put",92,"k8",57,31],["put",95,"k3",29,13],["put",96,"k5",80,18],["put",96,"k4",96,15],["put",100,"k0",54,7],["get",104,"k1"],["put",106,"k6",9,35],["put",109,"k4",31,9],["get",109,"k4"],["put",113,"k8",49,24],["put",115,"k5",25,25],["get",115,"k1"],["get",116,"k3"],["get",117,"k8"]]]
+        out: [null,null,null,null,null,12,null,null,89,4,null,null,12,null,null,null,null,null,null,null,3,65,null,3,6,null,null,30,33,null,3,null,null,null,null,null,null,null,null,"k1",null,null,"k6",null,null,null,null,null,null,null,null,null,"k8",null,31,null,null,null,null,49]
+    solution: |
+      function lruTtl(capacity, ops) {
+        const map = new Map() // key -> { value, dies }; Map order = least to most recent
+        const alive = (key, t) => {
+          const e = map.get(key)
+          return e && e.dies > t ? e : null
+        }
+        return ops.map(([op, t, key, value, ttl]) => {
+          if (op === 'size') {
+            let n = 0
+            for (const e of map.values()) if (e.dies > t) n++
+            return n
+          }
+          if (op === 'get') {
+            const e = alive(key, t)
+            if (!e) { map.delete(key); return null }
+            map.delete(key)
+            map.set(key, e)
+            return e.value
+          }
+          let evicted = null
+          map.delete(key) // a live key is replaced, an expired one is gone anyway
+          if (map.size >= capacity) {
+            for (const [k, e] of map) if (e.dies <= t) map.delete(k)
+          }
+          if (map.size >= capacity) {
+            evicted = map.keys().next().value
+            map.delete(evicted)
+          }
+          map.set(key, { value, dies: t + ttl })
+          return evicted
+        })
+      }
+    python: |
+      from collections import OrderedDict
+
+      def lruTtl(capacity, ops):
+          cache, out = OrderedDict(), []              # key -> (value, dies), least recent first
+          for op, t, *args in ops:
+              if op == "size":
+                  out.append(sum(dies > t for _, dies in cache.values()))
+              elif op == "get":
+                  value, dies = cache.get(args[0], (None, 0))
+                  if dies > t:
+                      cache.move_to_end(args[0])
+                      out.append(value)
+                  else:
+                      cache.pop(args[0], None)
+                      out.append(None)
+              else:
+                  key, value, ttl = args
+                  evicted = None
+                  cache.pop(key, None)
+                  if len(cache) >= capacity:
+                      for k in [k for k, (_, dies) in cache.items() if dies <= t]:
+                          del cache[k]
+                  if len(cache) >= capacity:
+                      evicted, _ = cache.popitem(last=False)
+                  cache[key] = (value, t + ttl)
+                  out.append(evicted)
+          return out
+    hints:
+      - You need two orders at once, by last use and by expiry. Which one can a JavaScript `Map` give you for free?
+      - Deleting a key and setting it again moves it to the end of a `Map`. The first key is then the least recently used.
+      - Check three edges. Expiry at exactly `t + ttl`, a stored value of 0, and a put on a key that has already expired.
+    complexity: O(1) for get. O(1) for put unless the cache is full, then O(capacity) to sweep. `size` is O(capacity). A min-heap by expiry makes the sweep O(log n) amortised.
+    why: |
+      LRU order and expiry order are **independent**. The most recently used key can be the first to expire, so one list cannot serve both.
+      If you evict the list head while expired entries sit in the middle, you throw away live data to keep dead data.
+
+      A sweep on a full put is simple and exact. The next step is a min-heap of `(expiry, key, version)`, where stale heap entries are skipped when popped.
+
+      Redis makes a third choice. It deletes an expired key when somebody touches it, and also samples keys with a TTL in the background. That
+      bounds the work per step, but expired keys can hold memory for a while. Naming that trade is a strong follow-up.
+    say: |
+      I use an ordered map, so the first key is always the least recently used. Each entry stores its value and the time it dies. A get
+      checks expiry first, then moves the key to the end. A put on a full cache first clears expired entries and
+      only then evicts the oldest use, so live data is never lost to protect dead data. The sweep is linear in capacity. If
+      that hurts, I add a min-heap ordered by expiry and skip stale entries. I would also ask whether reads should extend the
+      life, because that changes the contract.
+
+  - id: two-level-token-bucket
+    type: code
+    title: Fair limits for every tenant
+    level: 4
+    fn: limitRequests
+    prompt: |
+      An LLM gateway has two limits. Each tenant has its own token bucket, and all tenants share one global bucket. A request passes only if **both** buckets can pay for it.
+
+      Write `limitRequests(tenantRule, globalRule, requests)`.
+
+      - A rule is `[capacity, refill, periodMs]`. The bucket gains `refill` tokens every `periodMs`, **continuously** (half the period gives half the tokens), and never holds more than `capacity`.
+      - Every bucket starts full. Every tenant uses the same `tenantRule` but has its own bucket.
+      - A request is `[time, tenant, cost]`. A clock can step back: if `time` is lower than a time already seen, use the highest time seen so far.
+
+      For each request return:
+
+      - `0` if it passes. Take `cost` from both buckets.
+      - `-1` if it can never pass, because `cost` is more than either capacity.
+      - Otherwise the **smallest whole number of ms** to wait until both buckets could pay, if nobody else sends anything. Take nothing from either bucket.
+
+      **Limits:** up to 100,000 requests, `capacity` and `refill` 1 to 1,000,000, `periodMs` 1 to 3,600,000, times 0 to 10^9, `cost` at least 1. All whole numbers.
+      Answers must be exact, so be careful with fractions.
+
+      **Example:** with tenant rule `[5, 1, 1000]` and global rule `[6, 2, 1000]`, requests `[0,"a",4]`, `[0,"a",2]`, `[0,"b",2]` return `0, 1000, 0`. The second fails on
+      tenant a's bucket, so the global bucket must still have 2 tokens for b.
+    starter: |
+      function limitRequests(tenantRule, globalRule, requests) {
+        // rule: [capacity, refill, periodMs]
+        return requests.map(() => 0)
+      }
+    tests:
+      - in: [[5, 1, 1000], [6, 2, 1000], [[0,"a",4],[0,"a",2],[0,"b",2]]]
+        out: [0,1000,0]
+      - in: [[5, 1, 1000], [6, 2, 1000], [[0,"a",4],[0,"b",2],[500,"b",1],[400,"a",1],[2000,"a",7],[2000,"a",2]]]
+        out: [0,0,0,500,-1,0]
+      - in: [[1, 1, 3], [100, 100, 1], [[0,"a",1],[1,"a",1],[2,"a",1],[3,"a",1],[4,"a",1],[7,"a",1]]]
+        out: [0,2,1,0,2,0]
+      - in: [[10, 3, 7], [1000, 1, 1], [[0,"a",10],[1,"a",1],[2,"a",1],[3,"a",1],[4,"a",1],[5,"a",1]]]
+        out: [0,2,1,0,1,0]
+      - in: [[10, 10, 1000], [5, 5, 1000], [[0,"a",6],[0,"a",11],[0,"a",5],[1000000,"b",5],[1000000,"b",5]]]
+        out: [-1,-1,0,0,1000]
+      - in: [[4, 4, 100], [6, 1, 100], [[0,"a",4],[0,"b",4],[200,"b",4],[200,"a",1],[250,"a",1]]]
+        out: [0,200,0,100,50]
+      - in: [[5, 1, 10000], [4, 1, 1000], [[0,"a",3],[0,"b",3],[3000,"b",4]]]
+        out: [0,2000,0]
+      - in: [[2, 1, 10], [9, 9, 1], []]
+        out: []
+      - in: [[8,3,70],[15,7,40],[[6,"a",4],[14,"c",7],[25,"c",6],[33,"b",4],[6,"b",5],[36,"b",4],[49,"c",3],[49,"a",6],[66,"a",5],[86,"b",2],[99,"c",5],[112,"c",4],[134,"a",3],[152,"a",5],[166,"b",2],[183,"a",1],[187,"c",3],[190,"b",1],[203,"c",6],[223,"c",4],[230,"b",6],[254,"b",6],[266,"a",2],[282,"b",6],[299,"c",9],[289,"c",4],[327,"b",5],[349,"a",4],[354,"b",3],[375,"b",2],[355,"c",2],[392,"c",6],[407,"b",3],[413,"c",3],[435,"b",1],[445,"c",3],[468,"b",6],[467,"c",9],[513,"b",3],[531,"a",2],[531,"b",5],[535,"c",3],[542,"a",1],[547,"b",4],[553,"a",4],[572,"a",6],[582,"a",4],[604,"a",6],[606,"c",3],[593,"c",1],[650,"c",3],[615,"b",4],[677,"a",2],[690,"c",2],[698,"c",6],[704,"b",4],[705,"a",4],[714,"b",4],[732,"c",2],[747,"b",1]]]
+        out: [0,0,106,0,24,0,12,15,0,0,9,0,0,64,0,0,0,0,91,25,60,36,0,8,-1,0,0,0,0,8,0,42,0,0,0,0,102,-1,0,0,86,0,0,46,0,76,19,44,0,0,18,0,0,0,86,0,0,66,0,0]
+    solution: |
+      function limitRequests(tenantRule, globalRule, requests) {
+        // Level is stored in units of 1/periodMs token, so everything stays a whole number.
+        const makeBucket = ([capacity, refill, period]) => ({ level: capacity * period, max: capacity * period, refill, period, at: 0 })
+        const advance = (b, now) => {
+          b.level = Math.min(b.max, b.level + (now - b.at) * b.refill)
+          b.at = now
+        }
+        const wait = (b, cost) => Math.max(0, Math.ceil((cost * b.period - b.level) / b.refill))
+
+        const shared = makeBucket(globalRule), tenants = new Map()
+        let now = 0
+        return requests.map(([time, tenant, cost]) => {
+          now = Math.max(now, time)
+          if (cost > tenantRule[0] || cost > globalRule[0]) return -1
+          if (!tenants.has(tenant)) tenants.set(tenant, makeBucket(tenantRule))
+          const own = tenants.get(tenant)
+          advance(own, now)
+          advance(shared, now)
+          const delay = Math.max(wait(own, cost), wait(shared, cost))
+          if (delay === 0) {
+            own.level -= cost * own.period
+            shared.level -= cost * shared.period
+          }
+          return delay
+        })
+      }
+    python: |
+      class Bucket:
+          def __init__(self, rule):
+              self.capacity, self.refill, self.period = rule
+              self.level = self.capacity * self.period    # in units of 1/period token, always whole
+              self.at = 0
+
+          def wait(self, now, cost):
+              self.level = min(self.capacity * self.period, self.level + (now - self.at) * self.refill)
+              self.at = now
+              missing = cost * self.period - self.level
+              return max(0, -(-missing // self.refill))   # round up
+
+          def take(self, cost):
+              self.level -= cost * self.period
+
+      def limitRequests(tenantRule, globalRule, requests):
+          shared, tenants, now, out = Bucket(globalRule), {}, 0, []
+          for time, tenant, cost in requests:
+              now = max(now, time)
+              if cost > min(tenantRule[0], globalRule[0]):
+                  out.append(-1)
+                  continue
+              own = tenants.setdefault(tenant, Bucket(tenantRule))
+              delay = max(own.wait(now, cost), shared.wait(now, cost))
+              if delay == 0:
+                  own.take(cost)
+                  shared.take(cost)
+              out.append(delay)
+          return out
+    hints:
+      - No timer is needed. Store a level and the time it was last updated, and work out the refill when a request arrives.
+      - Check both buckets before you take from either one. Otherwise a tenant that is over its limit drains the shared bucket.
+      - "`refill / periodMs` tokens per ms is often not exact in floating point. Which unit makes one ms of refill a whole number?"
+      - Measure the level in units of `1/periodMs` token. One ms adds `refill` units and a token costs `periodMs` units.
+    complexity: O(1) per request. Memory is one small record per tenant, so idle tenants should be dropped once their bucket is full.
+    why: |
+      Three bugs appear again and again in this exercise.
+
+      1. **Taking before checking both.** One noisy tenant, already over its own limit, then burns the shared budget and blocks everyone. This turns a fairness feature into an outage.
+      2. **Floating point.** With 1 token per 10 ms, adding 0.1 ten times gives 0.9999999999999999, so a request that costs 1 is refused. Whole units remove the problem.
+      3. **Rounding the refill down on each call and still moving the timestamp.** Frequent callers then never refill at all.
+
+      With several gateway servers, the check and the take must be one atomic step. A Redis Lua script does this, but in Redis Cluster both keys must live in the same hash slot.
+      A common fix is to keep the tenant limit exact and give each server a local slice of the global limit.
+    say: |
+      Each bucket stores a level and a last-updated time, and I refill lazily when a request arrives, so there are no timers. I check
+      both buckets first and take from both only if both can pay. Otherwise a blocked tenant could drain the shared budget. To
+      stay exact, I count in fractions of a token equal to one over the period, so every number is whole. The wait is the
+      larger of the two waits, rounded up, and I would send it in Retry-After. Across many servers I would run
+      check-and-take as one Lua script in Redis.
+
+  - id: zone-aware-hash-ring
+    type: code
+    title: Hash ring that survives a zone
+    level: 4
+    fn: ringLookups
+    prompt: |
+      A cache cluster places keys with **consistent hashing**. Copies of one key should sit in different zones, so that losing a zone does not lose every copy.
+
+      Write `ringLookups(ops)`. Use the `ringHash` function in the starter for every position on the ring.
+
+      - `["add", node, zone, points]`: put `node` on the ring at `points` positions: `ringHash(node + "#" + i)` for `i` from 0 to `points - 1`. If the node is already there, replace its old zone and positions.
+      - `["remove", node]`: take the node off the ring. Ignore unknown nodes.
+      - `["find", key, copies]`: return the nodes that hold the key.
+
+      To answer `find`, start at the first position **greater than or equal to** `ringHash(key)` and walk upwards, wrapping round at the end.
+
+      1. Take a node when its zone has not been used yet, until you have `copies` nodes.
+      2. If the zones run out first, walk again from the same start and take nodes you have not taken yet, until you have `copies` nodes or no node is left.
+
+      List the nodes in the order you took them. Return one list for each `find`, in order. An empty ring gives `[]`.
+
+      **Example:** the walk meets n1 (zone z1), n2 (zone z1), n1 again, then n3 (zone z2). Two copies go to `["n1", "n3"]`. Three copies go to `["n1", "n3", "n2"]`.
+
+      **Limits:** up to 1,000 operations, 100 nodes, 1 to 200 points per node, `copies` 1 to 5. There are far more finds than changes. No two positions are equal in the tests.
+    starter: |
+      function ringHash(text) {
+        let h = 0x811c9dc5
+        for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193)
+        h = Math.imul(h ^ (h >>> 16), 0x85ebca6b)
+        h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35)
+        return (h ^ (h >>> 16)) >>> 0
+      }
+
+      function ringLookups(ops) {
+        // return one list of nodes per "find"
+        return []
+      }
+    tests:
+      - in: [[["add","n1","z1",3],["add","n2","z1",3],["add","n3","z2",3],["find","user:1",1],["find","user:1",2],["find","user:1",3],["find","user:1",5]]]
+        out: [["n3"],["n3","n1"],["n3","n1","n2"],["n3","n1","n2"]]
+      - in: [[["find","k",2],["add","solo","z1",1],["find","k",2],["remove","solo"],["find","k",1]]]
+        out: [[],["solo"],[]]
+      - in: [[["add","a","east",4],["add","b","west",4],["add","c","north",4],["find","cart:9",2],["find","cart:10",2],["find","cart:11",2],["remove","b"],["remove","ghost"],["find","cart:9",2],["find","cart:10",2],["find","cart:11",2]]]
+        out: [["b","c"],["b","c"],["c","b"],["c","a"],["c","a"],["c","a"]]
+      - in: [[["add","a","z1",2],["add","b","z1",2],["find","p",2],["add","b","z2",5],["find","p",2],["find","q",2],["add","a","z2",1],["find","q",2]]]
+        out: [["a","b"],["a","b"],["b","a"],["b","a"]]
+      - in: [[["add","a","z1",1],["add","b","z1",1],["add","c","z1",1],["find","a#0",3],["find","b#0",3],["find","c#0",3]]]
+        out: [["a","b","c"],["b","c","a"],["c","a","b"]]
+      - in: [[["add","a","z1",60],["add","b","z1",6],["find","k1",1],["find","k2",1],["find","k3",1],["find","k4",1],["find","k5",1],["add","a","z2",1],["find","k1",1],["find","k2",1],["find","k3",1],["find","k4",1],["find","k5",1],["find","k1",2]]]
+        out: [["b"],["a"],["a"],["a"],["a"],["b"],["b"],["b"],["b"],["b"],["b","a"]]
+      - in: [[["add","cache-0","zone-0",12],["add","cache-1","zone-1",12],["add","cache-2","zone-2",12],["add","cache-3","zone-0",12],["add","cache-4","zone-1",12],["add","cache-5","zone-2",12],["add","cache-6","zone-0",12],["add","cache-7","zone-1",12],["find","doc:0",3],["find","doc:1",3],["find","doc:2",3],["find","doc:3",3],["find","doc:4",3],["find","doc:5",3],["find","doc:6",3],["find","doc:7",3],["find","doc:8",3],["find","doc:9",3],["find","doc:10",3],["find","doc:11",3],["remove","cache-1"],["remove","cache-4"],["remove","cache-7"],["find","doc:0",3],["find","doc:1",3],["find","doc:2",3],["find","doc:3",3],["find","doc:4",3],["find","doc:5",3],["find","doc:6",3],["find","doc:7",3],["find","doc:8",3],["find","doc:9",3],["find","doc:10",3],["find","doc:11",3]]]
+        out: [["cache-6","cache-2","cache-1"],["cache-1","cache-5","cache-0"],["cache-4","cache-3","cache-5"],["cache-5","cache-7","cache-0"],["cache-3","cache-1","cache-5"],["cache-0","cache-5","cache-1"],["cache-0","cache-7","cache-5"],["cache-5","cache-7","cache-0"],["cache-1","cache-2","cache-0"],["cache-6","cache-7","cache-5"],["cache-4","cache-2","cache-0"],["cache-5","cache-0","cache-4"],["cache-6","cache-2","cache-3"],["cache-5","cache-0","cache-3"],["cache-3","cache-5","cache-0"],["cache-5","cache-0","cache-2"],["cache-3","cache-5","cache-6"],["cache-0","cache-5","cache-6"],["cache-0","cache-5","cache-3"],["cache-5","cache-0","cache-2"],["cache-2","cache-0","cache-5"],["cache-6","cache-5","cache-0"],["cache-2","cache-0","cache-5"],["cache-5","cache-0","cache-6"]]
+    solution: |
+      function ringHash(text) {
+        let h = 0x811c9dc5
+        for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193)
+        h = Math.imul(h ^ (h >>> 16), 0x85ebca6b)
+        h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35)
+        return (h ^ (h >>> 16)) >>> 0
+      }
+
+      function ringLookups(ops) {
+        const zoneOf = new Map()
+        let ring = [] // [position, node], sorted by position
+        const drop = node => {
+          if (zoneOf.delete(node)) ring = ring.filter(p => p[1] !== node)
+        }
+        const firstAtOrAfter = h => {
+          let lo = 0, hi = ring.length
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (ring[mid][0] < h) lo = mid + 1
+            else hi = mid
+          }
+          return lo
+        }
+        const find = (key, copies) => {
+          const start = firstAtOrAfter(ringHash(key))
+          const picked = new Set(), zones = new Set()
+          const want = Math.min(copies, zoneOf.size)
+          for (const needNewZone of [true, false]) {
+            for (let i = 0; i < ring.length && picked.size < want; i++) {
+              const node = ring[(start + i) % ring.length][1]
+              if (picked.has(node) || (needNewZone && zones.has(zoneOf.get(node)))) continue
+              picked.add(node)
+              zones.add(zoneOf.get(node))
+            }
+          }
+          return [...picked]
+        }
+        const out = []
+        for (const [op, name, x, points] of ops) {
+          if (op === 'find') out.push(find(name, x))
+          else {
+            drop(name)
+            if (op === 'add') {
+              zoneOf.set(name, x)
+              for (let i = 0; i < points; i++) ring.push([ringHash(name + '#' + i), name])
+              ring.sort((a, b) => a[0] - b[0])
+            }
+          }
+        }
+        return out
+      }
+    python: |
+      from bisect import bisect_left
+
+      def ringHash(text):
+          h, mask = 0x811C9DC5, 0xFFFFFFFF
+          for byte in text.encode():
+              h = ((h ^ byte) * 0x01000193) & mask
+          h = ((h ^ (h >> 16)) * 0x85EBCA6B) & mask
+          h = ((h ^ (h >> 13)) * 0xC2B2AE35) & mask
+          return h ^ (h >> 16)
+
+      def ringLookups(ops):
+          zone_of, ring, out = {}, [], []             # ring: sorted (position, node)
+          for op, name, *args in ops:
+              if op == "find":
+                  start = bisect_left(ring, (ringHash(name), ""))
+                  # nodes in the order the walk first meets them
+                  walk = list(dict.fromkeys(node for _, node in ring[start:] + ring[:start]))
+                  first_in_zone = {}
+                  for node in walk:
+                      first_in_zone.setdefault(zone_of[node], node)
+                  spread = list(first_in_zone.values())
+                  rest = [node for node in walk if node not in spread]
+                  out.append((spread + rest)[:args[0]])
+                  continue
+              if name in zone_of:
+                  del zone_of[name]
+                  ring = [p for p in ring if p[1] != name]
+              if op == "add":
+                  zone_of[name], points = args
+                  ring = sorted(ring + [(ringHash(f"{name}#{i}"), name) for i in range(points)])
+          return out
+    hints:
+      - Keep positions in one sorted array. A find is then a binary search followed by a short walk.
+      - The next position often belongs to a node you already took. You need distinct nodes, not distinct positions.
+      - Handle zones in two passes from the same start. The first pass skips used zones and the second pass only skips used nodes.
+      - Test a key whose hash is above every position, and a key whose hash equals a position exactly.
+    complexity: O(log P) to locate the start, plus the walk, which is short when zones are mixed and O(P) at worst. A change costs O(P log P) here, where P is the total number of positions.
+    why: |
+      With `hash(key) % n`, going from 4 to 5 nodes moves about 80% of the keys. On a ring, only the keys next to the new node's positions move, about one fifth of them.
+
+      Many positions per node do two jobs. They even out the load, and when a node dies, its keys spread over many others and not onto one neighbour.
+
+      The trap here is the word *copies*. The next three **positions** may belong to one machine, and the next three **nodes** may share one zone. Both
+      look fine until the machine or zone fails. Cassandra solves the same problem with a replication strategy that knows about racks and datacentres.
+
+      The hash matters too. The first half of `ringHash` is FNV-1a. Used alone, it puts names such as `doc:1` and `doc:2` close together on the ring, so one or two nodes get
+      nearly all of them. The final mixing steps spread them out.
+
+      The ring does not fix a hot key. One very popular key still lands on the same few nodes.
+    say: |
+      I hash each node to many points on a ring and keep the points sorted. For a lookup I hash the key, binary search for the first point at or
+      after it, and walk clockwise. For copies I first take nodes in zones I have not used, then fill up with
+      any other distinct nodes if there are fewer zones than copies. Reads dominate, so I accept a re-sort when membership changes.
+      Compared with modulo, adding a node moves only its own share of keys. I would add that a ring balances keys and not traffic, so hot keys need another
+      fix.
+
+  - id: wal-crash-recovery
+    type: code
+    title: Recover a store after a crash
+    level: 4
+    fn: recoverStore
+    prompt: |
+      A key-value store writes every change to a **write-ahead log** (WAL) before it touches the data pages. The machine lost power. Rebuild the state from the pages and the log.
+
+      Write `recoverStore(pages, log)`.
+
+      **Pages** are `[key, value, lsn]`. `lsn` is the log sequence number of the last change already written to that page. A `null` value means the key was deleted. After a commit, the
+      changes of that transaction are applied to pages one at a time, and pages reach disk at different times. So some pages are newer than others, but no page holds an uncommitted change.
+
+      **Log records** are `[lsn, type, tx, key, value, sum]`:
+
+      - `type` is `begin`, `set`, `add`, `del`, `prepare`, `commit` or `abort`. Unused `key` and `value` fields are `""`.
+      - `set` stores `value`. `add` adds `value` to the current number (a missing or deleted key counts as 0). `del` deletes the key.
+      - `sum` is the total of the character codes of the text `lsn|type|tx|key|value`, modulo 65,536. For example, the text for `[7, "set", "t1", "a", 5, …]` is `7|set|t1|a|5`.
+      - The log ends at the first record with a wrong `sum`, or whose `lsn` is not exactly one more than the record before. Ignore that record **and everything after it**.
+
+      Apply the changes of committed transactions only, in `lsn` order. Skip a change if the page for that key already has the same or a higher `lsn`.
+      A transaction locks each key it changes until it ends, so two open transactions never change the same key.
+
+      A transaction that is prepared, but not committed or aborted, is **in doubt**: its coordinator must decide. Do not apply its changes, but report it.
+
+      Return `[state, inDoubt, lastLsn]`: `state` is the list of live `[key, value]` pairs sorted by key, `inDoubt` lists transactions in the order of their `prepare` records, and `lastLsn` is the last valid `lsn` in the log, or 0 if there is none.
+
+      **Limits:** up to 100,000 records. Keys are short lower-case ASCII strings and values are whole numbers. Transaction names are never reused.
+    starter: |
+      function recoverStore(pages, log) {
+        // return [state, inDoubt, lastLsn]
+        return [pages.map(([key, value]) => [key, value]), [], 0]
+      }
+    tests:
+      - in: [[["a",1,3]],[[4,"begin","t1","","",1230],[5,"set","t1","a",5,1196],[6,"begin","t2","","",1233],[7,"set","t2","b",7,1202],[8,"commit","t1","","",1366]]]
+        out: [[["a",5]],[],8]
+      - in: [[["b",2,1],["a",1,2],["c",null,3]],[]]
+        out: [[["a",1],["b",2]],[],0]
+      - in: [[],[[1,"begin","t1","","",1227],[2,"set","t1","a",5,1193],[3,"begin","t2","","",1230],[4,"commit","t1","","",1362],[5,"set","t2","a",8,1201],[6,"commit","t2","","",1365],[7,"begin","t3","","",1235],[8,"set","t3","c",1,1199],[9,"commit","t3","","",1369]]]
+        out: [[["a",5]],[],4]
+      - in: [[],[[10,"begin","t1","","",1275],[11,"set","t1","x",1,1260],[12,"set","t1","y",2,1263],[13,"commit","t1","","",1410],[15,"del","t2","x","",1193],[16,"commit","t2","","",1414]]]
+        out: [[["x",1],["y",2]],[],13]
+      - in: [[["stock",10,20]],[[21,"begin","p2","","",1274],[22,"begin","p1","","",1274],[23,"set","p1","stock",9,1695],[24,"prepare","p1","","",1510],[25,"set","p2","cart",1,1568],[26,"prepare","p2","","",1513],[27,"begin","p3","","",1281],[28,"set","p3","user",4,1596],[29,"prepare","p3","","",1517],[30,"commit","p3","","",1407],[31,"begin","p4","","",1277],[32,"set","p4","user",0,1588],[33,"prepare","p4","","",1513],[34,"abort","p4","","",1299]]]
+        out: [[["stock",10],["user",4]],["p1","p2"],34]
+      - in: [[["a",9,35],["b",null,34],["c",3,2],["hits",12,38]],[[30,"begin","t1","","",1277],[31,"set","t1","a",1,1239],[32,"add","t1","b",2,1207],[33,"del","t1","c","",1171],[34,"del","t1","b","",1171],[35,"add","t1","a",8,1215],[36,"commit","t1","","",1415],[37,"begin","t2","","",1285],[38,"add","t2","hits",2,1556],[39,"add","t2","c",4,1218],[40,"add","t2","hits",1,1548],[41,"commit","t2","","",1412]]]
+        out: [[["a",9],["c",4],["hits",13]],[],41]
+      - in: [[["k0",29,90],["k1",15,118],["k2",null,123],["k3",90,117],["k4",null,102],["k5",8,122]],[[100,"begin","t0","","",1322],[101,"add","t0","k7",5,1318],[102,"del","t0","k4","",1275],[103,"add","t0","k6",5,1319],[104,"add","t0","k6",1,1316],[105,"commit","t0","","",1459],[106,"begin","t1","","",1329],[107,"add","t1","k5",11,1368],[108,"add","t1","k8",5,1327],[109,"del","t1","k0","",1279],[110,"del","t1","k0","",1271],[111,"begin","t2","","",1326],[112,"add","t2","k9",7,1326],[113,"del","t2","k9","",1284],[114,"del","t1","k4","",1279],[115,"prepare","t2","","",1564],[116,"begin","t3","","",1332],[117,"set","t3","k3",90,1411],[118,"add","t3","k1",15,1372],[119,"abort","t1","","",1352],[120,"begin","t4","","",1328],[121,"add","t4","k6",19,1376],[122,"add","t3","k5",8,1325],[123,"del","t3","k2","",1279],[124,"add","t3","k7",17,1377],[125,"commit","t3","","",1464],[126,"begin","t5","","",1335],[127,"add","t4","k8",3,1329],[128,"add","t5","k2",9,1331],[129,"set","t4","k5",23,1413],[130,"begin","t6","","",1331],[131,"set","t5","k0",88,1413],[132,"set","t5","k7",16,1412],[133,"add","t5","k2",11,1368],[134,"set","t6","k4",40,1409],[135,"prepare","t5","","",1569],[136,"begin","t7","","",1338],[137,"set","t6","k1",66,1417],[138,"abort","t6","","",1358],[139,"begin","t8","","",1342],[140,"del","t4","k4","",1281],[141,"begin","t9","","",1336],[142,"add","t4","k6",20,1371],[143,"add","t4","k1",10,1366],[144,"commit","t7","","",1469],[145,"begin","t10","","",1380],[146,"set","t4","k6",42,1414],[147,"commit","t8","","",1473],[148,"begin","t11","","",1384],[149,"commit","t9","","",1476],[150,"begin","t12","","",1378],[151,"add","t4","k1",6,1322],[152,"set","t11","k3",57,1460],[153,"commit","t10","","",1511],[154,"begin","t13","","",1383],[155,"add","t4","k4",4,1327]]]
+        out: [[["k0",29],["k1",15],["k3",90],["k5",8],["k6",6],["k7",22]],["t2","t5"],155]
+    solution: |
+      function recoverStore(pages, log) {
+        const checksum = text => {
+          let sum = 0
+          for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i)
+          return sum % 65536
+        }
+        // 1. Find the valid part of the log.
+        let end = 0
+        while (end < log.length) {
+          const r = log[end]
+          if (checksum(r.slice(0, 5).join('|')) !== r[5]) break
+          if (end > 0 && r[0] !== log[end - 1][0] + 1) break
+          end++
+        }
+        const valid = log.slice(0, end)
+
+        // 2. Analysis: learn how each transaction ended.
+        const committed = new Set(), prepared = new Set()
+        for (const [, type, tx] of valid) {
+          if (type === 'prepare') prepared.add(tx)
+          if (type === 'commit') { committed.add(tx); prepared.delete(tx) }
+          if (type === 'abort') prepared.delete(tx)
+        }
+
+        // 3. Redo committed changes that the page does not have yet.
+        const store = new Map(pages.map(([key, value, lsn]) => [key, { value, lsn }]))
+        for (const [lsn, type, tx, key, value] of valid) {
+          if (!['set', 'add', 'del'].includes(type) || !committed.has(tx)) continue
+          const page = store.get(key) ?? { value: null, lsn: -1 }
+          if (page.lsn >= lsn) continue
+          const next = type === 'del' ? null : type === 'set' ? value : (page.value ?? 0) + value
+          store.set(key, { value: next, lsn })
+        }
+        const state = [...store]
+          .filter(([, page]) => page.value !== null)
+          .map(([key, page]) => [key, page.value])
+          .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+        return [state, [...prepared], end ? log[end - 1][0] : 0]
+      }
+    python: |
+      def recoverStore(pages, log):
+          valid = []                                  # 1. the usable part of the log
+          for record in log:
+              *fields, stored = record
+              if sum(map(ord, "|".join(map(str, fields)))) % 65536 != stored:
+                  break
+              if valid and record[0] != valid[-1][0] + 1:
+                  break
+              valid.append(record)
+
+          outcome = {}                                # 2. last known status of each transaction
+          for _, kind, tx, *_ in valid:
+              if kind in ("prepare", "commit", "abort"):
+                  outcome[tx] = kind
+
+          store = {key: (value, lsn) for key, value, lsn in pages}
+          for lsn, kind, tx, key, value, _ in valid:  # 3. redo
+              if kind in ("set", "add", "del") and outcome.get(tx) == "commit":
+                  old, page_lsn = store.get(key, (None, -1))
+                  if page_lsn < lsn:
+                      new = {"set": value, "add": (old or 0) + (value or 0), "del": None}[kind]
+                      store[key] = (new, lsn)
+
+          state = sorted([key, value] for key, (value, _) in store.items() if value is not None)
+          in_doubt = [tx for tx, status in outcome.items() if status == "prepare"]
+          return [state, in_doubt, valid[-1][0] if valid else 0]
+    hints:
+      - When you read a `set`, you cannot know yet whether its transaction commits. How many passes do you need?
+      - Do three steps. Cut the log at the first bad record, then learn the outcome of every transaction, then redo.
+      - A valid commit record after a torn one does not count. The order of the checks matters.
+      - Replaying a `set` twice is harmless, but replaying an `add` twice is not. Which field tells you that the page already has it?
+      - A deleted page still has an `lsn`. If you drop it at the start, an old `add` can bring the key back.
+    complexity: O(P + R + K log K) time for P pages, R records and K live keys, and O(P + R) memory.
+    why: |
+      Recovery rests on three rules.
+
+      - **The commit record is the truth.** Data changes without it are discarded, even when they were safely written.
+      - **Stop at the first bad record.** A valid-looking record after a torn one may be left over from an older use of the file, or may depend on what was lost. Skipping the bad one and going on invents a history that never happened.
+      - **The page `lsn` makes redo idempotent.** If the machine crashes again during recovery, you run the same steps once more and get the same state. Without it, every `add` would be counted twice.
+
+      Because only committed changes reach pages here, no undo is needed. PostgreSQL and ARIES-style engines do let uncommitted data reach disk. ARIES then
+      undoes it, and PostgreSQL leaves the old row versions in place and uses commit status to hide the new ones.
+
+      A character sum is a toy. It misses swapped characters. Real logs use a CRC such as CRC-32C.
+    say: |
+      I recover in three steps. First I find the valid prefix: I stop at the first bad checksum or gap, and I trust nothing after it. Second, I
+      scan that prefix to learn which transactions committed, aborted, or were only prepared. Third, I replay the committed
+      changes in log order, and I skip any change that the page already has, by comparing log sequence numbers. That
+      check stops an increment from being applied twice, and it makes recovery safe to repeat after another crash. Prepared transactions are reported and not applied, because only the
+      coordinator may decide them. Undo is not needed, because uncommitted data never reached the pages.
+
+  - id: price-time-order-book
+    type: code
+    title: Match orders like an exchange
+    level: 5
+    fn: runOrderBook
+    prompt: |
+      Build the matching engine for one instrument. Resting orders wait in the book. A new order trades with the **best price** on the other side first and, at the same price, with the order that has
+      **waited longest**. Each trade happens at the price of the resting order.
+
+      Write `runOrderBook(ops)` and return one result per operation. Prices are whole ticks. Sides are `"buy"` and `"sell"`.
+
+      | Operation | Meaning | Result |
+      |---|---|---|
+      | `["limit", id, side, price, qty]` | Trade at `price` or better. The rest waits in the book | list of fills |
+      | `["market", id, side, qty]` | Trade at any price. The rest is dropped | list of fills |
+      | `["fok", id, side, price, qty]` | Fill or kill: trade the **whole** quantity at `price` or better, or do nothing | list of fills |
+      | `["amend", id, qty]` | Set the remaining quantity of a resting order | `1`, or `0` if it is not resting |
+      | `["cancel", id]` | Remove a resting order | quantity removed, or `0` |
+      | `["top"]` | Best prices with their total quantity | `[bidPrice, bidQty, askPrice, askQty]`, `null` for an empty side |
+
+      A fill is `[restingId, price, qty]`, listed in the order the trades happen. A partly filled resting order **keeps** its place in the queue. An amend that lowers the quantity or leaves it the same keeps its place. An amend that raises it moves the order to the back of the queue at its price.
+
+      **Limits:** up to 10,000 operations, up to 100 different prices at once, quantities 1 to 1,000,000. Order ids are strings and are never reused.
+
+      **Example:** the book holds sells `s1` (5 at 101) and `s2` (5 at 100). A limit buy of 7 at 101 returns `[["s2", 100, 5], ["s1", 101, 2]]`.
+    starter: |
+      function runOrderBook(ops) {
+        // return one result per operation
+        return ops.map(() => [])
+      }
+    tests:
+      - in: [[["limit","s1","sell",101,5],["limit","s2","sell",100,5],["limit","b1","buy",101,7],["top"]]]
+        out: [[],[],[["s2",100,5],["s1",101,2]],[null,null,101,3]]
+      - in: [[["top"],["market","m1","buy",5],["cancel","x"],["amend","x",3],["limit","b1","buy",10,4],["market","m2","sell",9],["top"]]]
+        out: [[null,null,null,null],[],0,0,[],[["b1",10,4]],[null,null,null,null]]
+      - in: [[["limit","a","sell",50,5],["limit","b","sell",50,5],["market","m","buy",2],["limit","c","sell",50,5],["market","n","buy",9],["top"]]]
+        out: [[],[],[["a",50,2]],[],[["a",50,3],["b",50,5],["c",50,1]],[null,null,50,4]]
+      - in: [[["limit","a","buy",50,5],["limit","b","buy",50,5],["amend","a",3],["market","m","sell",1],["amend","a",4],["market","n","sell",6],["top"]]]
+        out: [[],[],1,[["a",50,1]],1,[["b",50,5],["a",50,1]],[50,3,null,null]]
+      - in: [[["limit","a","sell",10,3],["limit","b","sell",12,3],["fok","f1","buy",11,4],["top"],["fok","f2","buy",12,4],["top"],["fok","f3","buy",12,3]]]
+        out: [[],[],[],[null,null,10,3],[["a",10,3],["b",12,1]],[null,null,12,2],[]]
+      - in: [[["limit","a","buy",9,5],["limit","b","sell",9,8],["top"],["cancel","a"],["cancel","b"],["cancel","b"],["top"]]]
+        out: [[],[["a",9,5]],[null,null,9,3],0,3,0,[null,null,null,null]]
+      - in: [[["limit","a","buy",9,5],["limit","b","buy",10,5],["limit","c","sell",11,5],["limit","d","sell",9,12],["cancel","d"],["limit","e","buy",11,2],["amend","c",3],["top"]]]
+        out: [[],[],[],[["b",10,5],["a",9,5]],2,[["c",11,2]],1,[null,null,11,3]]
+      - in: [[["limit","o0","sell",100,6],["limit","o1","sell",102,18],["limit","o2","sell",102,9],["cancel","o2"],["limit","o3","buy",98,11],["limit","o4","buy",98,1],["limit","o5","sell",101,5],["limit","o6","buy",99,9],["fok","o7","buy",102,25],["cancel","o1"],["fok","o8","sell",101,9],["cancel","o4"],["limit","o9","sell",101,20],["cancel","o4"],["limit","o10","buy",100,12],["limit","o11","sell",102,20],["limit","o12","buy",95,12],["limit","o13","buy",97,2],["top"],["fok","o14","buy",99,3],["limit","o15","sell",103,16],["market","o16","buy",8],["amend","o12",13],["limit","o17","sell",104,7],["market","o18","sell",19],["cancel","o12"],["cancel","o13"],["limit","o19","sell",99,5],["amend","o9",10],["cancel","o15"],["cancel","o10"],["limit","o20","sell",104,14],["market","o21","buy",2],["market","o22","sell",23],["market","o23","buy",5],["limit","o24","sell",100,6],["fok","o25","sell",98,4],["limit","o26","buy",101,8],["limit","o27","buy",95,20],["limit","o28","buy",99,15],["market","o29","sell",15],["top"],["amend","o24",5],["fok","o30","buy",104,25],["top"],["fok","o31","sell",101,7],["fok","o32","sell",99,10],["limit","o33","sell",103,8],["limit","o34","buy",100,4],["limit","o35","buy",101,12],["limit","o36","sell",105,4],["limit","o37","buy",95,14],["limit","o38","sell",102,14],["limit","o39","buy",100,17],["limit","o40","sell",101,4],["market","o41","sell",4],["top"],["limit","o42","sell",105,6],["limit","o43","sell",103,2],["limit","o44","sell",101,14],["limit","o45","sell",99,15],["fok","o46","sell",98,14],["limit","o47","sell",100,3],["cancel","o43"],["limit","o48","buy",101,14],["limit","o49","sell",104,4],["fok","o50","sell",100,6],["limit","o51","buy",95,16],["limit","o52","sell",104,8],["limit","o53","sell",104,7]]]
+        out: [[],[],[],9,[],[],[],[],[["o0",100,6],["o5",101,5],["o1",102,14]],4,[],1,[],0,[],[],[],[],[100,12,101,20],[],[],[["o9",101,8]],1,[],[["o10",100,12],["o6",99,7]],13,2,[["o6",99,2]],1,16,0,[],[["o19",99,2]],[["o3",98,11]],[["o19",99,1],["o9",101,4]],[],[],[["o24",100,6],["o9",101,2]],[],[],[["o28",99,15]],[95,20,101,4],0,[["o9",101,4],["o11",102,20],["o17",104,1]],[95,20,104,20],[],[],[],[],[],[],[],[],[],[["o35",101,4]],[["o35",101,4]],[101,4,102,14],[],[],[["o35",101,4]],[["o34",100,4],["o39",100,11]],[],[["o39",100,3]],2,[["o44",101,10]],[],[["o48",101,4],["o39",100,2]],[],[],[]]
+    solution: |
+      function runOrderBook(ops) {
+        const book = { buy: new Map(), sell: new Map() } // price -> orders, oldest first
+        const resting = new Map() // id -> order
+        const bestPrice = side => {
+          let best = null
+          for (const p of book[side].keys()) {
+            if (best === null || (side === 'buy' ? p > best : p < best)) best = p
+          }
+          return best
+        }
+        const total = queue => queue.reduce((sum, o) => sum + o.qty, 0)
+        const accepts = (side, limit, price) => side === 'buy' ? price <= limit : price >= limit
+        const enqueue = order => {
+          const levels = book[order.side]
+          if (!levels.has(order.price)) levels.set(order.price, [])
+          levels.get(order.price).push(order)
+          resting.set(order.id, order)
+        }
+        const remove = order => {
+          const levels = book[order.side], queue = levels.get(order.price)
+          queue.splice(queue.indexOf(order), 1)
+          if (!queue.length) levels.delete(order.price)
+          resting.delete(order.id)
+        }
+        const trade = (side, limit, qty) => {
+          const other = side === 'buy' ? 'sell' : 'buy', fills = []
+          while (qty > 0) {
+            const price = bestPrice(other)
+            if (price === null || !accepts(side, limit, price)) break
+            const maker = book[other].get(price)[0]
+            const n = Math.min(qty, maker.qty)
+            fills.push([maker.id, price, n])
+            maker.qty -= n
+            qty -= n
+            if (maker.qty === 0) remove(maker)
+          }
+          return { fills, left: qty }
+        }
+        const available = (side, limit) => {
+          let sum = 0
+          for (const [price, queue] of book[side === 'buy' ? 'sell' : 'buy']) {
+            if (accepts(side, limit, price)) sum += total(queue)
+          }
+          return sum
+        }
+        return ops.map(([op, id, ...args]) => {
+          if (op === 'limit') {
+            const [side, price, qty] = args
+            const { fills, left } = trade(side, price, qty)
+            if (left > 0) enqueue({ id, side, price, qty: left })
+            return fills
+          }
+          if (op === 'market') return trade(args[0], args[0] === 'buy' ? Infinity : -Infinity, args[1]).fills
+          if (op === 'fok') {
+            const [side, price, qty] = args
+            return available(side, price) >= qty ? trade(side, price, qty).fills : []
+          }
+          if (op === 'top') {
+            return ['buy', 'sell'].flatMap(side => {
+              const price = bestPrice(side)
+              return price === null ? [null, null] : [price, total(book[side].get(price))]
+            })
+          }
+          const order = resting.get(id)
+          if (!order) return 0
+          if (op === 'cancel') { remove(order); return order.qty }
+          const raised = args[0] > order.qty
+          if (raised) remove(order)
+          order.qty = args[0]
+          if (raised) enqueue(order)
+          return 1
+        })
+      }
+    python: |
+      def runOrderBook(ops):
+          book = {"buy": {}, "sell": {}}              # side -> price -> {id: qty}, dict order = time order
+          where = {}                                  # resting id -> (side, price)
+          other = {"buy": "sell", "sell": "buy"}
+
+          def best(side):
+              return (max if side == "buy" else min)(book[side], default=None)
+
+          def ok(side, limit, price):
+              return limit is None or (price <= limit if side == "buy" else price >= limit)
+
+          def rest(oid, side, price, qty):
+              book[side].setdefault(price, {})[oid] = qty
+              where[oid] = (side, price)
+
+          def remove(oid):
+              side, price = where.pop(oid)
+              qty = book[side][price].pop(oid)
+              if not book[side][price]:
+                  del book[side][price]
+              return qty
+
+          def trade(side, limit, qty):
+              levels, fills = book[other[side]], []
+              while qty and levels:
+                  price = best(other[side])
+                  if not ok(side, limit, price):
+                      break
+                  maker, size = next(iter(levels[price].items()))
+                  n = min(qty, size)
+                  fills.append([maker, price, n])
+                  qty -= n
+                  if n == size:
+                      remove(maker)
+                  else:
+                      levels[price][maker] = size - n     # same key, so it keeps its place
+              return fills, qty
+
+          out = []
+          for op, *a in ops:
+              if op == "limit":
+                  oid, side, price, qty = a
+                  fills, left = trade(side, price, qty)
+                  if left:
+                      rest(oid, side, price, left)
+                  out.append(fills)
+              elif op == "market":
+                  out.append(trade(a[1], None, a[2])[0])
+              elif op == "fok":
+                  _, side, price, qty = a
+                  can = sum(sum(q.values()) for p, q in book[other[side]].items() if ok(side, price, p))
+                  out.append(trade(side, price, qty)[0] if can >= qty else [])
+              elif op == "top":
+                  row = []
+                  for side in ("buy", "sell"):
+                      p = best(side)
+                      row += [p, None if p is None else sum(book[side][p].values())]
+                  out.append(row)
+              elif a[0] not in where:
+                  out.append(0)
+              elif op == "cancel":
+                  out.append(remove(a[0]))
+              else:
+                  oid, qty = a
+                  side, price = where[oid]
+                  if qty > book[side][price][oid]:
+                      remove(oid)
+                      rest(oid, side, price, qty)
+                  else:
+                      book[side][price][oid] = qty
+                  out.append(1)
+          return out
+    hints:
+      - Use three structures. Levels by price on each side, a queue inside each level, and an index from order id to order.
+      - Write one `trade(side, limit, qty)` function. Limit, market and fill-or-kill orders differ only in the limit and in what happens to the rest.
+      - Fill or kill must count the available quantity before it changes anything. Undoing half a match is much harder.
+      - Remove a level as soon as its queue is empty, or it will still be the best price in `top`.
+    complexity: |
+      With L price levels, each fill costs O(L) to find the best price, and removal from an array queue costs O(orders at that level). Production books use a price-indexed array
+      or a balanced tree, with a doubly linked list per level, so best price and cancel are O(1) or O(log L).
+    why: |
+      The data structures follow from the operations. **Best price first** needs ordered levels. **Oldest first** needs a queue per level. **Cancel by id** needs an index, and on real exchanges
+      many orders are cancelled before they trade, so a cancel that searches the whole book is the first thing to improve.
+
+      The amend rule carries the business logic. If raising the quantity kept the place in line, a trader would queue with 1 lot and grow later, jumping ahead of others. So raising loses priority, as on most price-time venues, while lowering
+      harms nobody.
+
+      Engines usually run one book on **one thread**, fed by a numbered input log. That gives the same result on every replay, avoids locks, and lets a standby take over by reading the same log.
+    say: |
+      I keep two sides. Each side maps a price to a queue in time order, and an index maps an order id to its place. One matching
+      function takes from the best opposite price while the limit allows, always at the resting price. Limit orders rest what
+      is left, market orders drop it, and fill or kill first counts the available quantity, so it never half trades. Lowering an order keeps
+      its place and raising it goes to the back. For speed I would use linked lists and price-indexed levels. I would run each instrument on one thread from a
+      sequenced log, so the result is deterministic and recovery is a replay.
+
+  - id: cron-next-runs
+    type: code
+    title: When does this cron job run next?
+    level: 5
+    fn: cronRuns
+    prompt: |
+      A client's report ran on the wrong days. You need a tool that shows the next run times of a cron expression.
+
+      Write `cronRuns(queries)`. Each query is `[expression, after, count]`. Return the first `count` run times **strictly after** `after`, as strings in the same `YYYY-MM-DDTHH:MM` format. All times are UTC. Return `null` for a query
+      whose expression is invalid.
+
+      The expression has five fields separated by single spaces:
+
+      | Field | Range |
+      |---|---|
+      | minute | 0-59 |
+      | hour | 0-23 |
+      | day of month | 1-31 |
+      | month | 1-12 |
+      | day of week | 0-7, where 0 and 7 are both Sunday |
+
+      A field is a comma-separated list. Each item is `*`, `*/s`, `a`, `a-b` or `a-b/s`, where a step `s` starts counting at the first value of the range. Anything else is invalid, including a value outside the range, `a` greater than `b`, a step of 0, and
+      the wrong number of fields.
+
+      **The day rule.** A day field is *open* if its text starts with `*`, and otherwise *restricted*. If **both** day fields are restricted, the job runs on days that match **either** one. In every other case a day must match **both**.
+
+      Do not look past the end of 2099. Return fewer times, or an empty list, if there are no more.
+
+      **Limits:** up to 20 queries, `count` 1 to 100, `after` from 2000 to 2099. Testing every minute one by one is too slow for a job that runs on 29 February.
+
+      **Example:** `["0 9 13 * 5", "2026-04-08T00:00", 3]` gives 09:00 on 10, 13 and 17 April 2026. The 10th and 17th are Fridays. The 13th is a Monday, and it runs because it is the 13th.
+    starter: |
+      function cronRuns(queries) {
+        // return a list of times, or null, for each query
+        return queries.map(() => [])
+      }
+    tests:
+      - in: [[["0 9 13 * 5", "2026-04-08T00:00", 3]]]
+        out: [["2026-04-10T09:00","2026-04-13T09:00","2026-04-17T09:00"]]
+      - in: [[["*/20 * * * *", "2026-12-31T23:20", 3], ["30 4 * * *", "2026-03-01T04:30", 1]]]
+        out: [["2026-12-31T23:40","2027-01-01T00:00","2027-01-01T00:20"],["2026-03-02T04:30"]]
+      - in: [[["0 0 29 2 *", "2026-12-25T00:00", 2], ["0 0 29 2 *", "2096-02-29T00:00", 2]]]
+        out: [["2028-02-29T00:00","2032-02-29T00:00"],[]]
+      - in: [[["0 0 30 2 *", "2026-01-01T00:00", 1], ["0 0 31 4,6 *", "2098-01-01T00:00", 5]]]
+        out: [[],[]]
+      - in: [[["0 0 */2 * 1", "2026-12-01T00:00", 3], ["0 0 1-31/2 * 1", "2026-12-01T00:00", 3]]]
+        out: [["2026-12-07T00:00","2026-12-21T00:00","2027-01-11T00:00"],["2026-12-03T00:00","2026-12-05T00:00","2026-12-07T00:00"]]
+      - in: [[["15 10 * * 7", "2026-12-25T00:00", 2], ["15 10 * * 5-7", "2026-12-25T00:00", 4]]]
+        out: [["2026-12-27T10:15","2027-01-03T10:15"],["2026-12-25T10:15","2026-12-26T10:15","2026-12-27T10:15","2027-01-01T10:15"]]
+      - in: [[["60 * * * *", "2026-01-01T00:00", 1], ["*/0 * * * *", "2026-01-01T00:00", 1], ["5-1 * * * *", "2026-01-01T00:00", 1], ["* * * *", "2026-01-01T00:00", 1], ["1,,2 * * * *", "2026-01-01T00:00", 1], ["5/10 * * * *", "2026-01-01T00:00", 1], ["* * 0 * *", "2026-01-01T00:00", 1], ["* * * * MON", "2026-01-01T00:00", 1]]]
+        out: [null,null,null,null,null,null,null,null]
+      - in: [[["10-30/7,45 8,20 1 1-12/5 *", "2026-05-31T12:00", 9]]]
+        out: [["2026-06-01T08:10","2026-06-01T08:17","2026-06-01T08:24","2026-06-01T08:45","2026-06-01T20:10","2026-06-01T20:17","2026-06-01T20:24","2026-06-01T20:45","2026-11-01T08:10"]]
+      - in: [[["*/45 */23 28-31 * *", "2027-02-27T10:00", 9]]]
+        out: [["2027-02-28T00:00","2027-02-28T00:45","2027-02-28T23:00","2027-02-28T23:45","2027-03-28T00:00","2027-03-28T00:45","2027-03-28T23:00","2027-03-28T23:45","2027-03-29T00:00"]]
+    solution: |
+      function cronRuns(queries) {
+        const RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]]
+        const parseField = (text, [min, max]) => {
+          const values = new Set()
+          for (const item of text.split(',')) {
+            const m = /^(?:\*|(\d+)-(\d+))(?:\/(\d+))?$|^(\d+)$/.exec(item)
+            if (!m) return null
+            const single = m[4] !== undefined
+            const from = single ? +m[4] : m[1] === undefined ? min : +m[1]
+            const to = single ? from : m[2] === undefined ? max : +m[2]
+            const step = m[3] === undefined ? 1 : +m[3]
+            if (from < min || to > max || from > to || step === 0) return null
+            for (let v = from; v <= to; v += step) values.add(v)
+          }
+          return values
+        }
+        const pad = n => String(n).padStart(2, '0')
+        const sorted = set => [...set].sort((a, b) => a - b)
+
+        const run = ([expression, after, count]) => {
+          const parts = expression.split(' ')
+          if (parts.length !== 5) return null
+          const fields = parts.map((p, i) => parseField(p, RANGES[i]))
+          if (fields.includes(null)) return null
+          const [minutes, hours, days, months, weekdays] = fields
+          if (weekdays.has(7)) weekdays.add(0)
+          const either = !parts[2].startsWith('*') && !parts[4].startsWith('*')
+          const times = sorted(hours).flatMap(h => sorted(minutes).map(m => `${pad(h)}:${pad(m)}`))
+
+          const out = []
+          const day = new Date(after.slice(0, 10) + 'T00:00:00Z')
+          while (day.getUTCFullYear() < 2100) {
+            if (!months.has(day.getUTCMonth() + 1)) {
+              day.setUTCMonth(day.getUTCMonth() + 1, 1) // jump to the next month
+              continue
+            }
+            const a = days.has(day.getUTCDate()), b = weekdays.has(day.getUTCDay())
+            if (either ? a || b : a && b) {
+              const date = day.toISOString().slice(0, 10)
+              for (const time of times) {
+                const stamp = `${date}T${time}`
+                if (stamp > after) out.push(stamp) // this format sorts by time
+                if (out.length === count) return out
+              }
+            }
+            day.setUTCDate(day.getUTCDate() + 1)
+          }
+          return out
+        }
+        return queries.map(run)
+      }
+    python: |
+      import re
+      from datetime import date, timedelta
+
+      RANGES = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
+
+      def parse_field(text, low, high):
+          values = set()
+          for item in text.split(","):
+              m = re.fullmatch(r"(?:\*|([0-9]+)-([0-9]+))(?:/([0-9]+))?|([0-9]+)", item)
+              if not m:
+                  return None
+              a, b, step, single = m.groups()
+              start = int(single or a or low)
+              stop = int(single or b or high)
+              step = int(step or 1)
+              if start < low or stop > high or start > stop or step == 0:
+                  return None
+              values.update(range(start, stop + 1, step))
+          return values
+
+      def next_runs(expression, after, count):
+          parts = expression.split(" ")
+          if len(parts) != 5:
+              return None
+          fields = [parse_field(p, *r) for p, r in zip(parts, RANGES)]
+          if None in fields:
+              return None
+          minutes, hours, days, months, weekdays = fields
+          weekdays = {d % 7 for d in weekdays}                    # 7 becomes 0, Sunday
+          either = not parts[2].startswith("*") and not parts[4].startswith("*")
+
+          out, day = [], date.fromisoformat(after[:10])
+          while day.year < 2100:
+              a, b = day.day in days, day.isoweekday() % 7 in weekdays
+              if day.month in months and ((a or b) if either else (a and b)):
+                  for h in sorted(hours):
+                      for m in sorted(minutes):
+                          stamp = f"{day.isoformat()}T{h:02}:{m:02}"
+                          if stamp > after:                       # this format sorts by time
+                              out.append(stamp)
+                          if len(out) == count:
+                              return out
+              day += timedelta(days=1)
+          return out
+
+      def cronRuns(queries):
+          return [next_runs(*q) for q in queries]
+    hints:
+      - Separate the work. First turn each field into a set of numbers, or reject it. Then search the calendar.
+      - Search by day, not by minute. A century has only about 36,500 days, and the times inside a matching day are the same every time.
+      - '`*/2` and `1-31/2` give the same days of the month but behave differently in the day rule. Keep the original text.'
+      - Text in `YYYY-MM-DDTHH:MM` format sorts in time order, so you can compare strings.
+    complexity: O(D + count) per query after parsing, where D is the number of days searched, at most about 36,500. Building the times of one day adds at most 1,440 steps.
+    why: |
+      The difficult part is the **day rule**. When both day fields are restricted, classic cron joins them with OR. So `0 9 13 * 5` is not "Friday the 13th". It is every Friday
+      and every 13th. This is a real cause of jobs that run too often. The usual fix is to schedule every Friday and check the date inside the job.
+
+      The rule looks at the text and not at the values, so `*/2` in the day field gives AND, and `1-31/2` gives OR, although both match the same days.
+
+      Say which cron you mean. Quartz and AWS EventBridge use other fields and require `?` in one day field. Time zones are the other trap: with daylight saving, a 02:30 local job
+      can be skipped or run twice, depending on the scheduler. Running in UTC avoids this, but the job then moves against office hours twice a year.
+    say: |
+      I split it into a parser and a search. The parser turns each field into a set of allowed numbers and rejects anything outside the
+      grammar. The search goes day by day, because a month or day that does not match rules out 1,440 minutes at once. In a matching
+      day I list the allowed times. The rule to state clearly is that when both day fields are restricted, cron uses OR, so "13" and
+      "Friday" means either one. I also treat 7 as Sunday, and I set an end date, so 30 February cannot loop for ever. In
+      production I would ask about time zones and daylight saving.
+
+  - id: lsm-read-path
+    type: code
+    title: Read through an LSM tree
+    level: 5
+    fn: lsmRun
+    prompt: |
+      Build a small **LSM tree**, the storage design used in RocksDB and Cassandra. Writes go to a table in memory. Full tables become sorted, unchangeable **runs** on disk. A read may have to look in several places.
+
+      Write `lsmRun(memLimit, l0Limit, ops)`.
+
+      **Writes** give no result:
+
+      - `["put", key, value]` and `["del", key]` write to the memtable. A delete stores a **tombstone**, a marker that hides older values. One key takes one memtable entry, however often you write it.
+      - As soon as the memtable holds `memLimit` entries (tombstones count), it is flushed: it becomes the newest run in level 0 and a new, empty memtable starts.
+      - As soon as level 0 holds `l0Limit` runs, compaction starts: **all** level 0 runs and the level 1 run merge into one new level 1 run. The newest entry for each key wins, and tombstones are then dropped. If nothing is left, level 1 has no run.
+
+      **Reads** give one result each:
+
+      - `["get", key]` returns `[value, runsRead]`, with `null` for a missing or deleted key. Look in the memtable, then level 0 from newest to oldest, then level 1. Stop at the first entry you find, including a tombstone. Read a run only if `key` lies between its smallest and largest key, inclusive (keys of tombstones count too). `runsRead` counts those runs. The memtable does not count.
+      - `["scan", low, high]` returns live `[key, value]` pairs with `low ≤ key ≤ high`, sorted by key.
+      - `["stats"]` returns `[memtable entries, level 0 runs, level 1 entries]`.
+
+      **Limits:** up to 2,000 operations, `memLimit` 1 to 1,000, `l0Limit` 1 to 10. Keys are lower-case ASCII strings, values are whole numbers.
+    starter: |
+      function lsmRun(memLimit, l0Limit, ops) {
+        // return one result per get, scan and stats
+        return []
+      }
+    tests:
+      - in: [2, 3, [["put","a",1],["put","m",2],["put","c",3],["put","d",4],["get","a"],["get","d"],["get","b"],["get","z"],["stats"]]]
+        out: [[1,1],[4,1],[null,1],[null,0],[0,2,0]]
+      - in: [2, 5, [["put","a",1],["put","z",2],["del","a"],["put","y",3],["get","a"],["put","a",9],["get","a"],["scan","a","z"],["stats"]]]
+        out: [[null,1],[9,0],[["a",9],["y",3],["z",2]],[1,2,0]]
+      - in: [2, 2, [["put","a",1],["put","b",2],["del","a"],["del","b"],["get","a"],["stats"],["scan","a","z"]]]
+        out: [[null,0],[0,0,0],[]]
+      - in: [2, 2, [["put","a",1],["put","b",2],["put","c",3],["put","d",4],["del","a"],["put","e",5],["get","a"],["get","b"],["put","a",7],["put","f",8],["get","a"],["stats"]]]
+        out: [[null,1],[2,2],[7,1],[0,0,6]]
+      - in: [3, 2, [["put","k",1],["put","k",2],["put","k",3],["stats"],["get","k"],["del","q"],["stats"],["put","p",4],["stats"],["get","l"]]]
+        out: [[1,0,0],[3,0],[2,0,0],[0,1,0],[null,1]]
+      - in: [1, 1, [["put","a",1],["stats"],["del","a"],["stats"],["get","a"],["put","b",0],["get","b"]]]
+        out: [[0,0,1],[0,0,0],[null,0],[0,1]]
+      - in: [2, 4, [["put","a",1],["put","e",1],["put","b",2],["put","d",2],["put","a",3],["del","d"],["put","c",4],["get","c"],["get","d"],["get","e"],["scan","b","d"],["scan","x","z"]]]
+        out: [[4,0],[null,1],[1,1],[["b",2],["c",4]],[]]
+      - in: [4,3,[["get","c"],["put","d",31],["put","f",72],["del","d"],["stats"],["get","k"],["get","e"],["put","d",92],["get","d"],["put","h",96],["put","a",37],["get","k"],["put","c",56],["stats"],["put","f",55],["get","c"],["put","d",35],["get","k"],["get","l"],["put","h",29],["put","l",26],["put","f",88],["put","f",8],["del","h"],["put","j",82],["get","f"],["del","d"],["get","i"],["put","l",90],["del","d"],["get","e"],["put","d",52],["put","f",28],["del","a"],["put","e",36],["put","f",66],["scan","c","k"],["del","d"],["put","d",85],["scan","c","h"],["put","l",83],["del","k"],["get","g"],["del","b"],["stats"],["put","k",36],["put","i",8],["del","a"],["put","l",32],["put","j",92],["get","i"],["get","c"],["get","c"],["get","d"],["put","g",68],["get","a"],["del","c"],["get","f"],["put","a",5],["get","d"],["put","c",28],["put","l",75],["put","i",56],["del","i"],["put","c",62],["get","k"],["put","f",33],["put","j",44],["get","i"],["put","i",58],["get","j"],["put","e",34],["put","g",32],["put","k",96],["scan","d","h"],["put","b",35],["put","l",60],["put","l",45],["put","l",33],["put","g",65],["put","e",60],["get","c"],["put","f",58],["put","l",99],["del","l"],["put","a",54],["get","c"],["get","g"],["get","l"],["stats"]]]
+        out: [[null,0],[2,0,0],[null,0],[null,0],[92,0],[null,0],[1,1,0],[56,0],[null,0],[null,0],[8,1],[null,1],[null,1],[["c",56],["d",52],["e",36],["f",66],["j",82]],[["c",56],["d",85],["e",36],["f",66]],[null,3],[2,2,6],[8,1],[56,1],[56,1],[85,1],[null,0],[66,2],[85,2],[36,3],[null,1],[44,1],[["d",85],["e",34],["f",33],["g",32]],[62,2],[62,2],[65,1],[null,0],[3,2,9]]
+    solution: |
+      function lsmRun(memLimit, l0Limit, ops) {
+        let mem = new Map(), level0 = [], level1 = null // level0[0] is the newest run
+        const makeRun = map => {
+          const keys = [...map.keys()].sort()
+          return { map, min: keys[0], max: keys[keys.length - 1] }
+        }
+        const merged = () => { // oldest first, so newer entries overwrite
+          const all = new Map(level1 ? level1.map : [])
+          for (let i = level0.length - 1; i >= 0; i--) {
+            for (const [key, value] of level0[i].map) all.set(key, value)
+          }
+          return all
+        }
+        const write = (key, value) => {
+          mem.set(key, value)
+          if (mem.size < memLimit) return
+          level0.unshift(makeRun(mem))
+          mem = new Map()
+          if (level0.length < l0Limit) return
+          const live = new Map([...merged()].filter(([, v]) => v !== null))
+          level1 = live.size ? makeRun(live) : null
+          level0 = []
+        }
+        const get = key => {
+          if (mem.has(key)) return [mem.get(key), 0]
+          let runsRead = 0
+          for (const run of level1 ? [...level0, level1] : level0) {
+            if (key < run.min || key > run.max) continue
+            runsRead++
+            if (run.map.has(key)) return [run.map.get(key), runsRead]
+          }
+          return [null, runsRead]
+        }
+        const scan = (low, high) => {
+          const all = merged()
+          for (const [key, value] of mem) all.set(key, value)
+          return [...all]
+            .filter(([key, value]) => value !== null && key >= low && key <= high)
+            .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+        }
+        const out = []
+        for (const [op, a, b] of ops) {
+          if (op === 'put') write(a, b)
+          else if (op === 'del') write(a, null)
+          else if (op === 'get') out.push(get(a))
+          else if (op === 'scan') out.push(scan(a, b))
+          else out.push([mem.size, level0.length, level1 ? level1.map.size : 0])
+        }
+        return out
+      }
+    python: |
+      from bisect import bisect_left
+      from collections import ChainMap
+
+      def lsmRun(memLimit, l0Limit, ops):
+          mem, level0, level1, out = {}, [], {}, []   # level0: newest first; None marks a tombstone
+
+          def make_run(entries):
+              return dict(sorted(entries.items()))
+
+          def span(run):
+              keys = list(run)
+              return keys[0], keys[-1]
+
+          def get(key):
+              if key in mem:
+                  return [mem[key], 0]
+              reads = 0
+              for run, (low, high) in level0 + ([(level1, span(level1))] if level1 else []):
+                  if low <= key <= high:
+                      reads += 1
+                      if key in run:
+                          return [run[key], reads]
+              return [None, reads]
+
+          def live(*sources):                         # the first source that has a key wins
+              view = ChainMap(*sources)
+              return [[k, view[k]] for k in sorted(view) if view[k] is not None]
+
+          for op, *args in ops:
+              if op in ("put", "del"):
+                  mem[args[0]] = args[1] if op == "put" else None
+                  if len(mem) == memLimit:
+                      run = make_run(mem)
+                      level0.insert(0, (run, span(run)))
+                      mem = {}
+                  if len(level0) == l0Limit:
+                      level1 = dict(live(*[run for run, _ in level0], level1))
+                      level0 = []
+              elif op == "get":
+                  out.append(get(args[0]))
+              elif op == "scan":
+                  pairs = live(mem, *[run for run, _ in level0], level1)
+                  keys = [k for k, _ in pairs]
+                  start = bisect_left(keys, args[0])
+                  out.append([p for p in pairs[start:] if p[0] <= args[1]])
+              else:
+                  out.append([len(mem), len(level0), len(level1)])
+          return out
+    hints:
+      - Store a tombstone as a normal entry with a special value. `has(key)` and "has a live value" are two different questions.
+      - The first place that knows the key gives the answer, even if the answer is "deleted". Going further would bring an old value back.
+      - For compaction, merge from oldest to newest into one map, so that newer entries overwrite. Remove tombstones only at the end.
+      - After a compaction that leaves nothing, there is no level 1 run, so it cannot be read or counted.
+    complexity: |
+      A put is O(1) until a flush or compaction. A get checks at most `l0Limit + 1` places. The scan here merges everything. A real one runs a k-way merge of sorted runs with a heap and reads only the range.
+    why: |
+      An LSM tree makes writes cheap by making reads and background work more expensive. Every write is one memory update plus a log append. The price is **read amplification**: a missing key may be checked in every run that covers it.
+
+      Real engines cut that cost with a Bloom filter per run, which skips most runs that do not hold the key. The min and max check in this exercise is the simpler version.
+
+      **Tombstones** cause the best interview questions. You may drop one only when no older run can still hold the key. Here compaction always includes the oldest level, so it is safe. If you merged only some level 0 runs and dropped tombstones, a deleted
+      customer record would return from level 1. Cassandra also waits, by default ten days (`gc_grace_seconds`), so that a replica that was offline does not bring the row back.
+    say: |
+      Writes go to a memtable. When it is full, it becomes a sorted, unchangeable run in level 0. A read checks the memtable, then level 0 from newest to
+      oldest, then level 1, and stops at the first entry. A tombstone counts as an entry, or deleted data would come back. When level 0 has too many
+      runs, I merge everything into level 1, the newest entry wins, and I can drop tombstones, because nothing older is left. The trade is cheap
+      writes against extra read and compaction work. In a real engine I would add a log for crashes and a Bloom filter per run.
+
+  - id: streaming-tool-args
+    type: code
+    title: Parse tool arguments as they stream
+    level: 5
+    fn: parseArgs
+    prompt: |
+      Your agent receives tool arguments from a model, piece by piece. For the text so far you must know: is it complete, does it only need **more** text, or is it already **wrong**, so that you can stop paying for output?
+
+      Write `parseArgs(maxDepth, inputs)`. Return one result per text:
+
+      - `["ok", value]` if the text is one complete value.
+      - `["more"]` if it is not complete, but adding characters could make it complete.
+      - `["bad", index]` otherwise. `index` is the position of the first character that cannot be part of any valid text.
+
+      **Grammar.** It is JSON with small changes:
+
+      - `null`, `true`, `false`, arrays, objects, and strings in double quotes.
+      - Numbers are whole numbers only: an optional `-`, then `0` or digits that do not start with 0. At most 15 digits in the tests.
+      - Strings allow the escapes `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\u` with four hex digits. A raw character below code 32 is wrong.
+      - One trailing comma is allowed after the last item: `[1,]` is fine, `[,]` is wrong at index 1.
+      - An object key is a string, or a bare word: a letter or `_`, then letters, digits or `_`.
+      - Space, tab, `\n` and `\r` are allowed between any two parts, and before and after the value.
+
+      **Two safety rules:**
+
+      - An object may not repeat a key. As soon as the repeated key is complete, report `bad` at its **first** character. Compare keys after decoding escapes. A bare key at the very end of the text could still grow, so it is not complete.
+      - At most `maxDepth` arrays and objects may be open at once. Report `bad` at the bracket that goes too deep.
+
+      **Limits:** up to 1,000 texts, 10,000 characters each, `maxDepth` 0 to 50. Do not use `JSON.parse` on the whole text. It cannot give these answers.
+
+      **Example:** `{city: "Oslo", n: 3,}` is ok, `{"a": tru` needs more, and `{"a": trux}` is bad at index 9.
+    starter: |
+      function parseArgs(maxDepth, inputs) {
+        return inputs.map(text => {
+          try {
+            return ['ok', JSON.parse(text)]
+          } catch (e) {
+            return ['more']
+          }
+        })
+      }
+    tests:
+      - in: [5, ['{city: "Oslo", n: 3,}', '{"a": tru', '{"a": trux}']]
+        out: [["ok",{"city":"Oslo","n":3}],["more"],["bad",9]]
+      - in: [5, ['', '  ', '12', '-', '-0', '01', '0', '1.5', ' null ', 'nul', 'nulls', '1 2']]
+        out: [["more"],["more"],["ok",12],["more"],["ok",0],["bad",1],["ok",0],["bad",1],["ok",null],["more"],["bad",4],["bad",2]]
+      - in: [5, ['[]', '[', '[1,]', '[,]', '[1,,2]', '[1 2]', '[1', '{,}', '{"a"}', '{a 1}', '{1:2}', ']', '[}']]
+        out: [["ok",[]],["more"],["ok",[1]],["bad",1],["bad",3],["bad",3],["more"],["bad",1],["bad",4],["bad",3],["bad",1],["bad",0],["bad",1]]
+      - in: [5, ['"a\"b"', '"\u0041"', '"\u00', '"\u00g1"', '"\x"', '"\', '"open', "\"a\tb\"", '"\\\/\n"']]
+        out: [["ok","a\"b"],["ok","A"],["more"],["bad",5],["bad",2],["more"],["more"],["bad",2],["ok","\\/\n"]]
+      - in: [5, ['{"a":1,"a":2}', '{a:1,"\u0061":2}', '{"a":1,"a"', '{a:1,a', '{a:1,ab:2}', '{a:1,a}', '{a:{a:1},b:{a:2}}', '{toString:1}', '{x:1, x:']]
+        out: [["bad",7],["bad",5],["bad",7],["more"],["ok",{"a":1,"ab":2}],["bad",5],["ok",{"a":{"a":1},"b":{"a":2}}],["ok",{"toString":1}],["bad",6]]
+      - in: [2, ['[[1]]', '[[[1]]]', '{a:[{', '[[],[],{}]', '[[[']]
+        out: [["ok",[[1]]],["bad",2],["bad",4],["ok",[[],[],{}]],["bad",2]]
+      - in: [0, ['5', '[', '"["']]
+        out: [["ok",5],["bad",0],["ok","["]]
+      - in: [6, ['{tool: "search", args: {query: "redis [cluster] {slots}", limit: 10, filters: [{field: "year", in: [2025, 2026,]}, {field: "lang", in: ["en"]},],}, dry_run: false}', '{tool: "search", args: {query: "redis", limit: 10, filters: [{field: "year", in: [2025, 2026,]}, {field: "year" in: []}]}}']]
+        out: [["ok",{"tool":"search","args":{"query":"redis [cluster] {slots}","limit":10,"filters":[{"field":"year","in":[2025,2026]},{"field":"lang","in":["en"]}]},"dry_run":false}],["bad",112]]
+    solution: |
+      function parseArgs(maxDepth, inputs) {
+        const ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }
+
+        const parse = text => {
+          let i = 0
+          // Every failure goes through here: out of text means "more", otherwise "bad".
+          const fail = (at = i) => { throw at >= text.length ? ['more'] : ['bad', at] }
+          const skip = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++ }
+          const isDigit = c => c >= '0' && c <= '9'
+
+          const word = (letters, value) => {
+            for (const c of letters) {
+              if (text[i] !== c) fail()
+              i++
+            }
+            return value
+          }
+          const number = () => {
+            const start = i
+            if (text[i] === '-') i++
+            if (i >= text.length || !isDigit(text[i])) fail()
+            if (text[i] === '0') i++
+            else while (i < text.length && isDigit(text[i])) i++
+            return Number(text.slice(start, i))
+          }
+          const string = () => {
+            let out = ''
+            i++
+            while (true) {
+              if (i >= text.length || text[i] < ' ') fail()
+              const c = text[i++]
+              if (c === '"') return out
+              if (c !== '\\') { out += c; continue }
+              if (text[i] === 'u') {
+                i++
+                const start = i
+                while (i < start + 4) {
+                  if (i >= text.length || !/[0-9a-fA-F]/.test(text[i])) fail()
+                  i++
+                }
+                out += String.fromCharCode(parseInt(text.slice(start, i), 16))
+              } else {
+                if (i >= text.length || !Object.hasOwn(ESCAPES, text[i])) fail()
+                out += ESCAPES[text[i++]]
+              }
+            }
+          }
+          const key = seen => {
+            const start = i
+            let name
+            if (text[i] === '"') name = string()
+            else {
+              if (i >= text.length || !/[A-Za-z_]/.test(text[i])) fail()
+              while (i < text.length && /[A-Za-z0-9_]/.test(text[i])) i++
+              if (i >= text.length) fail() // the word may still grow
+              name = text.slice(start, i)
+            }
+            if (seen.has(name)) fail(start)
+            seen.add(name)
+            return name
+          }
+          // Shared by arrays and objects: items, commas, one optional trailing comma.
+          const list = (close, depth, item) => {
+            if (depth >= maxDepth) fail()
+            i++
+            skip()
+            while (text[i] !== close) {
+              item()
+              skip()
+              if (text[i] === close) break
+              if (text[i] !== ',') fail()
+              i++
+              skip()
+            }
+            i++
+          }
+          const value = depth => {
+            const c = text[i]
+            if (c === '[') {
+              const out = []
+              list(']', depth, () => out.push(value(depth + 1)))
+              return out
+            }
+            if (c === '{') {
+              const entries = [], seen = new Set()
+              list('}', depth, () => {
+                const name = key(seen)
+                skip()
+                if (text[i] !== ':') fail()
+                i++
+                skip()
+                entries.push([name, value(depth + 1)])
+              })
+              return Object.fromEntries(entries)
+            }
+            if (c === '"') return string()
+            if (c === 'n') return word('null', null)
+            if (c === 't') return word('true', true)
+            if (c === 'f') return word('false', false)
+            return number()
+          }
+
+          skip()
+          const result = value(0)
+          skip()
+          if (i < text.length) fail()
+          return ['ok', result]
+        }
+
+        return inputs.map(text => {
+          try {
+            return parse(text)
+          } catch (verdict) {
+            if (!Array.isArray(verdict)) throw verdict
+            return verdict
+          }
+        })
+      }
+    python: |
+      import re
+
+      ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+      WORDS = {"n": ("null", None), "t": ("true", True), "f": ("false", False)}
+
+      class Stop(Exception):
+          pass
+
+      class Parser:
+          def __init__(self, text, max_depth):
+              self.text, self.i, self.max_depth = text, 0, max_depth
+
+          def peek(self):
+              return self.text[self.i] if self.i < len(self.text) else ""
+
+          def fail(self, at=None):
+              at = self.i if at is None else at
+              raise Stop(["more"] if at >= len(self.text) else ["bad", at])
+
+          def expect(self, pattern):                  # one character that matches, or fail here
+              c = self.peek()
+              if not c or not re.fullmatch(pattern, c, re.S):
+                  self.fail()
+              self.i += 1
+              return c
+
+          def skip(self):
+              while self.peek() and self.peek() in " \t\n\r":
+                  self.i += 1
+
+          def string(self):
+              self.expect('"')
+              out = []
+              while (c := self.expect(r"[^\x00-\x1f]")) != '"':
+                  if c == "\\":
+                      c = self.expect(r'["\\/bfnrtu]')
+                      c = chr(int("".join(self.expect("[0-9a-fA-F]") for _ in range(4)), 16)) if c == "u" else ESCAPES[c]
+                  out.append(c)
+              return "".join(out)
+
+          def number(self):
+              start = self.i
+              if self.peek() == "-":
+                  self.i += 1
+              if self.expect("[0-9]") != "0":
+                  while re.fullmatch("[0-9]", self.peek()):
+                      self.i += 1
+              return int(self.text[start:self.i])
+
+          def key(self, seen):
+              start = self.i
+              if self.peek() == '"':
+                  name = self.string()
+              else:
+                  self.expect("[A-Za-z_]")
+                  while re.fullmatch("[A-Za-z0-9_]", self.peek()):
+                      self.i += 1
+                  if not self.peek():
+                      self.fail()                     # the word may still grow
+                  name = self.text[start:self.i]
+              if name in seen:
+                  self.fail(start)
+              return name
+
+          def items(self, close, depth):              # yields once for each item to read
+              if depth >= self.max_depth:
+                  self.fail()
+              self.i += 1
+              self.skip()
+              while self.peek() != close:
+                  yield
+                  self.skip()
+                  if self.peek() != close:
+                      self.expect(",")
+                      self.skip()
+              self.i += 1
+
+          def value(self, depth):
+              c = self.peek()
+              if c == "[":
+                  return [self.value(depth + 1) for _ in self.items("]", depth)]
+              if c == "{":
+                  out = {}
+                  for _ in self.items("}", depth):
+                      name = self.key(out)
+                      self.skip()
+                      self.expect(":")
+                      self.skip()
+                      out[name] = self.value(depth + 1)
+                  return out
+              if c == '"':
+                  return self.string()
+              if c in WORDS and c:
+                  word, result = WORDS[c]
+                  for letter in word:
+                      self.expect(letter)
+                  return result
+              return self.number()
+
+      def parseArgs(maxDepth, inputs):
+          out = []
+          for text in inputs:
+              p = Parser(text, maxDepth)
+              try:
+                  p.skip()
+                  result = p.value(0)
+                  p.skip()
+                  if p.peek():
+                      p.fail()
+                  out.append(["ok", result])
+              except Stop as stop:
+                  out.append(stop.args[0])
+          return out
+    hints:
+      - Write one function per grammar rule, with one shared position `i`. Each function starts at its first character and ends just after its last.
+      - Send every failure through one function. If `i` is at the end of the text, the answer is "more". Otherwise it is "bad" at `i`.
+      - This only works if you never move past a character that you have not checked. Read `true` letter by letter.
+      - Repeated keys and depth are the only errors that depend on more than the current character. Remember where the key started.
+      - In JavaScript, `name in object` is true for `toString`, even on an empty object. Use a `Set` for the keys you have seen.
+    complexity: O(length) time per text, and O(length) memory for the value and the call stack, with depth bounded by `maxDepth`.
+    why: |
+      A recursive descent parser that moves **one checked character at a time** has a useful property: the text before `i` is always the start of some valid text. So the split between "more" and "bad" costs nothing. It
+      is only the question "was there a character at the point of failure?".
+
+      The two safety rules come from real problems. Parsers disagree on repeated keys: some keep the first value and some keep the last. If a policy check reads `{"path": "/tmp", "path": "/etc"}` with one parser and the tool runs it with another, the check is
+      bypassed. The depth limit stops a short input of brackets from exhausting the stack.
+
+      The next question is cost. Parsing again from the start for each new piece is quadratic in total. For small arguments that is fine. For long ones, keep an explicit stack and a state, and feed only the new characters.
+      Also, never run a tool on a "more" result, even if a repair library can close the brackets. The missing part might be the filter on a delete.
+    say: |
+      I write a recursive descent parser with one function per rule and one position. I never step past a character I have not checked, so
+      at any failure I know the text before it was fine. If I am at the end, the caller needs more text. If not, the input is wrong at that
+      index and I can cancel the stream. Two limits are for safety: I reject repeated keys, because two parsers may read
+      different values, and I cap depth to protect the stack. It is linear for each text. If arguments are long, I would turn it into a state machine that takes
+      only the new characters.
+
+  - id: tool-call-scheduler
+    type: code
+    title: Run tool calls in the right order
+    level: 5
+    fn: runPlan
+    prompt: |
+      A planner model returns a set of tool calls with dependencies. Your runtime should run them in parallel where it is safe, retry failures, and never hang. Simulate it.
+
+      Write `runPlan(calls, limit, maxAttempts)`. Each call is `[id, deps, ms, lock, failures]`:
+
+      - `deps`: ids that must be **done** before this call may start.
+      - `ms`: how long each attempt takes.
+      - `lock`: `null`, or a name. Two calls with the same lock name may not run at the same time (for example, two writes to one repository).
+      - `failures`: the first `failures` attempts of this call fail, each after the full `ms`. Later attempts succeed.
+
+      **Rules**
+
+      1. Time starts at 0. At most `limit` attempts run at once.
+      2. At each moment, first handle **every** attempt that ends at that time. Then go through the calls in input order, and start each one that is ready, whose lock is free, while there is room.
+      3. After a failed attempt, the call is ready again at once, unless it has used `maxAttempts` attempts. It gives up its place and its lock between attempts. If no attempts are left, it has failed.
+      4. When a call fails for good, every call that depends on it, directly or through others, is **skipped** at that moment.
+      5. Calls in a dependency cycle, and calls that wait for them, can never start. They are **blocked**, unless rule 4 skips them.
+
+      Return `[status, time]` for each call, in input order. `status` is `"done"`, `"failed"`, `"skipped"` or `"blocked"`. `time` is when the call reached that status, or `-1` for blocked.
+
+      **Limits:** up to 500 calls with 2,000 dependencies in total, `ms` 1 to 100,000, `limit` 1 to 50, `maxAttempts` 1 to 5. Every id in `deps` exists.
+
+      **Example:** with `limit` 2 and one attempt, `["a", [], 5, null, 0]`, `["b", [], 3, null, 1]`, `["c", ["a"], 2, null, 0]`, `["d", ["b", "c"], 1, null, 0]` returns
+      `[["done", 5], ["failed", 3], ["done", 7], ["skipped", 3]]`.
+    starter: |
+      function runPlan(calls, limit, maxAttempts) {
+        // calls: [id, deps, ms, lock, failures][]
+        return calls.map(() => ['blocked', -1])
+      }
+    tests:
+      - in: [[["a",[],5,null,0],["b",[],3,null,1],["c",["a"],2,null,0],["d",["b","c"],1,null,0]], 2, 1]
+        out: [["done",5],["failed",3],["done",7],["skipped",3]]
+      - in: [[], 3, 1]
+        out: []
+      - in: [[["a",[],4,null,0],["b",[],4,null,0],["c",[],4,null,0]], 2, 1]
+        out: [["done",4],["done",4],["done",8]]
+      - in: [[["w1",[],5,"repo",0],["w2",[],5,"repo",0],["r",[],2,null,0]], 2, 1]
+        out: [["done",5],["done",10],["done",2]]
+      - in: [[["a",["b"],1,null,0],["b",["a"],1,null,0],["c",["a"],1,null,0],["d",[],2,null,0],["s",["s"],1,null,0]], 4, 1]
+        out: [["blocked",-1],["blocked",-1],["blocked",-1],["done",2],["blocked",-1]]
+      - in: [[["x",[],3,null,9],["a",["x","b"],1,null,0],["b",["a"],1,null,0],["y",[],1,null,0]], 1, 2]
+        out: [["failed",6],["skipped",6],["skipped",6],["done",7]]
+      - in: [[["b",["a"],2,"db",0],["a",[],2,"db",1],["c",[],3,"db",0]], 3, 2]
+        out: [["done",6],["done",4],["done",9]]
+      - in: [[["a",[],2,null,1],["b",[],5,null,0],["c",[],1,null,0]], 1, 3]
+        out: [["done",4],["done",9],["done",10]]
+      - in: [[["c0",[],11,null,3],["c1",["c0"],13,"repo",0],["c2",[],7,null,1],["c3",["c1","c2"],3,"repo",0],["c4",[],17,"db",3],["c5",[],6,null,0],["c6",[],14,null,0],["c7",["c0","c5"],24,"db",2],["c8",["c2","c4"],7,"db",0],["c9",["c4"],30,null,0],["c10",[],6,"repo",0],["c11",["c10","c9"],4,"repo",0],["c12",["c9","c2"],6,"repo",0],["c13",["c11"],29,"db",0],["c14",["c5"],20,null,0],["c15",["c8","c4"],20,null,0],["c16",["c12","c3","c13"],15,"db",0],["c17",["c2","c5","c6"],22,"db",0],["c18",["c5"],26,"db",2],["c19",["c3","c9"],29,null,3],["c20",[],22,null,3],["c21",[],22,"repo",0],["c22",[],3,null,1],["c23",["c1"],28,null,0],["c24",["c17","c4","c5"],29,null,0],["c25",["c22"],3,"db",1],["c26",[],2,"db",0],["c27",["c14"],11,null,0],["c28",["c14","c8"],1,null,0],["c29",[],26,null,3]],4,3]
+        out: [["failed",33],["skipped",33],["done",14],["skipped",33],["failed",51],["done",6],["done",20],["skipped",33],["skipped",51],["skipped",51],["done",20],["skipped",51],["skipped",51],["skipped",51],["done",40],["skipped",51],["skipped",33],["done",73],["done",151],["skipped",33],["failed",86],["done",55],["done",46],["skipped",33],["skipped",51],["done",157],["done",159],["done",57],["skipped",51],["failed",133]]
+    solution: |
+      function runPlan(calls, limit, maxAttempts) {
+        const index = new Map(calls.map(([id], i) => [id, i]))
+        const waiting = calls.map(([, deps]) => deps.length) // unfinished dependencies
+        const users = calls.map(() => []) // calls that depend on this one
+        calls.forEach(([, deps], i) => deps.forEach(d => users[index.get(d)].push(i)))
+
+        const result = calls.map(() => null) // null = no final status yet
+        const attempts = calls.map(() => 0)
+        const held = new Set() // locks in use
+        let running = [] // [endTime, call]
+        let now = 0
+
+        const skipUsers = i => {
+          for (const u of users[i]) {
+            if (result[u]) continue
+            result[u] = ['skipped', now]
+            skipUsers(u)
+          }
+        }
+        const startReady = () => {
+          const busy = new Set(running.map(([, i]) => i))
+          for (let i = 0; i < calls.length && running.length < limit; i++) {
+            const [, , ms, lock] = calls[i]
+            if (result[i] || busy.has(i) || waiting[i] > 0) continue
+            if (lock !== null && held.has(lock)) continue
+            if (lock !== null) held.add(lock)
+            attempts[i]++
+            running.push([now + ms, i])
+          }
+        }
+
+        startReady()
+        while (running.length) {
+          now = Math.min(...running.map(([end]) => end))
+          const ended = running.filter(([end]) => end === now)
+          running = running.filter(([end]) => end > now)
+          for (const [, i] of ended) {
+            const [, , , lock, failures] = calls[i]
+            held.delete(lock)
+            if (attempts[i] > failures) {
+              result[i] = ['done', now]
+              for (const u of users[i]) waiting[u]--
+            } else if (attempts[i] === maxAttempts) {
+              result[i] = ['failed', now]
+              skipUsers(i)
+            }
+          }
+          startReady()
+        }
+        return result.map(r => r ?? ['blocked', -1])
+      }
+    python: |
+      import heapq
+
+      def runPlan(calls, limit, maxAttempts):
+          spec = {c[0]: c for c in calls}
+          users = {cid: [] for cid in spec}
+          for cid, deps, *_ in calls:
+              for d in deps:
+                  users[d].append(cid)
+          need = {cid: set(c[1]) for cid, c in spec.items()}      # dependencies not done yet
+          tries = dict.fromkeys(spec, 0)
+          result, active, running, now = {}, set(), [], 0         # running: heap of (end, id)
+
+          def start_ready():
+              locks = {spec[cid][3] for cid in active} - {None}
+              for cid, _, ms, lock, _ in calls:
+                  if len(active) == limit:
+                      break
+                  if cid in result or cid in active or need[cid] or lock in locks:
+                      continue
+                  active.add(cid)
+                  if lock is not None:
+                      locks.add(lock)
+                  tries[cid] += 1
+                  heapq.heappush(running, (now + ms, cid))
+
+          start_ready()
+          while running:
+              now = running[0][0]
+              while running and running[0][0] == now:             # everything that ends now
+                  _, cid = heapq.heappop(running)
+                  active.remove(cid)
+                  if tries[cid] > spec[cid][4]:
+                      result[cid] = ["done", now]
+                      for u in users[cid]:
+                          need[u].discard(cid)
+                  elif tries[cid] == maxAttempts:
+                      result[cid] = ["failed", now]
+                      todo = list(users[cid])
+                      while todo:
+                          u = todo.pop()
+                          if u not in result:
+                              result[u] = ["skipped", now]
+                              todo += users[u]
+              start_ready()
+          return [result.get(c[0], ["blocked", -1]) for c in calls]
+    hints:
+      - Do not tick through every ms. Time only matters when an attempt ends, so jump from one end to the next.
+      - Keep the two halves of a step apart. First handle everything that ends now, then start new work. Mixing them gives a call's place away too early.
+      - Count the unfinished dependencies of each call. Calls in a cycle never reach zero, so you do not need separate cycle detection to finish.
+      - When a call fails for good, walk through its dependants and mark each one once. That also ends safely inside a cycle.
+    complexity: |
+      O(E · N + D) time for N calls, D dependencies and E attempts (at most `N · maxAttempts`), because each step scans the list in order. A heap of ready calls would remove the scan, but locks make that harder.
+    why: |
+      This is Kahn's topological sort with a clock, a worker limit and failures. The order **end first, then start** makes the result deterministic. Without it, two calls ending at the same time could give different plans on different runs.
+
+      Three design choices matter in a real agent runtime.
+
+      - **Finish what is still useful.** A failure skips only the calls that needed it. The others continue, and the model gets a partial result it can reason about.
+      - **Never hang.** Models do produce cycles. Here the loop ends by itself, because nothing is running. In a real system, reject a cyclic plan before you run anything, since half of its side effects may already have happened.
+      - **Retry only what is safe to repeat.** A write needs an idempotency key, or a timeout followed by a retry can apply it twice.
+
+      The scan starts in input order and ignores the longest path, so the total time is not always the lowest. Minimising it exactly is NP-hard, so runtimes use simple priorities.
+    say: |
+      I model it as a topological sort driven by events. Each call has a count of unfinished dependencies. Time jumps to the next attempt that ends. I
+      handle everything that ends at that moment first, then start ready calls in input order, within the limit and the locks. A failed attempt goes back to
+      ready until its attempts run out, then I skip everything that depends on it. Calls in a cycle never become ready, so the loop
+      ends and I report them as blocked. In production I would reject cycles before starting, and I would retry a write only with an
+      idempotency key.

@@ -49,7 +49,7 @@ diagram:
 sections:
   - h: The anomalies, by what they cost you
     md: |
-      - **Dirty read**: you see a change that is later rolled back.
+      - **Dirty read**: you see a change that is not committed yet. It may still be rolled back.
       - **Non-repeatable read**: you read a row twice and get two values.
       - **Phantom**: you run a *condition* twice and new rows match.
       - **Read skew**: you read account A before a transfer and account B after it. The total never existed.
@@ -112,8 +112,8 @@ real:
   name: ACIDRain, attacks that only need good timing
   md: |
     In a 2017 SIGMOD paper, *ACIDRain*, Todd Warszawski and Peter Bailis tested 12 self-hosted shop applications, together used by more than two million
-    websites. They found 22 critical vulnerabilities by sending ordinary requests at the same time. Attackers could spend one gift card more than once or get items without paying. Some
-    faults came from weak default isolation. Others came from code that never put the check and the change in one transaction, and there a stronger level would not
+    websites. They found 22 critical vulnerabilities by sending ordinary requests at the same time. Attackers could spend one gift card more than once or get items without paying. Only
+    5 of the 22 came from a weak isolation level. The other 17 came from code that never put the check and the change in one transaction, and there a stronger level would not
     help.
 numbers:
   - { n: "40001", what: "SQLSTATE for a serialization failure: retry the whole transaction" }
@@ -157,7 +157,7 @@ games:
       - { t: "The app reads balance 100, computes 110 in Python and writes 110. Another session does the same, and one deposit is lost", b: 1, why: "Repeatable Read rejects a write to a row that changed after the snapshot." }
       - { t: "Two requests each find no booking for the room at 14:00, and each inserts one. There is no constraint", b: 2, why: "Neither writes a row that the other wrote. Only Serializable sees the cycle of reads and writes." }
       - { t: "The same COUNT runs twice in one transaction and returns 40, then 41", b: 1, why: "A phantom. The SQL standard allows it at this level, but PostgreSQL's snapshot prevents it." }
-    why: "Ask two questions. Is the damage visible in a single snapshot? Then Repeatable Read is enough. Do the two transactions write different rows? Then only Serializable, a lock or a constraint helps."
+    why: "Ask two questions. Does the damage come from reading two different moments, or from overwriting a row that changed after you read it? Then Repeatable Read is enough. Do the two transactions write different rows? Then only Serializable, a lock or a constraint helps."
   - id: mvcc-visible
     type: trace
     title: Which row version do you see?
@@ -189,7 +189,7 @@ games:
   - id: stale-version
     type: bug
     title: The version check that checks nothing
-    level: 5
+    level: 4
     lang: python
     prompt: "Two editors open the same document. The second save silently erases the first. There is a version column, and conflicts are almost never raised. Which line is wrong?"
     code: |

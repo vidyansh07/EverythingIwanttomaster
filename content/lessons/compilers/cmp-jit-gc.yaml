@@ -6,7 +6,7 @@ hook: |
   A Node service passes every benchmark at 4 ms. After each deploy the first thousand requests take 25 ms. Every few minutes one unlucky
   request takes 180 ms. Every nine hours a pod is killed for using too much memory. **Nobody wrote slow code.** All three
   come from the machinery under the code: a compiler that is still learning, and a cleaner that needs the
-  room to itself for a moment.
+  room to itself for a moment and may not throw away anything that somebody still holds.
 predict:
   q: |
     `function area(b) { return b.w * b.h }` has been called 100,000 times, always with objects made the same way. Then
@@ -163,7 +163,7 @@ games:
       - { t: "One hot function became 6 times slower the day a new partner began to send ids as strings and not as numbers", b: 1, why: "The optimised code assumed numbers. Its guard failed, and the site now has mixed feedback." }
       - { t: "Pods are killed every 9 hours at quiet times and at busy times. Restarting always helps for 9 hours", b: 3, why: "Steady growth that a restart resets is the signature of a leak." }
       - { t: "A command-line tool that runs for 300 ms reaches 10% of the speed measured in a long benchmark", b: 0, why: "The process ends before the optimiser has paid for itself." }
-      - { t: "A helper is quick in its own test. In production it receives objects from 12 different factories and is slow", b: 1, why: "Twelve shapes make the property access megamorphic." }
+      - { t: "A helper is quick in its own test. In production it receives objects from 12 factories, each with its own set of fields, and is slow", b: 1, why: "Twelve shapes make the property access megamorphic." }
       - { t: "Replacing a chain of `map`, `filter` and `map` on large arrays with one loop removed most short pauses", b: 2, why: "Each step built a temporary array. Fewer temporaries mean fewer collections." }
     why: "Ask three questions. Does it go away with time? That is warm-up. Did the kind of data change? That is shapes. Does the floor after a full collection rise? If yes, a leak. If no, allocation."
   - id: inline-cache-trace
@@ -273,13 +273,13 @@ games:
       ```
       It is better still to keep one listener for the whole module that stores the latest rate, and to read it where it is needed.
     why: |
-      `rates` lives as long as the process, so it is a root in practice. It holds `onRate`, the closure holds `rows`, and so each request leaves an array behind that can never be collected.
+      `rates` lives as long as the process, so everything it points to stays reachable. It holds `onRate`, the closure holds `rows`, and so each request leaves an array behind that can never be collected.
       `setMaxListeners(0)` does not cause the leak, but it switched off Node's warning about it.
     hint: "Follow the references from something that lives forever to `rows`."
   - id: young-space
     type: estimate
     title: Buy back time with a bigger young space
-    level: 4
+    level: 3
     prompt: |
       A service allocates **600 MB per second**. A young collection runs each time the **16 MB** young space fills up, and takes **1.5 ms**, because it copies about the same few live objects each time.
       You enlarge the young space to **64 MB**. How many milliseconds of pause per second do you save?
@@ -304,7 +304,7 @@ games:
     start: a
     nodes:
       a:
-        text: "Exit code 137 means that the kernel killed the process at its memory limit, now 2 GB. The team lead says: \"The JavaScript heap is only 120 MB. It cannot be us.\" What do you check?"
+        text: "Kubernetes shows `OOMKilled` with exit code 137: the kernel killed the process at its memory limit, now 2 GB. The team lead says: \"The JavaScript heap is only 120 MB. It cannot be us.\" What do you check?"
         choices:
           - { t: "Compare `heapUsed`, `external` and `rss` from `process.memoryUsage()` over a few hours", to: b, fx: { trust: 10 }, say: "`heapUsed` is flat at 120 MB. `external` climbs by 200 MB an hour, and `rss` climbs with it." }
           - { t: "Raise the limit to 4 GB to stop the restarts while you think", to: a2, fx: { calm: 10, trust: -10 }, say: "It now dies every nineteen hours. This time one of the kills lands in the client's product launch." }

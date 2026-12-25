@@ -107,7 +107,9 @@ sections:
       - A **timeout, a reset connection or a 5xx** is not an answer. Move to `unknown`.
       - A worker that finds a row stuck in `sending` after a crash must also treat it as `unknown`.
 
-      A resolver then retries with the same key, or asks for the status, with growing delays. The customer sees "We are confirming
+      A resolver then retries with the same key, or asks for the status, with growing delays. Read your provider's rules first.
+      Stripe's v1 API saves the first response for a key and replays it, **even a 500**. After a 500 there, a same-key retry may
+      only repeat the 500, so a status lookup or a webhook must settle it. The customer sees "We are confirming
       your payment", and the order is held, not cancelled. Switching to a **second provider** while the first is unknown is
       the classic mistake. The second provider has never heard of the first one's key, so both can succeed.
 
@@ -224,7 +226,7 @@ games:
     level: 5
     lang: python
     prompt: |
-      During a deploy, some pods were killed while handling webhooks. The provider redelivered each event and got a 200, yet
+      This endpoint receives only "payment succeeded" events. During a deploy, some pods were killed while handling webhooks. The provider redelivered each event and got a 200, yet
       those payments never left `unknown`. Which line causes it?
     code: |
       def handle_webhook(req):
@@ -390,7 +392,7 @@ games:
           - { t: "Retry with the stored keys, slowly and with jitter, and accept webhooks as they come", to: win, fx: { safe: 15, sales: 5 }, say: "A returns the original result for each key that it had already processed. Most were charged. None is charged twice." }
           - { t: "Retry all 3,400 now with fresh keys", to: dup, fx: { safe: -50 }, say: "Fresh keys mean fresh charges." }
           - { t: "Cancel the orders, and let the customers buy again", to: orphan, fx: { safe: -35, sales: -10 }, say: "Most of those cards had already been charged by A." }
-      win: { text: "You separated **new** purchases, which can go anywhere, from **unknown** ones, which must stay with the provider that may have charged them. Tomorrow's reconciliation shows zero duplicates.", end: win }
+      win: { text: "You separated **new** purchases, which can go anywhere, from **unknown** ones, which must stay with the provider that may have charged them. Tomorrow's reconciliation shows no duplicates from the retries or the failover.", end: win }
       partial: { text: "You contained it, but customers paid for the lesson: never fail over while the result is unknown.", end: partial }
       slow: { text: "No one was charged twice, but a healthy provider sat unused. Safety and sales were both possible.", end: partial }
       orphan: { text: "Reconciliation finds thousands of charges without an order. Customers paid and received nothing.", end: fail }

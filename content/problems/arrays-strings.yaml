@@ -1,0 +1,838 @@
+pattern: Arrays and strings
+items:
+  - id: merge-agent-logs
+    type: code
+    title: Merge logs from machines with wrong clocks
+    level: 4
+    prompt: |
+      An incident tool shows one timeline built from many log agents. `logs[i]` holds the lines of agent `i` as `[time, id]`, sorted by `time`. The clock of agent `i` is wrong, so the real time of a line is `time + offsets[i]`.
+
+      Agents retry after a network error, so a line with the same `id` can appear **more than once**, in one agent or in several. Keep only its earliest copy by real time.
+
+      Return the `id`s of the first `limit` different lines, in order of real time. Break ties by the lower agent number, then by position in that agent's log.
+
+      Limits: up to 1,000 agents and 10 million lines in total, but `limit` is at most 1,000. Do not read every line when the answer is near the start.
+
+      **Example:** `mergeLogs([[[10,"a"],[30,"b"]], [[5,"c"],[12,"d"]]], [0, 10], 4)` returns `["a","c","d","b"]`. The second agent is 10 behind, so its lines really happened at 15 and 22.
+    fn: mergeLogs
+    starter: |
+      // logs: [time, id][][], offsets: number[], limit: number
+      function mergeLogs(logs, offsets, limit) {
+        return []
+      }
+    tests:
+      - {"in": [[[[10, "a"], [30, "b"]], [[5, "c"], [12, "d"]]], [0, 10], 4], "out": ["a", "c", "d", "b"]}
+      - {"in": [[[[10, "a"], [30, "b"]], [[5, "c"], [12, "d"]]], [0, 0], 2], "out": ["c", "a"]}
+      - {"in": [[[[1, "x"], [2, "x"], [3, "y"]], [[2, "x"], [9, "z"]]], [0, 0], 3], "out": ["x", "y", "z"]}
+      - {"in": [[[[100, "p"]], [[50, "p"], [55, "q"]]], [-60, 0], 5], "out": ["p", "q"]}
+      - {"in": [[[[7, "b"], [7, "a"]], [[7, "c"]], []], [0, 0, 3], 3], "out": ["b", "a", "c"]}
+      - {"in": [[[], []], [4, -4], 5], "out": []}
+      - {"in": [[[[1, "a"]]], [0], 0], "out": []}
+      - {"in": [[[[2, "e16"], [18, "e7"]], [[0, "e24"], [3, "e27"], [6, "e38"], [12, "e0"], [14, "e44"], [15, "e28"], [15, "e17"]], [[0, "e27"], [0, "e1"], [0, "e33"], [0, "e14"], [3, "e28"], [6, "e31"], [7, "e35"], [10, "e14"], [12, "e22"], [17, "e14"], [18, "e43"]], [[0, "e26"], [9, "e35"], [14, "e41"]], [[5, "e40"]], [[3, "e32"], [6, "e25"], [9, "e37"], [9, "e2"], [9, "e30"], [10, "e15"], [13, "e25"], [15, "e26"], [16, "e42"], [16, "e11"], [18, "e23"]], [[2, "e23"], [3, "e31"], [5, "e1"], [11, "e30"], [12, "e2"], [14, "e19"], [16, "e39"], [16, "e37"]], [[0, "e14"], [5, "e25"], [5, "e32"], [6, "e22"], [7, "e36"], [12, "e22"], [16, "e29"], [17, "e17"], [17, "e42"]]], [2, 3, 5, -6, 0, 6, 5, 2], 25], "out": ["e26", "e14", "e24", "e35", "e16", "e27", "e1", "e33", "e40", "e23", "e25", "e32", "e28", "e41", "e31", "e22", "e38", "e36", "e0", "e37", "e2", "e30", "e15", "e44", "e17"]}
+    solution: |
+      function mergeLogs(logs, offsets, limit) {
+        const heap = []                                  // entries: [realTime, agent, position]
+        const less = (a, b) => a[0] - b[0] || a[1] - b[1]
+        const push = x => {
+          let i = heap.push(x) - 1
+          while (i > 0) {
+            const p = (i - 1) >> 1
+            if (less(heap[p], heap[i]) <= 0) break
+            ;[heap[p], heap[i]] = [heap[i], heap[p]]
+            i = p
+          }
+        }
+        const pop = () => {
+          const top = heap[0], last = heap.pop()
+          if (heap.length) {
+            heap[0] = last
+            for (let i = 0; ;) {
+              let c = 2 * i + 1
+              if (c >= heap.length) break
+              if (c + 1 < heap.length && less(heap[c + 1], heap[c]) < 0) c++
+              if (less(heap[i], heap[c]) <= 0) break
+              ;[heap[c], heap[i]] = [heap[i], heap[c]]
+              i = c
+            }
+          }
+          return top
+        }
+        const load = (a, p) => { if (p < logs[a].length) push([logs[a][p][0] + offsets[a], a, p]) }
+
+        logs.forEach((_, a) => load(a, 0))
+        const seen = new Set(), out = []
+        while (heap.length && out.length < limit) {
+          const [, a, p] = pop()
+          const id = logs[a][p][1]
+          if (!seen.has(id)) { seen.add(id); out.push(id) }
+          load(a, p + 1)                                 // only now read the next line of this agent
+        }
+        return out
+      }
+    python: |
+      from heapq import heapify, heappop, heappush
+
+      def mergeLogs(logs, offsets, limit):
+          heap = [(log[0][0] + offsets[a], a, 0) for a, log in enumerate(logs) if log]
+          heapify(heap)
+          seen, out = set(), []
+          while heap and len(out) < limit:
+              _, a, p = heappop(heap)
+              line_id = logs[a][p][1]
+              if line_id not in seen:
+                  seen.add(line_id)
+                  out.append(line_id)
+              if p + 1 < len(logs[a]):
+                  heappush(heap, (logs[a][p + 1][0] + offsets[a], a, p + 1))
+          return out
+    hints:
+      - "Adding one constant to every time of an agent does not change the order inside that agent. What do you still have?"
+      - "At any moment, the next line of the timeline is the first unread line of some agent. Which structure gives you the smallest of k candidates quickly?"
+      - "If lines come out in the final order, the first copy of an `id` that you see is the earliest one. When should the duplicate check happen?"
+      - "A duplicate must not count towards `limit`, but you must still move forward in that agent's log."
+    complexity: "O((k + r) log k) time for k agents and r lines read; O(k + limit) memory. Sorting everything costs O(N log N) and reads all 10 million lines."
+    say: |
+      "Each log is already sorted, and a constant clock offset keeps it sorted. So this is a k-way merge. I keep one unread line per agent in a min-heap, ordered by corrected time and then agent number. I pop the smallest, output it if I have not seen its id, and load the next line from the same agent.
+      Because lines leave the heap in final order, the first copy of an id is always the earliest. I stop as soon as I have enough lines, so the cost depends on what I read, not on the size of the logs. In production I would ask whether the offset is really constant. If a clock drifts or jumps, a log may not be sorted any more, and I would need a small reorder buffer."
+    why: "The order of the heap is the whole contract: corrected time first, then agent. Position needs no comparison, because only one line per agent is in the heap. Two common mistakes: merging by raw time and correcting it afterwards, which gives the wrong order, and stopping after `limit` pops, which returns too few lines when some are duplicates."
+
+  - id: lowest-safe-limit
+    type: code
+    title: The lowest rate limit customers can live with
+    level: 5
+    prompt: |
+      You must choose one rate limit for an API, using yesterday's traffic. `requests` is a list of `[time, client]`, sorted by time. Several requests can have the same time.
+
+      With limit `L`, a request at time `t` is **accepted** if fewer than `L` requests of the *same client* were accepted in the window `(t − window, t]`. Otherwise it is rejected. A rejected request does **not** count against the client.
+
+      Return the smallest whole `L ≥ 1` for which at most `maxRejected` requests are rejected, over all clients together.
+
+      Limits: up to 200,000 requests, and `window` is a whole number of at least 1. Trying every `L` costs about `n²` steps.
+
+      **Example:** with requests from one client at 0, 1, 2 and 10, and `window` 5, the answer is 3 for `maxRejected = 0`, and 2 for `maxRejected = 1`.
+    fn: lowestLimit
+    starter: |
+      // requests: [time, client][], window: number, maxRejected: number
+      function lowestLimit(requests, window, maxRejected) {
+        return 1
+      }
+    tests:
+      - {"in": [[[0, "a"], [1, "a"], [2, "a"], [10, "a"]], 5, 0], "out": 3}
+      - {"in": [[[0, "a"], [1, "a"], [2, "a"], [10, "a"]], 5, 1], "out": 2}
+      - {"in": [[[0, "a"], [1, "b"], [2, "a"], [3, "b"]], 10, 0], "out": 2}
+      - {"in": [[[0, "a"], [5, "a"], [10, "a"]], 5, 0], "out": 1}
+      - {"in": [[[3, "a"], [3, "a"], [3, "a"], [3, "a"], [3, "a"]], 1, 2], "out": 3}
+      - {"in": [[[0, "a"], [4, "a"], [6, "a"], [8, "a"], [12, "a"]], 6, 2], "out": 1}
+      - {"in": [[], 60, 0], "out": 1}
+      - {"in": [[[1, "a"], [2, "a"]], 5, 9], "out": 1}
+      - {"in": [[[6, "a"], [8, "a"], [10, "a"], [12, "a"], [14, "a"], [15, "a"], [18, "a"], [19, "b"], [20, "a"], [21, "a"], [22, "a"], [24, "a"], [25, "a"], [28, "b"], [29, "a"], [30, "a"], [31, "a"], [32, "a"], [33, "b"], [37, "a"], [39, "a"], [40, "a"], [42, "a"], [44, "a"], [45, "a"], [46, "b"], [48, "b"], [49, "a"], [50, "a"], [53, "a"], [55, "a"], [56, "b"], [58, "a"], [59, "a"], [60, "b"], [63, "b"], [65, "a"], [66, "a"], [69, "a"], [70, "a"], [71, "b"], [73, "a"], [75, "a"], [76, "a"], [77, "b"], [78, "a"], [79, "a"], [80, "b"], [82, "a"], [83, "a"], [84, "a"], [86, "a"], [89, "b"], [90, "a"], [92, "a"], [93, "a"], [95, "b"], [98, "a"], [99, "a"], [100, "b"], [100, "a"], [100, "a"], [100, "a"], [101, "a"], [101, "a"], [101, "a"], [102, "a"], [102, "a"], [102, "a"], [102, "a"], [103, "a"], [103, "a"], [103, "a"], [104, "a"], [104, "a"], [104, "a"], [105, "a"], [105, "a"], [105, "a"], [106, "b"], [109, "b"], [112, "a"], [114, "b"], [116, "a"], [117, "b"], [120, "b"], [121, "a"], [122, "a"], [129, "a"], [131, "b"], [132, "b"], [134, "b"], [137, "b"], [141, "a"], [144, "b"], [145, "b"], [146, "a"], [148, "a"], [149, "a"], [150, "b"], [151, "a"], [152, "b"], [155, "a"], [156, "a"], [164, "a"], [166, "b"], [167, "a"], [169, "b"], [171, "a"], [172, "a"], [177, "b"], [178, "a"], [179, "b"], [181, "b"], [182, "a"], [184, "a"], [186, "a"], [188, "a"], [189, "a"], [190, "a"], [191, "a"], [192, "a"], [193, "b"], [195, "a"], [198, "b"], [200, "a"], [202, "a"], [205, "a"], [207, "b"], [211, "a"], [212, "b"], [216, "a"], [217, "b"], [219, "a"], [220, "a"], [222, "b"], [224, "a"], [231, "b"], [233, "a"], [234, "a"], [235, "a"], [237, "a"], [239, "a"], [240, "a"], [245, "b"], [247, "a"], [248, "a"], [251, "b"], [252, "a"], [255, "a"], [256, "b"], [258, "a"], [261, "a"], [263, "a"], [264, "a"], [265, "a"], [268, "b"], [272, "a"], [273, "b"], [275, "b"], [276, "a"], [277, "a"], [278, "b"], [280, "b"], [282, "a"], [284, "a"], [286, "a"], [288, "a"], [289, "b"], [290, "a"], [291, "b"], [292, "a"], [294, "a"], [296, "a"], [297, "b"], [298, "b"], [299, "a"]], 20, 12], "out": 13}
+    solution: |
+      function lowestLimit(requests, window, maxRejected) {
+        const rejected = limit => {
+          const accepted = new Map()                       // client -> times of accepted requests
+          let bad = 0
+          for (const [t, client] of requests) {
+            let times = accepted.get(client)
+            if (!times) accepted.set(client, times = [])
+            // The accepted request that is `limit` places back must have left the window.
+            if (times.length < limit || times[times.length - limit] <= t - window) times.push(t)
+            else bad++
+          }
+          return bad
+        }
+        let lo = 1, hi = Math.max(1, requests.length)      // hi never rejects anything
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1
+          if (rejected(mid) <= maxRejected) hi = mid
+          else lo = mid + 1
+        }
+        return lo
+      }
+    python: |
+      from collections import defaultdict
+
+      def lowestLimit(requests, window, maxRejected):
+          def rejected(limit):
+              accepted = defaultdict(list)
+              bad = 0
+              for t, client in requests:
+                  times = accepted[client]
+                  if len(times) < limit or times[-limit] <= t - window:
+                      times.append(t)
+                  else:
+                      bad += 1
+              return bad
+
+          lo, hi = 1, max(1, len(requests))
+          while lo < hi:
+              mid = (lo + hi) // 2
+              if rejected(mid) <= maxRejected:
+                  hi = mid
+              else:
+                  lo = mid + 1
+          return lo
+    hints:
+      - "Solve the easy question first: for one fixed `L`, how many requests are rejected? Can you do that in one pass?"
+      - "You do not need to remove old entries. Which single accepted request tells you whether there is room for one more?"
+      - "If `L` is good enough, is `L + 1` always good enough? If yes, you do not need to try every value."
+    complexity: "O(n log n) time: about 18 passes for 200,000 requests. O(n) memory."
+    say: |
+      "For a fixed limit I can replay the traffic in one pass. For each client I keep the times of accepted requests. A new request fits if the accepted request L places back is already outside the window, so each check is constant time.
+      Then I binary search on L, but I must first show that rejections never go up when L goes up. It is not obvious, because accepting a request now can block a later one. The argument is that accepting as early as possible is optimal: the j-th request it accepts is never later than the j-th request of any other valid plan. Any plan that is valid for L is also valid for L plus one, so the best count for L plus one is at least as good.
+      Before I ship the number, I would tell the client that this is a fit to one day of traffic. I would look at a peak day too."
+    why: "The hidden step is the **proof that binary search is allowed**. A senior interviewer will ask for it, because a decision that looks good now can be bad later. There are two tempting shortcuts. Taking the busiest window is reliable only when `maxRejected` is 0. Counting rejected requests against the client is a different policy, which punishes a client that keeps retrying and gives a larger answer in some tests."
+
+  - id: rolling-baseline
+    type: code
+    title: Alert when a call is slow for this service
+    level: 4
+    prompt: |
+      A fixed threshold is useless when one endpoint normally takes 20 ms and another takes 2 seconds. Compare each call with its recent past instead.
+
+      `ms` holds whole-number latencies in time order. For every index `i ≥ w`, take the `w` calls **just before** `i` (not `i` itself). Their baseline is the `p`-th percentile by nearest rank: sort the `w` values, and take the one at position `ceil(p × w / 100)`, counting from 1.
+
+      Return every index `i` where `ms[i] > factor × baseline`, in ascending order.
+
+      Limits: up to 200,000 calls, `w` up to 100,000, latencies up to 1,000,000,000, whole `p` from 1 to 100. Sorting each window again is far too slow, and so is inserting into one sorted array.
+
+      **Example:** `slowCalls([20,22,21,90,23,20], 3, 50, 2)` returns `[3]`. The baseline for index 3 is the median of 20, 22 and 21, which is 21, and 90 is more than 42.
+    fn: slowCalls
+    starter: |
+      // ms: number[], w: number, p: number, factor: number
+      function slowCalls(ms, w, p, factor) {
+        return []
+      }
+    tests:
+      - {"in": [[20, 22, 21, 90, 23, 20], 3, 50, 2], "out": [3]}
+      - {"in": [[10, 10, 10, 31, 10], 3, 100, 3], "out": [3]}
+      - {"in": [[5, 50, 5, 50, 5, 50], 2, 50, 5], "out": [3, 5]}
+      - {"in": [[5, 50, 5, 50, 5, 50], 2, 51, 5], "out": []}
+      - {"in": [[0, 0, 0, 1], 2, 99, 4], "out": [3]}
+      - {"in": [[7, 8], 2, 50, 1], "out": []}
+      - {"in": [[100, 1, 300], 1, 50, 2], "out": [2]}
+      - {"in": [[1000000000, 1, 1, 1, 1000000000], 4, 75, 1], "out": [4]}
+      - {"in": [[43, 23, 23, 21, 18, 36, 19, 19, 10, 20, 17, 22, 42, 34, 19, 18, 20, 38, 31, 33, 26, 15, 23, 28, 28, 20, 25, 17, 22, 21, 40, 27, 23, 22, 12, 26, 17, 12, 11, 25, 43, 18, 13, 26, 14, 12, 37, 42, 19, 23, 13, 25, 21, 20, 29, 22, 10, 27, 15, 13, 29, 23, 18, 75, 23, 14, 16, 20, 14, 18, 21, 18, 16, 26, 23, 22, 31, 14, 37, 11, 18, 13, 14, 13, 17, 25, 123, 26, 17, 25, 20, 17, 19, 17, 36, 24, 13, 22, 17, 27, 18, 12, 12, 23, 31, 24, 21, 19, 32, 54, 19, 25, 30, 30, 12, 16, 11, 32, 28, 24], 20, 95, 2], "out": [63, 86]}
+    solution: |
+      function slowCalls(ms, w, p, factor) {
+        const values = [...new Set(ms)].sort((a, b) => a - b)
+        const place = new Map(values.map((v, i) => [v, i + 1]))   // latency -> 1-based slot
+        const m = values.length, tree = new Array(m + 1).fill(0)
+        const add = (slot, by) => { for (; slot <= m; slot += slot & -slot) tree[slot] += by }
+
+        let top = 1
+        while (top * 2 <= m) top *= 2
+        const kth = k => {                                         // value with rank k in the window
+          let slot = 0
+          for (let step = top; step; step >>= 1) {
+            if (slot + step <= m && tree[slot + step] < k) { slot += step; k -= tree[slot] }
+          }
+          return values[slot]
+        }
+
+        const rank = Math.ceil(p * w / 100), out = []
+        for (let i = 0; i < ms.length; i++) {
+          if (i >= w) {
+            if (ms[i] > factor * kth(rank)) out.push(i)            // compare before adding i
+            add(place.get(ms[i - w]), -1)
+          }
+          add(place.get(ms[i]), 1)
+        }
+        return out
+      }
+    python: |
+      def slowCalls(ms, w, p, factor):
+          values = sorted(set(ms))
+          place = {v: i + 1 for i, v in enumerate(values)}
+          m = len(values)
+          tree = [0] * (m + 1)
+
+          def add(slot, by):
+              while slot <= m:
+                  tree[slot] += by
+                  slot += slot & -slot
+
+          def kth(k):
+              slot, step = 0, 1 << m.bit_length()
+              while step:
+                  if slot + step <= m and tree[slot + step] < k:
+                      slot += step
+                      k -= tree[slot]
+                  step >>= 1
+              return values[slot]
+
+          rank = (p * w + 99) // 100
+          out = []
+          for i, x in enumerate(ms):
+              if i >= w:
+                  if x > factor * kth(rank):
+                      out.append(i)
+                  add(place[ms[i - w]], -1)
+              add(place[x], 1)
+          return out
+    hints:
+      - "Each step adds one value and removes one value. You need a structure that supports add, remove and \"give me the k-th smallest\"."
+      - "Latencies go up to a billion, but there are at most 200,000 different ones. Give each different value a small number that keeps the order."
+      - "Count how many window values fall in each slot. The k-th smallest is the first slot where the running count reaches k. A Fenwick tree (a tree of partial sums) finds it in O(log n)."
+      - "Check the order of three actions at index `i`: compare, remove the oldest, add the new one. Which order keeps `ms[i]` out of its own baseline?"
+    complexity: "O(n log n) time, O(n) memory. Inserting into a sorted array costs O(n × w), up to 10 billion moves here. That can still pass these short tests, so judge it against the limits."
+    say: |
+      "The window moves by one, so I want to update it, not rebuild it. I need add, remove and select the k-th smallest. I first map latencies to their rank among the different values, because only the order matters. Then I keep counts per rank in a Fenwick tree. To find the k-th value I walk down the powers of two, which is one O(log n) step instead of a binary search over prefix sums.
+      Two heaps with lazy deletion also work, but I must then count only the live entries when I rebalance, which is easy to get wrong. For a live stream I do not know all values in advance, so I would use fixed buckets, like a histogram with one or two percent error. That is what monitoring systems usually do."
+    why: "The call must be compared **before** it enters the window. If it is included, a slow call raises its own baseline and can hide itself, most clearly with a small window or a high percentile. The strict `>` also matters: if everything takes 0 ms, nothing is slow."
+
+  - id: fastest-attack-chain
+    type: code
+    title: Find the fastest attack chain
+    level: 4
+    prompt: |
+      A security rule describes an attack as ordered steps, for example `["login", "sudo", "login"]`. You want the fastest time in which one host went through all of them.
+
+      `events` is a list of `[time, host, type]` in log order, sorted by time. A match uses events of **one host**, in log order, one event per step. Other events may come between them. The same event cannot serve two steps.
+
+      Return `[host, start, end]` for the match with the smallest `end − start`, where `start` and `end` are the times of its first and last event. If several matches have the same duration, return the one whose last event comes first in the log. Return `[]` if there is no match.
+
+      Limits: up to 1,000,000 events, 100,000 hosts and 20 steps. Step types can repeat. Searching forward from each possible first step can cost `n²`.
+
+      **Example:** for the steps `["login","sudo"]` and one host with login at 1, sudo at 4, login at 6 and sudo at 7, the answer is `[host, 6, 7]`.
+    fn: fastestChain
+    starter: |
+      // events: [time, host, type][], steps: string[] (at least one)
+      function fastestChain(events, steps) {
+        return []
+      }
+    tests:
+      - {"in": [[[1, "web", "login"], [4, "web", "sudo"], [6, "web", "login"], [7, "web", "sudo"]], ["login", "sudo"]], "out": ["web", 6, 7]}
+      - {"in": [[[1, "web", "login"], [2, "db", "sudo"], [3, "web", "read"]], ["login", "sudo"]], "out": []}
+      - {"in": [[[1, "a", "login"], [2, "a", "login"]], ["login", "login", "login"]], "out": []}
+      - {"in": [[[1, "a", "login"], [5, "a", "login"], [6, "a", "login"]], ["login", "login"]], "out": ["a", 5, 6]}
+      - {"in": [[[3, "a", "x"], [3, "a", "y"], [3, "b", "y"], [3, "b", "x"]], ["x", "y"]], "out": ["a", 3, 3]}
+      - {"in": [[[3, "b", "y"], [3, "b", "x"]], ["x", "y"]], "out": []}
+      - {"in": [[[1, "a", "x"], [1, "b", "x"], [4, "b", "y"], [4, "a", "y"]], ["x", "y"]], "out": ["b", 1, 4]}
+      - {"in": [[[9, "a", "x"]], ["x"]], "out": ["a", 9, 9]}
+      - {"in": [[], ["x"]], "out": []}
+      - {"in": [[[1, "a", "login"], [3, "a", "sudo"], [4, "a", "login"], [9, "a", "sudo"], [10, "a", "login"], [11, "a", "copy"]], ["login", "sudo", "login", "copy"]], "out": ["a", 4, 11]}
+      - {"in": [[[7, "h0", "login"], [20, "h3", "sudo"], [26, "h2", "login"], [44, "h1", "read"], [47, "h0", "sudo"], [60, "h0", "read"], [63, "h3", "read"], [68, "h2", "copy"], [83, "h1", "read"], [88, "h0", "login"], [91, "h0", "copy"], [92, "h3", "login"], [103, "h2", "login"], [105, "h1", "sudo"], [108, "h0", "login"], [148, "h0", "read"], [158, "h3", "sudo"], [165, "h2", "read"], [168, "h1", "read"], [176, "h0", "copy"], [182, "h0", "read"], [188, "h3", "login"], [198, "h2", "copy"], [199, "h1", "login"], [200, "h0", "login"], [203, "h0", "sudo"], [207, "h3", "login"], [219, "h2", "read"], [227, "h1", "sudo"], [238, "h0", "read"], [241, "h0", "read"], [253, "h3", "copy"], [254, "h2", "read"], [265, "h1", "login"], [266, "h0", "copy"], [268, "h0", "login"], [278, "h3", "login"], [282, "h2", "sudo"], [283, "h1", "login"], [286, "h0", "read"], [287, "h0", "sudo"], [295, "h3", "read"], [296, "h2", "read"], [298, "h1", "copy"], [307, "h0", "read"], [310, "h0", "login"], [312, "h3", "copy"], [317, "h2", "login"], [319, "h1", "login"], [328, "h0", "sudo"], [331, "h0", "login"], [345, "h3", "read"], [351, "h2", "sudo"], [364, "h1", "read"], [368, "h0", "read"], [381, "h0", "copy"], [397, "h3", "read"], [405, "h2", "login"], [411, "h1", "copy"], [422, "h0", "login"], [423, "h0", "login"], [433, "h3", "sudo"], [441, "h2", "login"], [446, "h1", "read"], [451, "h0", "sudo"], [462, "h0", "read"], [473, "h3", "read"], [482, "h2", "copy"], [484, "h1", "read"], [490, "h0", "login"], [518, "h0", "copy"], [520, "h3", "login"], [531, "h2", "login"], [532, "h1", "sudo"], [547, "h0", "login"], [549, "h0", "read"], [560, "h3", "sudo"], [562, "h2", "read"], [571, "h1", "read"], [586, "h0", "copy"], [602, "h0", "read"], [613, "h3", "login"], [620, "h2", "copy"], [641, "h1", "login"], [642, "h0", "login"], [647, "h0", "sudo"], [649, "h3", "login"], [650, "h2", "read"], [656, "h1", "sudo"], [663, "h0", "read"], [687, "h0", "read"], [689, "h3", "copy"], [717, "h2", "read"], [721, "h1", "login"], [725, "h0", "copy"], [738, "h0", "login"], [749, "h3", "login"], [764, "h2", "sudo"], [783, "h1", "login"], [798, "h0", "read"], [816, "h0", "sudo"], [819, "h3", "read"], [826, "h2", "read"], [837, "h1", "copy"], [846, "h0", "read"], [848, "h0", "login"], [885, "h3", "copy"], [886, "h2", "login"], [887, "h1", "login"], [891, "h0", "sudo"]], ["login", "sudo", "login", "copy", "copy"]], "out": ["h0", 423, 586]}
+    solution: |
+      function fastestChain(events, steps) {
+        const uses = new Map()                         // type -> step numbers, highest first
+        for (let s = steps.length - 1; s >= 0; s--) {
+          if (!uses.has(steps[s])) uses.set(steps[s], [])
+          uses.get(steps[s]).push(s)
+        }
+        const begun = new Map()                        // host -> latest start time for each finished step
+        let best = null
+        for (const [time, host, type] of events) {
+          const at = uses.get(type)
+          if (!at) continue
+          let start = begun.get(host)
+          if (!start) begun.set(host, start = new Array(steps.length).fill(null))
+          for (const s of at) {
+            start[s] = s === 0 ? time : start[s - 1]
+            if (s === steps.length - 1 && start[s] !== null && (!best || time - start[s] < best[2] - best[1])) {
+              best = [host, start[s], time]
+            }
+          }
+        }
+        return best ?? []
+      }
+    python: |
+      def fastestChain(events, steps):
+          uses = {}
+          for s in range(len(steps) - 1, -1, -1):
+              uses.setdefault(steps[s], []).append(s)
+          begun, best = {}, None
+          for time, host, kind in events:
+              if kind not in uses:
+                  continue
+              start = begun.setdefault(host, [None] * len(steps))
+              for s in uses[kind]:
+                  start[s] = time if s == 0 else start[s - 1]
+                  if s == len(steps) - 1 and start[s] is not None:
+                      if best is None or time - start[s] < best[2] - best[1]:
+                          best = [host, start[s], time]
+          return best or []
+    hints:
+      - "Suppose two partial matches of one host have both just finished step 3. One started at 10:00 and the other at 10:05. Can the older one ever be the better choice later?"
+      - "So one number per host and step is enough: the latest start time of any match that has finished this step."
+      - "When an event fits step `s`, copy the start time from step `s − 1`. What goes wrong if the same type is used in steps 1 and 2 and you update step 1 first?"
+    complexity: "O(n × m) time in the worst case for m steps, and less when few steps share a type. O(hosts × m) memory."
+    say: |
+      "I process the log once. For each host and each step I keep one value: the latest start time of a partial match that has finished that step. A later start never gives a longer chain, so older partial matches can be dropped. That turns a huge number of possible matches into at most twenty numbers per host.
+      When an event has the type of step s, I copy the start from step s minus one. I update steps from the last to the first, so that one event cannot move the same match forward twice. In a real detector I would also delete the state of quiet hosts after a time limit. If I do not, an attacker can fill my memory with fake host names."
+    why: "This is dynamic programming with a very small state, and the reason you may throw information away is a **dominance argument**: the later start is never worse. Two mistakes are common. Updating steps from first to last lets one `login` event count twice. Keeping the first `login` and ignoring later ones finds a match, but not the fastest one."
+
+  - id: longest-repeated-block
+    type: code
+    title: Find the longest repeated block in a log
+    level: 5
+    prompt: |
+      A crash loop fills a log with the same block of lines again and again. The tool should fold it, so find the longest block that occurs twice.
+
+      `lines` is a list of strings. A **block** is a run of consecutive lines. Find the longest block that appears at two places that do **not overlap**. Return `[start, length]`, where `start` is the index of its first copy. If several blocks have this length, return the smallest `start`. If no line repeats, return `[-1, 0]`.
+
+      Limits: up to 100,000 lines. The repeated block can be 50,000 lines long, so comparing blocks line by line is too slow. The answer must be exact, so if you use hashes, say how you handle collisions.
+
+      **Example:** `["boot","err","retry","ok","err","retry","stop"]` gives `[1, 2]`. Seven equal lines give `[0, 3]`, because the two copies may not overlap.
+    fn: longestRepeat
+    starter: |
+      // lines: string[]
+      function longestRepeat(lines) {
+        return [-1, 0]
+      }
+    tests:
+      - {"in": [["boot", "err", "retry", "ok", "err", "retry", "stop"]], "out": [1, 2]}
+      - {"in": [["x", "x", "x", "x", "x", "x", "x"]], "out": [0, 3]}
+      - {"in": [["a", "b", "c"]], "out": [-1, 0]}
+      - {"in": [["a", "b", "a", "b", "a"]], "out": [0, 2]}
+      - {"in": [["x", "x", "x", "x", "a", "b", "c", "d"]], "out": [0, 2]}
+      - {"in": [[]], "out": [-1, 0]}
+      - {"in": [["one"]], "out": [-1, 0]}
+      - {"in": [["c", "d", "a", "b", "x", "a", "b", "y", "c", "d"]], "out": [0, 2]}
+      - {"in": [["a|b", "c", "a", "b|c"]], "out": [-1, 0]}
+      - {"in": [["boot", "start", "req 1", "req 1", "req 2", "req 3", "req 0", "req 0", "req 3", "req 2", "req 1", "req 1", "req 3", "req 3", "req 3", "req 1", "req 1", "req 1", "req 3", "req 0", "req 0", "req 1", "start", "req 0", "req 2", "req 0", "req 2", "req 3", "req 3", "req 3", "req 3", "req 3", "req 1", "req 2", "req 0", "req 0", "req 1", "req 3", "req 1", "req 2", "req 3", "req 2", "req 3", "start", "req 3", "req 2", "req 3", "req 1", "req 2", "req 0", "req 2", "req 1", "req 2", "req 0", "req 1", "req 2", "req 2", "req 0", "req 0", "req 3", "req 3", "req 0", "req 2", "req 0", "trace 0", "trace 2", "trace 4", "trace 1", "trace 3", "trace 0", "trace 2", "trace 4", "trace 1", "trace 3", "trace 0", "trace 2", "trace 4", "trace 1", "trace 3", "trace 0", "trace 2", "exit 1", "restart", "trace 0", "trace 2", "trace 4", "trace 1", "trace 3", "trace 0", "trace 2", "trace 4", "trace 1", "trace 3", "trace 0", "trace 2", "trace 4", "trace 1", "trace 3", "trace 0", "trace 2", "exit 2", "idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle"]], "out": [64, 17]}
+    solution: |
+      function longestRepeat(lines) {
+        const n = lines.length
+        const intern = keys => {                          // equal keys get equal small numbers
+          const ids = new Map()
+          return keys.map(k => { if (!ids.has(k)) ids.set(k, ids.size); return ids.get(k) })
+        }
+        const names = [intern(lines)]                     // names[k][i] names the block of 2^k lines at i
+        for (let len = 1; len * 4 <= n; len *= 2) {
+          const a = names[names.length - 1], keys = []
+          for (let i = 0; i + 2 * len <= n; i++) keys.push(a[i] * n + a[i + len])
+          names.push(intern(keys))
+        }
+        const firstCopy = size => {                       // smallest start of a repeated block, or -1
+          const k = Math.floor(Math.log2(size)), a = names[k], first = new Map()
+          let best = -1
+          for (let i = 0; i + size <= n; i++) {
+            const key = a[i] * n + a[i + size - 2 ** k]   // two overlapping halves name the whole block
+            const f = first.get(key)
+            if (f === undefined) first.set(key, i)
+            else if (i - f >= size && (best < 0 || f < best)) best = f
+          }
+          return best
+        }
+        let lo = 0, hi = n >> 1, start = -1
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1, f = firstCopy(mid)
+          if (f >= 0) { lo = mid; start = f } else hi = mid - 1
+        }
+        return [start, lo]
+      }
+    python: |
+      def longestRepeat(lines):
+          n = len(lines)
+
+          def intern(keys):
+              ids = {}
+              return [ids.setdefault(k, len(ids)) for k in keys]
+
+          names, size = [intern(lines)], 1
+          while size * 4 <= n:
+              a = names[-1]
+              names.append(intern([(a[i], a[i + size]) for i in range(n - 2 * size + 1)]))
+              size *= 2
+
+          def first_copy(size):
+              k = size.bit_length() - 1
+              a, shift = names[k], size - (1 << k)
+              first, best = {}, -1
+              for i in range(n - size + 1):
+                  f = first.setdefault((a[i], a[i + shift]), i)
+                  if i - f >= size and (best < 0 or f < best):
+                      best = f
+              return best
+
+          lo, hi, start = 0, n // 2, -1
+          while lo < hi:
+              mid = (lo + hi + 1) // 2
+              f = first_copy(mid)
+              if f >= 0:
+                  lo, start = mid, f
+              else:
+                  hi = mid - 1
+          return [start, lo]
+    hints:
+      - "If a block of 10 lines appears twice without overlap, what can you say about blocks of 9 lines? This lets you search on the length."
+      - "For one length, you want an exact name for each block, so that equal blocks have equal names. Start with names for single lines."
+      - "A block of 8 lines is two blocks of 4. If you have names for all blocks of 4, a pair of names identifies each block of 8."
+      - "A block of 11 lines is covered by the 8 lines at its start and the 8 lines at its end. They overlap, and that is fine."
+      - "For the overlap rule, it is enough to remember the **first** position of each name. Why?"
+    complexity: "O(n log n) expected time and memory: log n rounds of naming, then log n checks of O(n). The browser tests are short, so check your own cost against 100,000 lines."
+    say: |
+      "If a block of length L repeats without overlap, I can cut one line from both copies, so L minus one works too. That lets me binary search on the length.
+      To test one length I need to compare blocks in constant time. A rolling hash works, but it can collide, so I would have to verify each match. Instead I give exact names. Equal lines get equal numbers. Then a block of two to the k is named by the pair of names of its halves. Any other length is covered by two overlapping power-of-two blocks. For each name I keep the first position, because it leaves the most room before the later copy.
+      A suffix array gives the same result and uses less memory. I would choose it if the log were much larger."
+    why: "Overlap is the trap. In a log that prints one line 7 times, the longest repeat *with* overlap is 6 lines, but two separate copies can have only 3. The first position of each name is enough: if any two copies are at least `size` apart, then the first copy and the later one are too. The pair names are exact, so no collision check is needed. (The hash map inside still compares full keys.)"
+
+  - id: peak-without-tenant
+    type: code
+    title: Who is really causing the peak?
+    level: 5
+    prompt: |
+      You pay for the highest number of database connections in use at any moment. Before you talk to a customer, you want to know: *if this customer had not been here, what would the peak have been?*
+
+      There are `m` tenants, numbered 0 to `m − 1`. Each lease `[tenant, start, end, units]` holds `units` connections from `start` up to but **not including** `end`. One tenant can hold many leases at once.
+
+      Return a list with one number per tenant: the peak of all leases **except** those of this tenant.
+
+      Limits: up to 100,000 tenants and 200,000 leases, with times up to 1,000,000,000. One sweep per tenant is up to 20 billion steps.
+
+      **Example:** `peakWithout(3, [[0,0,10,5],[1,2,6,4],[2,8,12,3]])` returns `[4, 8, 9]`. The peak today is 9. Without tenant 1 it is 8, at a different time.
+    fn: peakWithout
+    starter: |
+      // m: number, leases: [tenant, start, end, units][]
+      function peakWithout(m, leases) {
+        return new Array(m).fill(0)
+      }
+    tests:
+      - {"in": [3, [[0, 0, 10, 5], [1, 2, 6, 4], [2, 8, 12, 3]]], "out": [4, 8, 9]}
+      - {"in": [2, [[0, 0, 10, 5], [1, 10, 20, 5]]], "out": [5, 5]}
+      - {"in": [2, [[0, 0, 10, 2], [0, 3, 8, 6], [1, 5, 6, 1]]], "out": [1, 8]}
+      - {"in": [3, []], "out": [0, 0, 0]}
+      - {"in": [1, [[0, 1, 5, 9]]], "out": [0]}
+      - {"in": [3, [[0, 1, 3, 8], [1, 1, 3, 2], [1, 5, 7, 9]]], "out": [9, 8, 10]}
+      - {"in": [3, [[2, 4, 9, 1], [2, 9, 12, 1], [0, 8, 10, 1]]], "out": [1, 2, 1]}
+      - {"in": [8, [[7, 55, 59, 9], [3, 54, 56, 9], [2, 30, 31, 8], [2, 19, 20, 9], [0, 51, 56, 7], [2, 28, 33, 1], [1, 53, 54, 1], [3, 12, 17, 1], [7, 49, 52, 8], [3, 37, 42, 4], [4, 40, 44, 1], [1, 42, 46, 5], [1, 26, 32, 5], [3, 20, 25, 5], [1, 1, 6, 2], [1, 25, 28, 7], [0, 4, 10, 1], [3, 13, 14, 8], [6, 24, 28, 2], [3, 36, 42, 5], [1, 21, 24, 6], [6, 0, 1, 3], [1, 15, 16, 1], [7, 29, 31, 9], [7, 12, 17, 4], [2, 46, 50, 7], [6, 7, 11, 4], [4, 0, 5, 5]]], "out": [23, 25, 25, 23, 25, 25, 25, 16]}
+    solution: |
+      function peakWithout(m, leases) {
+        const best = new Array(m).fill(0)
+        if (!leases.length) return best
+        const events = leases.flatMap(([t, s, e, u]) => [[s, t, u], [e, t, -u]]).sort((a, b) => a[0] - b[0])
+
+        const slot = [], total = []                    // total[s] = load between change s and change s + 1
+        let load = 0, last = null
+        for (const [time, , by] of events) {
+          if (time !== last) { total.push(0); last = time }
+          total[total.length - 1] = load += by
+          slot.push(total.length - 1)
+        }
+
+        const max = [total]                            // max[k][i] = highest total in 2^k slots from i
+        for (let len = 1; len * 2 <= total.length; len *= 2) {
+          const a = max[max.length - 1], row = []
+          for (let i = 0; i + 2 * len <= total.length; i++) row.push(Math.max(a[i], a[i + len]))
+          max.push(row)
+        }
+        const highest = (from, to) => {                // slots from..to - 1
+          const k = 31 - Math.clz32(to - from)
+          return Math.max(max[k][from], max[k][to - 2 ** k])
+        }
+
+        const own = new Array(m).fill(0), since = new Array(m).fill(0)
+        const close = (t, s) => {                      // own[t] did not change in since[t]..s - 1
+          if (s > since[t]) best[t] = Math.max(best[t], highest(since[t], s) - own[t])
+          since[t] = s
+        }
+        events.forEach(([, t, by], i) => { close(t, slot[i]); own[t] += by })
+        for (let t = 0; t < m; t++) close(t, total.length)
+        return best
+      }
+    python: |
+      def peakWithout(m, leases):
+          best = [0] * m
+          if not leases:
+              return best
+          events = sorted([(s, t, u) for t, s, e, u in leases] + [(e, t, -u) for t, s, e, u in leases])
+          slot, total, load, last = [], [], 0, None
+          for time, _, by in events:
+              if time != last:
+                  total.append(0)
+                  last = time
+              load += by
+              total[-1] = load
+              slot.append(len(total) - 1)
+
+          table, size = [total], 1
+          while size * 2 <= len(total):
+              a = table[-1]
+              table.append([max(a[i], a[i + size]) for i in range(len(total) - 2 * size + 1)])
+              size *= 2
+
+          def highest(lo, hi):
+              k = (hi - lo).bit_length() - 1
+              return max(table[k][lo], table[k][hi - (1 << k)])
+
+          own, since = [0] * m, [0] * m
+
+          def close(t, s):
+              if s > since[t]:
+                  best[t] = max(best[t], highest(since[t], s) - own[t])
+              since[t] = s
+
+          for (_, t, by), s in zip(events, slot):
+              close(t, s)
+              own[t] += by
+          for t in range(m):
+              close(t, len(total))
+          return best
+    hints:
+      - "First compute the total load over time with one sweep. Only the moments when a lease starts or ends matter."
+      - "Without tenant `t`, the load at a moment is the total minus the units of `t` at that moment. When does that second number change?"
+      - "Between two changes of tenant `t`, you subtract a constant. So you need only the **highest total** in that range. How many such ranges are there for all tenants together?"
+      - "A sparse table stores the maximum of every range whose length is a power of two. Two of them cover any range."
+    complexity: "O(n log n) time and memory for n leases, plus O(m). There are at most 2n + m ranges, and each range maximum takes O(1)."
+    say: |
+      "Removing a tenant changes the whole curve, so I cannot just subtract its usage at the current peak. The peak may move to another time.
+      The key is that a tenant's own usage is constant between its own events. In such a range, the peak without the tenant is the maximum of the total, minus a constant. All tenants together have at most two events per lease, so there are about 2n ranges, not n times m. I build the total load with one sweep, build a sparse table for range maximum, and then go through the events once.
+      For the business question, I would show the old peak and the new peak side by side. If the peak hardly moves, that customer is not the reason for the bill, even if it is the largest."
+    why: "The tempting answer is *peak minus this tenant's usage at the peak moment*. It fails because another moment can become the new peak. The two-part move is worth remembering: **split time where the subtracted value changes, then ask a range-maximum question for each part**. Handle all events with the same time as one step. If not, a lease that ends at 10 and one that starts at 10 look as if they overlap."
+
+  - id: fair-share-caps
+    type: code
+    title: Set a fair cap when the cluster is full
+    level: 3
+    prompt: |
+      Teams ask for more GPU hours than you have. A fair rule is one common cap `L`: each team gets `min(its demand, L)`. Small requests are met in full, and only large ones are cut.
+
+      `demands[i]` is the whole number of hours team `i` wants (0 or more). For each number `c` in `capacities`, return the **largest whole** `L` for which the total given out is at most `c`. If all demands fit without a cap, return `-1` for that entry.
+
+      Limits: up to 100,000 teams and 100,000 capacities, because finance wants to compare many budgets. One pass over all teams per capacity is 10 billion steps. Totals stay below `2^53`.
+
+      **Example:** `fairCaps([2,10,6], [15,18,17])` returns `[7, -1, 9]`. With a cap of 7, the teams get 2 + 7 + 6 = 15.
+    fn: fairCaps
+    starter: |
+      // demands: number[], capacities: number[]
+      function fairCaps(demands, capacities) {
+        return capacities.map(() => -1)
+      }
+    tests:
+      - {"in": [[2, 10, 6], [15, 18, 17]], "out": [7, -1, 9]}
+      - {"in": [[2, 10, 6], [0, 3, 5]], "out": [0, 1, 1]}
+      - {"in": [[5, 5, 5], [14, 15, 16]], "out": [4, -1, -1]}
+      - {"in": [[0, 0, 4], [3, 4]], "out": [3, -1]}
+      - {"in": [[], [0, 7]], "out": [-1, -1]}
+      - {"in": [[0, 0], [0]], "out": [-1]}
+      - {"in": [[1, 100, 1, 100], [50, 103, 201, 202]], "out": [24, 50, 99, -1]}
+      - {"in": [[25, 393, 22, 60, 21, 25, 12095, 24, 50, 34, 34, 37, 24, 100, 21, 25, 20, 26, 32, 165, 30, 22, 26, 1542, 21, 48, 30, 53, 29, 58, 37, 51, 164, 44, 22, 21, 284, 36, 24, 284, 43, 65, 138, 27, 29, 135, 22, 74, 21, 58, 60, 304, 107, 37, 24, 23, 39, 38, 21, 167, 38, 59, 25, 25, 20, 29, 26, 32, 30, 102, 150, 23, 31, 23, 53, 568, 24, 75, 27, 20], [100, 1000, 2500, 4000, 6000, 100000]], "out": [1, 12, 38, 116, 444, -1]}
+    solution: |
+      function fairCaps(demands, capacities) {
+        const d = [...demands].sort((a, b) => a - b), n = d.length
+        const below = [0]                               // below[i] = sum of the i smallest demands
+        for (const x of d) below.push(below[below.length - 1] + x)
+
+        return capacities.map(c => {
+          if (below[n] <= c) return -1
+          let lo = 0, hi = n - 1                        // first team whose demand is too high as a cap
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (below[mid] + d[mid] * (n - mid) > c) hi = mid
+            else lo = mid + 1
+          }
+          return Math.floor((c - below[lo]) / (n - lo)) // teams before lo are met in full
+        })
+      }
+    python: |
+      def fairCaps(demands, capacities):
+          d, n = sorted(demands), len(demands)
+          below = [0]
+          for x in d:
+              below.append(below[-1] + x)
+
+          def cap(c):
+              if below[n] <= c:
+                  return -1
+              lo, hi = 0, n - 1
+              while lo < hi:
+                  mid = (lo + hi) // 2
+                  if below[mid] + d[mid] * (n - mid) > c:
+                      hi = mid
+                  else:
+                      lo = mid + 1
+              return (c - below[lo]) // (n - lo)
+
+          return [cap(c) for c in capacities]
+    hints:
+      - "The order of the teams does not matter. What becomes easy when demands are sorted?"
+      - "For a given cap, the sorted list splits in two: teams that are met in full, and teams that all get exactly `L`. Prefix sums give the total of the first part."
+      - "Find the first team whose own demand, used as the cap, would cost too much. The answer lies between the previous demand and this one."
+    complexity: "O((n + q) log n) time for n teams and q capacities, O(n) memory"
+    say: |
+      "This is max-min fairness, also called water filling: I raise one common level until the capacity is used. After sorting, the teams below the level are met in full, and all others get the level. So the total for a level is a prefix sum plus the level times the number of remaining teams.
+      That total only grows with the level, so for each budget I binary search for the first demand that is too high as a cap. Then I divide what is left by the number of capped teams. I should tell the client that whole hours leave a small remainder, always less than the number of capped teams, and that somebody must decide who gets it."
+    why: "An equal split, `floor(c / n)`, is the usual first answer. It wastes capacity, because teams that want less leave hours unused. Sorting makes the problem a question about one position. Watch the edges: a capacity of 0, demands of 0, and a capacity that exactly equals the total, which needs no cap."
+
+  - id: seek-in-packed-file
+    type: code
+    title: Read one byte from a file you must not unpack
+    level: 4
+    prompt: |
+      A tiny upload can expand to petabytes. Attackers use this as a "decompression bomb". Your scanner must read single characters of the expanded text **without expanding it**.
+
+      The format has lowercase letters, and groups `n[...]`, which mean: repeat the content `n` times. Groups can be nested, and `n` can be 0. For example, `2[a3[b]]c` expands to `abbbabbbc`.
+
+      `offsets` holds 0-based positions in the expanded text. Return a list with the character at each offset, or `""` if the offset is past the end.
+
+      Limits: `packed` has up to 100,000 characters, is always valid, and nests at most 50 levels deep. There are up to 1,000 offsets. No `n` is above `9 × 10^15`, no group expands to more than `9 × 10^15` characters, and neither does the whole text, so plain numbers are exact.
+    fn: readAt
+    starter: |
+      // packed: string, offsets: number[]
+      function readAt(packed, offsets) {
+        return offsets.map(() => "")
+      }
+    tests:
+      - {"in": ["2[a3[b]]c", [0, 1, 3, 4, 8, 9]], "out": ["a", "b", "b", "a", "c", ""]}
+      - {"in": ["abc", [2, 0, 3]], "out": ["c", "a", ""]}
+      - {"in": ["0[xyz]a", [0, 1]], "out": ["a", ""]}
+      - {"in": ["a0[b]2[0[c]d]e", [0, 1, 2, 3, 4]], "out": ["a", "d", "d", "e", ""]}
+      - {"in": ["12[ab]", [23, 22, 24]], "out": ["b", "a", ""]}
+      - {"in": ["", [0]], "out": [""]}
+      - {"in": ["3[]b", [0, 1]], "out": ["b", ""]}
+      - {"in": ["2[2[ab]c]", [4, 5, 9, 8]], "out": ["c", "a", "c", "b"]}
+      - {"in": ["10[10[10[10[10[10[10[10[10[10[10[10[10[10[10[xa]b]c]d]e]f]g]h]i]j]k]l]m]n]o]z", [0, 1, 9, 10, 20, 123456789012345, 1000000000000000, 2111111111111109, 2111111111111110, 2111111111111111]], "out": ["x", "a", "a", "x", "b", "x", "x", "o", "z", ""]}
+    solution: |
+      function readAt(packed, offsets) {
+        // A node is one group. ends[i] is the expanded length of its content up to and including part i.
+        const make = times => ({ times, parts: [], ends: [], size: 0 })
+        const put = (node, part, length) => { node.size += length; node.parts.push(part); node.ends.push(node.size) }
+
+        const root = make(1), stack = [root]
+        let count = 0
+        for (const ch of packed) {
+          const top = stack[stack.length - 1]
+          if (ch >= '0' && ch <= '9') count = count * 10 + Number(ch)
+          else if (ch === '[') { stack.push(make(count)); count = 0 }
+          else if (ch === ']') { stack.pop(); put(stack[stack.length - 1], top, top.size * top.times) }
+          else put(top, ch, 1)
+        }
+
+        return offsets.map(offset => {
+          if (offset >= root.size) return ''
+          let node = root, at = offset
+          for (;;) {
+            let lo = 0, hi = node.ends.length - 1       // first part that ends after `at`
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1
+              if (node.ends[mid] > at) hi = mid
+              else lo = mid + 1
+            }
+            const part = node.parts[lo]
+            if (typeof part === 'string') return part
+            at = (at - (lo ? node.ends[lo - 1] : 0)) % part.size   // which position inside one copy
+            node = part
+          }
+        })
+      }
+    python: |
+      from bisect import bisect_right
+
+      def readAt(packed, offsets):
+          # A group is [times, parts, ends]
+          root = [1, [], []]
+          stack, count = [root], 0
+
+          def put(group, part, length):
+              group[1].append(part)
+              group[2].append((group[2][-1] if group[2] else 0) + length)
+
+          for ch in packed:
+              if ch.isdigit():
+                  count = count * 10 + int(ch)
+              elif ch == "[":
+                  stack.append([count, [], []])
+                  count = 0
+              elif ch == "]":
+                  done = stack.pop()
+                  put(stack[-1], done, done[0] * (done[2][-1] if done[2] else 0))
+              else:
+                  put(stack[-1], ch, 1)
+
+          def read(at):
+              if not root[2] or at >= root[2][-1]:
+                  return ""
+              _, parts, ends = root
+              while True:
+                  i = bisect_right(ends, at)
+                  if isinstance(parts[i], str):
+                      return parts[i]
+                  at -= ends[i - 1] if i else 0
+                  _, parts, ends = parts[i]
+                  at %= ends[-1]
+
+          return [read(at) for at in offsets]
+    hints:
+      - "You never need the expanded text, only its **length**. What is the length of `n[...]` if you know the length of its content?"
+      - "Parse once with a stack and store the running length after each part of a group."
+      - "To read an offset, find the part that contains it. If it is a group, all copies are the same, so use the remainder of a division to move into one copy."
+      - "A group that repeats 0 times has length 0. Search for the first part whose end is **greater than** the offset, and such groups are skipped without special code."
+    complexity: "O(p) to parse p characters, then O(depth × log p) per offset. O(p) memory, whatever the expanded size."
+    say: |
+      "Expanding is impossible, so I work with lengths. I parse the text once with a stack. For every group I store its parts and the running expanded length after each part. That tree is as small as the packed file.
+      To read an offset, I start at the root and binary search for the part that contains it. If the part is a letter, I am done. If it is a group, I take the offset inside the group modulo the length of one copy, and continue one level down.
+      This is also how I would defend the service: check the total expanded length after parsing and refuse the file above a limit, before I allocate anything. In a language with fixed-width integers I would guard the multiplication against overflow, because an attacker controls those counts."
+    why: "The offset must be reduced **relative to the start of the group**, and with the length of *one copy*, not of the whole group. Mixing up these two lengths is the usual bug. Building the string and indexing into it passes the small examples, then runs out of memory on the test with 10^15 characters."
+
+  - id: fewest-rule-changes
+    type: code
+    title: Reorder firewall rules with the fewest calls
+    level: 4
+    prompt: |
+      A firewall applies its rules from top to bottom, so their order matters. The vendor's API is slow and has only three calls: **delete** one rule, **insert** one new rule at any position, or **move** one existing rule to any position.
+
+      `current` and `wanted` are lists of rule ids. Each list has no repeated ids. Return `[deletes, inserts, moves]` for a plan that turns `current` into `wanted` with the smallest total number of calls. A rule that is in both lists must never be deleted and inserted again, because that resets its counters.
+
+      Limits: up to 100,000 rules in each list. An `n²` comparison is 10 billion steps.
+
+      **Example:** from `["a","b","c","d"]` to `["d","a","b","c"]` takes one move, so the answer is `[0, 0, 1]`.
+    fn: rulePlan
+    starter: |
+      // current: string[], wanted: string[]
+      function rulePlan(current, wanted) {
+        return [0, 0, 0]
+      }
+    tests:
+      - {"in": [["a", "b", "c", "d"], ["d", "a", "b", "c"]], "out": [0, 0, 1]}
+      - {"in": [["a", "b", "c"], ["c", "x", "a"]], "out": [1, 1, 1]}
+      - {"in": [["a", "b", "c"], ["c", "b", "a"]], "out": [0, 0, 2]}
+      - {"in": [[], ["a", "b"]], "out": [0, 2, 0]}
+      - {"in": [["a", "b"], []], "out": [2, 0, 0]}
+      - {"in": [["a", "b"], ["a", "b"]], "out": [0, 0, 0]}
+      - {"in": [["a", "b"], ["c", "d"]], "out": [2, 2, 0]}
+      - {"in": [["a", "b", "c", "d", "e", "f"], ["b", "a", "d", "c", "f", "e"]], "out": [0, 0, 3]}
+      - {"in": [["r60", "r34", "r84", "r67", "r85", "r44", "r18", "r48", "r1", "r47", "r61", "r35", "r58", "r76", "r29", "r71", "r0", "r83", "r56", "r80", "r20", "r43", "r26", "r7", "r25", "r9", "r68", "r63", "r65", "r51", "r53", "r5", "r81", "r3", "r52", "r42", "r32", "r14", "r77", "r27", "r28", "r66", "r54", "r50", "r8", "r88", "r69", "r39", "r78", "r10", "r74", "r41", "r40", "r59", "r89", "r79", "r86", "r30", "r36", "r19", "r12", "r17", "r73", "r62", "r23", "r2", "r6", "r21", "r45", "r11"], ["r46", "r88", "r49", "r86", "r39", "r14", "r32", "r30", "r42", "r89", "r47", "r65", "r73", "r64", "r22", "r3", "r48", "r55", "r4", "r66", "r74", "r28", "r54", "r5", "r87", "r26", "r13", "r77", "r35", "r84", "r11", "r71", "r44", "r17", "r2", "r27", "r56", "r31", "r75", "r38", "r40", "r80", "r69", "r83", "r29", "r23", "r63", "r21", "r18", "r45", "r82", "r85", "r15", "r10", "r78", "r57", "r59", "r12", "r60", "r61", "r19", "r0", "r8", "r24", "r25", "r36", "r70", "r7", "r68", "r16", "r1", "r51"]], "out": [15, 17, 46]}
+    solution: |
+      function rulePlan(current, wanted) {
+        const target = new Map(wanted.map((id, i) => [id, i]))
+        const places = current.filter(id => target.has(id)).map(id => target.get(id))
+
+        // tails[k] = smallest last value of an increasing subsequence with k + 1 items
+        const tails = []
+        for (const x of places) {
+          let lo = 0, hi = tails.length
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (tails[mid] < x) lo = mid + 1
+            else hi = mid
+          }
+          tails[lo] = x
+        }
+        const kept = places.length
+        return [current.length - kept, wanted.length - kept, kept - tails.length]
+      }
+    python: |
+      from bisect import bisect_left
+
+      def rulePlan(current, wanted):
+          target = {rule: i for i, rule in enumerate(wanted)}
+          places = [target[rule] for rule in current if rule in target]
+          tails = []
+          for x in places:
+              i = bisect_left(tails, x)
+              if i == len(tails):
+                  tails.append(x)
+              else:
+                  tails[i] = x
+          return [len(current) - len(places), len(wanted) - len(places), len(places) - len(tails)]
+    hints:
+      - "Deletes and inserts are forced. Which rules are left, and what is the real question about them?"
+      - "Do not think about which rules to move. Think about which rules you can **leave alone**. What must be true of their order?"
+      - "Replace each remaining rule with its position in `wanted`. The rules that stay must form an increasing sequence. You want the longest one."
+      - "The longest increasing subsequence takes O(n log n): for each length, keep the smallest value that such a sequence can end with."
+    complexity: "O(n log n) time, O(n) memory"
+    say: |
+      "Rules missing from the target must be deleted, and new ones must be inserted, so those counts are fixed. The choice is only about the rules in both lists.
+      Rules that never move keep their relative order. So a set can stay only if it is already in the target order, and everything else can be moved once, directly to its place. To minimise moves, I keep the longest increasing subsequence of target positions, which takes n log n.
+      The count is only half of the job. A firewall is live between calls, so I would also check each middle state. I might accept extra calls to avoid a moment where a broad allow rule is above a deny rule. If the vendor has an atomic replace, I would use that instead."
+    why: "Counting the rules whose index changed is the common wrong answer. Moving one rule from the bottom to the top shifts every index, but it is one call. Keyed list updates in some UI frameworks, Vue 3 for example, use the same idea to move as few DOM nodes as possible."

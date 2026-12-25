@@ -1,0 +1,200 @@
+id: sd-payments-ledger
+title: Design payments and a ledger for a marketplace
+round: system-design
+level: 5
+minutes: 60
+brief: |
+  A marketplace for second-hand furniture (made up for this round) takes card payments from buyers and pays sellers once a week. A payment service provider (PSP) charges the cards and sends the money to the company's bank account.
+  There are 2 million payments a day, with an average of 40 euros. The company keeps a 10 percent commission.
+
+  Today, balances are one column in the `sellers` table, and code adds to it and subtracts from it. Last month, the finance team found 41,000 euros that nobody could explain.
+  You will design the **payment flow and the ledger**. A ledger is the permanent record of every movement of money.
+interviewer: "Principal engineer, twelve years in payments. Polite and patient. Writes your numbers down and checks later whether they still add up."
+stages:
+  - minutes: 7
+    ask: "Forty-one thousand euros and nobody can explain it. Before you design anything: what must always be true in the new system? And what load are we talking about?"
+    nudges:
+      - "Which is worse: a payment that fails, or a payment that happens twice?"
+      - "Give me a rule that a program could check every night."
+      - "Is this a high-volume system? Do the division."
+    listen:
+      - States rules that can be checked by a program, such as debits equal credits in each transaction
+      - Says that records are only added and never changed or deleted
+      - Calculates about 23 payments a second on average and names a peak
+      - Concludes that correctness is the hard part, not throughput
+      - Uses integers in the smallest currency unit and stores the currency
+      - Asks about refunds, chargebacks, currencies, and who may correct mistakes
+    strong: |
+      "I start with rules that a program can check.
+
+      One: every movement has two sides, and in each transaction the debits equal the credits. Money never appears from nowhere. Two: nothing is edited or deleted. A mistake is fixed with a new entry that points to the old one. Three: one business event, such as 'capture payment 77', creates its entries at most once. Four: what our books say the PSP owes us
+      must match what the PSP says, and every difference has an owner and a reason.
+
+      The 41,000 euros broke rule two. A column with a number tells you the balance, but not how it got there.
+
+      Now load. Two million a day divided by 86,400 is about 23 a second. With a tenfold peak, 230 a second. One well-run PostgreSQL primary can handle that. In value, it is 80 million euros a day, so one hour of double charging at average load is more than 3 million. So I would spend my effort on correctness and not on sharding.
+
+      Amounts are integers in cents, always with a currency. Floating point cannot store 0.10 exactly.
+
+      I would ask about refunds after the seller was paid, about chargebacks, and about who may post a manual correction. That last one needs two people. If a request fails cleanly, the buyer tries again. If it happens twice, we took someone's money."
+    redflags:
+      - Starts with sharding or Kafka for 23 payments a second
+      - Stores money as a floating point number
+      - Plans to correct mistakes with an UPDATE on the balance
+  - minutes: 13
+    ask: "Show me the tables. Then post one real example: a buyer pays 100 euros, our commission is 10, and the PSP keeps a fee of 1.50. Take it all the way until the seller has the money."
+    nudges:
+      - "After the capture, where is the 100 euros physically? Which account shows that?"
+      - "Your entries must sum to zero. Who enforces it, the code or the database?"
+      - "How big is this after a year?"
+    listen:
+      - Has accounts, transactions and entries as separate things, with entries that only grow
+      - Uses a receivable account for money that the PSP holds and has not paid yet
+      - Shows the seller's share as a debt of the company, not as its income
+      - Posts the example so that every transaction balances and only the bank, revenue and cost accounts keep a balance
+      - Enforces the balance rule and a unique business key in the database
+      - Estimates yearly storage with stated assumptions
+    strong: |
+      "Three tables. **Accounts**. **Transactions**, with a unique business key such as `capture:pay_77`. **Entries**, with transaction, account, amount in cents and currency. The application may insert, but its database user has no right to update or delete. A deferred trigger checks at commit that each transaction sums to zero.
+
+      Now your example. The buyer pays 100. The money is not in our bank yet. The PSP owes it to us. So:
+
+      | Step | Debit | Credit |
+      |---|---|---|
+      | Capture | PSP receivable 100.00 | Seller payable 90.00, Commission 10.00 |
+      | PSP fee | Fee cost 1.50 | PSP receivable 1.50 |
+      | PSP pays us | Bank 98.50 | PSP receivable 98.50 |
+      | We pay the seller | Seller payable 90.00 | Bank 90.00 |
+
+      Check it. PSP receivable: 100 minus 1.50 minus 98.50 is zero. Seller payable is zero. The bank keeps 8.50, which is 10 commission minus 1.50 fee. Everything adds up.
+
+      The important line is seller payable. The 90 euros are a **debt**, not our income. If the seller asks why she has 90, I show her the entries.
+
+      Size: about four transactions for each payment at most, with two or three entries. Say 10 entries. That is 20 million rows a day. At 200 bytes with indexes, 4 gigabytes a day, or about 1.5 terabytes a year. I partition by month, and keep it in PostgreSQL."
+    redflags:
+      - Stores one row with "from" and "to" and cannot split a payment into three parts
+      - Counts the full 100 euros as revenue
+      - Leaves the PSP out, so money that is on the way is invisible
+  - minutes: 12
+    ask: "Your service asks the PSP to charge the card. After 30 seconds: timeout. You don't know whether the buyer paid. Walk me through every step, from the click to the final state."
+    nudges:
+      - "The buyer sees a spinner and clicks 'Pay' again. Which key does the second click have?"
+      - "Your retry job was broken over the weekend. It retries on Monday with the same key. Is that safe?"
+      - "The webhook 'payment succeeded' arrives before your own code has saved the PSP's answer. And then it arrives again."
+    listen:
+      - Saves the payment and its idempotency key before calling the PSP
+      - Creates the key for the purchase, not for each click, and changes it only after a clear decline
+      - Treats a timeout as unknown, and never as failed
+      - Knows that PSPs keep idempotency keys for a limited time, and looks up the payment before a late retry
+      - Handles webhooks that repeat or arrive in the wrong order, with signature checks
+      - Posts ledger entries in the same database transaction as the state change
+    strong: |
+      "The key belongs to the purchase. When the checkout page opens, the server creates payment 77 with status 'created'. Every click on 'Pay' sends 77, so two clicks are the same payment. Only after a clear 'declined' may the buyer try another card. That is a second attempt with its own key, because the PSP would return the old decline for the old key.
+
+      Before I call the PSP, I save 'processing' and commit. Then I call with the idempotency key `pay_77:1`, for payment 77, attempt 1. A timeout means **unknown**. It does not mean failed. I show the buyer 'We are checking your payment', and never 'Please try again'.
+
+      Then three ways lead to the truth. A quick retry with the same key, because the PSP returns the first result. The PSP's webhook. And a job that looks for payments that stay in 'processing' for more than a few minutes, and asks the PSP.
+
+      Your Monday example is not safe. Stripe, for example, may remove keys once they are at least 24 hours old. The same key then counts as new, and the buyer pays twice. So after a few hours, my job never charges again. It **searches** for our reference 77 at the PSP first.
+
+      Webhooks can repeat and overtake each other. I check the signature, store the event id with a unique constraint, and reply fast. The handler locks payment 77 and allows only legal steps: 'processing' to 'succeeded' is fine, 'succeeded' back to 'processing' is ignored. In the same database transaction, it posts the capture with the key `capture:pay_77`. If anything runs twice, the unique
+      key stops it."
+    redflags:
+      - Marks the payment as failed after a timeout and lets the buyer pay again
+      - Generates a new key for each click, or after a timeout
+      - Assumes that webhooks arrive once and in order
+  - minutes: 10
+    ask: "We run a big sale. A thousand payments a second for ten minutes. Your ledger slows to a crawl, but the database's CPU is at 20 percent. What did you build that causes this? And while you fix it, make sure we never pay a seller money that she no longer has."
+    nudges:
+      - "Which account gets an entry from every single payment?"
+      - "If one transaction locks a row for 5 milliseconds, how many can pass in a second?"
+      - "Friday 17:00, the payout job reads a balance of 90. At the same moment, a refund of 90 arrives."
+    listen:
+      - Finds the shared balance row, such as commission or PSP receivable, that every payment updates
+      - Calculates the limit, about 200 a second for a 5 millisecond lock
+      - Removes the shared running balance, or splits it, because nobody needs to check it before posting
+      - Keeps strict locking on seller accounts, where a check is needed
+      - Reserves the payout amount in the ledger before calling the bank
+      - Decides what happens when a refund arrives after the payout, such as a negative balance
+    strong: |
+      "Low CPU and a slow database usually mean waiting. Here it is a lock. If I update a stored balance with each posting, every payment updates the same two rows: commission and PSP receivable. When the lock is held for 5 milliseconds, one row allows 1,000 divided by 5, so 200 payments a second. You want 1,000. More servers cannot help.
+
+      But who needs the live commission balance? Nobody. No decision depends on it. So for company accounts I only insert entries, and inserts do not block each other. The balance is a snapshot plus the entries since then. The snapshot job must not miss entries whose transaction commits late, so it closes each period with a delay and checks it.
+
+      A seller account is different. There I do check before I pay. But one seller gets few payments a second, so locking her row is cheap.
+
+      Now your Friday race. In one transaction, the payout job locks her account, reads 90, and posts a move of 90 from 'seller payable' to 'payout in transit'. Only then do we call the bank. If the refund comes first, the job sees zero and pays nothing. If it comes second, the balance goes to minus 90. That is allowed, but visible: we take it from her next sales. If the bank rejects the payout, a reverse entry
+      returns the money."
+    redflags:
+      - Proposes a bigger database although the CPU is at 20 percent
+      - Removes locks everywhere, including where the balance decides a payout
+      - Calls the bank first and writes to the ledger afterwards
+  - minutes: 10
+    ask: "Monday morning. The PSP pays us in many batches a day, each with a settlement file. For one batch, the file says 1,731,204.10 euros. Your ledger expected 1,731,402.10. We are 198 euros short, of 1.7 million. Do you care? What do you do?"
+    nudges:
+      - "How do you find 198 euros in 43,000 payments?"
+      - "Next Monday the difference is exactly zero. Is everything fine?"
+      - "Finance asks you to 'just adjust the balance'. What do you say?"
+    listen:
+      - Cares, because a small net difference can hide large errors that cancel out
+      - Matches line by line on a shared reference, not only the totals
+      - Sorts differences into classes such as timing, missing in our books, missing in theirs, and wrong amount
+      - Gives believable causes, such as a day that ends at a different hour, or a refund made in the PSP's own website
+      - Moves unexplained amounts to a suspense account with an owner and a deadline
+      - Compares the bank statement too, as a third source
+    strong: |
+      "Yes, I care, and not because of 198 euros. It is a **net** number. We could miss 50,000 on one side and have 49,802 too much on the other. So I never compare only totals.
+
+      I match line by line, with our payment reference and the PSP's id. Each line lands in one of four groups. It matches. It is only in our books. It is only in their file. Or both have it with different amounts.
+
+      Most of the first differences are timing. Their day may end at midnight in another time zone, so a payment at 23:59 is in tomorrow's file. I mark those 'expected tomorrow', and if they do not appear within two days, they become errors. A line only in their file is more interesting. Often someone in support clicked 'refund' on the PSP's website, and our system never heard of it. Different amounts
+      are often fees or currency conversion.
+
+      What I cannot explain, I post to a **suspense account**: 'difference, batch 14 of Monday, owner Maria'. Now the books agree with reality, and the open question is visible, with an age. Alarms are on the number and the age of the open items, not only on the sum. That is my answer to 'just adjust it': yes, with an entry that says why, and never with an edit.
+
+      The third source is the bank statement. It shows what really arrived.
+
+      If next Monday the difference is zero, I still match every line."
+    redflags:
+      - Calls 198 euros a rounding error and moves on
+      - Compares only daily totals
+      - Edits a balance so that the numbers agree
+  - minutes: 8
+    ask: "Your database is in one region, with a copy in a second region that is about two seconds behind. The first region goes dark at peak. The CFO tells me: 'We can never lose a payment.' Do you switch over? What do you tell her?"
+    nudges:
+      - "Two seconds at 230 payments a second. How many payments does the second region not know about?"
+      - "One of the missing records says 'payout sent to the bank'. What happens after the switch?"
+      - "What would zero loss cost for each payment?"
+    listen:
+      - Quantifies the gap, about 460 payments
+      - Explains that the PSP still knows those charges, so they can be rebuilt
+      - Stops payouts after the switch until they are compared with the bank
+      - Makes sure that the old region cannot accept writes when it comes back
+      - Offers synchronous replication with its price, more latency and a new way to fail
+      - Gives the CFO an honest choice in plain words
+    strong: |
+      "Two seconds at 230 a second is about 460 payments that the second region has never seen. But the PSP charged those cards, and the PSP is still there. So the records are missing, and the money is not lost.
+
+      I would switch, in this order. First I make sure that the old region is closed for writes, also when it wakes up. Then I open the second region for new payments, but with **payouts off**. The dangerous missing record is not a payment. It is 'payout sent'. If that is lost, the job sends the money again, and getting it back from sellers is hard.
+
+      Next, I ask the PSP for all charges of the last ten minutes, and compare them with the ledger. Our reference is on each charge, so the missing ones are posted again under the same business key. Then I compare the payouts with the bank, and turn them on.
+
+      To the CFO I would say: 'Today, a disaster can cost us the record of about two seconds. We can rebuild it from the PSP, probably within an hour. If you want no gap, each commit must wait for the second place. That adds the travel time, maybe 10 to 30 milliseconds, for every write. And if the second place is down, we must choose between stopping sales and accepting the gap.'
+
+      My advice is a waiting copy in a second data centre nearby, and the delayed copy far away."
+    redflags:
+      - Promises zero loss with asynchronous replication
+      - Turns payouts on immediately after the switch
+      - Forgets that the old region may come back and still accept writes
+debrief: |
+  The volume in this round is small on purpose. 2 million payments a day are about 23 a second. Candidates who begin with sharding miss the point, because all the difficulty is in **unknown states**: a timeout, a late webhook, a missing copy.
+
+  Three habits carry you through:
+
+  1. Post the example with real numbers, and check that it ends at zero. Few candidates do it, and interviewers remember it.
+  2. For each account, ask: *does a decision depend on this balance right now?* If yes, lock it. If no, only insert.
+  3. For each failure, ask: *who else knows the truth?* The PSP knows the charges, the bank knows the payouts. Your ledger is compared with both.
+
+  Say "unknown, not failed" out loud when you talk about the timeout. It is the sentence that this interviewer waits for.
+
+  Stripe's documentation says that API v1 idempotency keys can be removed after they are at least 24 hours old (checked in December 2026): <https://docs.stripe.com/api/idempotent_requests>

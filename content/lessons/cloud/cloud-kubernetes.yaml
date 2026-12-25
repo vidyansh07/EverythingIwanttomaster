@@ -106,7 +106,7 @@ real:
     Staging had shown no problem. In production, DNS caching hid the failure for about 20 minutes while the rollout went on. Then lookups began to fail, because service discovery depended on the control plane.
     Engineers knew the cause but were locked out. They scaled clusters down, blocked network access to the admin API and added API server capacity until they could delete the service. The planned fixes include **break-glass access** and less dependence of the data plane on the control plane.
 numbers:
-  - { n: v1.37, what: "current Kubernetes minor version in December 2026, released on 26 August 2026" }
+  - { n: v1.38, what: "current Kubernetes minor version in late December 2026, released on 16 December 2026" }
   - { n: 30 s, what: "default grace period between SIGTERM and SIGKILL" }
   - { n: 100 ms, what: "default CPU quota period; a container that uses up its share waits for the next one" }
   - { n: 25% / 25%, what: "default maxSurge (rounded up) and maxUnavailable (rounded down) of a Deployment" }
@@ -273,7 +273,7 @@ games:
     prompt: "A new image has a bug: it starts, but never becomes Ready. Follow the numbers."
     setup: |
       A Deployment with `replicas: 10` and the defaults `maxSurge: 25%` (rounded **up**) and `maxUnavailable: 25%` (rounded **down**).
-      All 10 old pods are Ready when you apply the bad image. The cluster has plenty of space.
+      All 10 old pods are Ready when you apply the bad image. The cluster has plenty of space. Do not count pods that are already terminating.
     steps:
       - { q: "What is the largest number of pods, old and new, that may exist during the rollout?", a: ["13"], why: "25 percent of 10 is 2.5, rounded up to 3 extra pods." }
       - { q: "How many Ready pods must always remain?", a: ["8"], why: "2.5 rounded down is 2 unavailable at most, so 8 must stay." }
@@ -288,7 +288,7 @@ games:
     title: p99 is terrible and CPU is at 20 percent
     level: 5
     prompt: |
-      A Go service has a CPU limit of 1 core, on nodes with 16 cores that are mostly idle. Average use is 0.2 cores. Median latency is 6 ms and p99 is 95 ms. Every request does the same work: 40 ms of CPU time, split over 8 threads. Requests often arrive in small groups.
+      A Go service has a CPU limit of 1 core, on nodes with 16 cores that are mostly idle. Average use is 0.2 cores. Median latency is 6 ms and p99 is 95 ms. Every request does the same work: 40 ms of CPU time, split over 8 threads (`GOMAXPROCS` is set to 8). Requests often arrive in small groups.
       Garbage collection pauses are under 1 ms. What is the best explanation?
     options:
       - { t: "A group of three uses up the 100 ms CPU quota in about 12 ms, and the container is paused until the next period", ok: true, why: "A 1-core limit means 100 ms of CPU time in each 100 ms period, for all threads together. Three requests need 120 ms. The quota is gone after 100 ÷ 8 = 12.5 ms, and the rest waits for up to 87 ms." }
@@ -296,7 +296,7 @@ games:
       - { t: "The container is close to its memory limit, and the kernel slows it down", why: "Memory over the limit causes a kill and a restart, not a regular delay just below 100 ms." }
       - { t: "The Service keeps routing requests to pods that have failed their readiness probe", why: "Pods that are not ready are taken out of rotation. A mistake there would show as errors, not as a p99 near the quota period." }
       - { t: "The horizontal autoscaler reacts too slowly, because its target is 80 percent CPU", why: "Average use is 20 percent, so it has no reason to act. Extra pods would each hit the same quota." }
-    why: "A p99 just under 100 ms is a fingerprint of the quota period. Averages hide it, because the container is idle between bursts. Confirm with the throttled-periods metric. Then raise or remove the CPU limit, keep the request, and match the number of threads to the quota (newer Go versions read the container limit when they start)."
+    why: "A p99 just under 100 ms is a fingerprint of the quota period. Averages hide it, because the container is idle between bursts. Confirm with the throttled-periods metric. Then raise or remove the CPU limit, keep the request, and match the number of threads to the quota (Go 1.25 and later choose it from the container's CPU limit, unless you set `GOMAXPROCS` yourself)."
     hint: "One request uses 40 ms of the quota in 5 ms of real time. What happens to the third request in the same 100 ms period?"
   - id: locked-out
     type: sim

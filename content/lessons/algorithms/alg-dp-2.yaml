@@ -117,11 +117,12 @@ real:
     When a query joins several tables, PostgreSQL's planner builds the best plans for pairs of tables, then for sets of three, then four, until all tables are joined. This is subset DP, and its source README describes it level by level.
     The interesting part is the state. The cheapest plan for a set is not always enough, because a slightly more expensive plan may deliver rows already **sorted**, which saves a sort later. So the planner keeps several plans for a set when they differ in
     a property that the future can use. The number of sets grows exponentially. From 12 items in the FROM list by default (`geqo_threshold`), PostgreSQL gives up the full search and uses a genetic algorithm. That plan is usually reasonable but not guaranteed to be the best.
+    Explicit `JOIN` syntax has a second limit: by default the planner merges such joins into one search only up to 8 items (`join_collapse_limit`).
 numbers:
   - { n: "n ≤ 20", what: "typical limit for bitmask DP; 2^20 is about a million" }
   - { n: "3^n", what: "all pairs of a set and one of its subsets" }
   - { n: "O(n² × 2^n)", what: "Held-Karp for the best tour through n stops" }
-  - { n: "12", what: "tables at which PostgreSQL stops the full join search by default (geqo_threshold)" }
+  - { n: "12", what: "FROM items at which PostgreSQL stops the full join search by default (geqo_threshold)" }
 say: |
   "The limit is 15 stops, so I think of a bitmask. Two morning routes that visited the same stops and end at the same place have the same future, so my state is the set of visited stops plus the last one. For each state I try every next stop. That is n squared times two to the n,
   about 7 million steps, compared with 1.3 trillion orders. I fill masks in increasing order, because adding a stop always gives a larger number. Memory is n times two to the n, so this stops being practical in the middle twenties. Beyond that I would use a solver or local search,
@@ -147,7 +148,7 @@ games:
   - id: two-layers
     type: estimate
     title: Fit 24 stops into memory
-    level: 5
+    level: 4
     prompt: |
       You run Held-Karp for 24 stops. A state is a set of visited stops and the last stop, which must be **in** the set. Each cost takes 4 bytes. A full table for all masks with 24 entries each needs `24 × 2^24 × 4` bytes, about 1.6 GB.
 

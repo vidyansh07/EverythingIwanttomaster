@@ -89,12 +89,12 @@ sections:
     md: |
       A model is **calibrated** if, among all cases where it says 0.8, about 80 percent are positive. Ranking and calibration are separate. Divide every score by ten: AUC does not change at all, and the probabilities become nonsense.
 
-      Guo and colleagues showed in 2017 that modern deep networks tend to be **overconfident**. Their simplest repair worked best: *temperature scaling*. Divide the logits, the raw scores before softmax, by one number `T` fitted on validation data. The top class cannot change, so
+      Guo and colleagues showed in 2017 that modern deep networks tend to be **overconfident**. One of the simplest repairs they tested was also among the most effective: *temperature scaling*. Divide the logits, the raw scores before softmax, by one number `T` fitted on validation data. The top class cannot change, so
       accuracy stays the same.
 
       Two common causes are easy to miss.
 
-      - **Resampling.** If you keep only 1 in 50 good payments for training, the model learns a world with 50 times more fraud. Correct it: `true odds = model odds ÷ 50`.
+      - **Resampling.** If you keep only 1 in 50 good payments for training, the model learns a world where the odds of fraud are 50 times higher. Correct it: `true odds = model odds ÷ 50`.
       - **Drift.** When prevalence changes, old probabilities are wrong even if the ranking still holds.
 
       Check with a reliability diagram: group the predictions, then plot predicted against observed. Log loss and the Brier score (mean squared error of the probability) reward calibration and ranking together.
@@ -114,7 +114,7 @@ real:
     The AUC was **0.63**, well below what the developer had reported. At the alert threshold that they studied, the model caught 33 percent of the sepsis cases and missed 67 percent. It still raised an alert for about 18 percent of all stays, and only **12 percent** of those alerts were for a
     patient with sepsis.
 
-    You can check this with odds. `33% / 17% ≈ 1.9`, and the odds before were 7 to 93. That gives about 0.15, close to the reported 12 percent. The lesson for a deployment: **validate on the client's own data**, at the threshold they will use.
+    You can check this with odds. `33% / 17% ≈ 1.9`, and the odds before were 7 to 93. That gives odds of about 0.15, which is a probability of 13 percent, close to the reported 12. The lesson for a deployment: **validate on the client's own data**, at the threshold they will use.
 numbers:
   - { n: "9%", what: "precision with 99% recall, 1% false positive rate and 1 case in 1,000" }
   - { n: "C_FP / (C_FP + C_FN)", what: "threshold on a calibrated probability that minimises expected cost" }
@@ -150,7 +150,7 @@ games:
       At the chosen threshold, the model flags 80 percent of the risky contracts and 5 percent of the safe ones, in both places.
     steps:
       - { q: "In the demo, how many safe contracts are flagged?", a: ["25"], why: "5 percent of 500 safe contracts." }
-      - { q: "What is the demo precision, as a whole percent?", a: ["94", "94%"], why: "400 risky contracts are flagged. `400 / 425 = 94 percent`. This number is on the slide." }
+      - { q: "What is the demo precision, as a whole percent?", a: ["94", "94%", "94.1", "94.1%"], why: "400 risky contracts are flagged. `400 / 425 = 94 percent`. This number is on the slide." }
       - { q: "In one production month, how many risky contracts are flagged?", a: ["160"], why: "There are 200 risky contracts, and 80 percent of them is 160." }
       - { q: "In the same month, how many safe contracts are flagged?", a: ["490"], why: "5 percent of 9,800." }
       - { q: "What is the production precision, as a whole percent?", a: ["25", "25%", "24.6", "24.6%"], why: "`160 / 650 = 24.6 percent`. Three out of four alerts waste a lawyer's time." }
@@ -244,7 +244,7 @@ games:
       - { l: "\"Before we discuss any cut-off: does it put bad cases above good ones?\"", r: ROC AUC }
       - { l: "\"We have 12 document types and the rare ones matter as much as the common ones. How good is it?\"", r: "Macro-averaged F1" }
     decoys: [Accuracy, "Micro-averaged F1"]
-    why: "Micro-averaging pools all cases, so common types dominate. In a one-label problem it equals accuracy. Macro-averaging gives each type one vote. Honest customers are all *negatives*, so the last share is a false positive rate, not `1 − precision`."
+    why: "Micro-averaging pools all cases, so common types dominate. In a one-label problem it equals accuracy. Macro-averaging gives each type one vote. Honest customers are all *negatives*, so the share of them who are stopped is the false positive rate. `1 − precision` answers another question: of the customers we stopped, how many were honest?"
   - id: temperature
     type: choice
     title: What does temperature scaling promise?
@@ -276,7 +276,7 @@ games:
         text: "Director: \"The board wants 99 percent accuracy in the contract. Can you commit to that?\""
         choices:
           - { t: "\"A tool that never flags anything would already reach 99 percent. May I show you two better numbers?\"", to: s2, fx: { trust: 15 }, say: "She laughs, then writes it down. You gave her a sentence that she can use with the board." }
-          - { t: "\"Yes. We measured 99.1 percent in the pilot, so we are safe.\"", to: s1b, fx: { trust: 5, value: -20 }, say: "True, and useless. The contract now rewards you for finding nothing." }
+          - { t: "\"Yes. With a strict threshold, the pilot measured 99.1 percent, so we are safe.\"", to: s1b, fx: { trust: 5, value: -20 }, say: "True, and useless. The contract now rewards you for finding nothing." }
           - { t: "\"Accuracy is the wrong metric. The board should use PR-AUC.\"", to: s1c, fx: { trust: -20 }, say: "You are right, and she cannot repeat it to anyone. She closes her notebook." }
       s1b:
         text: "A week later, the head of investigations writes: \"You flag almost nothing. We found 14 fraud cases by hand that you passed.\" The draft contract still says 99 percent accuracy."

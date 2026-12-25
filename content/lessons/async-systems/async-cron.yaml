@@ -8,7 +8,7 @@ hook: |
   every customer was billed twice.
 predict:
   q: |
-    A job runs every hour and copies "all orders from the last 60 minutes". The scheduler is down from 02:00 to 06:30. Then it starts again and runs
+    A job runs every hour and copies "all orders from the last 60 minutes". The scheduler goes down at 01:50 and comes back at 06:30. On its return it runs
     the job once. Which orders are never copied? What single change to the job, not to the scheduler, would have prevented this?
   a: |
     The run at 06:30 copies 05:30 to 06:30. The last good run was at 01:00, so everything from **01:00 to 05:30** is missing. Let the job
@@ -157,7 +157,7 @@ games:
       - "A's virtual machine freezes for 90 seconds"
       - "The lock service sees no renewal and lets the lock expire"
       - "Server B asks for the lock and gets token 34"
-      - "B writes the export, and the storage remembers 34 as the highest token"
+      - "B writes the export while A is still frozen, and the storage remembers 34 as the highest token"
       - "A wakes up, trusts its earlier check, and sends its write with token 33"
       - "The storage compares 33 with 34 and refuses the write"
     why: "A cannot know that it was frozen. For A, no time passed. A even checked the lock just before the write, and the freeze came after the check. A shorter gap makes this rarer but never impossible. Only the storage sees both writes, and so it must decide."
@@ -179,17 +179,17 @@ games:
         options: ["No Job starts, because one is still running", "A second Job starts next to the first", "The first Job is stopped and replaced"]
         why: "`Forbid` never runs two at once. `Allow` would start a second one, and `Replace` would stop the first."
       - q: "The slow run ends at 00:40. The missed times are 00:15 and 00:30. Which one starts now?"
-        a: ["00:30", "0:30", "the 00:30 one"]
+        a: ["00:30", "0:30", "the 00:30 one", "00:30:00"]
         why: "Only the most recent missed time is started, a few seconds after 00:40. The 00:15 slot is gone without an error."
       - q: How many Jobs start in total from 00:00 up to and including 01:00?
-        a: ["4", "four"]
+        a: ["4", "four", "4 jobs", "four jobs"]
         why: "They start at 00:00, 00:40 (for 00:30), 00:45 and 01:00. Four runs for five slots."
       - q: "Rows from which period are never copied by any run? The 00:00 run copied 23:45 to 00:00."
         a: ["00:00 to 00:25"]
         options: ["00:00 to 00:25", "00:15 to 00:30", "00:00 to 00:15", "Nothing is lost"]
         why: "The next run really starts at 00:40 and copies 00:25 to 00:40. So 00:00 to 00:25 is lost: more than the one dropped slot, because the window follows the clock."
       - q: "Now suppose that `startingDeadlineSeconds` was 300. What is the next start after 00:40?"
-        a: ["00:45", "0:45"]
+        a: ["00:45", "0:45", "at 00:45", "00:45:00"]
         why: "At 00:40 the 00:30 time is already 600 seconds late, which is past the deadline. The controller waits for the next regular time."
       - q: Which single change makes all these cases safe for the data?
         a: ["Copy from a stored watermark up to now, and save the new watermark with the data"]
@@ -260,14 +260,14 @@ games:
       - { id: key, name: Charge key per customer and date, cost: 3, note: Checked by the payment provider }
       - { id: fanout, name: Queue with 50 parallel workers, cost: 2, note: One item per customer }
       - { id: deadman, name: Missing-success alarm, cost: 1, note: Runs on a separate system }
-      - { id: twocron, name: Same crontab on two servers, cost: 1, note: One of them will surely run }
+      - { id: twocron, name: Same crontab on two servers, cost: 1, note: "Each starts its own script, no shared claim" }
       - { id: lock, name: Redis lock with 10-minute limit, cost: 2, note: Only one owner at a time }
       - { id: errors, name: Alert on errors in the log, cost: 1, note: Pages when the job throws }
       - { id: big, name: Larger server for the script, cost: 3, note: Four times the CPU }
     checks:
       - { label: Finished by 03:00, all: [fanout], why: "One after another, 90,000 seconds is 25 hours. With 50 workers it is 30 minutes. A larger CPU does not make the provider answer faster." }
       - { label: One lost machine does not lose the night, all: [ha, fanout], why: "The schedule and the workers must both survive a loss." }
-      - { label: Two schedulers do not mean two runs, all: [slot], none: [twocron], why: "A handover can start the same night twice. A unique row lets one run win. Two independent crontabs only make the problem certain." }
+      - { label: Two schedulers do not mean two runs, all: [slot], none: [twocron], why: "A handover can start the same night twice. A unique row lets one run win. Two crontabs that each start their own script, without a shared claim, make the double run certain." }
       - { label: No customer is charged twice, all: [key], why: "A frozen worker wakes up after its lock or lease has expired. Only a check at the provider stops the second charge." }
       - { label: A run that never started is noticed, all: [deadman], why: "No start means no errors, so an error alert stays silent." }
       - { label: A missed night can be run later, all: [slot], why: "The slot gives the job its date, so a run at 09:00 still bills the correct night." }

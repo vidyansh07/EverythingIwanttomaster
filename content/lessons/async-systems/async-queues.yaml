@@ -69,7 +69,8 @@ sections:
   - h: The lease, and how to size it
     md: |
       Amazon SQS calls the lease a **visibility timeout**. The default is 30 seconds. RabbitMQ has no short timer: it gives the
-      message back when the connection or channel closes, and it closes a channel that has held a delivery for 30 minutes by default.
+      message back when the connection or channel closes. It also has a long safety limit, 30 minutes by default, for a delivery that is never
+      acknowledged. Since version 4.3 (April 2026) only quorum queues apply that limit. Classic queues no longer do.
 
       A fixed timeout forces a bad choice:
 
@@ -134,7 +135,7 @@ real:
     Redis at a rate it can handle. The lesson: test what your queue does **when it is full**, not only when it is busy.
 numbers:
   - { n: 30 s, what: "default SQS visibility timeout; 12 hours is the hard limit from first receive" }
-  - { n: 30 min, what: "default time after which RabbitMQ closes a channel that has not acknowledged a delivery" }
+  - { n: 30 min, what: "default RabbitMQ limit for an unacknowledged delivery; since version 4.3 only quorum queues apply it" }
   - { n: backlog / spare rate, what: "time to drain; arrivals continue while you catch up" }
   - { n: 4×, what: "recovery time compared with outage time, for a system that runs at 80 percent of capacity" }
 say: |
@@ -175,14 +176,14 @@ games:
       - Worker A receives the message at t = 0.
     steps:
       - q: At what second does worker B receive the same message?
-        a: ["30", "30s", "t=30", "30 seconds"]
+        a: ["30", "30s", "30 s", "t=30", "t = 30", "30 seconds", "second 30", "at 30"]
         why: "The lease ends at 30. The queue has heard nothing, so it treats A as dead."
       - q: "At t = 45, A finishes and sends its delete. What happens to the message?"
         a: ["It stays, because B holds a newer handle"]
         options: ["It stays, because B holds a newer handle", "It is deleted, and B's work is cancelled", "It moves to the dead-letter queue at once"]
         why: "A's handle is out of date. A believes it finished, but the message lives on. Nothing can cancel B's work from the outside."
       - q: "C receives it at t = 60. How many times will the full job have been completed by t = 106?"
-        a: ["3", "three"]
+        a: ["3", "three", "3 times", "three times"]
         why: "A finishes at 45, B at 75 and C at 105. Three complete runs of the side effect."
       - q: Where is the message at t = 91?
         a: ["In the dead-letter queue"]
@@ -226,7 +227,9 @@ games:
     why: |
       `multiple=True` acknowledges this delivery **and every earlier unacknowledged one** on the channel. Jobs finish out of order in a
       pool. When tag 12 finishes first, it also confirms tags 1 to 11, which are still running. If the process dies now, the queue has
-      already forgotten them. (When tag 5 is acknowledged later, RabbitMQ may also close the channel with "unknown delivery tag", a useful clue in the logs.) The flag is safe only when you finish strictly in order. The `requeue=False` line is a design choice: it
+      already forgotten them. When tag 5 is acknowledged later, RabbitMQ may also close the channel with "unknown delivery tag". That is a useful clue in the logs.
+
+      The flag is safe only when you finish strictly in order. The `requeue=False` line is a design choice: it
       sends failures to the dead-letter exchange if one is configured.
     hint: Twenty jobs run at once. What does the queue learn when the twelfth one finishes first?
   - id: retry-or-not
@@ -280,7 +283,7 @@ games:
       s1:
         text: "The dead-letter queue holds 48,000 order messages. The ERP (the client's main business system) is healthy now. The director asks: \"Can you just push them all back in?\""
         choices:
-          - { t: "Ask for 15 minutes, then group the messages by error and by age", to: s2, fx: { trust: 5 }, say: "47,200 are ERP timeouts from Saturday's outage. 800 say `unknown currency: CNH`. The oldest is 3 days old." }
+          - { t: "Ask for 15 minutes, then group the messages by error and by age", to: s2, fx: { trust: 5 }, say: "47,200 are ERP timeouts from Saturday's outage. 800 say `unknown currency: CNH`. Those started on Friday morning, so the oldest is 3 days old." }
           - { t: "Redrive all 48,000 now, since the ERP is healthy again", to: s1b, fx: { erp: -50, trust: -10 }, say: "The workers push at full speed. The ERP goes from healthy to timing out in four minutes." }
           - { t: "Say they are failures and that customers should order again", to: lost, fx: { trust: -45 }, say: "Two customers had already received their parts. They now get a second delivery and a second invoice." }
       s1b:
@@ -299,12 +302,12 @@ games:
           - { t: "Stop, cancel the 11, and split the messages by whether they carry an order number", to: s3, fx: { trust: 5 }, say: "Small test batches make mistakes cheap. 41,100 timeouts are safe to repeat. 6,100 are not." }
           - { t: "Continue, and let the warehouse remove duplicates by hand", to: lost, fx: { trust: -50 }, say: "They stop counting at 700 and call your manager." }
       s3:
-        text: "You have three groups: 41,100 safe to repeat, 6,100 old-feed orders without a number, and 800 with a currency the code does not know. The oldest messages expire in under a day. What is your plan?"
+        text: "You have three groups: 41,100 safe to repeat, 6,100 old-feed orders without a number, and 800 with a currency the code does not know. The oldest messages, the currency errors from Friday, expire tomorrow morning. What is your plan?"
         choices:
           - { t: "Copy everything to storage. Replay the safe group at 30 a second. Match the old feed against the ERP first. Replay the 800 after the currency fix", to: win, fx: { orders: 95, trust: 25, erp: -5 }, say: "The copy removes the deadline. The safe group is done in 23 minutes. The other two follow the same day." }
-          - { t: "Replay the safe group at 30 a second, and look at the rest later this week", to: expired, fx: { orders: 70, trust: -15 }, say: "The safe group goes well. On Tuesday evening the oldest of the others pass 4 days and are deleted." }
-      win: { text: "You asked why, checked that repeating was safe, controlled the rate and removed the deadline. Before you leave, you add an alert for a non-empty dead-letter queue. That alert would have made this a Saturday problem with 50 messages.", end: win }
-      expired: { text: "Most orders are back, but some old-feed orders are gone, and nobody can list them. The retention clock had been running since the first send.", end: partial }
+          - { t: "Replay the safe group at 30 a second, and look at the rest later this week", to: expired, fx: { orders: 70, trust: -15 }, say: "The safe group goes well. The first currency errors pass 4 days on Tuesday, and the old-feed orders on Wednesday. They are deleted." }
+      win: { text: "You asked why, checked that repeating was safe, controlled the rate and removed the deadline. Before you leave, you add an alert for a non-empty dead-letter queue. That alert would have called someone on Friday, when the first currency error arrived.", end: win }
+      expired: { text: "Most orders are back, but old-feed and currency orders are gone, and nobody can list them. The retention clock had been running since the first send.", end: partial }
       lost: { text: "A dead-letter queue mixes orders that failed, orders that succeeded and orders you do not understand. Treating them as one group cost more than the first outage.", end: fail }
     why: "Group by reason, prove that a repeat is safe, remove the time limit, test a small batch, then replay at a controlled rate. And always count age from the first send."
   - id: transcription-queue

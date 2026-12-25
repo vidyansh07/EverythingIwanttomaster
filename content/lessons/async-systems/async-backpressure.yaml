@@ -74,14 +74,14 @@ sections:
       | Sender | Tool | Example |
       |---|---|---|
       | Can slow down | **Backpressure** | A consumer that pulls, TCP flow control, a `write()` that asks you to wait, a 429 with `Retry-After` |
-      | Cannot slow down | **Load shedding** | People, webhooks, sensors: refuse some of it quickly |
-      | Does not need it now | **Defer** | Put it in durable storage and do it tonight |
+      | Cannot slow down | **Load shedding** | People at a screen, live sensor readings: refuse some of it quickly |
+      | Does not need it now | **Defer** | Webhooks, reports: put them in durable storage and process them when there is room |
 
       Backpressure must reach the *source*. If one service in the middle accepts everything into memory, the chain is broken there, and
       that service is the one that crashes. The usual shape of this bug is an unbounded list between two loops.
 
       Shedding must be **cheap and early**. If a rejection comes after authentication, two lookups and a parse, you still pay most of the cost. If rejecting costs half as much as serving,
-      an overload of three times can use all your capacity on saying no.
+      then at twice your capacity you spend everything on saying no.
     reveal:
       q: Your service sheds load with a 503, and clients retry at once, three times each. What have you built?
       a: |
@@ -116,10 +116,10 @@ sections:
 real:
   name: AWS, October 2025, recovery that could not finish
   md: |
-    On 20 October 2025, a DNS fault made DynamoDB unreachable in AWS's us-east-1 region. An internal EC2 system, the DropletWorkflow Manager, holds a lease for each
+    Late on 19 October 2025 Pacific time (20 October in UTC), a DNS fault made DynamoDB unreachable in AWS's us-east-1 region. An internal EC2 system, the DropletWorkflow Manager, holds a lease for each
     physical server and checks it through DynamoDB. During the fault, leases expired.
 
-    DynamoDB recovered at about 02:25 PDT, but new EC2 launches did not. So many servers needed a new lease at once that the
+    DynamoDB recovered at about 02:25 PDT on the 20th, but new EC2 launches did not. So many servers needed a new lease at once that the
     work took longer than its own timeout. It was queued again, and the queue grew. AWS's summary calls this **congestive collapse**. Engineers
     limited incoming work and restarted hosts to empty the queues. All leases were back at 05:28, about three hours after the original fault was fixed.
 
@@ -127,7 +127,7 @@ real:
 numbers:
   - { n: "backlog ÷ (service − arrival)", what: time to drain after an outage }
   - { n: "≈ 3 hours", what: "from DynamoDB's recovery to all EC2 server leases restored, AWS, 20 October 2025" }
-  - { n: "K = 2", what: "the example multiplier for adaptive throttling in Google's SRE book" }
+  - { n: "K = 2", what: "the multiplier Google's SRE book generally prefers for adaptive throttling" }
   - { n: "4", what: "criticality levels described in the SRE book" }
 say: |
   "A queue absorbs bursts, but not a lasting overload. If arrivals stay above capacity, the wait passes the client's deadline, and the workers stay busy with work that nobody wants. So I
@@ -155,7 +155,7 @@ games:
   - id: drain-time
     type: estimate
     title: When can you tell the client it is over?
-    level: 4
+    level: 3
     prompt: |
       A document pipeline receives 900 files a second and can process 1,000. It was completely down for 20 minutes, and files kept arriving in the queue. It is now healthy, and
       traffic has not changed. How many **minutes** until the queue is empty?
@@ -189,7 +189,7 @@ games:
 
       print(useful(False), useful(True))
     answer: 5 12
-    why: "First in, first out: at tick `n` it serves a request from tick `n // 2`. At tick 5 the wait reaches 3, and every later result is useless. Newest first always serves a request that has just arrived, so all 12 are useful. The other 12 requests fail in both cases. Only newest first makes the server's own work count."
+    why: "First in, first out: at tick `n` it serves a request from tick `n // 2`. At tick 5 the wait reaches 3, and every later result is useless. Newest first always serves a request that has just arrived, so all 12 are useful. With 24 requests and 12 slots, at least 12 must fail. FIFO fails 19, because 7 of its slots go to dead work."
     hint: "For the first call, write down which request leaves at ticks 0 to 5."
   - id: pick-the-tool
     type: sort
@@ -277,8 +277,8 @@ games:
         text: "You see congestive collapse: timeouts create repeats, and repeats create timeouts. You have to break the loop. Callers of interactive jobs have left. About 5,000 jobs are nightly contracts that must be done today."
         choices:
           - { t: "Limit new intake, drop interactive jobs older than 60 seconds, and move the contracts to their own queue", to: s3, fx: { good: 60, trust: 10 }, say: "Useful results jump within a minute. Nothing that anybody still needs is lost." }
-          - { t: "Empty the whole queue, since it is the fastest way", to: purged, fx: { good: 65, trust: -30 }, say: "Service returns at once. At 17:00, legal asks where the contracts are." }
-          - { t: "Let it drain by itself, now that the database is healthy", to: longer, fx: { trust: -30 }, say: "It cannot drain. Each finished second creates more repeats than results." }
+          - { t: "Empty the whole queue, since that is the fastest way to serve new requests again", to: purged, fx: { good: 65, trust: -30 }, say: "Service returns at once. At 17:00, legal asks where the contracts are." }
+          - { t: "Leave the queue alone and let it drain, now that the database is healthy again", to: longer, fx: { trust: -30 }, say: "It cannot drain. Each finished second creates more repeats than results." }
       s3:
         text: "14:30. New requests succeed in 3 seconds. Intake is limited to 40 percent, and a quarter of users see \"busy, try again\". Your manager wants the limit removed now."
         choices:

@@ -26,7 +26,7 @@ stages:
 
       Then the request may wait. If the GPU is busy, some of the 700 milliseconds is only the queue.
 
-      Next is **prefill**. All prompt tokens go through the layers together. In each layer, attention lets a token collect information from the tokens before it, and then a feed-forward network changes each position on its own. Position enters in attention, usually by rotating the queries and keys. During prefill, the server also stores the keys and values of
+      Next is **prefill**. All prompt tokens go through the layers together. In each layer, attention lets a token collect information from itself and the tokens before it, and then a feed-forward network changes each position on its own. Position enters in attention, usually by rotating the queries and keys. During prefill, the server also stores the keys and values of
       every token.
 
       At the last position, the final vector is compared with every vocabulary entry. This gives one score per entry. We divide the scores by the temperature, softmax turns them into probabilities, and the sampler picks one, perhaps only from the most likely group. That is the first token. It becomes text and is streamed to me.
@@ -51,11 +51,11 @@ stages:
       - Explains heads as several different patterns at similar total cost
       - Says that attention compute grows with the square of n in prefill, while the KV cache grows linearly
     strong: |
-      "Each token makes three vectors: a query, what I look for, a key, what I offer, and a value, what I pass on. For n tokens and a head of size d, Q, K and V are each n by d. The formula is softmax of Q times K transposed, divided by the square root of d, times V. The scores are n by n, and the output is n by d again.
+      "Each token makes three vectors: a query, what I look for, a key, what I offer, and a value, what I pass on. For n tokens and a head of size d, Q, K and V are each n by d. The formula is softmax of Q times K transposed, divided by the square root of d, times V. The scores are n by n.
 
       The square root: a dot product adds d terms. If the parts are independent with variance one, the sum has variance d, so typical values grow with the square root of d. For d of 128, that is about 11. Large differences push softmax to almost one and almost zero, and then its gradient nearly disappears. Dividing brings the variance back to one.
 
-      The mask: when we predict token five, we must not see token five. So we set the scores for later positions to minus infinity before softmax. This also makes training efficient, because one pass gives a prediction at every position. In decoding, it is the reason that the cache is valid. Old tokens never look at new ones, so their keys and values do not change.
+      The mask: when we predict token five, we must not see token five. So we set the scores for later positions to minus infinity before softmax. So one training pass gives a prediction at every position. It is also why the cache is valid. Old tokens never look at new ones, so their keys and values do not change.
 
       Heads: one head gives one set of weights per token, so it must average its interests. Several smaller heads can follow different relations at about the same total cost.
 
@@ -88,11 +88,11 @@ stages:
 
       But few conversations are that long. If the average *live* length is 8,192 tokens, one user takes 2.7 gigabytes, and we fit about 160. So sales sells a maximum, and memory follows the average. Paged allocation makes this possible, because we give out small blocks when they are needed and do not reserve 32,000 tokens for everyone.
 
-      The risk is that many users become long together. Then the server must preempt someone and compute the cache again later. So I would admit new requests by free blocks, not by a fixed number of users, and watch the preemption count.
+      The risk is that many users become long together. Then the server must preempt someone and recompute later. So I would admit new requests by free blocks, not by a fixed number of users, and watch the preemption count.
 
-      The 8 heads are grouped-query attention. 64 query heads share 8 pairs of keys and values. With 64 pairs, the cache would be eight times larger, and we would have 5 users at full context, not 40. The quality loss is small, so most open models do something like this.
+      The 8 heads are grouped-query attention. 64 query heads share 8 pairs of keys and values. With 64 pairs, the cache would be eight times larger, and we would have 5 users at full context, not 40. The quality loss is small.
 
-      One more limit: this is what fits in memory. Whether 160 streams are fast enough is a separate test."
+      All this is what fits in memory. Whether 160 streams are fast enough is a separate test."
     redflags:
       - Uses 64 heads for the cache, and does not notice the difference
       - Forgets the weights
@@ -112,17 +112,16 @@ stages:
       - Offers a quick mitigation, such as limits per customer or a separate pool, before the lasting fix
       - Mentions chunked prefill, and says what it does and does not improve
     strong: |
-      "Decoding is almost unchanged, 30 to 34, so the model and the GPUs are healthy. The time is lost before the first token: in the queue or in prefill. GPU utilisation cannot help me. It says that something was running, not that it was useful.
+      "Decoding is almost unchanged, 30 to 34, so the model and the GPUs are healthy. The time is lost before the first token: in the queue or in prefill. GPU utilisation says that something was running, not that it was useful.
 
-      Requests per second are the same, so I ask what is *inside* them. I would look at four charts. One, queue time and prefill time, separately. Two, prompt tokens per request, p50 and p95, by customer. Three, the prefix cache hit rate, in tokens. Four, preemptions and free cache blocks.
+      Requests per second are the same, so I ask what is *inside* them. Four charts. One, queue time and prefill time, separately. Two, prompt tokens per request, by customer. Three, the prefix cache hit rate, in tokens. Four, preemptions and free cache blocks.
 
       I have three theories. If a new customer sends 60,000-token prompts, prompt tokens jump and the queue grows for everybody. If someone put a timestamp at the top of the shared system prompt, prompt length stays the same, but the prefix hit rate falls to almost zero, so we compute everything again. If answers became longer, slots and memory
       stay busy, the queue grows, and preemptions rise.
 
       Suppose it is the new customer. For today, I limit prompt tokens per minute for each customer, not requests, and move their traffic to a separate pool. Then the others recover.
 
-      For the longer term, chunked prefill stops a long prompt from blocking the other streams. But I would be careful: it protects time per token more than time to first token, and it adds no capacity. If prompt tokens per second are truly higher, we need prefix caching for their shared documents, or more GPUs. Then I add an alert on queue time, because 9 seconds
-      should not be found by a customer."
+      For the longer term, chunked prefill stops a long prompt from blocking the other streams. But I would be careful: it protects time per token more than time to first token, and it adds no capacity. If prompt tokens per second are truly higher, we need prefix caching for their shared documents, or more GPUs. And I add an alert on queue time."
     redflags:
       - Adds GPUs before looking at a chart
       - Uses 100 percent GPU utilisation as proof of anything
@@ -147,7 +146,7 @@ stages:
 
       Speculative decoding has a hidden condition. A small model guesses some tokens, and the large one checks them in one pass. That is fast because, with few users, the compute units are idle while memory is busy. At full load, the units already have work, and wrong guesses waste it. So it can make one user faster at night, and reduce total capacity at noon. It does not change the output distribution, if it is implemented correctly.
 
-      To halve the cost, I would first look at the traffic. How many prompt tokens repeat and can be cached? How many requests would a smaller model answer equally well? What can run at night in batches? These often give more than changing the precision.
+      To halve the cost, I would first look at the traffic. How many prompt tokens repeat and can be cached? How many requests would a smaller model answer equally well? What can run at night in batches?
 
       Then I test each change alone, on our own tasks, at our latency limit. Quantization often looks fine on average and hurts long reasoning or rare languages. The number that I give finance is cost per *successful* answer."
     redflags:
@@ -164,13 +163,11 @@ stages:
       - Gives product actions, such as sources, checks and a way to say "I do not know"
       - Uses no jargon and stays near one minute
     strong: |
-      "The model learned to write what is likely to come next. Usually, the likely sentence is also the true one, because true things are written often. But when it has not seen something, or saw it only rarely, it still writes a sentence that *sounds* right. There is no red light inside that tells you. Part of the reason is how we
-      train and test it: a confident guess often scores better than 'I do not know'.
+      "The model learned to write what is likely to come next. Usually, the likely sentence is also the true one, because true things are written often. But when it has not seen something, or saw it only rarely, it still writes a sentence that *sounds* right. There is no red light inside that tells you.
 
-      Temperature controls how much chance there is in choosing each word. At zero, it takes the most likely word each time. So you get the same mistake more reliably. It helps when you want steady output. It does not make anything more true.
+      Temperature controls how much chance there is in choosing each word. At zero, it takes the most likely word each time. So you get the same mistake more reliably. It gives steadier output, not truer output.
 
-      In the product, we can do three things. Give it the right document before it answers, and show the user where the answer came from. Check with ordinary software whatever can be checked, such as totals, dates and order numbers. And allow it to say that it does not know, and count how often that is the right answer. Then we
-      choose together where a mistake is acceptable, and where a person must look first."
+      In the product, we can do three things. Give it the right document before it answers, and show the user where the answer came from. Check with ordinary software whatever can be checked, such as totals, dates and order numbers. And allow it to say that it does not know, and count how often it says so when it should."
     redflags:
       - Says that temperature zero stops invented answers
       - Says that the next model version will solve it

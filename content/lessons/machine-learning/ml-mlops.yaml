@@ -125,13 +125,12 @@ real:
   name: "Google Play: features missing from the log"
   md: |
     Google's 2017 paper on TFX, its machine learning platform, tells of the Google Play recommender. The team compared serving logs
-    with training data from the same day. A few features were always present in training and always **missing** in the logs. No
-    error had been raised. An online test showed that removing this skew raised the app install rate on the store's main landing page by
-    2 percent. There was no new model and no new idea, only the same inputs on both sides.
+    with training data from the same day. A few features were always present in training and always **missing** in the logs. An online test showed that removing this skew raised the app install rate on the store's main landing page by
+    2 percent. The gain came from giving the model the same inputs on both sides.
 numbers:
   - { n: "+2%", what: "app install rate at Google Play after removing one skew, in the 2017 TFX paper" }
   - { n: 0.1 / 0.25, what: "common PSI rule of thumb for \"quiet\" and \"look at it\"" }
-  - { n: 2 times, what: "that every feature row needs: the period it describes, and when it became available" }
+  - { n: 2 timestamps, what: "that every feature row needs: the period it describes, and when it became available" }
 say: |
   "When a model is good offline and poor live, I first look for skew. I take live requests, compare the logged features with the
   offline values for the same events, and look for differences. If they match, I check drift: did the inputs move, or did
@@ -152,6 +151,7 @@ cards:
   - { q: "What can shadow mode not tell you?", a: "How people or fraudsters react, because its decisions have no effect." }
   - { q: "What belongs in a model release bundle?", a: "Model, feature versions, threshold and calibration, rolled back together." }
 links:
+  - { t: "TFX: A TensorFlow-Based Production-Scale Machine Learning Platform (2017)", u: "https://research.google/pubs/pub46484/" }
   - { t: "Google: Rules of Machine Learning", u: "https://developers.google.com/machine-learning/guides/rules-of-ml" }
   - { t: "Hidden Technical Debt in Machine Learning Systems (2015)", u: "https://papers.nips.cc/paper/5656-hidden-technical-debt-in-machine-learning-systems" }
 games:
@@ -281,10 +281,11 @@ games:
   - id: when-is-it-proven
     type: estimate
     title: How long until the canary can prove anything?
-    level: 4
+    level: 3
     prompt: |
       A new fraud model decides for a **5 percent** canary of **200,000** payments a day. About **0.2 percent** of payments are fraud. You
-      want **400 confirmed fraud cases** in the canary to judge its recall. A dispute takes **45 days** to confirm. How many days after
+      want **400 confirmed fraud cases** in the canary to judge its recall. Assume that every fraud case, blocked or
+      not, is confirmed **45 days** after the payment. How many days after
       the start until you can make this judgement?
     calc: "400 / (200000*0.05*0.002) + 45"
     answer: 65
@@ -325,7 +326,7 @@ games:
     start: s1
     nodes:
       s1:
-        text: "About 300 applications are decided each hour, so roughly 65 extra loans an hour are approved. The cause is unknown. What is your first move?"
+        text: "During the day, about 300 applications are decided each hour, so roughly 65 extra loans an hour are approved. The cause is unknown. What is your first move?"
         choices:
           - { t: "Check each approval against the old scorecard. If they disagree, send it to manual review, and look for the cause meanwhile", to: s2, fx: { loss: 20, trust: 10 }, say: "The lender kept its old scorecard for exactly this case. Most customers still get an instant answer, and doubtful ones wait for a person." }
           - { t: "Find the cause first, because a wrong reaction could make it worse", to: s1b, fx: { loss: -20, trust: -10 }, say: "Careful, but the clock runs. After 90 minutes, about 100 doubtful loans have been approved." }
@@ -338,13 +339,13 @@ games:
       s2:
         text: "Now the cause. Which check tells you most in ten minutes?"
         choices:
-          - { t: "Compare each feature's share of missing values and its distribution, Friday against today", to: s3, fx: { trust: 5 }, say: "One feature stands out: `days_since_missed_payment` is 900 for 97% of applicants. On Friday it was 900 for 6%." }
+          - { t: "Compare each feature's share of missing values and its distribution, Friday against today", to: s3, fx: { trust: 5 }, say: "One feature stands out: `days_since_missed_payment` is 900 for every applicant. On Friday it was 900 for 58%." }
           - { t: "Compare the model file's checksum with the released version", to: s2b, fx: { loss: -5 }, say: "Identical. That excludes one cause, and tells nothing about the inputs." }
           - { t: "Wait for repayment data to see if the approvals are bad", to: s2b, fx: { loss: -15, trust: -15 }, say: "The first missed payments appear in about a month." }
       s2b:
         text: "The model file is the released one, and labels are weeks away. What can have changed the output of an unchanged model?"
         choices:
-          - { t: "Its inputs. Compare every feature with last Friday", to: s3, fx: { trust: 5 }, say: "`days_since_missed_payment` is 900 for 97% of applicants, up from 6%." }
+          - { t: "Its inputs. Compare every feature with last Friday", to: s3, fx: { trust: 5 }, say: "`days_since_missed_payment` is 900 for every applicant, up from 58%." }
           - { t: "The score threshold. Raise it until the approval rate is 41% again", to: partial, fx: { trust: -20 }, say: "The rate looks normal, but the wrong people are approved. The number is repaired, not the decision." }
       s3:
         text: "The credit bureau's client renamed a field on Sunday night. Your feature code finds nothing and fills in 900, meaning \"no missed payment known\". Everybody looks safe. What do you do now?"
@@ -353,7 +354,7 @@ games:
           - { t: "Fill in 0 instead of 900, so that missing data looks risky", to: partial, fx: { loss: 10, trust: -15 }, say: "Approvals fall to 9%. Good customers are refused because of a renamed field." }
           - { t: "Raise the score threshold until the approval rate is 41% again", to: partial, fx: { trust: -20 }, say: "The rate looks normal, but the wrong people are approved. The number is repaired, not the decision." }
       s4:
-        text: "Automatic decisions are back. About 600 loans were approved on the broken data since midnight. The head of risk asks what else is needed."
+        text: "Automatic decisions are back. About 600 loans were approved on the broken data, most of them this morning. The head of risk asks what else is needed."
         choices:
           - { t: "Score those 600 again, give her the list, and block automatic decisions when a key feature's missing share jumps", to: win, fx: { loss: 15, trust: 15 }, say: "About 210 of them would not have been approved. She decides how to handle those. By Wednesday, a renamed field stops the pipeline within minutes." }
           - { t: "Nothing more. The cause is fixed, and those loans are already signed", to: hidden, fx: { trust: -25 }, say: "Her own audit finds them two weeks later. She asks why you did not tell her." }

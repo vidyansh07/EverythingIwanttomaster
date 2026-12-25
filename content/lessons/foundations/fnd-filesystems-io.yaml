@@ -116,7 +116,7 @@ real:
   name: "Eleven careful systems, sixty crash bugs"
   md: |
     In 2014, researchers at the University of Wisconsin-Madison published *All File Systems Are Not Created Equal* at OSDI. Their tool, ALICE, recorded the system calls of eleven widely used systems,
-    among them databases, key-value stores and version control. It then built the disk states that a crash could leave behind. They found **60 vulnerabilities**. Some lost data without a message, and many left the program unable to start.
+    among them databases, key-value stores and version control. It then built the disk states that a crash could leave behind. They found **60 vulnerabilities**. Some lost data, and some left the program unable to open its own files.
     A frequent cause was a wrong belief about order: a write would reach the disk before a later rename. It is true on some file systems and false on others.
 numbers:
   - { n: "≈30 s", what: "how long a dirty page may wait before write-back, with Linux defaults" }
@@ -159,7 +159,7 @@ games:
     items:
       - { t: "`f.write(b\"ok\")` on a normal buffered Python file", b: 0, why: "A few bytes stay in Python's own buffer. No system call has happened." }
       - { t: "`os.write(fd, data)`", b: 1, why: "The kernel has the bytes in the page cache." }
-      - { t: "`os.write(fd, data)` with `fd` opened with `O_DSYNC`", b: 2, why: "Each write behaves as if `fdatasync` followed it. The data is on stable storage." }
+      - { t: "`os.write(fd, data)` to a file that existed long before, with `fd` opened with `O_DSYNC`", b: 2, why: "Each write behaves as if `fdatasync` followed it. The data is on stable storage." }
       - { t: "A write with `O_DIRECT`, without any other flag", b: 1, why: "It skips the page cache, but the data may be in the drive's volatile cache." }
       - { t: "A store into a file mapped with `mmap` and `MAP_SHARED`", b: 1, why: "You changed the page cache page directly. The kernel keeps it after your process dies, but it is not on the disk yet." }
       - { t: "`os.replace(tmp, path)`, after `tmp` was fsynced", b: 1, why: "The data is safe, but the new name is not promised until you `fsync` the directory. A power cut may bring the old file back." }
@@ -345,7 +345,7 @@ games:
           - { t: "Delete the old log files that are still visible", to: s1b, fx: { space: 3, pay: -10 }, say: "You free 6 GB. The number falls back to zero within 20 minutes." }
           - { t: "Double the size of the volume", to: s1c, fx: { space: 40, pay: 30 }, say: "Payments work again after 10 minutes. The new space is already shrinking, faster than any file you can see." }
       s1b:
-        text: "`du` now says 39 GB and `df` says 200 GB. The gap did not move at all."
+        text: "`du` now says 39 GB and `df` says 200 GB. The gap did not close. It grew a little."
         choices:
           - { t: "Search for deleted files that are still open", to: s2, say: "Found: 152 GB in one deleted `access.log`, held by the API process." }
           - { t: "Run a file system check on the volume, since the numbers disagree", to: down, fx: { pay: -40 }, say: "To check it, you must unmount it. Payments stop completely, and the check finds no errors." }
@@ -353,11 +353,11 @@ games:
         text: "You have some hours. The service is up. Do you still look for the cause tonight?"
         choices:
           - { t: "Yes: compare `du` with `df`, and list deleted files that are open", to: s2, say: "152 GB in one deleted `access.log`, and it is growing." }
-          - { t: "No: open a ticket for Monday", to: again, fx: { space: -40, pay: -30 }, say: "The volume is full again on Sunday at 04:00." }
+          - { t: "No: open a ticket for Monday", to: again, fx: { space: -40, pay: -30 }, say: "The volume is full again at 04:00 the next morning." }
       s2:
         text: "The log was deleted, but the process still writes to it. It is process 4121, file descriptor 7. It is also processing live payments."
         choices:
-          - { t: "Empty the file through `/proc/4121/fd/7`", to: s3, fx: { space: 75, pay: 50 }, say: "The file is cut to zero, and 152 GB are free at once. No payment is interrupted." }
+          - { t: "Empty the file through `/proc/4121/fd/7`", to: s3, fx: { space: 75, pay: 50 }, say: "The file is cut to zero, and 152 GB are free at once. No payment is interrupted. You lose old access log lines, which this team can accept." }
           - { t: "Kill the process with `kill -9`, so the kernel frees the file", to: s3k, fx: { space: 75, pay: -20 }, say: "The space is back. 31 payments were in progress, and somebody must now check each one." }
           - { t: "Delete `access.log` again, with `rm -f`", to: s2, fx: { pay: -10 }, say: "There is no such name. You cannot delete it twice. Minutes pass and the disk is still full." }
       s3:

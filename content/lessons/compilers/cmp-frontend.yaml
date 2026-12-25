@@ -3,7 +3,7 @@ track: compilers
 title: Lexing, parsing and syntax trees
 minutes: 35
 hook: |
-  In February 2017 private messages, cookies and passwords from strangers' websites began to appear inside ordinary web pages. Some
+  In February 2017 a Google researcher found private messages, cookies and passwords from strangers' websites inside ordinary web pages. Some
   had already been saved by search engines. The cause was in a parser at Cloudflare. At the end of a buffer it asked
   "am I **exactly** at the end?" when it should have asked "am I at **or past** the end?" One step too far, and it kept
   reading other people's memory.
@@ -93,8 +93,8 @@ sections:
   - h: Two trees, and why tools care
     md: |
       A **concrete syntax tree** keeps everything: brackets, commas, comments, spacing. An **abstract syntax tree** (AST) keeps
-      only meaning. A compiler wants the second. A formatter needs the first, because deleting your comments would be
-      unacceptable.
+      only meaning. A compiler wants the second. A formatter needs the first, or an AST with the comments
+      attached, because deleting your comments would be unacceptable.
 
       Trees power much more than compilers: linters, code search, automatic refactoring, query planners and template engines. Tree-sitter keeps a
       concrete tree up to date as you type, so an editor can colour code that is broken half of the time. Coding
@@ -117,8 +117,8 @@ sections:
       usual trick is **panic mode**: report, skip to a safe token such as `;` or `}`, and continue. Skip too little and
       one typo reports forty errors. Skip too much and you hide real ones.
 
-      There is one more trick. A good parser accepts common *wrong* programs on purpose. It has a rule for `if (x = 5)` or for a missing comma, so
-      it can say what you probably meant. A message such as "unexpected token" only tells you where the parser gave up.
+      There is one more trick. A good parser accepts common *wrong* programs on purpose. Python's grammar has rules for `if x = 5` and for a missing comma, so
+      it can ask whether you meant `==` or forgot a comma. A message such as "unexpected token" only tells you where the parser gave up.
 real:
   name: Cloudbleed, February 2017
   md: |
@@ -145,7 +145,7 @@ cards:
   - { q: "Why can a finite automaton not match nested brackets?", a: "It has a fixed number of states, so it cannot count to any depth. Nesting needs a stack." }
   - { q: "Precedence or associativity: which one decides 8 - 4 - 2?", a: "Associativity. The operators are equal, and `-` groups from the left, so the answer is 2." }
   - { q: "What is left recursion, and how is it fixed?", a: "A rule that begins with itself, so recursive descent never consumes a token. Rewrite it as a loop over terms." }
-  - { q: "AST or concrete syntax tree: which one does a code formatter need?", a: "The concrete tree, because comments and layout must survive." }
+  - { q: "AST or concrete syntax tree: which one does a code formatter need?", a: "The concrete tree, or an AST with comments attached, because comments must survive." }
   - { q: "Why do bound parameters stop SQL injection?", a: "The statement's tree is fixed before the value arrives, so the value cannot add nodes." }
   - { q: "How does a Pratt parser make an operator right-associative?", a: "It parses the right side with a slightly lower minimum power, so an equal operator is taken by the inner call." }
 links:
@@ -164,7 +164,7 @@ games:
       ```python
       def parse(min_bp):
           left = next_token()                 # a name
-          while power(peek()) > min_bp:       # end of input has power 0
+          while power(peek()) > min_bp:       # end of input has power -1
               op = next_token()
               left = (op, left, parse(power(op)))
           return left
@@ -183,7 +183,8 @@ games:
     title: Put the precedence into the grammar
     level: 5
     prompt: |
-      Complete the grammar. It must follow normal mathematics: `-2^2` is `-(2^2)`, `2^3^2` is `2^(3^2)`, and `2^-1` must be accepted.
+      Complete the grammar. It must follow normal mathematics: `-2^2` is `-(2^2)`, `2^3^2` is `2^(3^2)`, `2^-1` and `--2` must be accepted, and
+      in `-2*3` the minus belongs to the `2` alone.
       Every rule name is a possible answer.
     lang: text
     text: |
@@ -194,9 +195,9 @@ games:
       atom   := NUMBER  |  "(" ___4___ ")"
     blanks: [[term], [unary], [unary], [expr]]
     bank: [power, atom, NUMBER]
-    hint: "For the third blank, test `2^-1` and `2^3^2`. Which rule accepts both a minus sign and another `^`?"
+    hint: "For the second blank, test `--2`. For the third blank, test `2^-1` and `2^3^2`. Which rule accepts both a minus sign and another `^`?"
     why: |
-      Loosest at the top, tightest at the bottom. After `^` you need `unary`: it accepts the minus in `2^-1`, and through `power` it accepts another `^`,
+      Loosest at the top, tightest at the bottom. After a minus you need `unary` again: `power` would reject `--2`, and `term` would swallow the `* 3` in `-2*3`. After `^` you need `unary`: it accepts the minus in `2^-1`, and through `power` it accepts another `^`,
       which makes exponent group from the right. `power` in that blank would reject `2^-1`. `atom` would also break `2^3^2`. Brackets go
       back to `expr`, which restarts the ladder.
   - id: python-grouping

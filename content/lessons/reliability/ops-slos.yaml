@@ -76,7 +76,7 @@ sections:
       | 99.999% | 26 seconds | Several regions, and every dependency needs a fallback |
 
       Parts in **series** multiply: two parts at 99.9 give 99.8. Parts in **parallel** multiply their *failures*: two copies at 99 percent give
-      `1 − 0.01 × 0.01 = 99.99` percent, but only if they fail independently. The same bad config on both copies breaks that assumption, which is why real redundancy is always worse than the formula.
+      `1 − 0.01 × 0.01 = 99.99` percent, but only if they fail independently. The same bad config on both copies breaks that assumption, which is why real redundancy is nearly always worse than the formula.
 
       To promise more than a dependency does, you must be able to answer *without* it: a cache, a second vendor, a queue, or a simpler answer.
   - h: A budget is a decision rule
@@ -197,22 +197,22 @@ games:
     title: Write the slower page for a different SLO
     level: 4
     lang: text
-    prompt: "This service has an SLO of **99.5** percent over 30 days. Complete the PromQL rule that pages when 5 percent of the budget is spent in six hours, and only if it is still happening. Work out the factor and the threshold yourself."
+    prompt: "This service has an SLO of **99.5** percent over 30 days. Complete the PromQL rule that pages when 5 percent of the budget is spent in six hours, and only if it is still happening. Work out both numbers yourself."
     text: |
       (
         sum(rate(http_requests_total{code=~"5.."}[6h]))
           / sum(rate(http_requests_total[6h]))
-        > (___1___ * ___2___)
+        > (___1___ * (1 - ___2___))
       )
       ___3___
       (
         sum(rate(http_requests_total{code=~"5.."}[___4___]))
           / sum(rate(http_requests_total[___4___]))
-        > (___1___ * ___2___)
+        > (___1___ * (1 - ___2___))
       )
-    blanks: [["6"], ["0.005"], ["and"], ["30m"]]
-    bank: ["14.4", "0.001", "0.995", "or", "1h", "3d"]
-    why: "The factor is `0.05 × 720 ÷ 6 = 6`. It does not depend on the SLO. The budget does: `1 − 0.995 = 0.005`, so the threshold is 3 percent errors. Copying 0.001 from a 99.9 example would page at 0.6 percent, five times too early. The short window is one twelfth of the long one: 30 minutes. With `or`, a short burst would page alone."
+    blanks: [["6"], ["0.995"], ["and"], ["30m", "30m0s"]]
+    bank: ["14.4", "0.999", "0.005", "or", "1h", "3d"]
+    why: "The factor is `0.05 × 720 ÷ 6 = 6`. It does not depend on the SLO. The budget does: `1 − 0.995 = 0.005`, so the threshold is 3 percent errors. Copying 0.999 from a 99.9 example would page at 0.6 percent, five times too early. The short window is one twelfth of the long one: 30 minutes. With `or`, a short burst would page alone."
   - id: first-page-minute
     type: code
     title: When would the pager have rung?
@@ -272,7 +272,7 @@ games:
       - "Burn rate = (bad ÷ all) ÷ (1 ÷ oneIn). Multiply both sides until no division is left."
       - "Add the counts first and divide once. An average of per-minute error rates gives a quiet minute the same weight as a busy one."
       - "Prefix sums give the total of any window with one subtraction."
-    complexity: "O(n) time and O(n) space. Two running sums would need only O(longW) space."
+    complexity: "O(n) time and O(n) space. Sliding sums that add the new minute and subtract the old one need only O(1) extra space."
     say: |
       "I keep prefix sums of errors and totals, so each window is one subtraction. The condition bad over total at least rate times budget becomes a whole-number comparison, which avoids rounding at the border. I sum counts across the window rather than averaging per-minute rates,
       because a minute with one request must not weigh as much as a minute with a thousand."
@@ -316,7 +316,7 @@ games:
           - { t: "\"Then nobody can offer 99.99 on top of it. Let us set separate targets for the parts that we control.\"", to: s3, fx: { trust: 15, risk: 25 }, say: "The architect agrees. You have used their number, not your opinion." }
           - { t: "\"We will copy your documents to our side, so that we do not depend on it.\"", to: late, fx: { trust: -10, risk: 5 }, say: "Technically sound. It also starts a data-protection review that takes four months." }
       s3:
-        text: "She accepts the split: search at 99.9 during office hours, summaries at 99.5, with search as the fallback. \"What will you measure, and what do we get if you miss it?\""
+        text: "She accepts the split: search at 99.9 during office hours, summaries at 99.5, with search as the fallback. Outages of the bank's own document system are counted separately, on the first page. \"What will you measure, and what do we get if you miss it?\""
         choices:
           - { t: "Measure at the gateway, share the live dashboard, give credits below the SLA, and hold a stricter internal target", to: win, fx: { trust: 20, risk: 20 }, say: "She has a number, a source and a remedy. That is what she needed for her boss." }
           - { t: "\"We will send a monthly report with our uptime.\"", to: vague, fx: { trust: -15, risk: -5 }, say: "\"Counted how, and by whom?\" The question goes to legal." }

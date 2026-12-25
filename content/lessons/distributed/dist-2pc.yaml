@@ -110,12 +110,12 @@ sections:
       at a timestamp **without locks**.
 
       Without such clocks, CockroachDB uses hybrid logical clocks. If a read meets a value whose timestamp is within the maximum clock error, it moves
-      its own timestamp up and may have to retry. Writers do not wait, and readers sometimes do extra work.
+      its own timestamp up and may have to retry. By default, writers do not wait out the clock error, and readers sometimes do extra work.
   - h: When not to use it
     md: |
       First try to need no distributed transaction. Put data that changes together on one shard, for example everything for one tenant.
 
-      You cannot run 2PC with Stripe or an email provider, because they offer no "prepare". For those, use a **saga**: local
+      You cannot run 2PC with Stripe or an email provider, because they offer no "prepare" step that joins your transaction. (Holding funds on a card and capturing them later is a useful saga step, but the hold can expire, so it is not a 2PC promise.) For those, use a **saga**: local
       transactions with undo steps, an outbox so that messages are not lost, and idempotency keys so that retries are safe. The cost is that
       other users can see the state in between. If the client says "nobody may ever see a half-finished transfer", a saga needs an explicit
       *pending* state, or you need a database with real distributed transactions.
@@ -123,8 +123,8 @@ real:
   name: Google Spanner and the ads database
   md: |
     Spanner's 2012 paper describes F1, the system behind Google's ads business. It had run on sharded MySQL, and the last
-    resharding took over two years. The team needed transactions across shards, so they did not choose an eventually
-    consistent store. The paper reports TrueTime uncertainty moving between about 1 and 7 ms, because machines synchronised every 30 seconds and
+    resharding took over two years. The team needed strong transactions, and the paper says this made
+    other NoSQL systems impractical. The paper reports TrueTime uncertainty moving between about 1 and 7 ms, because machines synchronised every 30 seconds and
     allowed for drift between. It also reports that 2PC stayed reasonable up to about 50 participants and slowed noticeably at 100.
 numbers:
   - { n: 1 to 7 ms, what: "TrueTime uncertainty in the 2012 Spanner paper" }
@@ -264,7 +264,7 @@ games:
     title: "Incident: the lock that nobody holds"
     level: 5
     role: On-call engineer at a payments company
-    prompt: "Transfers use two-phase commit across two PostgreSQL databases, `ledger` and `wallet`. At 09:40, payments for some merchants hang."
+    prompt: "Transfers use two-phase commit across two PostgreSQL databases, `ledger` and `wallet`. At 09:40, support tells you that payments for some merchants have been hanging since about 08:50."
     meters:
       - { id: money, label: Ledger correctness, start: 90 }
       - { id: trust, label: Customer trust, start: 70 }
@@ -300,8 +300,8 @@ games:
       s4:
         text: "Payments are flowing. How do you stop it from happening again?"
         choices:
-          - { t: "Keep the decision log on replicated storage, make each new coordinator finish old transactions at start, and alert on any prepare older than 1 minute", to: win, fx: { money: 10, trust: 10 }, say: "You test it by killing the coordinator between the two phases. The next one finishes the work in 6 seconds." }
-          - { t: "Add a cron job that rolls back any prepared transaction older than 10 minutes", to: cron, fx: { money: -50 }, say: "It works quietly for weeks. Then a 12-minute network fault leaves a committed credit without its debit." }
+          - { t: "Replicate the decision log, and make each new coordinator finish old transactions from it at start", to: win, fx: { money: 10, trust: 10 }, say: "You test it by killing the coordinator between the two phases. The next one finishes the work in 6 seconds. You also add an alert for any prepare older than 1 minute." }
+          - { t: "Add a cron job that lists prepared transactions and rolls back any older than 10 minutes", to: cron, fx: { money: -50 }, say: "It works quietly for weeks. Then a 12-minute network fault leaves a committed credit without its debit." }
       win: { text: "You found the lock, **proved** the decision before acting, and gave the coordinator a memory that survives a deploy.", end: win }
       lucky: { text: "The books balance, but by luck. A missing entry in `wallet` means \"finished\", and finished can be commit or abort. Next time, check the log or the data.", end: partial }
       patched: { text: "The merchants can work again, but the ledger now needs days of manual correction.", end: partial }

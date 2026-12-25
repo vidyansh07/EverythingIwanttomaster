@@ -56,12 +56,15 @@ sections:
       |---|---|---|---|
       | Direction | Client asks | Server to client | Both ways |
       | Protocol | Plain HTTP | Plain HTTP, `text/event-stream` | HTTP upgrade (`101`), then its own frames |
-      | Reconnect | Every poll is one | Built in, sends `Last-Event-ID` | You write it |
+      | Reconnect | Every poll is one | Built into `EventSource`, sends `Last-Event-ID` | You write it |
       | Payload | Anything | UTF-8 text | Text or binary |
       | Good for | A job status every 10 s | Token streams, notifications, progress | Cursors, games, shared editing |
 
       **Server-Sent Events (SSE)** is one HTTP response that never ends. Uploads still go through ordinary POST requests, so
-      your auth, rate limits and logs keep working. This is why most LLM APIs stream tokens with it.
+      your auth, rate limits and logs keep working. Most LLM APIs stream tokens in this format.
+
+      The built-in reconnect belongs to the browser's `EventSource` object, which can send only GET requests. LLM APIs usually need a POST, so
+      clients read the stream with `fetch`. Then you must write the reconnect yourself, just as with a WebSocket.
 
       Choose a **WebSocket** when the client also sends small messages often. You then own things that HTTP gave you for free:
       reconnecting, heartbeats, authentication after the first handshake, and matching replies to requests.
@@ -83,8 +86,8 @@ sections:
       Delivery is now **at least once**, and the client makes it effectively once by ignoring any `seq` it has already applied. If it
       receives 1191 after 1189, it knows there is a gap and asks again. Without numbers, a gap is invisible.
 
-      A dead connection also hides. A sleeping laptop sends no close packet, so TCP may take many minutes to notice. Send a ping
-      every 20 to 30 seconds. This also stops load balancers from closing idle connections.
+      A dead connection also hides. A sleeping laptop sends no close packet. TCP may take many minutes to notice, and on a silent connection it may never
+      notice. Send a ping every 20 to 30 seconds, and close the connection if no answer comes. This also stops load balancers from closing idle connections.
     reveal:
       q: Redis Pub/Sub carries events between gateways. Why is it not enough on its own for resume?
       a: |
@@ -134,8 +137,8 @@ numbers:
   - { n: n × (n − 1), what: "messages when each of n people sends one update to all the others" }
   - { n: 20 to 30 s, what: "a common heartbeat interval, below typical 60 s idle timeouts" }
 say: |
-  "First I ask who needs to talk. If only the server pushes, like token streaming, I use SSE, because it is plain HTTP and it
-  reconnects by itself. If clients also send often, I use WebSockets. In both cases I treat the connection as disposable. Each change
+  "First I ask who needs to talk. If only the server pushes, like progress or token streaming, I use SSE, because it is plain HTTP, and
+  the browser's `EventSource` reconnects by itself. If clients also send often, I use WebSockets. In both cases I treat the connection as disposable. Each change
   gets a sequence number in a durable log, and a returning client sends the last number it applied. Each connection gets a bounded queue,
   so one slow phone cannot use all the memory. For merging, I look at the data. Independent fields can use last writer wins per
   property with a server ordering the writes, which is close to what Figma describes. Shared text needs OT or a CRDT. And I
@@ -146,8 +149,8 @@ traps:
   - "Loading history first and subscribing second. The gap between them loses messages under load."
   - "Reconnecting after a fixed three seconds, which turns one deploy into a synchronised wave of clients."
 cards:
-  - { q: "When is SSE a better choice than a WebSocket?", a: "When data flows mostly from server to client: tokens, progress, notifications. It is plain HTTP with built-in reconnect." }
-  - { q: "How does an SSE client resume?", a: "The browser reconnects and sends the last event id in the `Last-Event-ID` header. The server must still store and replay the events." }
+  - { q: "When is SSE a better choice than a WebSocket?", a: "When data flows mostly from server to client: tokens, progress, notifications. It is plain HTTP, and `EventSource` reconnects by itself." }
+  - { q: "How does an SSE client resume?", a: "`EventSource` reconnects and sends the last event id in the `Last-Event-ID` header. The server must still store and replay the events." }
   - { q: "How do you join a live stream without a gap?", a: "Subscribe and buffer, load the snapshot at sequence S, then replay buffered events greater than S." }
   - { q: "A client's send queue is full. What do you do?", a: "For replaceable state, keep the newest value. For events that must not be lost, disconnect and let it resume." }
   - { q: "Why does Figma's client ignore some incoming values?", a: "Its own unacknowledged change to that property will be ordered later, so showing the older value would flicker." }
@@ -174,7 +177,7 @@ games:
     why: |
       Subscribing must come before reading. If the read comes first, a change made between the two is in neither. Subscribing first creates an
       overlap instead of a gap, and the sequence number S removes the duplicates. **Prefer overlap to a gap: you can delete a
-      duplicate, but you cannot detect something that you never received.**
+      duplicate, but a change that nobody buffered must be fetched again, if you notice the gap at all.**
     hint: "Which is easier to repair: receiving a change twice, or not receiving it?"
   - id: figma-trace
     type: trace
@@ -286,7 +289,8 @@ games:
       - `["del", id]` deletes a character. It is hidden, but text typed after it stays.
 
       Read depth first: a character, then everything typed after it. When several characters share a parent, the **higher counter
-      comes first**. If counters are equal, the higher site letter comes first. Hide any character whose parent has not arrived yet.
+      comes first**. If counters are equal, the higher site letter comes first. Hide a character if its parent,
+      or any earlier ancestor, has not arrived yet.
     starter: |
       function readText(ops) {
         // ops: [["ins", [1, "A"], null, "h"], ["del", [1, "A"]], ...]
@@ -395,8 +399,8 @@ games:
       c:
         text: "You know the cause: their inspection proxy waits for the complete response before it scans. What do you propose to the CIO?"
         choices:
-          - { t: "\"One exact change: allow streaming for this hostname and content type. Here is the test. Until then we send the answer in short parts, by polling.\"", to: win, fx: { trust: 30 }, say: "Security has a narrow request and a test to repeat. Users see progress today." }
-          - { t: "\"Your proxy is the problem. We will wait for you to fix it.\"", to: late, fx: { trust: -25 }, say: "Correct, and unhelpful. Users still have a frozen screen." }
+          - { t: "Request one exception, for this hostname and streaming only, with your test attached. Send answers by short polls until then", to: win, fx: { trust: 30 }, say: "Security has a narrow request and a test to repeat. Users see progress today." }
+          - { t: "Show that their proxy holds the response, share all the evidence, and wait for their team to plan a fix", to: late, fx: { trust: -25 }, say: "Correct, and unhelpful. Users still have a frozen screen." }
       win: { text: "Short polled responses are complete, so the proxy releases each one. Two weeks later the exception is approved and streaming returns. You also add the one-line-a-second test to your onboarding checklist.", end: win }
       late: { text: "The product works in the end, but the pilot lost weeks. The ten-minute test would have shown the cause on day one.", end: partial }
       lost: { text: "The security team marks you as a risk. The pilot is paused.", end: fail }

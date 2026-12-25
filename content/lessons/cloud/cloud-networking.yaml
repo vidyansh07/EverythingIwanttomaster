@@ -87,7 +87,7 @@ sections:
     md: |
       NAT tells connections apart by source port, so each NAT address has a limit **per destination** (address, port and protocol):
 
-      - AWS NAT gateway: 55,000 simultaneous connections per address to one destination, with up to 8 addresses.
+      - AWS NAT gateway: 55,000 simultaneous connections per address to one destination. A zonal gateway takes up to 8 addresses.
       - Azure NAT Gateway: 64,512 ports per address, up to 16 addresses, shared on demand by the subnet.
       - Google Cloud NAT: 64,512 ports per address, but by default **only 64 per VM** unless you raise it or turn on dynamic allocation.
 
@@ -95,6 +95,7 @@ sections:
       HTTP/2), and only then to add addresses. Idle connections also expire: the AWS NAT gateway drops them after 350 seconds, so send TCP keepalives sooner than that.
 
       A classic AWS NAT gateway lives in **one zone**. If three zones share one, losing that zone cuts all of them off, and the other two pay cross-zone transfer in normal times.
+      Since November 2025 AWS also offers a *regional* NAT gateway, which spreads over zones by itself.
       In US East the list price is $0.045 an hour plus **$0.045 per GB** processed, on top of normal transfer.
       Azure is ending the old habit of relying on a hidden exit: with API versions released after 31 March 2026, new virtual networks get private subnets by default, so you must choose an outbound method.
   - h: Private paths, and the DNS that makes them real
@@ -112,7 +113,7 @@ sections:
       Peering joins *networks*. A private endpoint exposes *one service*, in one direction, and works even with overlapping ranges.
       That is why it is the usual answer for selling an API to an enterprise.
 
-      Half of all private endpoint tickets are DNS. The app still calls `mybucket.blob.core.windows.net`. That name must resolve to the private address inside
+      When a private endpoint "does not work", check DNS first. The app still calls `mybucket.blob.core.windows.net`. That name must resolve to the private address inside
       the network, through a private zone linked to it. If it resolves to a public address, you built the road and nobody is using it. On Azure, also disable the public endpoint, because creating a private one does not close it.
 real:
   name: Slack, 4 January 2021
@@ -232,7 +233,7 @@ games:
     steps:
       - "Open connections = arrival rate × duration: `9,000 × 24 = 216,000`."
       - "With 25 percent extra: `270,000`."
-      - "`270,000 ÷ 55,000 = 4.9`, so 5 addresses. The default is one, and the maximum per gateway is 8."
+      - "`270,000 ÷ 55,000 = 4.9`, so 5 addresses. The default is one, and the maximum for a zonal gateway is 8."
     why: "One address would fail at about 2,300 calls a second, with CPU and memory looking healthy. The better fix is HTTP/2: with 100 streams per connection, 216,000 calls need about 2,160 connections, and one address is plenty."
     hint: "Little's law: things in progress = arrival rate × time each one takes."
   - id: free-block
@@ -318,13 +319,13 @@ games:
     title: Both networks are 10.0.0.0/16
     level: 5
     prompt: |
-      A bank must call **one** HTTPS API in your AWS account. Both VPCs use `10.0.0.0/16`, and neither side will renumber. The bank forbids traffic over the internet, and
+      A bank must call **one** HTTPS API in your AWS account. Both VPCs use `10.0.0.0/16`, and neither side will renumber. The bank forbids any use of public addresses, even with an allow list, and
       its security team will not accept any path that lets your network open connections into theirs. What do you propose?
     options:
       - { t: "Publish the API as an endpoint service, and the bank creates an interface endpoint for it", ok: true, why: "PrivateLink gives the bank a local address for one service. Connections start only on their side, and overlapping ranges do not matter." }
       - { t: "Peer the two VPCs and limit the traffic with security groups on both sides", why: "Peering is refused when the ranges overlap. It would also join whole networks, which is more than they accept." }
       - { t: "Attach both VPCs to a Transit Gateway with separate route tables", why: "Neither side can route to `10.0.0.0/16` elsewhere, because its own local route wins. It also creates a two-way path." }
-      - { t: "Expose the API publicly and allow only the bank's NAT addresses", why: "Common and simple, but the traffic uses public addressing, which the bank ruled out." }
+      - { t: "Expose the API publicly and allow only the bank's NAT addresses", why: "Common and simple, but it needs a public address, and the bank ruled that out." }
       - { t: "Build a site-to-site VPN between the two networks", why: "It encrypts the traffic but does not solve the overlap without extra NAT, and it opens a network path in both directions." }
     why: "Peering connects networks, and an endpoint connects a consumer to a service. On Google Cloud the same answer is Private Service Connect, and on Azure it is a Private Link service with a private endpoint in the bank's VNet."
     hint: "Do they need your network, or one port on it?"

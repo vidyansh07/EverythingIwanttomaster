@@ -72,7 +72,7 @@ sections:
         Forward mode gives the effect of **one** input on all outputs in one sweep. With a million weights you need a million sweeps. Backward mode gives the effect of **all** inputs on one output in one sweep. Training has one output, the loss, so backward wins by a factor of about a million.
   - h: What the backward pass costs
     md: |
-      Time: roughly 2 to 3 times the forward pass, for all gradients together. Memory: `dW = Hᵀ·dZ` needs `H`, so the activations of every layer must stay in memory until the backward pass reaches them. Inference can discard them at once. This is why a model that
+      Time: the backward pass takes roughly 2 times as long as the forward pass, for all gradients together. A full training step is about 3 forward passes. Memory: `dW = Hᵀ·dZ` needs `H`, so the activations of every layer must stay in memory until the backward pass reaches them. Inference can discard them at once. This is why a model that
       *runs* on your GPU may not *train* on it.
 
       **Gradient checkpointing** keeps only some activations and recomputes the others. It trades about one extra forward pass for a large cut in memory. Smaller batches with **gradient accumulation** are the other common answer: run several small batches, let the gradients add up, then step once.
@@ -107,7 +107,7 @@ numbers:
   - { n: "0.25", what: "largest possible slope of the sigmoid" }
   - { n: "ln(10) = 2.303", what: "expected first loss with 10 balanced classes" }
   - { n: "2 / inputs", what: "weight variance in He initialisation for ReLU" }
-  - { n: "2-3×", what: "rough time of the backward pass compared with the forward pass" }
+  - { n: "about 3×", what: "rough time of forward plus backward, compared with the forward pass alone" }
 say: |
   "Backpropagation is the chain rule, applied from the loss backwards. In the forward pass I save each activation. In the backward pass each operation multiplies the incoming signal by its local slope, and when a value was used twice I add the signals. One sweep gives the gradient for every weight, because there is a
   single scalar loss. The price is memory for the activations. Deep networks are hard because the signal is a product over layers, so it can vanish or explode. Good initialisation, normalisation and residual connections keep it near one. When training is stuck, I check that the first loss is ln K, then I try to overfit ten examples."
@@ -292,7 +292,7 @@ games:
           dZ1 = dH * (___4___)
           dW1 = ___5___ @ dZ1
           return dW1, dW2
-    blanks: [["P - Y"], ["H.T"], ["W2.T"], ["Z1 > 0"], ["X.T"]]
+    blanks: [["P - Y"], ["H.T"], ["W2.T"], ["Z1 > 0", "H > 0"], ["X.T"]]
     bank: ["Y - P", "P * (1 - P)", "H", "W2", "Z1", "X"]
     why: |
       Check it with shapes. `dZ2` is (n, k), and `dW2` must be (m, k), so only `H.T @ dZ2` fits. `dH` must be (n, m), so you need `W2.T`. ReLU gives a mask of zeros and ones, not the values. `Y − P` would send the weights uphill.

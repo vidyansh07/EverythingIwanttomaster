@@ -105,11 +105,11 @@ real:
   name: "Facebook measured its own inconsistency"
   md: |
     Facebook's social graph store, TAO, is eventually consistent across regions. In 2015 a team from Facebook and the University of Southern California asked how often users could really notice. They logged a sample of reads and writes, and checked them against stricter models.
-    About **0.0004 percent** of the checked reads would have returned a different result in a linearizable system. That sounds like proof that strong consistency is not needed.
-    The authors warn against that reading. Teams with sensitive data already avoided TAO's eventual reads, so the risky cases were not in the sample. A low number of anomalies says how often, not how expensive.
+    About **0.0004 percent** of reads to vertices (the objects in the graph, such as a user or a post) would have returned a different result in a linearizable system. That sounds like proof that strong consistency is not needed.
+    Be careful with that conclusion. The study could only measure data that was already kept in an eventually consistent store. A feature that cannot live with stale reads may never have been put there. And a low number of anomalies says how often, not how expensive.
 numbers:
   - { n: "~10 ms per 1,000 km", what: "minimum round trip in fibre. Real routes are longer" }
-  - { n: "0.0004%", what: "TAO reads that a linearizable system would have answered differently (SOSP 2015)" }
+  - { n: "0.0004%", what: "TAO reads to vertices that a linearizable system would have answered differently (SOSP 2015)" }
   - { n: "1 ÷ lock hold time", what: "highest write rate for one strongly consistent hot record" }
 say: |
   "CAP is narrow. While the network is cut, a node that cannot reach the majority must refuse or risk a wrong answer. Outside a cut, PACELC is the choice that I make daily: a strongly consistent write across regions costs a round trip, perhaps 70 milliseconds.
@@ -131,7 +131,7 @@ cards:
   - { q: "Which anomaly survives even if all reads are linearizable?", a: "Write skew: two transactions read fresh data and change different objects under one shared rule." }
 links:
   - { t: "Jepsen: Consistency models", u: "https://jepsen.io/consistency" }
-  - { t: "Existential Consistency (Facebook, SOSP 2015)", u: "https://sns.cs.princeton.edu/assets/papers/2015-sosp-lu.pdf" }
+  - { t: "Existential Consistency (Facebook, SOSP 2015)", u: "https://www.cs.princeton.edu/~wlloyd/papers/existential-sosp15.pdf" }
   - { t: "Kleppmann: Please stop calling databases CP or AP", u: "https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html" }
 games:
   - id: legal-reads
@@ -182,7 +182,7 @@ games:
     prompt: "Match each complaint to the **weakest** guarantee that would have prevented it."
     pairs:
       - { l: "I posted a comment and refreshed. My comment was gone. A minute later it was back.", r: Read-your-writes }
-      - { l: "I only read. The thread showed 5 comments, and after a refresh it showed 4.", r: Monotonic reads }
+      - { l: "I only read. The thread showed 5 comments, and after a refresh it showed 4. Nobody had deleted one.", r: Monotonic reads }
       - { l: "I corrected my draft twice. One replica applied the second correction first, and kept the first.", r: Monotonic writes }
       - { l: "A third person saw the answer \"Yes, sell it\", but not the question that it replied to.", r: Causal consistency }
       - { l: "Bob told me by phone that the save was confirmed. I then opened the page and saw the old price.", r: Linearizability }
@@ -199,7 +199,7 @@ games:
       A three-node etcd cluster loses the link between node C and the other two. Clients can still reach all three nodes. The cut lasts ten minutes. Which statements are true? **Select all that apply.**
     options:
       - { t: "A and B can go on accepting writes for all ten minutes", ok: true, why: "Two of three is a majority. If C was the leader, there is a short pause for an election first." }
-      - { t: "A client that asks node C for a default read gets no answer", ok: true, why: "Reads are linearizable by default. C must confirm with a majority and cannot, so the read fails or times out." }
+      - { t: "A client that asks node C for a default read gets an error or a timeout, not a value", ok: true, why: "Reads are linearizable by default. C must confirm with a majority and cannot, so it cannot safely return anything." }
       - { t: "A client that asks node C for a `serializable` read can get old data", ok: true, why: "That option reads C's local copy without asking anyone. It is fast, and may be ten minutes old." }
       - { t: "If C was the leader when the link broke, it can still answer default reads from its own memory", why: "This is the tempting one. C may believe that it leads, but it must confirm with a majority for the read. That check exists because an old leader cannot know that it was replaced." }
       - { t: "Node C stores new writes locally and merges them when the link returns", why: "Raft has no merge. A write without a majority is never confirmed. That is what protects the data." }
@@ -316,7 +316,7 @@ games:
     needs:
       - "A balance never goes below zero, even with two purchases at once in two regions"
       - "If any one region is lost, no confirmed purchase is lost, and purchases continue"
-      - "A profile read takes under 20 ms in each region"
+      - "A profile read takes under 20 ms in each region, except perhaps for a customer who has just saved a change"
       - "After a customer saves the profile, that customer sees the change"
     parts:
       - { id: ledger3, name: "Balance: majority of 3 regions", cost: 5, note: "Each commit waits for 2 of 3" }

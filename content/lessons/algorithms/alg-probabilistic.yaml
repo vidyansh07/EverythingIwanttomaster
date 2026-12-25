@@ -32,13 +32,13 @@ diagram:
     - { id: user, label: Viewer, x: 0, y: 1, kind: actor }
     - { id: edge, label: Edge server, x: 1, y: 1, kind: service }
     - { id: disk, label: Disk cache, x: 2, y: 0, kind: store }
-    - { id: bloom, label: Bloom filter, sub: seen in last 2 days?, x: 2, y: 2, kind: compute }
+    - { id: bloom, label: Bloom filter, sub: "seen in last 2 days?", x: 2, y: 2, kind: compute }
     - { id: origin, label: Origin, x: 3, y: 1, kind: external }
   edges:
     - { from: user, to: edge }
     - { from: edge, to: disk, label: 1. look up }
     - { from: edge, to: origin, label: 2. fetch on a miss }
-    - { from: edge, to: bloom, label: 3. seen before? }
+    - { from: edge, to: bloom, label: "3. seen before?" }
     - { from: bloom, to: disk, label: 4. only if yes, dashed: true }
   steps:
     - { focus: [user, edge, disk], say: "A request arrives. If the object is on disk, it is served and we are done." }
@@ -109,7 +109,7 @@ real:
     Akamai found that about three quarters of the web objects it served were requested only once within two days. Writing them to disk was pure waste. In *Algorithmic
     Nuggets in Content Delivery* (2015), Bruce Maggs and Ramesh Sitaraman describe the fix in the diagram above: cache on the **second** request, and use Bloom filters to remember the
     first. Two filters take turns, so old entries can be forgotten, since a single filter cannot delete. In their experiment on 47 production
-    servers, the hit rate rose from about 74% to 83%, and disk writes fell by roughly 44%.
+    servers, the byte hit rate rose from about 74% to 83%, and disk writes fell by roughly 44%.
 numbers:
   - { n: 9.6 bits, what: Bloom filter space per key for 1% false positives }
   - { n: +4.8 bits, what: extra bits per key for each further factor of ten }
@@ -158,16 +158,16 @@ games:
     type: sort
     title: What survives a merge?
     level: 4
-    prompt: "Two servers each kept only what is described. You want the correct answer for their combined traffic, with the same accuracy as one server that saw everything. Can you get it?"
-    buckets: [Combine cell by cell, Only with extra information, Impossible from what was kept]
+    prompt: "Two servers each kept only what is described. You want the correct answer for their combined traffic, with the same accuracy as one server that saw everything. Can you get it from what was kept, or only if you also learn how many requests each server handled, or not even then?"
+    buckets: [Combine cell by cell, Possible with request counts, Impossible even with counts]
     items:
       - { t: "HyperLogLogs with the same register count and hash. Wanted: distinct users", b: 0, why: "Take the larger value in each register." }
       - { t: "Count-Min sketches of the same shape and hashes. Wanted: how often each key appears", b: 0, why: "Add each pair of counters." }
       - { t: "Bloom filters of the same size and hashes. Wanted: was this key seen anywhere?", b: 0, why: "OR the bits. It is the filter you would have built from all the keys." }
-      - { t: "Random samples of 1,000 requests each, and nothing else. Wanted: a fair sample of 1,000", b: 1, why: "You need the two stream lengths. With them, draw from each sample in proportion." }
+      - { t: "Random samples of 1,000 requests each, and nothing else. Wanted: a fair sample of 1,000", b: 1, why: "You need the two stream lengths. With them you know how many to draw from each sample." }
       - { t: "The average response time of each server. Wanted: the overall average", b: 1, why: "You need the number of requests on each server to weight them." }
       - { t: "The p99 response time of each server and its request count. Wanted: the overall p99", b: 2, why: "Two percentiles and two counts do not tell you the shape between them. Merge histograms or quantile sketches instead." }
-      - { t: "Only the final number of unique users on each server. The ids and events are deleted. Wanted: unique users overall", b: 2, why: "Anything from the larger number to the sum is possible. You would have to go back to the ids that were thrown away." }
+      - { t: "Only the final number of unique users on each server. The ids and events are deleted. Wanted: unique users overall", b: 2, why: "Anything from the larger number to the sum is possible, and request counts do not narrow it to one answer. You would have to go back to the ids that were thrown away." }
       - { t: "Each server's own top 10 search terms, with counts. Wanted: the exact overall top 10", b: 2, why: "A term at place 11 on both servers may be first overall. It was thrown away." }
     why: "Ask: if one more event arrived, could I update the summary, and is the order of merging irrelevant? Those summaries combine. A final answer, such as a percentile or a distinct count, usually does not."
   - id: hll-across-shards
@@ -303,7 +303,7 @@ games:
         choices:
           - { t: "\"That number is meaningless, and I can tell you why. The totals per campaign are fine. The overlaps are not. Please do not use any of them until we finish this call.\"", to: s2, fx: { trust: 15 }, say: "You separate what is safe from what is not, in three sentences. She stops asking about the rest." }
           - { t: "\"It is a rounding problem. We will show zero when the value is negative.\"", to: s1b, fx: { trust: -20 }, say: "She opens another pair: overlap 212,000. \"And is this one a rounding problem too?\"" }
-          - { t: "\"The sketch has a 0.8 percent error, which is in our documentation.\"", to: s1b, fx: { trust: -15 }, say: "\"0.8 percent of 100,000 is 800 people. You are off by more than 100,000.\" She is right to object." }
+          - { t: "\"The sketch has a 0.8 percent error, which is in our documentation.\"", to: s1b, fx: { trust: -15 }, say: "\"0.8 percent of what? No audience is 0.8 percent away from minus 41,000 people.\" She is right to object." }
       s1b:
         text: "Nobody believes the page now. You have one chance to explain where the error comes from."
         choices:

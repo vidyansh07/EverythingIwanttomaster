@@ -97,8 +97,10 @@ sections:
       | `tool_use` | It wants tools | Run them, continue |
       | `max_tokens` | The output was **cut off** | Raise the limit or continue. Never return it as an answer |
       | `pause_turn` | A tool on the provider's side paused | Send the content back and continue |
-      | `refusal` | The model declined | Stop and report |
-      | `model_context_window_exceeded` | No room left | Compact the history or start fresh |
+      | `refusal` | The request was declined | Stop and report, or try a fallback model |
+      | `model_context_window_exceeded` | No room left, so the reply is cut off | Treat it as truncated. Compact the history or start fresh |
+
+      Providers add new values over time, so any value you do not know must stop the loop loudly.
 
       On top of these, your code needs its own limits: requests, tokens, money and wall-clock time. Add a check for **no progress**:
       the same call with the same arguments three times in a row is a loop, not persistence.
@@ -140,7 +142,7 @@ real:
 numbers:
   - { n: "turns²", what: how total input tokens grow when the history is sent again on every request }
   - { n: "1 : 1", what: "tool calls to tool results in the next message, including failures" }
-  - { n: "0.1×", what: "price of a cache read against normal input on Anthropic's API (cache writes cost 1.25× with the 5-minute option)" }
+  - { n: "0.1×", what: "standard price of a cache read against normal input on Anthropic's API. Some newer models charge even less (December 2026). Cache writes cost 1.25× with the 5-minute option" }
 say: |
   "An agent is a loop around a stateless model call. I keep a message list. I send all of it with the tool schemas, and the model
   either answers or asks for tools. My code runs the tools, because permissions live there, and appends one result for every call,
@@ -205,14 +207,14 @@ games:
     level: 5
     prompt: |
       An agent makes **40** requests. The first holds 6,000 input tokens, and each turn adds 1,500 tokens to the history.
-      Caching works perfectly: at each request, everything sent in the previous request is a cache read at 0.1× the normal price,
-      and the new tokens are a cache write at 1.25×. The first request is all cache write.
+      Caching works perfectly: at each request, everything sent in the previous request is a cache read. Use 0.1× the normal price for reads
+      and 1.25× for the new tokens, which are cache writes. The first request is all cache write.
 
       What is the total input cost, expressed as **normal-price tokens**?
     calc: "6000*1.25 + 0.1*(39*6000 + 1500*(38*39/2)) + 39*1500*1.25"
     answer: 215175
     unit: normal-price tokens
-    within: 1.25
+    within: 1.05
     steps:
       - "Without a cache: `40 × 6,000 + 1,500 × (0 + 1 + ... + 39) = 240,000 + 1,170,000 = 1,410,000`."
       - "First request, all written: `6,000 × 1.25 = 7,500`."
@@ -224,8 +226,8 @@ games:
   - id: walk-the-history
     type: trace
     title: Be the message list
-    level: 4
-    prompt: "Follow the history exactly. Most candidates get the count wrong at the parallel step."
+    level: 3
+    prompt: "Follow the history exactly. Take care at the parallel step."
     setup: |
       The user asks: *"Check the weather in Oslo and Lima, then book a flight to the warmer one."*
 
@@ -335,7 +337,7 @@ games:
     type: sort
     title: Model or harness?
     level: 3
-    prompt: "For each responsibility, decide who must own it in a production agent."
+    prompt: "You run your own loop on Anthropic's Messages API. For each responsibility, decide who must own it in production."
     buckets: [The model decides, The harness enforces, The provider's API does it]
     items:
       - { t: "Which file to open after reading a stack trace", b: 0, why: "This is the judgement you are paying the model for." }

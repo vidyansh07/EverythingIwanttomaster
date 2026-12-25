@@ -127,7 +127,7 @@ traps:
   - "Using `if` where KMP needs `while`. One fall may not be enough, and the state is then wrong."
   - "Setting `k` to 0 after a full match. Overlapping matches are lost."
   - "Reporting a rolling hash match without comparing the text."
-  - "Computing `B^m` in place of `B^(m−1)` for the letter that leaves the window."
+  - "Using `B^m` for the letter that leaves the window when you subtract it **before** you multiply by `B`. Its weight is then `B^(m−1)`."
   - "In Aho-Corasick, reporting only the word at the current node. Shorter words that end here are found through the failure links."
 cards:
   - { q: "What does fail[i] mean in KMP?", a: "The length of the longest proper prefix of the pattern that is also a suffix of pattern[0..i]." }
@@ -144,7 +144,7 @@ games:
   - id: pick-the-matcher
     type: match
     title: Give each job its structure
-    level: 4
+    level: 3
     prompt: "Each job has one best answer. Two structures are left over."
     pairs:
       - { l: "For each packet, choose the most specific of 900,000 address prefixes", r: Radix tree }
@@ -152,7 +152,7 @@ games:
       - { l: "Detect one stop phrase in a stream that may cut it anywhere, without storing old text", r: KMP failure table }
       - { l: "Find old 4 KB blocks of a file at any byte position in its new version", r: Rolling hash with a check of each candidate }
       - { l: "Answer many substring searches that arrive later, against one fixed 1 GB text", r: Suffix array }
-      - { l: "For every position of a string, get the length of the match with the string's own beginning", r: Z-function }
+      - { l: "For every start position in a string, get how many letters from there on equal the string's own beginning", r: Z-function }
     decoys: [Bloom filter, Hash map of whole keys]
     why: "Ask what is fixed and what arrives later. If the patterns are fixed, build an automaton from the patterns. If the text is fixed, build an index from the text. A Bloom filter can say that an exact block is probably known, but it cannot give its position. A hash map of whole keys answers \"is this exact string stored?\", but a packet's address is not itself a stored prefix, and a message is not itself a stored phrase."
     hint: "Which side is known in advance: the patterns or the text?"
@@ -431,7 +431,7 @@ games:
       - "Slide a window over the new text. Remove the first character with weight `BASE^(size − 1)`, multiply by `BASE`, and add the next character."
       - "A hash match is only a candidate. Compare the text before you trust it."
       - "After a copied block you jump by `size`. The window shares nothing with the last one, so compute its hash from scratch. This happens at most once per `size` characters, so it stays linear."
-    complexity: "O(old + new) expected time when blocks are mostly different, O(old / size) extra space"
+    complexity: "O(old + new) expected time, because false hash matches are rare; O(old / size) extra space"
     say: |
       "This is the core of rsync. I index the old blocks by a rolling hash and slide a window over every position of the new text. Moving the window costs constant time. When the hash is known I compare the real text, because equal hashes do not prove equality.
       After a match I jump a whole block. Text that moved is found at any position, so one inserted character costs one literal, not the whole file. In the real protocol the two sides cannot compare text directly, so a strong checksum takes that role."

@@ -1,0 +1,997 @@
+kind: incident
+items:
+  - id: kafka-poison-spiral
+    type: sim
+    title: "Kafka: the invoices have stopped"
+    level: 5
+    role: On-call engineer for the billing pipeline
+    prompt: |
+      A marketplace writes every order to a Kafka topic called `orders` with 12 partitions. Your consumer group,
+      `billing-writer`, turns them into invoices. Invoices have stopped. **Consumer lag** is the number of records
+      written to the topic but not yet processed.
+    hint: "Look at what the crashed consumers have in common, not at how many crashed."
+    meters:
+      - { id: flow, label: Invoice flow, start: 15 }
+      - { id: data, label: Data safety, start: 90 }
+      - { id: trust, label: Finance team's trust, start: 70 }
+    start: k1
+    nodes:
+      k1:
+        text: |
+          14:20. Total lag was flat near 2,000 all week. At 14:02 it turned upward and now stands at 1.3 million.
+          The restart count for the 12 consumer pods climbed from 0 to 57 in the same period. Brokers show normal CPU and disk.
+          What do you do first?
+        choices:
+          - { t: "Describe the consumer group and read the last log lines of several crashed pods", to: k2, fx: { trust: 5 }, say: "It takes 40 seconds. Two pieces of evidence arrive together: lag per partition, and what each pod did just before it died." }
+          - { t: "Scale the group from 12 pods to 36 so it can work through the lag faster", to: k1b, fx: { flow: -5, trust: -15 }, say: "A partition is read by at most one consumer in a group. With 12 partitions, 24 of the 36 pods sit idle. Each arrival also triggers another rebalance." }
+          - { t: "Do a clean restart of all 12 pods, because they are clearly in a bad state", to: k1b, fx: { flow: -5, trust: -10 }, say: "The pods come back, take their partitions, and start to die again within a minute. The bad state is not in the pods." }
+      k1b:
+        text: |
+          Several minutes are gone and lag is 1.8 million. The pod log is now full of `Attempt to heartbeat failed since group is rebalancing`.
+          Your teammate says: "Whatever we start seems to die."
+        choices:
+          - { t: "Stop changing the group. Compare what the crashed pods were doing before they died", to: k2, fx: { trust: 5 }, say: "Good. Your teammate's sentence is a clue: new pods, old pods, same death. So look at their input." }
+          - { t: "Raise the memory limit on the pods, since crash loops are usually memory", to: k2, fx: { trust: -10 }, say: "The pods die again with exit code 1. A memory kill would show `OOMKilled` and 137. That guess cost six minutes, but it does send you to the logs." }
+      k2:
+        text: |
+          ```
+          billing-writer  orders  7   CURRENT 48211907   LOG-END 48374307   LAG 162400
+          billing-writer  orders  3   CURRENT 47990112   LOG-END 48093870   LAG 103758
+          (other partitions: lag 100K-107K each, moving forward in short bursts)
+
+          pod-04 14:03:11 assigned [orders-7]            14:03:12 ValueError: invalid literal for int() with base 10: '1,299.00'
+          pod-09 14:03:40 assigned [orders-7, orders-8]  14:03:41 ValueError: invalid literal for int() with base 10: '1,299.00'
+          pod-01 14:04:15 assigned [orders-1, orders-7]  14:04:16 ValueError: invalid literal for int() with base 10: '1,299.00'
+          ```
+          What is the best explanation?
+        choices:
+          - { t: "One record at partition 7 crashes its owner, and each crash rebalances the whole group", to: k3, fx: { trust: 10 }, say: "Yes. Partition 7 never moves past offset 48211907. Its next owner reads the same record and dies. The other partitions suffer because every death pauses the group." }
+          - { t: "Partition 7 is a hot partition: it gets more orders than one consumer can process", to: k2b, fx: { trust: -5 }, say: "A hot partition moves forward too slowly. This one does not move at all, and its owners crash instead of falling behind." }
+          - { t: "Processing takes longer than `max.poll.interval.ms`, so the group ejects the pods", to: k2b, fx: { trust: -5 }, say: "That would log a poll timeout on a live process. These processes exit with an exception one second after assignment." }
+      k2b:
+        text: |
+          You compare the committed offset of partition 7 over five minutes: `48211907`, `48211907`, `48211907`.
+          In the same time partition 3 moved by 9,000. What now?
+        choices:
+          - { t: "Read that single record with a console consumer, without joining the group", to: k3, fx: { trust: 5 }, say: "`--partition 7 --offset 48211907 --max-messages 1` prints it. The total is `\"1,299.00\"`, a string with a comma. Every owner of partition 7 fails on it." }
+          - { t: "Raise `max.poll.interval.ms` to 30 minutes and watch whether the offset moves", to: k3b, fx: { flow: -5, trust: -15 }, say: "The offset does not move. The config change needed a rolling restart, which cost more rebalances." }
+      k3:
+        text: |
+          One bad record is blocking everything. A code fix takes 25 minutes to build and deploy. Finance closes the day's books at 17:00.
+          How do you get invoices moving?
+        choices:
+          - { t: "Save the record to a file, stop the group, move partition 7 forward by one, and start the group", to: k4, fx: { flow: 55, data: 5, trust: 10 }, say: "`--reset-offsets --topic orders:7 --to-offset 48211908 --execute` works only while the group is inactive, so you stop it first. One order is set aside by name. All others flow." }
+          - { t: "Reset the whole group to the latest offset so that new orders are invoiced at once", to: lost, fx: { flow: 60, data: -80, trust: -40 }, say: "The lag graph drops to zero in a second, and it looks like a triumph. You have skipped every unprocessed order in all 12 partitions." }
+          - { t: "Hold the current state and ship the code fix, so no manual step touches production", to: k3b, fx: { flow: -10, trust: -20 }, say: "Nothing is lost, but nothing moves for 25 minutes either. You had a precise one-minute mitigation." }
+      k3b:
+        text: |
+          Lag is at 2 million. The incident lead asks: "Is there any safe way to step over that one order right now?"
+        choices:
+          - { t: "Yes: keep a copy of it, stop the group, and move partition 7 forward by one", to: k4, fx: { flow: 50, trust: 5 }, say: "The group restarts and stays up. You lost time, not data." }
+          - { t: "Stay with the code fix. It is nearly ready, and manual offset changes are dangerous", to: slow, fx: { trust: -25 }, say: "The review finds a mistake, and the fix goes out at 15:20. The backlog is now too large to finish before the books close." }
+      k4:
+        text: |
+          The group is stable. Lag is 2.1 million. Your 12 consumers process 2,400 records a second in total, and new orders arrive at
+          1,800 a second. Finance asks: "When will the invoices be up to date?"
+        choices:
+          - { t: "\"In about an hour. I will confirm at the halfway point\"", to: k5, fx: { trust: 15 }, say: "`2,100,000 / (2,400 - 1,800) = 3,500` seconds, or 58 minutes. Only the spare capacity reduces a backlog." }
+          - { t: "\"In about 15 minutes, at our current processing speed\"", to: k4b, fx: { trust: -20 }, say: "You divided by 2,400 and forgot that orders keep arriving. After 15 minutes the lag is still above 1.5 million." }
+          - { t: "\"In half an hour. I am doubling the number of consumers to 24\"", to: k4b, fx: { trust: -15 }, say: "Twelve of the 24 have no partition to read. Processing speed stays at 2,400 a second." }
+      k4b:
+        text: "Finance calls back, annoyed. The promise was missed and they need a time they can plan around."
+        choices:
+          - { t: "Correct the figure: only 600 records a second of spare capacity reduce the backlog", to: k5, fx: { trust: 10 }, say: "They move the close by 45 minutes. A corrected estimate with a reason repairs most of the damage." }
+          - { t: "Raise the database write batch from 50 to 500 on all consumers to keep the promise", to: k5, fx: { flow: -5, trust: -5 }, say: "Batching is a real way to gain speed, but you tried it untested during recovery. Row locks double the write latency, and you roll it back." }
+      k5:
+        text: |
+          Lag is falling. You read the saved record's headers: `producer=checkout, version=2.14.0`. Version 2.14.0 went live at 14:01. It sends
+          `total` as formatted text for one currency. The previous version sent whole cents. Three more such records have
+          each blocked a partition since then, and you stepped over them in the same way.
+          What is the lasting fix?
+        choices:
+          - { t: "Send unparseable records to a dead-letter topic, still retry database errors, and block bad schemas at the producer", to: win, fx: { flow: 15, data: 10, trust: 10 }, say: "The two kinds of error get two treatments. Permanent errors step aside with their payload. Temporary errors wait. The schema check stops the next one at its source." }
+          - { t: "Wrap the handler in a catch-all that logs any exception, commits the offset, and continues with the next record", to: swallow, fx: { flow: 15, data: -50 }, say: "The consumer never crashes again. It also never stops when it should." }
+          - { t: "Roll checkout back to 2.13 and add this record's format to the team's list of known bad inputs", to: onlyproducer, fx: { flow: 5, trust: -10 }, say: "This stops today's bad records. The consumer still dies on the next unknown one." }
+      win: { text: "You found the common factor, stepped over one record without losing it, gave an honest time, and split **permanent** errors from **temporary** ones. Replay the dead-letter topic after the fix so those four orders get invoices too.", end: win }
+      lost: { text: "The graph is green and more than a million orders have no invoice. The records are still in Kafka if retention allows, so you now plan a replay and hope the writes are idempotent. **Zero lag is not the same as work done.**", end: fail }
+      slow: { text: "The cause is fixed and no data was lost, but the books closed without the day's invoices. A one-record skip would have saved the hour.", end: partial }
+      swallow: { text: "Eight days later the database is down for four minutes. The consumer logs 430,000 errors, commits every offset, and moves on. A catch-all cannot tell a bad record from a bad moment.", end: partial }
+      onlyproducer: { text: "Invoices flow again. Next month another team sends a null currency, and the same spiral starts at 03:00. The consumer must survive input that it does not control.", end: partial }
+    why: |
+      When every consumer that owns one partition dies, suspect the record, not the consumers. Step over it with a saved copy, then add a
+      dead-letter path for records that can never succeed. Keep retries for errors that time can heal.
+
+  - id: payroll-paid-twice
+    type: sim
+    title: "Payday: some people were paid twice"
+    level: 5
+    role: Engineer on call for a payroll company
+    prompt: |
+      A Kubernetes CronJob called `payroll` pays 5,200 employees on the last working day of the month. It calls a payment provider
+      once per person. At 09:12 support says two people received two payslip messages. Payouts stay `pending`, and can be cancelled, until 14:00.
+    hint: "A CronJob creates a Job. A Job creates Pods. Ask which of the three happened twice."
+    meters:
+      - { id: money, label: Money under control, start: 60 }
+      - { id: people, label: Employees' trust, start: 70 }
+    start: p1
+    nodes:
+      p1:
+        text: |
+          The provider's dashboard shows 2,940 payouts created today, and the number goes up by about four every second.
+          `kubectl get pods` shows `payroll-29933820-x7k2p  Running  5m`. What is your first move?
+        choices:
+          - { t: "Suspend the running **Job**: `kubectl patch job payroll-29933820 -p '{\"spec\":{\"suspend\":true}}'`", to: p2, fx: { money: 20 }, say: "Suspending a Job terminates its active Pods. The payout count stops at 2,948. The Job object stays, so you keep its history as evidence." }
+          - { t: "Suspend the **CronJob**, which owns all runs: `kubectl patch cronjob payroll -p '{\"spec\":{\"suspend\":true}}'`", to: p1b, fx: { money: -10 }, say: "The command succeeds. It stops future runs only. The Job that already started carries on paying." }
+          - { t: "Leave it alone while you read the code, because a half-finished payroll is worse", to: p1b, fx: { money: -15 }, say: "Half-finished is recoverable. Every second you read, about four more payouts are created, and you do not know which of them are duplicates." }
+      p1b:
+        text: "The count is 3,140 and still going up. The finance lead is now standing next to you: \"Is it stopped or not?\""
+        choices:
+          - { t: "\"No.\" Suspend the running Job, and check that the count stays flat", to: p2, fx: { money: 10, people: 5 }, say: "The pod gets a stop signal and the count freezes. You checked the effect at the provider, not the exit code of your command." }
+          - { t: "Revoke the provider's API key so that no program at all can create a payout", to: p2, fx: { money: 5, people: -10 }, say: "It works, but you also lose the ability to list and cancel payouts for 15 minutes, until a new key is issued. Stop the program, not your own tools." }
+      p2:
+        text: |
+          Payments are stopped. More than a thousand people have two pending payouts. More than three thousand have none.
+          It is 09:20. The bank cutoff is 14:00. What comes next?
+        choices:
+          - { t: "Export the provider's list, then cancel only the later payout of each pair", to: p3, fx: { money: 25, people: 10 }, say: "The provider's list is the only record of what truly happened. By 09:50 nobody has two payouts, and the first correct one is untouched." }
+          - { t: "Cancel every payout made today, so you can start again from a clean slate", to: p2b, fx: { money: 5, people: -15 }, say: "The duplicates are gone, and so are the correct payouts. Now all 5,200 people depend on a second run of code you do not yet understand." }
+          - { t: "Let the payouts settle, and take the extra pay back from next month's salary", to: clawback, fx: { money: -50, people: -40 }, say: "You had more than four hours in which cancelling was free. In some countries, taking pay back also needs consent or notice." }
+      p2b:
+        text: "All of today's payouts are cancelled. The finance lead says: \"Good, now run it again before the cutoff.\""
+        choices:
+          - { t: "\"Not yet.\" Find out why it paid twice first. There are four hours left", to: p3, fx: { people: 5 }, say: "The mitigation is done, so there is time for the cause. Running it again now would be a bet with everyone's salary." }
+          - { t: "Run it again and watch closely, ready to stop it at the first duplicate", to: again, fx: { money: -50, people: -30 }, say: "A node is still being drained for maintenance. The pod moves at 10:31 and starts again from employee 0001." }
+      p3:
+        text: |
+          ```
+          $ kubectl get jobs            payroll-29933820     (one Job today)
+          $ kubectl describe job ...    Pods Statuses: 0 Active / 0 Succeeded / 1 Failed    backoffLimit: 6
+          events  09:00:02 Created pod payroll-29933820-h4m9d
+                  09:06:48 pod h4m9d evicted: node drain ip-10-2-7-14
+                  09:07:01 Created pod payroll-29933820-x7k2p
+
+          emp-0001  payout 1  09:00:05  Idempotency-Key 6f1c...   (uuid4)
+          emp-0001  payout 2  09:07:04  Idempotency-Key b83e...   (uuid4)
+          ```
+          An **idempotency key** tells the provider "this is the same request, do not do it twice". What caused the double payment?
+        choices:
+          - { t: "A replacement pod restarted from the first employee, and new random keys made every repeat look new", to: p4, fx: { people: 5 }, say: "Correct. Kubernetes retried as designed. The code had no memory of its progress, and `uuid4()` per attempt disabled the provider's own protection." }
+          - { t: "Two scheduled runs overlapped, because `concurrencyPolicy` was left at its default of `Allow`", to: p3b, fx: { people: -5 }, say: "It is a common cause, and a wrong one here. Overlap needs two Jobs. The list shows one." }
+          - { t: "The provider processed one request twice after a network timeout", to: p3b, fx: { people: -5 }, say: "The two payouts have different keys and are seven minutes apart. The provider received two separate requests." }
+      p3b:
+        text: "One Job. Two pods. The second began 13 seconds after the first was evicted. Which question gets you to the cause?"
+        choices:
+          - { t: "\"What does a new pod know about the work the first pod finished?\"", to: p4, fx: { people: 5 }, say: "Nothing. It loads the employee list and starts at 0001, with a new random key for each call." }
+          - { t: "\"Why was a node drained for maintenance in the middle of payroll?\"", to: p4, fx: { people: -5 }, say: "Worth fixing, but nodes will always fail sometimes. You note it and look at the restart behaviour: it starts at 0001 with new random keys." }
+      p4:
+        text: |
+          Now pay the people who still have nothing. Your own `payments` table gets a row **after** each provider call returns.
+          How do you decide who is unpaid?
+        choices:
+          - { t: "Compare with the provider's payouts, and pay the rest with a fixed key per person and month", to: p5, fx: { money: 15, people: 15 }, say: "The key `payroll:2026-11:emp-3021` is the same on every attempt. You try ten people, check the provider, and then pay the rest by 11:30." }
+          - { t: "Compare the employee list with your own `payments` table, the company's system of record", to: p4b, fx: { money: -10 }, say: "One person was in flight when the first pod died: paid at the provider, with no row in your table. They are about to be paid again." }
+          - { t: "Resume the suspended Job, since only the remaining people are left to pay", to: again, fx: { money: -50, people: -30 }, say: "Resuming creates a **new** pod. It starts at employee 0001 again." }
+      p4b:
+        text: "A dry run lists one employee as unpaid whom the provider shows as paid at 09:06:47, one second before the eviction."
+        choices:
+          - { t: "Use the provider's list as the truth, and add a fixed key per person and month", to: p5, fx: { money: 10, people: 5 }, say: "The dry run earned its keep. When a call crosses a network, only the other side knows whether it happened." }
+          - { t: "Remove that one name by hand and use your table for everyone else", to: p5, fx: { money: -5, people: -5 }, say: "It happens to be the only such case today. You were lucky, and your reviewer says so." }
+      p5:
+        text: "Everyone has been paid once. The review asks for **one** change that must ship before December's run."
+        choices:
+          - { t: "Record a claim per person and month before each call, and use that same identity as the provider's key", to: win, fx: { money: 10, people: 10 }, say: "A unique constraint on `(period, employee_id)` makes a restart skip finished people. The fixed key covers the call whose result nobody saw." }
+          - { t: "Set `concurrencyPolicy: Forbid` on the CronJob, so that two payroll runs can never overlap", to: wrongfix, fx: { money: -10 }, say: "Sensible, but it would have changed nothing on this day. There was never a second Job." }
+          - { t: "Set `backoffLimit: 0` on the Job, so that a failed payroll pod is never started again", to: wrongfix, fx: { money: -10 }, say: "Now an eviction leaves people unpaid and a human restarts it by hand, from employee 0001. Kubernetes also warns that a Job's program may sometimes start twice." }
+      win: { text: "**At-least-once execution plus an idempotent effect** is what people mean by \"exactly once\". You stopped the money, repaired from the provider's truth, and made a restart harmless.", end: win }
+      wrongfix: { text: "In December a node fails at 09:03. Your setting changes how the restart happens, not what a restart does. The code still cannot tell who has been paid.", end: partial }
+      again: { text: "The same code, restarted, does the same thing. People now have extra payouts and the cutoff is close. **Never rerun a job with side effects until you know why it repeated.**", end: fail }
+      clawback: { text: "The money left at 14:00. Recovery takes three months, two lawyers and a public apology. The cheap window was open at 09:20.", end: fail }
+    why: |
+      Stop the running work first, at the right level: suspending a CronJob does not stop its current Job. Then use the provider's records as the truth.
+      The lasting fix is a stable identity for each payment, because schedulers, queues and people will all run things twice.
+
+  - id: redis-logs-everyone-out
+    type: sim
+    title: "Redis: everyone was logged out at 11:40"
+    level: 4
+    role: On-call engineer at a ticketing site
+    prompt: |
+      Sessions live in Redis with a 14-day expiry. At 11:40 users began to complain that they were logged out while buying tickets.
+      There were two changes today: an auth library update at 11:20, and a new recommendations feature that started its rollout at 10:55.
+    hint: "Compare two counters: keys that expired, and keys that were evicted."
+    meters:
+      - { id: sessions, label: Sessions alive, start: 45 }
+      - { id: login, label: Login service health, start: 40 }
+      - { id: trust, label: Customer trust, start: 65 }
+    start: r1
+    nodes:
+      r1:
+        text: |
+          Login attempts are 35 times the usual rate. Session lookups that return nothing went from 0.2% to 48%. Redis itself answers in under 1 ms.
+          What do you check first?
+        choices:
+          - { t: "Redis memory and key statistics: `INFO memory` and `INFO stats`", to: r2, fx: { trust: 5 }, say: "The sessions are missing from Redis. So ask Redis how keys have been leaving." }
+          - { t: "Roll back the 11:20 auth update, since logins broke soon after it", to: r1b, fx: { sessions: -10, trust: -5 }, say: "A fair first guess, and a cheap one to test. The rollback finishes in four minutes. Lookups that return nothing are still climbing." }
+          - { t: "Treat it as session theft, and rotate the secret that signs session cookies", to: r1b, fx: { sessions: -40, trust: -25 }, say: "Rotation invalidates every remaining cookie. The people who were still logged in are now out too." }
+      r1b:
+        text: "The change did not help. A teammate points out that the auth library never deletes sessions. It only reads them. So who does?"
+        choices:
+          - { t: "Ask Redis: compare expired and evicted key counts over the last hour", to: r2, fx: { trust: 5 }, say: "Expiry is normal. Eviction is not." }
+          - { t: "Search the application logs for calls that delete session keys", to: r2, fx: { trust: -10 }, say: "Only normal logouts, about 20 a minute. No code is deleting these keys, so Redis must be doing it. You check its counters next." }
+      r2:
+        text: |
+          ```
+          maxmemory:8589934592
+          used_memory:8589811024          flat since 11:38, was climbing steadily from 10:55
+          maxmemory_policy:allkeys-lru
+          expired_keys:  +41 per second   (normal)
+          evicted_keys:  +8,900 per second  (was 0 all year until 11:38)
+          ```
+          A sample of keys by memory: `rec:v2:*` holds 71% (no expiry set), `sess:*` holds 9%. How do you stop the bleeding?
+        choices:
+          - { t: "Turn off the recommendations flag, and `UNLINK` its keys in small batches", to: r3, fx: { sessions: 30, trust: 10 }, say: "Evictions fall to zero within a minute. `UNLINK` frees memory in the background, so Redis keeps answering while you clean up." }
+          - { t: "Switch the policy to `volatile-lru`, so that only keys with an expiry can be evicted", to: r2b, fx: { sessions: -20, trust: -10 }, say: "It sounds protective, but sessions **have** an expiry and the recommendation keys have none. Now sessions are the only keys that Redis may evict." }
+          - { t: "Switch the policy to `noeviction`, so that Redis stops throwing sessions away", to: r2b, fx: { login: -25, trust: -10 }, say: "Existing sessions are safe, but memory is full. Every write now fails with `OOM command not allowed when used memory > 'maxmemory'`, including the session for each new login." }
+          - { t: "Raise `maxmemory` from 8 GB to 12 GB. The machine has 32 GB, so there is room", to: r2b, fx: { sessions: 5, trust: -5 }, say: "Evictions stop for about half an hour of growth. It is a useful pause, but the writer is still running and memory is filling again." }
+      r2b:
+        text: "You treated the memory limit. Something is still filling Redis with 71% recommendation data. The incident lead asks for the next step."
+        choices:
+          - { t: "Turn off the feature that writes the data, and clear its keys in batches", to: r3, fx: { sessions: 25, login: 10, trust: 5 }, say: "Evictions reach zero and stay there. The pressure came from the writer, not from the setting." }
+          - { t: "Run `FLUSHALL` to clear memory at once. Most sessions are gone anyway", to: flushed, fx: { sessions: -60, login: -40, trust: -40 }, say: "Memory falls to zero. So does the number of logged-in customers." }
+      r3:
+        text: |
+          Evictions have stopped. But 600,000 people are trying to log in again. Password hashing is slow **by design**, and the login pods
+          sit at 100% CPU. Requests time out after 10 seconds, and then people press the button again. What now?
+        choices:
+          - { t: "Limit logins to what the pods can finish, with a waiting page, and add pods", to: r4, fx: { login: 40, trust: 10 }, say: "Every accepted login now completes. The queue clears in 18 minutes. Without the limit, most CPU was spent on hashes whose user had already given up." }
+          - { t: "Lower the password hash cost for the next hour, so that each login needs less CPU", to: r3b, fx: { login: -5, trust: -15 }, say: "The cost is stored inside each existing hash. Checking an old password still takes the old amount of work, so nothing gets faster." }
+          - { t: "Restore Redis from the 10:00 snapshot to bring the lost sessions back", to: r3b, fx: { sessions: -10, trust: -15 }, say: "Loading it replaces the current data. New logins since 10:00 vanish, and sessions that people ended on purpose come back to life. Security makes you undo it." }
+      r3b:
+        text: "The login pods are still at 100% CPU, and a third of attempts time out. People are posting screenshots."
+        choices:
+          - { t: "Limit logins to what the pods can finish, queue the rest visibly, and add pods", to: r4, fx: { login: 35 }, say: "Success rate jumps from 66% to 99%, because the pods stop working for people who have left." }
+          - { t: "Raise the login timeout from 10 to 60 seconds so that fewer attempts fail", to: longwait, fx: { login: -20, trust: -25 }, say: "Requests now pile up six times deeper. People wait a minute, then reload and add another hash to the queue." }
+      r4:
+        text: "Calm again. What do you change so that this cannot repeat?"
+        choices:
+          - { t: "Give sessions their own Redis with `noeviction`, and alert on its memory well before it is full", to: win, fx: { sessions: 15, login: 5, trust: 10 }, say: "Data you cannot rebuild gets its own memory and a loud failure. The cache keeps `allkeys-lru`, which was right for it." }
+          - { t: "Move recommendations to logical database 1 on the same Redis, to isolate them from sessions", to: samebox, fx: { trust: -10 }, say: "Logical databases separate key names. The memory limit and the eviction pool cover the whole instance." }
+          - { t: "Keep one Redis, and require a short expiry on every recommendation key from now on", to: samebox, fx: { trust: -5 }, say: "It lowers the pressure. The next feature with a large value can push sessions out in just the same way." }
+      win: { text: "The policy was right for a cache and wrong for sessions. **Do not mix data you can rebuild with data you cannot in one memory pool.** You also protected login from the second wave, which most teams forget.", end: win }
+      samebox: { text: "It holds for five weeks. Then a sale page cache fills the same memory and people are logged out again. The two kinds of data still share one limit.", end: partial }
+      longwait: { text: "Login stays overloaded until the evening. The first fault was fixed at noon. The recovery wave did the rest of the damage.", end: partial }
+      flushed: { text: "Every customer in the middle of a purchase is logged out, and the login service collapses under all of them at once.", end: fail }
+    why: |
+      Flat memory at the limit plus a jump in `evicted_keys` means Redis is choosing what to delete. Stop the writer first. Then manage the login wave.
+      Then separate sessions, which must fail loudly when full, from caches, which may forget.
+
+  - id: postgres-lock-queue
+    type: sim
+    title: "PostgreSQL: a ten-millisecond migration stops the site"
+    level: 5
+    role: Backend engineer who approved the migration
+    prompt: |
+      The `orders` table has 240 million rows. At 10:31 a deploy runs a migration on it. At 10:32 every page that reads an order returns a
+      504 timeout. The migration was tested in staging and took 10 milliseconds there.
+    hint: "In a lock queue, a request that is only waiting can still block those behind it."
+    meters:
+      - { id: site, label: Site availability, start: 20 }
+      - { id: trust, label: Team's trust, start: 70 }
+    start: g1
+    nodes:
+      g1:
+        text: |
+          Database CPU is at **6%**. Disk is quiet. Connections went from 40 to 197 of 200 in one minute.
+          The log repeats: `FATAL: remaining connection slots are reserved for roles with the SUPERUSER attribute`. What do you do first?
+        choices:
+          - { t: "Use a reserved superuser slot to list who is waiting, and on whom", to: g2, fx: { trust: 5 }, say: "Full connections with an idle CPU mean that sessions are waiting, not working. `pg_blocking_pids(pid)` shows who holds them up." }
+          - { t: "Raise `max_connections` to 800, because the log says that the slots have run out", to: g1b, fx: { site: -10, trust: -15 }, say: "This setting needs a full restart. The database lead refuses to restart until someone explains why the CPU is idle. Four minutes go by in that argument." }
+          - { t: "Fail over to the standby, because the primary has clearly stopped responding", to: g1b, fx: { site: -10, trust: -15 }, say: "The failover tool refuses: the primary answers its health checks and replication is up to date. The server is fine. You spend five minutes looking for a way to force it, and then stop." }
+      g1b:
+        text: "Minutes are gone, and the graph looks the same: CPU 6%, connections full. That combination has not been explained yet."
+        choices:
+          - { t: "List the waiting sessions with the process that blocks each one", to: g2, fx: { trust: 5 }, say: "Now you are asking what the sessions are waiting for." }
+          - { t: "Point the whole site at the read replica, and investigate the primary without pressure", to: readonly, fx: { site: 15, trust: -10 }, say: "Pages load, but nobody can place an order. And the jam on the primary is still there." }
+      g2:
+        text: |
+          ```
+           pid  | state               | age      | blocked_by | query
+           7719 | idle in transaction | 00:47:12 | {}         | SELECT region, sum(total) FROM orders ...   (user: analyst)
+           8812 | active              | 00:07:10 | {7719}     | ALTER TABLE orders ALTER COLUMN customer_ref SET NOT NULL
+           8840 | active              | 00:07:08 | {8812}     | SELECT * FROM orders WHERE id = $1
+           ...  186 more like 8840, all blocked_by {8812}
+          ```
+          What do you do?
+        choices:
+          - { t: "Cancel 8812, the `ALTER TABLE`, which nobody needs right now", to: g3, fx: { site: 60, trust: 10 }, say: "The queue drains in under a second. DDL in PostgreSQL is transactional, so the cancelled change leaves nothing behind." }
+          - { t: "Terminate 7719, the analyst's idle session, because it is the root of the whole chain", to: g2b, fx: { site: -10, trust: -10 }, say: "It is the root, but look at what moves up. The `ALTER` gets its exclusive lock and starts to scan 240 million rows to prove there are no nulls." }
+          - { t: "Terminate the 187 blocked reads to free connections for new requests", to: g2b, fx: { site: -5, trust: -10 }, say: "New reads fill the slots at once and queue behind the same `ALTER`. You removed the victims." }
+      g2b:
+        text: "The site is still down. The `ALTER TABLE` is at the centre of the picture. An engineer says: \"It has started, let it finish.\""
+        choices:
+          - { t: "Cancel the `ALTER`. The migration can wait and customers cannot", to: g3, fx: { site: 60, trust: 5 }, say: "Reads return at once. You can run the change properly later." }
+          - { t: "Let it finish, because stopping now would waste the progress so far", to: waited, fx: { site: -10, trust: -20 }, say: "Nobody knows how long the scan or the wait will take. After 14 minutes it stops with an error: `column \"customer_ref\" of relation \"orders\" contains null values`." }
+      g3:
+        text: "The site is healthy at 10:39. The deploy tool shows: `migration 0142 failed. Retrying in 4:51`. What is the priority?"
+        choices:
+          - { t: "Pause the deploy pipeline, and only then start the investigation", to: g4, fx: { trust: 10 }, say: "The countdown stops at 3:20. Mitigation is complete only when the trigger cannot fire again." }
+          - { t: "Write up the timeline while the details are still fresh in your mind", to: g3b, fx: { site: -35, trust: -15 }, say: "At 10:44 the retry runs and asks for the same exclusive lock. The site goes down for the second time." }
+      g3b:
+        text: "The second outage. At least you know what to do now."
+        choices:
+          - { t: "Cancel the `ALTER` again and pause the pipeline in the same minute", to: g4, fx: { site: 40, trust: 5 }, say: "Back in 50 seconds. The report will need to explain both outages." }
+          - { t: "Let this attempt run to the end, so that the migration is finally done", to: waited, fx: { site: -10, trust: -20 }, say: "It gets its lock in the end, and then scans the table with every reader shut out. After 14 minutes it stops with an error: `column \"customer_ref\" of relation \"orders\" contains null values`." }
+      g4:
+        text: |
+          The reviewer asks: "A plain `SELECT` does not conflict with the analyst's `SELECT`. So why did reads stop?" Your answer:
+        choices:
+          - { t: "\"The waiting `ALTER` wants an exclusive lock, and later reads queue behind it\"", to: g5, fx: { trust: 10 }, say: "Correct. `ACCESS EXCLUSIVE` conflicts with every lock mode, and a new request must also wait for conflicting requests ahead of it in the queue." }
+          - { t: "\"The analyst's open transaction had locked the table, so nobody else could read it\"", to: g5, fx: { trust: -10 }, say: "The reviewer points to `blocked_by`: no read waited on 7719. For 40 minutes that transaction and all reads lived together. The queued `ALTER` changed that." }
+          - { t: "\"The `ALTER` was rewriting the table, so the rows were not available to read\"", to: g5, fx: { trust: -10 }, say: "It had not started. It was waiting for its lock. `SET NOT NULL` also scans the table but does not rewrite it." }
+      g5:
+        text: "The column still has to become `NOT NULL`. How do you run it this time?"
+        choices:
+          - { t: "Set a 2-second `lock_timeout` with retries. Add a `CHECK ... NOT VALID`, validate it separately, then set `NOT NULL`", to: g6, fx: { trust: 10 }, say: "Each exclusive lock is now short, or gives up quickly. `VALIDATE CONSTRAINT` does the long scan under a lock that allows reads and writes. From version 12, `SET NOT NULL` uses the valid check and skips its scan. From version 18 you can also add the `NOT NULL` constraint itself as `NOT VALID`." }
+          - { t: "Run the same statement at 03:00 on Sunday, when almost nobody is on the site", to: night, fx: { trust: -10 }, say: "At 03:00 the nightly `pg_dump` holds a read lock on `orders` for 50 minutes." }
+          - { t: "Run the same statement with a 5-minute `statement_timeout`, so that it can never hang for long", to: night, fx: { trust: -10 }, say: "That puts an upper limit on the outage: five minutes of blocked reads. Customers leave after about ten seconds." }
+      g6:
+        text: |
+          The constraint is in place and new rows are checked. Then the validation step reports:
+          `ERROR: check constraint "customer_ref_present" of relation "orders" is violated by some row`. A count finds 412 old rows with no value.
+        choices:
+          - { t: "Find the right values in the customer table, update in batches, and validate again", to: win, fx: { site: 10, trust: 10 }, say: "The site never noticed. The failure was harmless because the scan was separated from the exclusive lock." }
+          - { t: "Fill all 412 with the text `UNKNOWN`, so that the constraint passes today", to: fake, fx: { trust: -20 }, say: "The database is satisfied. The invoice export, which joins on this column, is not." }
+      win: { text: "Low CPU with full connections means waiting. You cancelled the right process, disarmed the retry, explained the **lock queue**, and split one dangerous statement into short safe ones.", end: win }
+      waited: { text: "The site came back 14 minutes later, and the migration failed anyway, because some old rows have no value. The business lost a quarter of an hour for nothing. A schema change is almost never more urgent than reads.", end: fail }
+      readonly: { text: "Customers could browse but not buy for 40 minutes, until someone listed the blockers and cancelled one process.", end: partial }
+      night: { text: "It jams again, with fewer witnesses. A quiet hour lowers the cost of a lock queue. It does not prevent one. A short `lock_timeout` does.", end: partial }
+      fake: { text: "The migration is done, and 412 orders now point to a customer who does not exist. You replaced a visible gap with an invisible lie.", end: partial }
+    why: |
+      One long transaction plus one queued `ALTER TABLE` blocks every later reader. Cancel the `ALTER`, not the readers, and stop the retry.
+      Then use `lock_timeout` and do the long scan under a weaker lock.
+
+  - id: crashloop-old-config
+    type: sim
+    title: "Kubernetes: four pods down, two left"
+    level: 5
+    role: Platform engineer on call
+    prompt: |
+      The `pricing` service runs 6 pods. At 16:42 four of them went into `CrashLoopBackOff`. The last image deploy was at 09:10 today, and it went well.
+      Argo CD keeps the cluster in line with Git, with self-heal turned on. Checkout needs `pricing` for every order.
+    hint: "Environment variables from a ConfigMap are read when a container starts. When did each pod start?"
+    meters:
+      - { id: cap, label: Serving capacity, start: 33 }
+      - { id: trust, label: Checkout team's trust, start: 70 }
+    start: c1
+    nodes:
+      c1:
+        text: |
+          ```
+          pricing-7d9f-2xkqp   1/1  Running            0              7h34m
+          pricing-7d9f-8vbnm   1/1  Running            0              7h34m
+          pricing-7d9f-c6wlt   0/1  CrashLoopBackOff   4 (41s ago)    3m
+          pricing-7d9f-qp7zr   0/1  CrashLoopBackOff   4 (38s ago)    3m
+          (two more like the last two)
+          ```
+          The two healthy pods run at 85% CPU, and checkout is slow. What is your first move?
+        choices:
+          - { t: "Roll back this morning's 09:10 deploy: `kubectl rollout undo deployment/pricing`", to: c1b, fx: { cap: 0, trust: 5 }, say: "The right instinct: undo a recent change before you understand it. But the first pod with yesterday's image crashes too, and Argo CD soon puts the new image back. That is strong evidence, and it cost you two minutes." }
+          - { t: "Read why the containers died: `kubectl logs --previous` and `kubectl describe pod`", to: c2, fx: { trust: 5 }, say: "`--previous` matters. The current container may not have printed anything yet." }
+          - { t: "Delete all six pods so that the service starts again from a clean state", to: dead, fx: { cap: -33, trust: -45 }, say: "The two healthy pods were the only thing keeping checkout alive. Their replacements crash like the others." }
+      c1b:
+        text: |
+          Yesterday's image, which ran well for nine days, now crashes at startup. What does that tell you?
+        choices:
+          - { t: "The fault is in something the image reads at startup, so look at the crash output", to: c2, fx: { trust: 5 }, say: "Same code, new result: an input changed. You read the previous container's log." }
+          - { t: "The registry served a broken image, so rebuild it and push it with a new tag", to: c2, fx: { cap: -5, trust: -15 }, say: "The build takes nine minutes, and the new image crashes too. Two images with the same fault mean the fault is outside the image. You open the logs." }
+      c2:
+        text: |
+          ```
+          File "/app/settings.py", line 31, in load
+            CACHE_TTL = int(os.environ["CACHE_TTL"])
+          ValueError: invalid literal for int() with base 10: '5m'
+
+          Last State: Terminated   Reason: Error   Exit Code: 1
+          Events: 16:41 node ip-10-2-3-9 drained, 4 pods evicted
+          Git log for pricing-config: 11:05 "readable cache ttl"  CACHE_TTL: "300" -> "5m"
+          ```
+          Which story fits all of the evidence?
+        choices:
+          - { t: "The 11:05 config change was harmless until pods restarted. The drain restarted four of them", to: c3, fx: { trust: 10 }, say: "Yes. The two pods that started at 09:10 still hold `300` in memory. They will crash as soon as they restart, so protect them." }
+          - { t: "The 09:10 image has a parser bug that took hours to appear. The drain is a coincidence", to: c2b, fx: { trust: -5 }, say: "The line runs once, at startup, and six pods passed it at 09:10. The code did not change after that. Its input did." }
+          - { t: "The drain put the pods on nodes with too little memory, so they were killed", to: c2b, fx: { trust: -5 }, say: "A memory kill shows `OOMKilled` and exit code 137. This shows exit code 1 and a Python error." }
+      c2b:
+        text: "You line up three times: deploy at 09:10, config change at 11:05, drain at 16:41. The healthy pods are seven hours old."
+        choices:
+          - { t: "Only pods that started before 11:05 are healthy, so suspect the config", to: c3, fx: { trust: 5 }, say: "Pod age is the evidence. Everything that started after 11:05 fails." }
+          - { t: "Restart one of the healthy pods, to see whether it survives a fresh start", to: c3, fx: { cap: -17, trust: -15 }, say: "It does not. The experiment proves that the config is the cause, and it removes half of your remaining capacity. Checkout now fails for most customers." }
+      c3:
+        text: "How do you put the working value back?"
+        choices:
+          - { t: "Revert the commit in Git, sync Argo CD, and delete only the crashing pods", to: c4, fx: { cap: 20, trust: 10 }, say: "It is live in 90 seconds. Deleting the crashed pods skips their back-off delay, which can grow to five minutes." }
+          - { t: "Run `kubectl edit configmap pricing-config` and set `300`, since that is the fastest", to: c3b, fx: { cap: 5, trust: -10 }, say: "It is fast, and two pods start. Then Argo CD sees a difference from Git and writes `5m` back." }
+          - { t: "Ship a code change that accepts both `300` and `5m`", to: slow, fx: { trust: -25 }, say: "A good improvement at the wrong time. Build, review and deploy take 26 minutes with two pods serving everyone." }
+      c3b:
+        text: "The ConfigMap says `5m` again. The two new pods hold `300` in memory, but nobody can rely on that."
+        choices:
+          - { t: "Revert the commit in Git, because Git is what the cluster obeys", to: c4, fx: { cap: 15, trust: 5 }, say: "Now the cluster and Git agree, and the value stays." }
+          - { t: "Turn off Argo CD for the whole cluster and edit the ConfigMap by hand", to: c4, fx: { cap: 10, trust: -15 }, say: "It works for `pricing`. Eleven other teams' deploys silently stop until someone remembers to turn it on." }
+      c4:
+        text: |
+          The four pods now start, then die again after about 45 seconds:
+          ```
+          Warning  Unhealthy  Liveness probe failed: Get "http://10.2.8.4:8080/healthz": context deadline exceeded
+          Normal   Killing    Container pricing failed liveness probe, will be restarted
+          Last State: Terminated   Reason: Error   Exit Code: 137
+          ```
+          Each new pod has an empty price cache and receives full traffic immediately. What is happening?
+        choices:
+          - { t: "Cold pods are too busy to answer. Shed some traffic and add a startup probe", to: c5, fx: { cap: 45, trust: 10 }, say: "You drop price previews at the gateway and add a `startupProbe`. The pods get time to warm up, and all six are ready by 17:06." }
+          - { t: "Exit code 137 means out of memory. Double the memory limit and roll it out", to: c4b, fx: { trust: -10 }, say: "137 means killed by signal 9. For memory, the reason would be `OOMKilled`. Here the event names the killer: the liveness probe." }
+          - { t: "The config fix was wrong. Roll everything back to this morning's state", to: c4b, fx: { trust: -10 }, say: "The `ValueError` is gone, so that fix worked. The same status, `CrashLoopBackOff`, now has a different cause." }
+      c4b:
+        text: "The pods are still being killed about 45 seconds after they start. Read the event again: who sends the kill?"
+        choices:
+          - { t: "The kubelet, after failed probes. Cut the load and allow a slower startup", to: c5, fx: { cap: 40, trust: 5 }, say: "The restarts stop. Killing a slow pod had only moved its load to the next cold one." }
+          - { t: "Remove all probes from the deployment, so that nothing can kill the pods", to: noprobe, fx: { cap: 20, trust: -15 }, say: "The pods survive. Without a readiness probe, they also receive customer traffic before they can answer it." }
+      c5:
+        text: "All six pods are healthy. Which change would have made this a non-event?"
+        choices:
+          - { t: "Put a content hash in the ConfigMap name, so that each change is a rollout", to: win, fx: { cap: 5, trust: 15 }, say: "The first bad pod would have failed at 11:05, and the rollout would have stopped there with the old pods still serving. The author of the change would have seen the failure at once. You add a CI check for the value types too." }
+          - { t: "Require two approvals for every change to a ConfigMap, from two different teams", to: process, fx: { trust: -5 }, say: "Two people would have read `5m` and thought it was a nice improvement. It looks right." }
+          - { t: "Freeze all node maintenance during business hours, so that pods stay where they are", to: process, fx: { trust: -5 }, say: "The bad value would then wait for the first node failure at night. The drain only revealed the fault." }
+      win: { text: "You used **pod age** as evidence, fixed the config where the cluster reads its truth, and noticed when the same status had a new cause. Config is code: version it and roll it out like code.", end: win }
+      process: { text: "The incident is over, but the gap remains. A config change still does nothing visible until some later restart, hours away from the person who made it.", end: partial }
+      slow: { text: "The code change arrives at 17:14, and pods recover. Checkout suffered for half an hour, although a one-line revert was available.", end: partial }
+      noprobe: { text: "The crash loop is gone, but customers see errors from pods that are not ready, and the next real deadlock will hang forever.", end: partial }
+      dead: { text: "No healthy pods. Every order fails until the config is reverted. **Never risk the instances that still work.**", end: fail }
+    why: |
+      If the old image crashes as well, the image is not what changed. A ConfigMap is not part of the Deployment's revision history, so `rollout undo`
+      does not restore it. A second crash loop with a different exit reason is a second diagnosis.
+
+  - id: retry-storm
+    type: sim
+    title: "The 40-second pause that never ended"
+    level: 5
+    role: Incident commander
+    prompt: |
+      Requests pass through three services on their way to a database: `web-api`, then `orders`, then `inventory`. Each service tries a
+      failed call 3 times in total, with a 2-second timeout. At 12:02 the database paused for 40 seconds. It is now 12:14 and everything is still down.
+    hint: "Compare the request rate that enters each layer. Then ask how much of it is new."
+    meters:
+      - { id: health, label: System health, start: 10 }
+      - { id: trust, label: Customer trust, start: 65 }
+    start: s1
+    nodes:
+      s1:
+        text: |
+          `inventory` answers 97% of requests with errors. The database is healthy again: no locks, no failover, and each query runs in 2 ms.
+          But queries wait 6 seconds before they start, and the wait is growing. What do you do first?
+        choices:
+          - { t: "Compare the request rate at each hop down to the database", to: s2, fx: { trust: 5 }, say: "Two minutes well spent. If a system stays down after its trigger has gone, something is feeding it." }
+          - { t: "Triple the number of `inventory` pods, since that is where the errors appear", to: s1b, fx: { health: -5, trust: -15 }, say: "More pods open more connections and send more queries to a database that already has a six-second queue." }
+          - { t: "Restart all `inventory` pods to clear their stuck requests", to: s1b, fx: { health: -5, trust: -15 }, say: "It helps for 20 seconds. Then the callers' repeated requests arrive at pods with cold caches." }
+      s1b:
+        text: "12:20. Nothing has improved. The database team repeats: \"We are healthy. You are sending us five times what we can take.\""
+        choices:
+          - { t: "Take that literally: compare request rates at every hop", to: s2, fx: { trust: 5 }, say: "The database team gave you the best clue of the day." }
+          - { t: "Move the database to a machine that is twice the size, as they are at their limit", to: bigger, fx: { health: -5, trust: -35 }, say: "The move takes 25 minutes and includes a restart. Twice the capacity is still less than half of the incoming load." }
+      s2:
+        text: |
+          | Hop | Normal | Now |
+          |---|---|---|
+          | Customers → `web-api` | 900/s | 900/s |
+          | `web-api` → `orders` | 900/s | 2,700/s |
+          | `orders` → `inventory` | 900/s | 8,100/s |
+          | `inventory` → database | 900/s | 24,300/s |
+
+          The database can handle 5,000 queries a second. What is happening?
+        choices:
+          - { t: "Each layer multiplies failures by 3, so one customer request becomes 27 queries", to: s3, fx: { trust: 10 }, say: "`3 × 3 × 3 = 27`, and `900 × 27 = 24,300`. The load causes timeouts, and the timeouts cause the load." }
+          - { t: "A traffic attack: 24,300 queries a second is far above any normal day", to: s2b, fx: { trust: -5 }, say: "Customer traffic is flat at 900 a second. An attack would show at the first hop. This growth is born inside your system." }
+          - { t: "A bad query plan after the pause has made the database slow", to: s2b, fx: { trust: -5 }, say: "Each query still runs in 2 ms. The time is spent waiting in the queue, not running." }
+      s2b:
+        text: "The ratio between neighbouring rows is exactly 3, three times in a row. What setting in your services is exactly 3?"
+        choices:
+          - { t: "The number of attempts for each call", to: s3, fx: { trust: 5 }, say: "27 queries for one customer click." }
+          - { t: "The number of `inventory` replicas per zone", to: s3, fx: { trust: -10 }, say: "Replicas share requests, they do not copy them. A teammate opens the client settings: `attempts: 3`, in all three services." }
+      s3:
+        text: "You can change client settings and gateway limits live, without a deploy. What do you change?"
+        choices:
+          - { t: "Set attempts to 1 in all three services", to: s4, fx: { health: 65, trust: 10 }, say: "Load falls to 900 queries a second. The queue empties in seconds, timeouts stop, and errors reach zero." }
+          - { t: "Raise the timeout from 2 to 10 seconds, so that queries survive the 6-second wait", to: s3b, fx: { health: -10, trust: -15 }, say: "Arrivals are still far above capacity, so the wait soon passes 10 seconds as well. And each stuck request now holds its thread five times longer, so `orders` also fails for calls that never needed `inventory`." }
+          - { t: "Reject half of customer requests at the gateway, so that the system can catch up", to: s3b, fx: { trust: -15 }, say: "The right family of action, but do the sum: `450 × 27 = 12,150`. That is still more than twice what the database can take." }
+      s3b:
+        text: "Still down. The aim is simple: get the load on the database under 5,000 a second. Which change does it?"
+        choices:
+          - { t: "Turn retries off in all three services, with the usual timeout", to: s4, fx: { health: 65, trust: 5 }, say: "From 24,300 to 900 a second. The loop is broken." }
+          - { t: "Turn retries off in `web-api` only, as it is the layer nearest to the customer", to: s3c, fx: { health: 5, trust: -10 }, say: "The factor falls from 27 to 9. `900 × 9 = 8,100` a second is still too much." }
+      s3c:
+        text: "Better, not enough: 8,100 against a capacity of 5,000. The queue is still growing."
+        choices:
+          - { t: "Turn retries off in the other two services too", to: s4, fx: { health: 55, trust: 5 }, say: "900 a second. It recovers in seconds." }
+          - { t: "Wait. The load has dropped a lot and should drain soon", to: bigger, fx: { health: -5, trust: -25 }, say: "A queue drains only if arrivals are below capacity. They are not." }
+      s4:
+        text: |
+          Recovered. An executive asks: "The database hiccup lasted 40 seconds. Why were we down for so much longer?"
+        choices:
+          - { t: "\"The pause started a loop: overload caused retries, and retries caused overload\"", to: s5, fx: { trust: 10 }, say: "Researchers call this a **metastable failure**: the trigger goes away, but a feedback loop holds the system down until someone removes load." }
+          - { t: "\"The database needed that long to recover from the pause. We have asked its team for a report\"", to: s5, fx: { trust: -20 }, say: "The database was healthy at 12:03, and its team has the graphs. You have blamed the wrong people in public." }
+      s5:
+        text: "Retries are off. They are useful against small, short faults, so you want them back in a safe form. Which design?"
+        choices:
+          - { t: "Retry at one layer only, with jittered backoff, and cap retries at 10% of requests", to: s6, fx: { health: 10, trust: 5 }, say: "In a total outage the extra load is now at most 10%, not 2,600%. You also pass a deadline along, so services drop work that nobody is waiting for." }
+          - { t: "Keep 3 attempts at every layer, but add exponential backoff with jitter to each", to: still, fx: { health: -5 }, say: "Backoff spreads the retries over time. In a long outage each request still becomes 27 queries, only a little later." }
+          - { t: "Keep 3 attempts at every layer, and scale the database to 25,000 queries a second", to: still, fx: { health: -5, trust: -5 }, say: "You would pay for 27 times normal load forever, and growth of 10% breaks it again." }
+      s6:
+        text: "The new policy is merged. How do you know that it works?"
+        choices:
+          - { t: "Pause the database for 40 seconds in a load test, and watch it recover alone", to: win, fx: { health: 10, trust: 10 }, say: "Queries peak at 990 a second after the pause ends. The system recovers by itself in 11 seconds." }
+          - { t: "Unit tests show that each client makes the right number of attempts, and two engineers reviewed it", to: untested, fx: { trust: -5 }, say: "Each part is right by itself. The outage came from how the parts multiply, which neither check looks at." }
+      win: { text: "You broke the loop by removing load, explained it without blame, and **recreated the trigger** to prove the fix. Remember the formula: attempts per layer, to the power of the number of layers.", end: win }
+      still: { text: "The next pause lasts 90 seconds, and the storm returns. The danger was the multiplication between layers, and it is still there.", end: partial }
+      untested: { text: "A client library that you did not know about also retries, twice. You find out in the next incident. A load test would have found it on a quiet afternoon.", end: partial }
+      bigger: { text: "The outage passes the 40-minute mark. Demand grew inside the system, so waiting or adding capacity could not catch up with it.", end: fail }
+    why: |
+      Flat traffic at the edge with multiplied traffic inside means retry amplification. Recovery needs less load, not more capacity or longer timeouts.
+      Retry at one layer, within a budget.
+
+  - id: tls-one-in-three
+    type: sim
+    title: "TLS: one connection in three fails"
+    level: 4
+    role: Infrastructure engineer at an API company
+    prompt: |
+      A load balancer passes raw TCP connections to three nginx servers, `10.0.4.11`, `.12` and `.13`, which each handle TLS themselves.
+      At 08:00 UTC on 7 December 2026 partners began to report failures. The renewal job runs a few days before each expiry. It ran four days ago and was green.
+    hint: "A certificate file on disk and the certificate that a server sends are two different facts."
+    meters:
+      - { id: conn, label: Successful connections, start: 66 }
+      - { id: trust, label: Partners' trust, start: 65 }
+    start: t1
+    nodes:
+      t1:
+        text: |
+          A partner sends this, and says that a retry often works:
+          ```
+          x509: certificate has expired or is not yet valid:
+          current time 2026-12-07T08:04:11Z is after 2026-12-07T07:59:59Z
+          ```
+          Your browser shows a valid padlock. What do you do first?
+        choices:
+          - { t: "Connect to each server directly, and print the certificate it sends", to: t2, fx: { trust: 5 }, say: "\"A retry often works\" means that the answer depends on which server you reach. So ask each one." }
+          - { t: "Run the renewal job again to get a fresh certificate", to: t1b, fx: { trust: -10 }, say: "It replies `Certificate not yet due for renewal`. A valid certificate already exists. Something is not using it." }
+          - { t: "Ask partners to turn off certificate checks for one hour while you investigate", to: insecure, fx: { conn: 30, trust: -45 }, say: "The errors stop. So does the only proof that partners are talking to you and not to someone in the middle." }
+      t1b:
+        text: "Eight minutes are gone, and one connection in three still fails. The file on disk is valid until March 2027."
+        choices:
+          - { t: "Ask each server what it really sends, with `openssl s_client`", to: t2, fx: { trust: 5 }, say: "You move from \"the file is fine\" to \"what does the client see?\"" }
+          - { t: "Check the partner's clock, since the message mentions the time", to: t2, fx: { trust: -10 }, say: "Their clock is correct to the second. An embarrassing question. You go back and test your own servers one at a time." }
+      t2:
+        text: |
+          ```
+          10.0.4.11   notAfter=Mar  3 08:12:44 2027 GMT
+          10.0.4.12   notAfter=Mar  3 08:12:44 2027 GMT
+          10.0.4.13   notAfter=Dec  7 07:59:59 2026 GMT
+          ```
+          Each server runs at 40% CPU. What is the best mitigation?
+        choices:
+          - { t: "Take `.13` out of the load balancer, and leave it running", to: t3, fx: { conn: 32, trust: 10 }, say: "Two servers now run at about 60% each. Expiry errors stop in 30 seconds, and the broken server is still there to study." }
+          - { t: "Reload nginx on `.13` so that it picks up the new certificate file", to: t2b, fx: { trust: -5 }, say: "A sensible quick try. The reload succeeds, and `.13` still sends the old certificate." }
+          - { t: "Rebuild `.13` from the standard machine image", to: t2b, fx: { trust: -10 }, say: "It takes 15 minutes, during which `.13` keeps receiving a third of all connections. You stop halfway, when someone asks why it is still in the pool." }
+      t2b:
+        text: "One connection in three is still failing. You have been repairing `.13` while customers use it."
+        choices:
+          - { t: "Take it out of the load balancer now, and then repair it", to: t3, fx: { conn: 32, trust: 5 }, say: "Customers are safe in 30 seconds. Now you can take your time." }
+          - { t: "Copy the new certificate over the old path by hand, and reload again", to: t3, fx: { conn: 30, trust: -5 }, say: "It works after two attempts and one wrong file permission. You then take the server out anyway, to learn why it was different." }
+      t3:
+        text: |
+          ```
+          .11 $ grep -r 'ssl_certificate ' /etc/nginx   ssl_certificate /etc/letsencrypt/live/api/cert.pem;
+          .13 $ grep -r 'ssl_certificate ' /etc/nginx   ssl_certificate /etc/nginx/ssl/api-hotfix.crt;
+          .13 $ ls -l /etc/nginx/ssl/api-hotfix.crt      Sep  8 23:41
+          .13 $ journalctl -u certbot                    Dec 3: renewed. deploy hook: nginx reload OK
+          ```
+          Why did `.13` send an expired certificate?
+        choices:
+          - { t: "A manual fix in September points it to a copy that renewal never updates", to: t4, fx: { trust: 5 }, say: "Every step of the automation succeeded, on a file that this server does not use." }
+          - { t: "The renewal hook failed to reload nginx, so the old certificate stayed in memory", to: t3b, fx: { trust: -5 }, say: "This is the most common cause in general. Here the log shows a successful reload, and your own reload did not help either." }
+          - { t: "The certificate authority issued one of the three certificates with the wrong dates", to: t3b, fx: { trust: -5 }, say: "The new certificate on `.13`'s disk has the right dates. nginx is reading another file." }
+      t3b:
+        text: "Compare the two `ssl_certificate` lines again. What is different?"
+        choices:
+          - { t: "The path. `.13` reads a copied file from 8 September", to: t4, fx: { trust: 5 }, say: "A late-night hotfix that nobody wrote down." }
+          - { t: "Nothing important. Rebuild `.13` and move on", to: t4, fx: { trust: -10 }, say: "The rebuild fixes `.13`. A colleague then finds two other servers with the same `api-hotfix.crt` line." }
+      t4:
+        text: |
+          Expiry errors are at zero. But one partner now fails on **every** request. Since 3 December it had failed on about two in three:
+          `unable to get local issuer certificate`. Browsers work. Look at the path on `.11` again: `live/api/cert.pem`. What is wrong?
+        choices:
+          - { t: "The servers send no intermediate certificate. Use `fullchain.pem` instead", to: t5, fx: { conn: 2, trust: 15 }, say: "Browsers often fetch or remember missing intermediates. Many programs do not. The switch to `cert.pem` slipped in with last week's template change. The old copy on `.13` did include the chain, which is why some requests worked." }
+          - { t: "The partner's list of trusted authorities is old. Ask them to add your intermediate", to: t4b, fx: { trust: -15 }, say: "It works on one of their 40 machines. They ask why their other suppliers do not need this. And intermediates change without notice." }
+          - { t: "The partner still has the expired certificate cached. Ask them to restart their client", to: t4b, fx: { trust: -10 }, say: "They restart it, and nothing changes. Their error is about the issuer, not the date. It also began four days **before** the expiry." }
+      t4b:
+        text: "The partner sends the output of `openssl s_client -showcerts`: it lists one certificate. A second partner's server sends two."
+        choices:
+          - { t: "Send the full chain from your servers by pointing nginx to `fullchain.pem`", to: t5, fx: { conn: 2, trust: 10 }, say: "Two certificates now appear, and the partner's next request succeeds. The server must supply the path to a trusted root." }
+          - { t: "Offer that partner a plain HTTP address until their client is updated", to: insecure, fx: { trust: -40 }, say: "Their API key now crosses the internet in clear text." }
+      t5:
+        text: "Everything is healthy. Which single action best prevents the next one?"
+        choices:
+          - { t: "Probe each server from outside for dates and chain, with an early alert", to: win, fx: { conn: 0, trust: 10 }, say: "This would have caught both faults: the forgotten path and the missing intermediate. It tests what clients receive." }
+          - { t: "Alert when the renewal job fails, and send that alert straight to the on-call engineer", to: blind, fx: { trust: -5 }, say: "The job did not fail. It was green four days before the outage." }
+          - { t: "Buy a certificate with a three-year lifetime, so that this comes up less often", to: blind, fx: { trust: -10 }, say: "No public authority may issue one. The maximum has been 200 days since March 2026, and it falls to 100 days in March 2027 and 47 in March 2029." }
+      win: { text: "You asked each server what it **sends**, removed the bad one before repairing it, and noticed that a second error message meant a second fault. Monitor the result, not the job that should produce it.", end: win }
+      blind: { text: "The incident is closed, but you would still learn about the next bad certificate from a partner. As lifetimes get shorter, that day comes more often.", end: partial }
+      insecure: { text: "The errors are gone and so is the protection. Temporary switches like this one are often still off a year later. **An outage is better than silent interception.**", end: fail }
+    why: |
+      Failures at a fixed fraction point to one bad server in a pool. Inspect what is served, not what is stored. "Expired" and "unable to get local
+      issuer" are different faults: the first is about dates, the second is about a missing intermediate certificate.
+
+  - id: leaked-cloud-key
+    type: sim
+    title: "A cloud key on a public repository"
+    level: 5
+    role: The only senior engineer online
+    prompt: |
+      At 15:02 your cloud provider emails you: an AWS access key for the IAM user `report-exporter` is visible in a public GitHub repository.
+      The commit was pushed at 14:31. That user can read the bucket `customer-exports`. It can also start servers and manage IAM users and roles, because someone gave it broad rights "for now".
+      AWS often attaches a **quarantine policy** to an exposed user, which denies some risky actions. You check: none is attached here.
+    hint: "Key ids that start with AKIA are long-lived. Those that start with ASIA are temporary sessions."
+    meters:
+      - { id: control, label: Control of the account, start: 30 }
+      - { id: evidence, label: Evidence kept, start: 80 }
+      - { id: trust, label: Leadership's trust, start: 70 }
+    start: a1
+    nodes:
+      a1:
+        text: "The author of the commit is offline. The key is used by a nightly export job. What do you do first?"
+        choices:
+          - { t: "Set the key to `Inactive`, and look up what it has done since 14:31", to: a2, fx: { control: 20, trust: 5 }, say: "The nightly export will fail, and that is a fair price. `Inactive` can be undone. A stolen data set cannot." }
+          - { t: "Remove the key from the Git history, and make the repository private", to: a1b, fx: { control: -15, trust: -10 }, say: "Automated scanners copy new public commits within minutes. The key has been public for half an hour, so hiding it now changes nothing." }
+          - { t: "Find out which systems use the key, so that you do not break production", to: a1b, fx: { control: -20, trust: -10 }, say: "It feels responsible. It gives the attacker 25 more minutes to protect a nightly report." }
+      a1b:
+        text: "15:27. A usage alert arrives: the number of running servers is 40 times the normal figure. The key is still active."
+        choices:
+          - { t: "Deactivate the key now, then read the activity log", to: a2, fx: { control: 15 }, say: "Late, but this is the step that counts." }
+          - { t: "Create a new key for the export job first, so that nothing is interrupted", to: a2, fx: { control: -10, trust: -10 }, say: "Six more minutes. Then you deactivate the old one. The export was not due until midnight." }
+      a2:
+        text: |
+          CloudTrail, the log of AWS API calls, shows this. Your deactivation is the line in the middle:
+          ```
+          14:33 GetCallerIdentity   key AKIA...7Q   ip 185.x.x.x
+          14:35 GetSessionToken     key AKIA...7Q   ip 185.x.x.x   durationSeconds 129600
+          14:41 RunInstances        key ASIA...K2   eu-north-1     32 x GPU
+                -- key AKIA...7Q set to Inactive --
+          +3min RunInstances        key ASIA...K2   ap-southeast-1     32 x GPU   (success)
+          ```
+          The key is off, yet a call succeeded. What do you do?
+        choices:
+          - { t: "Attach a policy that denies all actions to the user `report-exporter`", to: a3, fx: { control: 25, trust: 5 }, say: "The temporary session lasts 36 hours (129,600 seconds), and turning off the key does not end it. But the session has the user's permissions, so a deny on the user stops it." }
+          - { t: "Delete the key completely, since `Inactive` was clearly not strong enough", to: a2b, fx: { control: -10, evidence: -5 }, say: "The next call with `ASIA...K2` succeeds. Sessions that were already issued do not depend on the key any more." }
+          - { t: "Wait a few minutes, because IAM changes take time to spread", to: a2b, fx: { control: -15 }, say: "Changes do take a little time. But the calls use a **different** credential, `ASIA...K2`, which you have not touched." }
+      a2b:
+        text: "Another `RunInstances` succeeds. The key id in the log starts with `ASIA`, not `AKIA`. What gives this session its power?"
+        choices:
+          - { t: "The rights of the user that created it, so deny those", to: a3, fx: { control: 25 }, say: "The next call fails with `AccessDenied`. You have closed the first door." }
+          - { t: "The attacker's IP address, so block 185.x.x.x in the company firewall", to: a3, fx: { control: 5, trust: -15 }, say: "The attacker talks to AWS directly, not through your firewall. A colleague attaches the deny policy while you explain." }
+      a3:
+        text: |
+          The session is blocked. You filter CloudTrail for IAM changes made between 14:31 and now:
+          ```
+          14:38 CreateUser               billing-sync
+          14:38 CreateAccessKey          billing-sync
+          14:39 AttachUserPolicy         billing-sync   AdministratorAccess
+          14:44 UpdateAssumeRolePolicy   ci-deploy      + arn:aws:iam::999988887777:root
+          ```
+          64 GPU servers are running and cost money. Which comes first?
+        choices:
+          - { t: "Disable `billing-sync`, repair the `ci-deploy` role, and revoke its sessions", to: a4, fx: { control: 30, trust: 5 }, say: "These are two more ways back in: a new admin user, and a role that an outside account may use. Close them before you clean up." }
+          - { t: "Terminate the 64 servers at once, because they are what costs the most right now", to: a3b, fx: { control: -10, evidence: -15 }, say: "They stop. Four minutes later 64 more start, launched by `billing-sync`." }
+          - { t: "Close this AWS account and move the services to a new one", to: a3b, fx: { control: -5, trust: -25 }, say: "Your production database is in this account. The CTO says no. You have lost ten minutes on the largest hammer." }
+      a3b:
+        text: "The attacker is still active, through a user that you did not create."
+        choices:
+          - { t: "Disable `billing-sync`, undo the role change, and look for others", to: a4, fx: { control: 30 }, say: "Now the attacker has no identity left in the account. Clean-up will stick." }
+          - { t: "Terminate the servers again, and ask AWS to cut the server quota to zero", to: foothold, fx: { control: -20, trust: -25 }, say: "The bill stops growing. The admin user is still there." }
+      a4:
+        text: "No attacker identity works any more. The GPU servers are still running in two regions that your company never uses. What do you do?"
+        choices:
+          - { t: "Take a disk snapshot of one or two, terminate them all, and check **every** region for more", to: a5, fx: { control: 10, evidence: 10, trust: 5 }, say: "The snapshots show a crypto miner. A third region holds 8 more servers that nobody had noticed." }
+          - { t: "Keep them all running, unchanged, until a forensics firm arrives on Monday", to: a5, fx: { evidence: 5, trust: -20 }, say: "The evidence is perfect, and the bill for the weekend is five figures. Two snapshots would have been enough." }
+          - { t: "Terminate them all in both regions immediately, to stop the cost", to: a5, fx: { control: 5, evidence: -25 }, say: "The cost stops. Later the insurer asks what ran on them, and you cannot say. You also missed 8 servers in a third region until the next day." }
+      a5:
+        text: |
+          The CEO asks: "Did they take customer data?" The stolen key could read `customer-exports`. You search CloudTrail for `GetObject` and find **no** events.
+          What do you say?
+        choices:
+          - { t: "\"I do not know yet. Reads are not logged. Legal should join us now\"", to: a6, fx: { evidence: 5, trust: 15 }, say: "CloudTrail does not record reads of S3 objects unless you turn on data events. You check usage reports for requests and outgoing bytes on that bucket, hour by hour." }
+          - { t: "\"No. The log shows that no file in the bucket was read, so customers are safe\"", to: denied, fx: { trust: -50 }, say: "The log shows that reads are not logged. **Absence of evidence is not evidence of absence.**" }
+          - { t: "\"Almost certainly not. The attacker was mining crypto, and those groups do not steal data\"", to: a5b, fx: { trust: -15 }, say: "The CEO asks how you know. You are describing a typical attacker, not this one." }
+      a5b:
+        text: "The CEO wants something that can be repeated to a regulator. What can you support with facts?"
+        choices:
+          - { t: "\"Access was possible. Reads were not logged. We treat the data as exposed for now\"", to: a6, fx: { trust: 10 }, say: "This separates what is known, what is unknown and what comes next. Legal can work with it." }
+          - { t: "\"We searched our logs and found no evidence of data access\", and no more than that", to: denied, fx: { trust: -40 }, say: "Every word is true, and the sentence misleads. The regulator's first question is whether you would have seen any." }
+      a6:
+        text: "The usage report shows no unusual outgoing traffic from the bucket. Which change matters most now?"
+        choices:
+          - { t: "Replace the key with a role that has short sessions and can read one bucket", to: win, fx: { control: 10, trust: 10 }, say: "A role leaves no key in a file. Narrow rights would have made this a small incident. You also turn on push protection, which blocks a commit that contains a secret." }
+          - { t: "Rotate every access key each 90 days, and remind all engineers never to commit secrets", to: rotate, fx: { trust: -5 }, say: "The attacker needed two minutes, not 90 days. And the person who made the mistake already knew the rule." }
+      win: { text: "Key, session, new user, changed role: you closed **four** doors, not one. You kept evidence, and you told the CEO what you could not know. That honesty is what makes the rest of your report credible.", end: win }
+      rotate: { text: "You contained this incident well. But powerful long-lived keys still sit in files, waiting for the next commit.", end: partial }
+      foothold: { text: "On Sunday `billing-sync` deletes your backups and leaves a ransom note. You treated the symptom that cost money and left the identity that had power.", end: fail }
+      denied: { text: "Three weeks later the data appears for sale. Now there are two stories: the breach, and the statement that there was none.", end: fail }
+    why: |
+      Deactivate the key, then deny the sessions it created, then remove any identity the attacker added, and only then clean up servers. Say exactly what
+      your logs can and cannot show. By default CloudTrail does not record reads of S3 objects.
+
+  - id: agent-cost-loop
+    type: sim
+    title: "AI agent: the bill is 20 times normal"
+    level: 5
+    role: AI engineer on call
+    prompt: |
+      A support agent built on a large language model handles refund requests. It reads a ticket, calls tools, and may issue a refund. Workers take tickets
+      from a queue. At 11:30 a budget alert fires: model spend is 20 times the hourly norm. The number of tickets is normal.
+    hint: "Cost per run is not steps times a constant. Think about what is sent to the model at each step."
+    meters:
+      - { id: budget, label: Budget left today, start: 60 }
+      - { id: service, label: Customer service level, start: 70 }
+      - { id: trust, label: Finance team's trust, start: 60 }
+    start: g1
+    nodes:
+      g1:
+        text: "Spend rises by the minute. What do you do first?"
+        choices:
+          - { t: "Break spend down by run, to see whether all runs cost more or only a few", to: g2, fx: { trust: 5 }, say: "Thirty seconds: 40 runs out of 3,100 account for 94% of the spend. The other 3,060 are normal." }
+          - { t: "Switch all traffic to a cheaper model until the bill is under control", to: g1b, fx: { budget: -5, service: -20 }, say: "The bill still climbs, only more slowly. Quality drops for the 3,060 customers whose runs were fine." }
+          - { t: "Cut the maximum output length by half, because output tokens cost the most", to: g1b, fx: { budget: -10, service: -10 }, say: "Output is only 2% of the tokens today. Almost all of the spend is **input**. Some normal answers are now cut off in the middle." }
+      g1b:
+        text: "Ten minutes later the graph still points up. You changed the price of each call, but you have not asked who is making the calls."
+        choices:
+          - { t: "Put the old setting back, and group spend by run", to: g2, fx: { service: 10, trust: 5 }, say: "40 runs account for 94% of spend." }
+          - { t: "Turn the agent off for everyone until you understand the problem", to: g2, fx: { budget: 5, service: -30 }, say: "The bill stops, and so does support for 3,060 healthy conversations. With the pressure off, you find that 40 runs caused it. You turn the rest back on." }
+      g2:
+        text: |
+          40 runs are out of control. Each belongs to a ticket message in the queue. The queue gives a message to another worker if the first one
+          disappears without confirming it. How do you stop these 40 runs?
+        choices:
+          - { t: "Move those 40 messages to a holding queue, and then stop the runs", to: g3, fx: { budget: 20, trust: 10 }, say: "Spend falls to normal within a minute. The tickets wait safely for a person, and all other runs continue." }
+          - { t: "Kill the workers that run them. The other workers will cover the load", to: g2b, fx: { budget: -15, trust: -5 }, say: "Spend falls for 30 seconds. Then the queue delivers the same 40 messages to healthy workers, and each run starts again from step 1." }
+          - { t: "Edit the system prompt to say: never call the same tool more than five times", to: g2b, fx: { budget: -15, trust: -5 }, say: "Runs that are already going keep the prompt they started with. The 40 carry on." }
+      g2b:
+        text: "The same 40 ticket ids are running again, or still. What keeps them alive?"
+        choices:
+          - { t: "The queue. Take those messages out of it first, then stop the runs", to: g3, fx: { budget: 15, trust: 5 }, say: "This time they stay stopped." }
+          - { t: "The model. Lower its temperature to 0 so that it acts more sensibly", to: broke, fx: { budget: -45, trust: -25 }, say: "Now it makes the same choice even more reliably. At 12:40 you reach the provider's spending limit." }
+      g3:
+        text: |
+          The bleeding has stopped. Here is one trace:
+          ```
+          step 6    get_invoice(id="INV-90817")  ->  202 {"status":"processing","message":"Please try again shortly"}
+          step 7    get_invoice(id="INV-90817")  ->  202 {"status":"processing","message":"Please try again shortly"}
+          ...
+          step 412  get_invoice(id="INV-90817")  ->  202 {"status":"processing","message":"Please try again shortly"}
+          ```
+          All 40 tickets mention an invoice number that does **not exist**. The billing team released API v3 at 10:00. Before that, an unknown id returned
+          `404 not found`. What is the cause?
+        choices:
+          - { t: "The API calls a missing invoice \"processing\", and our loop has no limit", to: g4, fx: { trust: 10 }, say: "Two causes, and you need both. The model did what the tool told it: try again shortly. The loop let it do so without end." }
+          - { t: "The model provider updated the model, and the new version is worse at stopping", to: g3b, fx: { trust: -10 }, say: "Then normal tickets would loop too. Only tickets with unknown invoice numbers do." }
+          - { t: "The conversation grew too long, and the model forgot that it had already asked", to: g3b, fx: { trust: -5 }, say: "The repeats begin at step 7, when the conversation is still short. Later length is a result of the loop, not its cause." }
+      g3b:
+        text: "You run two tickets by hand. One has a real invoice and finishes in 9 steps. The other has a mistyped invoice number and loops. What differs?"
+        choices:
+          - { t: "Only the tool's reply: a missing invoice comes back as \"processing, try again\"", to: g4, fx: { trust: 5 }, say: "The billing team confirms that v3 answers this way for every unknown id." }
+          - { t: "The mistyped number itself, so reject tickets with bad invoice numbers", to: g4, fx: { service: -10, trust: -5 }, say: "That hides one case. The next tool that says \"try again\" will do the same. The billing team then confirms what v3 returns for unknown ids." }
+      g4:
+        text: |
+          Finance asks: "A normal run takes 10 steps and costs about 25 cents. This one took 400 steps. Why did it cost 360 dollars, not 10?"
+          Each step adds about 1,500 tokens. Use an example price of $3 per million input tokens, with no caching.
+        choices:
+          - { t: "\"Each step sends the whole history again, so cost grows with the square\"", to: g5, fx: { trust: 15 }, say: "`1,500 × 400 × 401 / 2` is about 120 million tokens, or $361. Ten steps need 82,500 tokens, or $0.25. So 40 times the steps cost about 1,450 times the money." }
+          - { t: "\"The provider raises the price for long conversations, so later steps cost more per token\"", to: g5, fx: { trust: -10 }, say: "Finance checks the invoice. The price per token is the same all day. The number of tokens exploded, because every step sends the history again." }
+      g5:
+        text: "The billing team will return `404` again. What do you change in the agent itself?"
+        choices:
+          - { t: "Limits in code: a cost cap per run, a stop on repeated calls, and a handover to a person", to: g6, fx: { budget: 10, trust: 10 }, say: "Code enforces these, whatever the model decides. The handover means that the customer gets a person, not silence." }
+          - { t: "A clear instruction in the system prompt: do not repeat a tool call that returned the same result", to: soft, fx: { trust: -5 }, say: "It helps most of the time. A prompt is a request. A budget needs a guarantee." }
+          - { t: "A hard limit of 12 steps, after which the run ends, because normal runs take about ten", to: blunt, fx: { service: -20 }, say: "No run can cost much now. But 6% of honest, complex tickets need 13 to 20 steps, and they now end without an answer." }
+      g6:
+        text: "The 40 tickets in the holding queue must be finished. Some tickets also mention a real invoice, and their runs had already called `issue_refund` for it. How do you finish them?"
+        choices:
+          - { t: "Check each ticket's payment records, and do only what is missing", to: win, fx: { service: 15, trust: 10 }, say: "3 of the 40 had already been refunded. You also give `issue_refund` a fixed key per ticket, so that a repeat is harmless." }
+          - { t: "Put them back in the queue, because the new limits will stop any further loop", to: double, fx: { service: -10, trust: -20 }, say: "They finish without a loop. A fresh run does not know what an earlier run did, so 3 customers are refunded twice." }
+      win: { text: "You found the few runs that mattered, removed their **source** before stopping them, and put the limits in code. Then you checked side effects before you ran anything again. That is how to operate an agent.", end: win }
+      soft: { text: "Three weeks later another tool returns `retry: true`. In 1 run out of 200 the model ignores your instruction. The alert fires again.", end: partial }
+      blunt: { text: "Costs are safe, but complaints rise. A single step limit cannot tell a hard ticket from a loop. Repeated identical calls can.", end: partial }
+      double: { text: "The cost problem is solved, and 3 people have double refunds. Running an agent again is running a program with side effects again.", end: partial }
+      broke: { text: "The provider blocks your account at its spending limit. All AI features stop for every customer until someone in finance picks up the phone.", end: fail }
+    why: |
+      Group cost by run before you change a model or a prompt. A tool that says "try again" about something that can never succeed creates a loop. Stop it with
+      code: a cost cap, a check for repeated calls, and a handover. History that is sent again at each step makes long runs cost quadratically more.
+
+  - id: rag-tenant-leak
+    type: sim
+    title: "RAG: a customer reads another customer's contract"
+    level: 5
+    role: Forward deployed engineer for the product
+    prompt: |
+      Your company sells an assistant that answers questions from each customer's own documents. It uses **RAG**: search the documents, then let a model write
+      an answer from what was found. All customers share one system. At 10:06 a customer, Bravo, sends a screenshot: their assistant quoted a discount from a contract that belongs to Acme.
+    hint: "Compare how long this answer took with how long a normal answer takes."
+    meters:
+      - { id: contain, label: Containment, start: 20 }
+      - { id: evidence, label: Evidence kept, start: 70 }
+      - { id: trust, label: Customers' trust, start: 60 }
+    start: l1
+    nodes:
+      l1:
+        text: "One report so far. The assistant is live for 140 customers. What do you do first?"
+        choices:
+          - { t: "Turn the assistant off for all customers, and stop automatic deletion of its logs", to: l2, fx: { contain: 50, evidence: 15, trust: -5 }, say: "An hour without the assistant is an annoyance. Each further leak is a breach. The request logs were due to be deleted tonight, so you have just saved them." }
+          - { t: "Delete the Acme contract from the search index, so that it cannot be shown again", to: l1b, fx: { contain: 5, evidence: -30, trust: -10 }, say: "One document of 2 million is gone, together with part of the evidence. Whatever let Bravo see it still works for all the others." }
+          - { t: "Try to reproduce it first, because one screenshot might be a mistake", to: l1b, fx: { contain: -15, trust: -15 }, say: "You try for 25 minutes in a test account and see nothing strange. Meanwhile the assistant is still answering customers." }
+      l1b:
+        text: "10:40. A second customer reports a supplier's name that they do not know. This is not one document and it is not a mistake."
+        choices:
+          - { t: "Turn the assistant off for everyone, and save all of its logs", to: l2, fx: { contain: 50, evidence: 10 }, say: "Containment, 34 minutes late. The report will have to say so." }
+          - { t: "Turn it off for the two customers who complained, and leave the others running", to: spread, fx: { contain: -20, trust: -35 }, say: "The people who noticed are safe. The people who did not notice are still exposed." }
+      l2:
+        text: |
+          Here is the log line for Bravo's request, and a normal one for comparison:
+          ```
+          req_8c1  tenant=bravo  filter={tenant_id: bravo}  retrieved=[brv-102, brv-340]  semcache=HIT  sim=0.96  src=req_7f0  model_call=none  61 ms
+          req_8c9  tenant=bravo  filter={tenant_id: bravo}  retrieved=[brv-019, brv-771]  semcache=MISS                    model_call=ok   3,420 ms
+          ```
+          The **semantic cache** returns a stored answer when a new question means nearly the same as an old one. What leaked the contract?
+        choices:
+          - { t: "The semantic cache returned an answer that was first written for Acme", to: l3, fx: { evidence: 5, trust: 5 }, say: "`src=req_7f0` belongs to tenant `acme`. Search and cache ran side by side, and the cache answered first. 61 ms is far too fast for a model call." }
+          - { t: "The search ran without its tenant filter, and it returned an Acme document", to: l2b, fx: { trust: -5 }, say: "It is the usual suspect. But the filter is in the log, and both retrieved documents belong to Bravo." }
+          - { t: "The model memorised Acme's contract from earlier requests, and repeated it", to: l2b, fx: { trust: -5 }, say: "A model does not learn from requests when it answers them. And `model_call=none`: no model ran at all." }
+      l2b:
+        text: "Search was correct and no model was called. The answer came back in 61 ms. So where did the text come from?"
+        choices:
+          - { t: "From the cache. Look up the request that first stored this answer", to: l3, fx: { evidence: 5 }, say: "`req_7f0`, tenant `acme`, the day before: \"What discount do we get?\" Bravo asked almost the same thing." }
+          - { t: "From the search index. Rebuild it from the original documents", to: l3, fx: { evidence: -20, trust: -10 }, say: "The rebuild takes two hours. A replay in a test copy returns the same Acme text in 58 ms. You then follow `src=req_7f0`, and it belongs to Acme." }
+      l3:
+        text: "You want the assistant back safely. What is the condition for turning it on?"
+        choices:
+          - { t: "The cache exported, cleared and bypassed, and a two-tenant test that passes", to: l4, fx: { contain: 25, evidence: 10, trust: 5 }, say: "Answers take three seconds and cost more. They are also correct. The two-tenant test passes 500 times out of 500 before you turn it on." }
+          - { t: "A stricter cache: raise the similarity needed for a hit from 0.95 to 0.99", to: l3b, fx: { contain: -10, trust: -5 }, say: "Two customers can ask \"What is our discount?\" in exactly the same words. That is a similarity of 1.0, with two different right answers." }
+          - { t: "A new cache key that starts with the tenant id, deployed at once with the old entries left to expire", to: l3b, fx: { contain: 10, trust: -5 }, say: "The direction is right, but this is new code under pressure, with no test. The reviewer also sees that one of the two read paths still uses the old key." }
+      l3b:
+        text: "The security lead asks: \"What is the simplest state that we **know** is safe?\""
+        choices:
+          - { t: "No cache at all. Export it, clear it, prove isolation with a two-tenant test, then go live", to: l4, fx: { contain: 25, evidence: 5, trust: 5 }, say: "Slower and safe. You can redesign the cache next week, calmly." }
+          - { t: "The same cache with a filter that removes other customers' names from answers", to: spread, fx: { contain: -25, trust: -30 }, say: "The filter catches \"Acme\". It does not catch a price, a person or a clause." }
+      l4:
+        text: |
+          The assistant is back without a cache. You query the logs for cache hits where the reader and the source are different tenants:
+          **212 hits in 9 days, 31 customers' content shown to others.** Only two have noticed. For these documents your company is a data **processor**: the customer decides, you process. What do you do?
+        choices:
+          - { t: "Bring in legal, and tell all 31 owners today what was shown and when", to: l5, fx: { trust: 15 }, say: "Under the GDPR, a processor must inform the customer without undue delay. The customer's own 72-hour limit to tell a regulator depends on hearing from you." }
+          - { t: "Tell Acme and Bravo today, and tell the rest in the full report at the end of next month", to: l4b, fx: { trust: -20 }, say: "30 other owners have a breach that you know about and they do not. Your lawyer stops the plan within the hour." }
+          - { t: "Fix the cause quietly, since the other owners have not seen any harm", to: silent, fx: { trust: -55 }, say: "You have a query result with 31 names on it. It will be found." }
+      l4b:
+        text: "The lawyer says: \"They cannot meet their own legal limits if we wait.\""
+        choices:
+          - { t: "Tell all 31 today with the facts you have, and set a time for more", to: l5, fx: { trust: 10 }, say: "Early and incomplete, and labelled as such. Most customers accept that." }
+          - { t: "Wait two weeks until the investigation is complete, so that you only write once", to: silent, fx: { trust: -45 }, say: "On day six one of the 31 hears about it from Bravo." }
+      l5:
+        text: |
+          On the call, Acme's head of security asks: "Who saw our contract, and how do you know that it will not happen again?"
+        choices:
+          - { t: "\"Two users at one customer, at these times. An isolation test now guards every release\"", to: l6, fx: { trust: 15 }, say: "Specific, checkable and short. She asks for the query and the test. You can show both." }
+          - { t: "\"It was a very rare edge case in a caching layer, and our platform follows industry standards\"", to: l6, fx: { trust: -20 }, say: "She writes down \"did not answer\". 212 times in 9 days is not rare. You send the facts that evening, and the relationship needs months to recover." }
+      l6:
+        text: "A month later you want the cache back, to save cost. Inside one customer, some documents are open only to HR. What should an answer's cache key include?"
+        choices:
+          - { t: "Tenant, the reader's set of document permissions, and the version of the documents used", to: win, fx: { contain: 10, trust: 10 }, say: "An answer may be reused only by someone who could have received it. The version stops old answers after a document changes. You keep the two-tenant test, and add a two-role test." }
+          - { t: "Tenant only. Different customers can never share an answer again, and the hit rate stays high", to: inner, fx: { contain: -15, trust: -10 }, say: "The first problem is solved and a smaller copy of it is left: an answer built from HR files can go to anyone in the same company." }
+          - { t: "The question only, with a rule in the system prompt that the model must check who is asking", to: spread, fx: { contain: -50, trust: -30 }, say: "On a cache hit no model runs, so nothing reads that rule. This is the original fault again." }
+      win: { text: "You contained first, let the log contradict the usual suspect, and told people before they asked. The rule: **every layer that stores an answer must enforce the same access rules as the layer that made it.**", end: win }
+      inner: { text: "In spring an intern asks about pay bands and gets a very complete answer. Tenant isolation is not the same as access control.", end: partial }
+      silent: { text: "The story becomes \"they knew and did not tell us\". That costs more customers than the leak did.", end: fail }
+      spread: { text: "More private text reaches more strangers. The path was still open. **Close the path, not the example.**", end: fail }
+    why: |
+      The search filter worked. The leak was in a cache that came after it, keyed only by meaning. A fast answer with no model call was the clue. Check every
+      layer that stores results: caches, conversation memory, logs and evaluation sets.
+
+  - id: split-brain-failover
+    type: sim
+    title: "One order number, two customers"
+    level: 5
+    role: Database engineer on call
+    prompt: |
+      A shop runs PostgreSQL with a primary, `db-1`, in zone A and a standby, `db-2`, in zone B. Replication is asynchronous. A home-made script in zone B
+      promotes the standby when it cannot reach the primary. At 02:14 the link between the zones failed for 65 seconds. At 02:31 customers say that orders appear and then disappear.
+    hint: "Ask both servers whether they think they are the primary."
+    meters:
+      - { id: integrity, label: Data integrity, start: 55 }
+      - { id: up, label: Shop availability, start: 75 }
+      - { id: trust, label: Business trust, start: 65 }
+    start: d1
+    nodes:
+      d1:
+        text: |
+          A customer refreshes her page: order 880412 is hers. She refreshes again: order 880412 belongs to a stranger.
+          Application servers run in both zones. What do you check first?
+        choices:
+          - { t: "Run `SELECT pg_is_in_recovery()` on both database servers", to: d2, fx: { trust: 5 }, say: "A standby answers `t`. A primary answers `f`. You need exactly one `f`." }
+          - { t: "Check replication lag, because data that comes and goes often means a slow standby", to: d1b, fx: { integrity: -10 }, say: "Lag explains an order that is **missing** for a moment. It cannot give one order number to two customers." }
+          - { t: "Clear the application's cache, because it seems to mix up customers", to: d1b, fx: { integrity: -10, trust: -5 }, say: "The two answers still alternate. They come from the application servers in zone A and zone B, straight from the database." }
+      d1b:
+        text: "02:36. The query for replication lag on `db-1` returns **no rows**: no standby is connected to it. And yet `db-2` is taking writes."
+        choices:
+          - { t: "Ask both servers whether they are in recovery", to: d2, fx: { trust: 5 }, say: "Both say no. That is the worst possible answer." }
+          - { t: "Restart replication on `db-2` so that it catches up", to: d2, fx: { integrity: -5, trust: -5 }, say: "It refuses: `db-2` is a primary now, with its own history. That refusal is the evidence. Both servers accept writes." }
+      d2:
+        text: |
+          ```
+          db-1 (zone A)   in_recovery=f   timeline=12   orders created since 02:14:  1,900
+          db-2 (zone B)   in_recovery=f   timeline=13   orders created since 02:14: 61,000
+          ```
+          This is **split brain**: two primaries, each with writes that the other does not have. What now?
+        choices:
+          - { t: "Block `db-1` from all clients, stop it, keep its disk, and use only `db-2`", to: d3, fx: { integrity: 25, up: -5, trust: 10 }, say: "One writer again at 02:41. You kept the side with far more new orders. The disk of `db-1` holds 1,900 orders that exist nowhere else." }
+          - { t: "Set `default_transaction_read_only = on` on `db-1`, so that it stops taking writes", to: d2b, fx: { integrity: -10 }, say: "It is only a default. Any session can override it, and your ORM opens each transaction with `READ WRITE`. Orders keep arriving on `db-1`." }
+          - { t: "Keep both running while you plan the merge, so that no customer sees an outage", to: d2b, fx: { integrity: -20, trust: -5 }, say: "Every minute adds more orders with the same numbers on both sides. The merge you are planning gets harder as you plan it." }
+      d2b:
+        text: "02:47. The two histories are still moving apart. The shop manager asks whether anything can be done right now."
+        choices:
+          - { t: "Yes: block `db-1` at the network, and use only `db-2`", to: d3, fx: { integrity: 20, up: -5, trust: 5 }, say: "A block at the network cannot be overridden by a client. This is called **fencing**." }
+          - { t: "Stop both databases until the data is fully merged", to: d3, fx: { integrity: 15, up: -45, trust: -20 }, say: "No more damage, and no more shop. After 20 minutes the manager asks whether both must be off. They need not be: one writer is safe. You fence `db-1` and open again on `db-2`." }
+      d3:
+        text: |
+          The shop runs on `db-2`. A colleague wants to make `db-1` a standby again quickly, since you have no spare now. He suggests `pg_rewind`. What do you do?
+        choices:
+          - { t: "Copy the disk of `db-1` first, and build a new standby on another machine", to: d4, fx: { integrity: 15, trust: 5 }, say: "You get a standby **and** keep the evidence. `pg_rewind` makes `db-1` match `db-2`, which means that it throws away whatever only `db-1` had." }
+          - { t: "Agree. A primary without a standby is the most urgent risk, and `pg_rewind` is made for this", to: erased, fx: { integrity: -60, trust: -35 }, say: "It works perfectly. That is the problem. 1,900 paid orders no longer exist in any database." }
+          - { t: "Load the orders from `db-1` into `db-2` with `ON CONFLICT DO NOTHING`, and then rewind it", to: d3c, fx: { integrity: -20 }, say: "It finishes without errors. 1,868 orders were skipped without a word, because their numbers already existed on `db-2` for **other** customers." }
+      d3c:
+        text: "You compare the counts before the rewind: 1,900 orders to load, 32 loaded. (Those 32 fell into a small gap: a PostgreSQL sequence can skip up to 32 numbers when a standby is promoted.) Your colleague's hand is over the Enter key for `pg_rewind`."
+        choices:
+          - { t: "Stop. Copy the disk of `db-1`, and treat the 1,868 skipped orders as conflicts to solve", to: d4, fx: { integrity: 20, trust: 5 }, say: "The count saved you. Always compare what you meant to move with what moved." }
+          - { t: "Go on. The skipped rows are duplicates, which is what the option is for", to: erased, fx: { integrity: -50, trust: -35 }, say: "They had the same **number**, not the same content." }
+      d4:
+        text: |
+          1,868 orders on `db-1` have a number that `db-2` gave to another customer. All of them were charged by the payment provider, which stores its own
+          reference for each charge. How do you bring them in?
+        choices:
+          - { t: "Insert them under new numbers, keep a table from old to new, and match the charges", to: d5, fx: { integrity: 20, trust: 10 }, say: "Every charge ends up with exactly one order, through the provider's reference. You write to the customers. Support can look up an old number and find the right person." }
+          - { t: "Compare the timestamps for each clashing number, and keep whichever order was written last", to: d4b, fx: { integrity: -25, trust: -10 }, say: "\"Last write wins\" is a rule for two versions of the **same** thing. These are different orders by different people, so about half of them would be deleted." }
+          - { t: "Refund all 1,868 charges and ask those customers to order again", to: d5, fx: { integrity: 5, up: -5, trust: -25 }, say: "The books are clean and the customers are not happy. Many do not come back. You had all the data you needed to fulfil the orders." }
+      d4b:
+        text: "The test run would delete 921 paid orders. Finance would find that by lunchtime."
+        choices:
+          - { t: "Give the orders from `db-1` new numbers, and keep a table", to: d5, fx: { integrity: 25, trust: 5 }, say: "No order is lost. The clash was only in the label." }
+          - { t: "Add 10 million to the clashing numbers and tell nobody, since it is an internal detail", to: d5, fx: { integrity: 15, trust: -20 }, say: "The data is right. But 1,868 confirmation emails now contain a number that opens another person's order, and support has not been told." }
+      d5:
+        text: |
+          Data is repaired. Here is the log of the script in zone B:
+          ```
+          02:14:07  db-1 unreachable (3 of 3 checks, from zone B)
+          02:14:12  fence db-1: ssh: connect to host 10.0.1.5 port 22: Connection timed out
+          02:14:12  WARN fencing failed, continuing
+          02:14:13  db-2 promoted
+          02:15:05  link restored
+          ```
+          What is the root cause?
+        choices:
+          - { t: "One observer promoted `db-2` without proof that `db-1` had stopped", to: d6, fx: { trust: 10 }, say: "\"I cannot reach it\" is not \"it is dead\". From zone B, a broken link and a broken server look exactly the same." }
+          - { t: "Replication was asynchronous, so the standby was behind when it was promoted", to: d6, fx: { trust: -5 }, say: "That can lose the last moments before a failover. It does not explain two primaries that both keep taking writes. The line `fencing failed, continuing` does." }
+          - { t: "The network link failed, so the network team should make it redundant", to: d6, fx: { trust: -10 }, say: "Links will fail again. A failover system exists for exactly that day. It must be safe when the link breaks." }
+      d6:
+        text: "What replaces the script?"
+        choices:
+          - { t: "A leader lease from a majority of three zones, with step-down when it is lost", to: win, fx: { integrity: 15, up: 5, trust: 10 }, say: "Tools such as Patroni with etcd work in this way. A side without a majority cannot elect, and an isolated old primary stops by itself. You also cut the link on purpose in a test." }
+          - { t: "The same script with a second copy in zone A. Each copy watches the other zone's database", to: two, fx: { integrity: -5 }, say: "When the link breaks, each copy sees a dead partner. Two votes cannot make a majority, so nobody can break the tie." }
+          - { t: "The same script with patience: promote only after the primary has been unreachable for 60 seconds", to: two, fx: { integrity: -5, up: -5 }, say: "This cut lasted 65 seconds. You would have had a longer outage **and** two primaries." }
+      win: { text: "One writer first, evidence second, repair third, cause last. GitHub met the same problem in October 2018: a 43-second network cut left writes on both coasts, and it chose more than 24 hours of reduced service over losing data. **Never promote without proof that the old primary has stopped.**", end: win }
+      two: { text: "It works until the next cut that lasts long enough. A longer wait or a second opinion does not replace a majority and fencing.", end: partial }
+      erased: { text: "The cluster looks healthy, with one primary and one standby. 1,900 customers have paid for orders that you cannot find. **Healthy topology is not the same as correct data.**", end: fail }
+    why: |
+      Two servers that both answer `f` to `pg_is_in_recovery()` mean split brain. Fence one, keep its disk, and extract its writes before any tool makes it
+      match the other. Prevent it with a majority lease and fencing, not with a longer timeout.

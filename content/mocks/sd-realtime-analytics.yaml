@@ -1,0 +1,190 @@
+id: sd-realtime-analytics
+title: Design real-time analytics for 6 billion events a day
+round: system-design
+level: 5
+minutes: 60
+brief: |
+  A company (made up for this round) sells web analytics to 8,000 customers. A small script on each customer's website or app sends events: page views, clicks, purchases. In total, 6 billion events arrive each day.
+  The biggest customer, a sports broadcaster, sends 20 percent of them.
+
+  Customers open a dashboard that shows visitors, top pages and conversion. They want numbers that are **at most 10 seconds old**, and they want to look back 13 months. Today the data is loaded once a night.
+  You will design the path from the event to the chart.
+interviewer: "Data platform lead, former database engineer. Direct and quick. Turns every adjective into a number, and asks how you would prove that a chart is right."
+stages:
+  - minutes: 6
+    ask: "Six billion events a day, on a chart ten seconds later. Tell me what that means in numbers. And tell me what you would push back on."
+    nudges:
+      - "Average is easy. What do you design for?"
+      - "Do all charts need ten seconds? Who looks at a 13-month chart live?"
+      - "Can a number on the dashboard change after the customer has seen it?"
+    listen:
+      - Calculates about 70,000 events a second on average and a peak of roughly three times that
+      - Turns the event size into megabytes a second and terabytes a day
+      - Separates fresh charts over a short time from history over a long time
+      - Asks whether numbers may be approximate, and which ones may not
+      - Agrees that recent numbers may change when late events arrive
+      - Asks about personal data and deletion
+    strong: |
+      "Six billion divided by 86,400 is about 70,000 a second. Traffic follows the day, so I design for three times that, about 210,000. At 500 bytes for each event, that is 105 megabytes a second at peak, and 3 terabytes of raw data a day.
+
+      Then I would push back on two words. 'Real-time' first. Someone watches the last hour during a launch. Nobody watches a 13-month chart change every ten seconds. So I promise ten seconds for the newest data, and a query time below one second for the usual charts, even over months.
+
+      The second is 'the number'. A phone may be offline and send its events tomorrow. So yesterday's number **can** change. I want to agree on this now, and show it: the last hours are marked as 'still arriving'. If we hide it, customers will find it and stop trusting us.
+
+      I also ask what may be approximate. Unique visitors with an error of about one percent is fine on a chart. Purchases and the event count on our invoice must be exact, so they get another path.
+
+      And I ask about personal data. If an event contains a visitor id, someone can ask us to delete it, and that changes the storage."
+    redflags:
+      - Works only with the average rate
+      - Accepts "real-time" for every query without a question
+      - Promises that a published number never changes
+  - minutes: 14
+    ask: "Draw the path from the browser to the chart. For each box, tell me why it exists, and what would break without it. Then size the storage."
+    nudges:
+      - "The database is down for ten minutes. What does the browser notice?"
+      - "Why not PostgreSQL? Be specific."
+      - "In what order are the rows stored on disk? Why does this decide your query speed?"
+    listen:
+      - Has a thin collector that validates, stamps the arrival time and replies fast
+      - Puts a durable log between collection and storage, to absorb failures and to allow a replay
+      - Chooses a column store and explains it by columns read, compression and sorted data
+      - Writes in batches, because many tiny inserts hurt a column store
+      - Sorts by customer first and then by time, so one customer's query reads few blocks
+      - Keeps small pre-computed totals for common charts and raw events for free questions
+      - Estimates storage with compression, retention and copies
+    strong: |
+      "Five boxes.
+
+      A **collector** checks the event, adds the arrival time and a server-side customer id, and writes to Kafka. Without it, bad data gets everywhere. It replies as soon as Kafka has stored the event on several machines.
+
+      **Kafka** separates arrival from processing. If the database is down for ten minutes, 126 million events wait at peak rate, about 63 gigabytes. The browser notices nothing. I also keep the raw events in object storage, for replays.
+
+      An **ingester** reads Kafka, adds country and device, and writes in batches: every two seconds, or 100,000 rows. That uses most of my ten seconds well.
+
+      A **column store**, such as ClickHouse. A chart reads 3 columns out of 50, over a billion rows. PostgreSQL reads whole rows. A column store reads 3 columns, compressed. The sort order is customer, event type, time. So a query for one customer jumps to a few blocks and does not touch the other 7,999.
+
+      Then totals per minute and per hour for the usual charts. Free questions go to the raw events.
+
+      Storage: 3 terabytes a day. I assume tenfold compression, and I would test that on real data. So 300 gigabytes a day, times 395 days is about 120 terabytes, and with two copies 240. I would ask whether raw events need 13 months. With raw for 90 days and totals for 13 months, two copies are only about 54 terabytes plus the small totals."
+    redflags:
+      - Writes from the browser request straight into the database
+      - Names Kafka and ClickHouse without a reason for either
+      - Inserts events one row at a time into a column store
+  - minutes: 10
+    ask: "A phone was in flight mode for two days. Now it sends 300 events. The network is bad, so it sends the same batch twice. What do my charts show, before and after?"
+    nudges:
+      - "Which time do you use for the chart: when it happened, or when it arrived?"
+      - "You want to remember all event ids for two days in memory. How much memory is that?"
+      - "The phone's clock says 2031."
+    listen:
+      - Places events by the time they happened, and keeps the arrival time as well
+      - Gives each event an id on the device, before the first attempt to send
+      - Calculates that ids for two days need roughly 200 gigabytes before overhead
+      - Removes duplicates in storage or in the query, and knows that this may happen later than the insert
+      - Knows that totals already counted can double, and rebuilds them for the affected period
+      - Limits how late an event may be, and corrects or rejects impossible clocks
+    strong: |
+      "The device creates an id for each event before it sends anything. So both batches have the same 300 ids.
+
+      The chart uses the time when it **happened**. So the events go into the past two days, and the numbers of those days grow a little. I store the arrival time too, to explain changes later.
+
+      For duplicates, the first idea is to remember all ids. Six billion a day times 16 bytes is 96 gigabytes. Two days are 192, before any overhead. Possible, but expensive for a rare case. So I do it in two steps. In the stream, I remember about ten minutes of ids. That catches fast retries. For the rest, the raw table has the event id at the end of its key, and replaces rows with the same key when it merges files.
+
+      There is a trap. In ClickHouse, that replacement happens **later**, in the background. Until then, a query can see both rows. And a running total has already added both, and nothing takes that back. So I do not trust running totals for old periods. When late events arrive for an old hour, I mark this hour as changed, and a job calculates it again from raw events, counting each event id once.
+
+      For the clock: I compare the device's sending time with my arrival time, and correct all its events by the difference. The two sendings can get slightly different corrections. So the table's key must not contain the corrected time, or the copies would not match. It contains the device's original time. After seven days, events are still stored but no longer change the charts. An event from '2031' gets a believable time after the correction, or it is marked as invalid."
+    redflags:
+      - Uses arrival time on charts, so a flight creates a false peak today
+      - Says "Kafka has exactly once", although the duplicate comes from the phone
+      - Believes that the database removes duplicates at the moment of the insert
+  - minutes: 10
+    ask: "The most popular chart is unique visitors: per day, per week, last 90 days, filtered by country. You have daily totals. Show me how you get the 90-day number in under a second."
+    nudges:
+      - "Monday had 1,000 unique visitors and Tuesday had 1,000. How many were there on both days together?"
+      - "What does your sketch cost if a customer has a million different pages?"
+      - "Now they want visitors who saw page A and also page B. Does the sketch still work?"
+    listen:
+      - Explains that unique counts cannot be added across days
+      - Uses a mergeable sketch such as HyperLogLog and explains it in one or two sentences
+      - Gives a size and an error, for example about 12 kilobytes for about 0.8 percent
+      - Sees that many small groups make sketches expensive, and keeps exact lists for small ones
+      - Knows that overlap between two sketches can have a very large relative error
+      - Says when to count exactly, or to use a sample of visitors
+    strong: |
+      "The totals cannot be added. 1,000 on Monday and 1,000 on Tuesday can be 1,000 people or 2,000. The daily numbers have lost who they were.
+
+      So for each day I store a **sketch**. HyperLogLog hashes each visitor id and remembers, in many small registers, the longest run of zeros that it saw. Rare patterns mean many different visitors. The good property: two sketches merge into one, as if I had counted together. And the same visitor twice changes nothing, so duplicates are harmless here.
+
+      With 16,384 registers, a sketch needs about 12 kilobytes, and the typical error is 0.8 percent. For 90 days, I merge 90 sketches. For all of 50 countries, that is 4,500 sketches, about 54 megabytes. Still well below a second.
+
+      Now the cost. If I store one per page: 8,000 customers with 1,000 pages for 395 days is about 3 billion sketches. Times 12 kilobytes, that is 38 terabytes, more than 90 days of raw events. But most pages have few visitors. So small groups keep an exact list of hashes and become a sketch only when they grow.
+
+      'Page A and also page B' is a bad fit. I would calculate A plus B minus the union. If A and B have a million each and share 5,000, an error of 0.8 percent is larger than the whole answer. For that I count on raw events, perhaps for a fixed 10 percent of visitors, chosen by hash. And on screen I write 'about'."
+    redflags:
+      - Adds daily unique counts to get a weekly number
+      - Runs an exact distinct count over 90 days of raw events for each page load
+      - Uses sketches for invoices or for small overlaps without a warning
+  - minutes: 10
+    ask: "Saturday night, a cup final. The broadcaster sends five times its normal peak. Your ingesters can handle 300,000 events a second. Other customers now complain that their dashboards are ten minutes old. Why them? And what do you do?"
+    nudges:
+      - "Total normal peak is 210,000 and the broadcaster is 20 percent. What arrives now?"
+      - "You used the customer id as the Kafka key. What does one partition see?"
+      - "How long until you have caught up? I need to tell the customers."
+    listen:
+      - Calculates about 378,000 a second in, so the backlog grows by about 78,000 a second
+      - Explains why small customers suffer, because they share partitions and ingesters with the big one
+      - Changes the key so that one customer is spread over many partitions, and says what order is lost
+      - Isolates the big customer with its own topic, quota or ingesters
+      - Estimates the catch-up time from the spare capacity, not from the total capacity
+      - Protects the read side too, with limits on queries per customer
+    strong: |
+      "The numbers first. The broadcaster is normally 42,000 of the 210,000. Five times that is 210,000. Together with the other 168,000, that makes 378,000 a second. I can process 300,000. So the backlog grows by 78,000 every second. In 20 minutes, that is about 94 million events. And this is the best case, with the load spread evenly.
+
+      The others suffer because they wait in the **same line**. And my key was the customer id, so one partition gets the whole broadcaster: 210,000 times 500 bytes is 105 megabytes a second. Every small customer in that partition is stuck behind it, even when the other ingesters have time.
+
+      Tonight, I move the broadcaster to its own topic with its own ingesters. New events go there at once. With enough partitions, I add ingesters. One partition has only one reader in a group.
+
+      Catching up: after the match, let us say that traffic falls to 150,000. Then I have 150,000 to spare. 94 million divided by 150,000 is about 10 minutes. Without new capacity, I would tell customers: 'fresh again 10 minutes after the match'. And I show the age of the data on every dashboard, so nobody takes a late chart for a drop in traffic.
+
+      For good: the key becomes customer plus a hash of the visitor. Events of one visitor stay in order, and that is the only order I need. Each customer gets a share of the capacity, for events and also for queries. Or the broadcaster's analysts slow down everyone at half time."
+    redflags:
+      - Adds ingesters without seeing that one partition is the limit
+      - Divides the backlog by the full capacity and ignores new events
+      - Drops events silently to become fresh again
+  - minutes: 10
+    ask: "Final problem. For five days, a bug in your ingester put all tablet visits under 'desktop'. The fix is live. Customers need correct numbers for those five days, and the live charts must not suffer. Also, during these days, 400 people asked us to delete their data. Go."
+    nudges:
+      - "How many events, and how long does it take with the capacity that you can spare?"
+      - "What does a customer see when you are halfway through?"
+      - "Your raw files are from before the deletions. What did you just bring back?"
+      - "How do you prove that the new numbers are better, not only different?"
+    listen:
+      - Sizes the job, 30 billion events, and gives a time based on a stated rate
+      - Runs the replay on separate capacity, with a limit, so that live data stays fresh
+      - Writes to a new table and swaps whole days at once, instead of changing live rows
+      - Applies the list of deletions during the replay, so deleted people do not return
+      - Compares old and new and explains each difference before the swap
+      - Tells customers what changed, for which days, and why
+    strong: |
+      "Five days are 30 billion events. If I rent extra ingesters for 500,000 a second, that is 60,000 seconds, so about 17 hours. They read the raw files from object storage, not from Kafka, and they write to a separate cluster or with a strict limit. The live path keeps its own capacity.
+
+      I do not repair rows in the live tables. I write the five days into a **new table**, with the fixed code. Then the totals and the sketches from it. When a day is complete and checked, I swap that day in one step. So a customer sees all old or all new, and never a mix.
+
+      Your 400 people are the trap. The raw files still contain them, and a replay brings them back to life. So deletions are kept as a permanent list of hashed ids, and **every** job that reads raw data filters by it. The raw files themselves are cleaned on a schedule that we agreed with legal.
+
+      The proof: total events per customer and hour must be equal before and after, minus the deleted people. Only desktop and tablet may move, and by the same number in opposite directions. Any other difference stops the swap.
+
+      Then we tell customers first, with a mark on the chart for those days: 'corrected on this date, tablet visits were counted as desktop'."
+    redflags:
+      - Runs an UPDATE over billions of live rows
+      - Sends the replay through the live path and delays today's data
+      - Restores deleted people from the raw files
+      - Changes customers' numbers without telling them
+debrief: |
+  This round is about **what cannot be added or undone**. Unique counts cannot be added. A running total cannot take back a duplicate. A replay undoes a deletion unless you plan for it.
+
+  The habit to copy is that each problem starts with two or three lines of arithmetic, and the design follows from them. `378,000 in, 300,000 out` explains the incident better than any diagram. The catch-up time uses only the **spare** capacity: `backlog / (capacity − arrivals)`.
+
+  Numbers to remember: a day has 86,400 seconds. HyperLogLog's typical error is about `1.04 / √registers`, so 16,384 registers give 0.8 percent.
+
+  If you froze on ClickHouse details, you can still pass. Say "column store, sorted by customer and time, written in batches", and give the reason for each part. The interviewer scores the reasons.

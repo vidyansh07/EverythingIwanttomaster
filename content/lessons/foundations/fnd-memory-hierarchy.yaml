@@ -8,12 +8,13 @@ hook: |
   second. **Big-O says they are equal. The hardware disagrees by a factor of twelve.**
 predict:
   q: |
-    Memory moves in blocks of 64 bytes. An integer here is 4 bytes, and rows are stored one after another. If the grid is
-    far bigger than the cache, how often does each loop have to fetch a new block?
+    Memory moves in blocks of 64 bytes. An integer here is 4 bytes, and rows are stored one after another. The cache
+    closest to the core holds 32 KB. How often does each loop need a block that is not in that cache?
   a: |
     Row by row: once every **16** additions, because one block holds 16 neighbours. Column by column: on nearly **every**
-    addition, because the next value is 32,000 bytes away. By the time you return to use its neighbour, the block has been
-    evicted. The hardware also sees the row pattern and fetches ahead, which widens the gap.
+    addition, because the next value is 32,000 bytes away. One column touches 8,000 blocks, or 512 KB. So by the time you return to
+    use a neighbour, its block has been pushed out of the 32 KB cache. The hardware also sees the row pattern and fetches ahead,
+    while the column loop jumps to a new memory page on every step. Both widen the gap.
 layers:
   child: |
     Your desk is small but quick to reach. The library is huge but far away. When you need one page, you bring back the whole
@@ -58,8 +59,8 @@ sections:
       | Where the data is | Time | If one cycle were one second |
       |---|---|---|
       | L1 cache (32-64 KB per core) | ~1 ns | 4 seconds |
-      | L2 cache (1-2 MB per core) | ~4 ns | 15 seconds |
-      | L3 cache (tens of MB, shared) | ~10-30 ns | 1-2 minutes |
+      | L2 cache (1-2 MB per core) | ~4 ns | 16 seconds |
+      | L3 cache (tens of MB, shared) | ~10-30 ns | 40 seconds to 2 minutes |
       | Main memory | ~100 ns | 6-7 minutes |
       | NVMe SSD | ~100 µs | 4-5 days |
 
@@ -78,7 +79,7 @@ sections:
       - **Capacity**: the data you are using is bigger than the cache.
       - **Conflict**: too many of your lines map to the same set, while other sets are empty.
 
-      Conflict misses explain a strange graph: a loop that is slow only when the array width is exactly 4,096 bytes. Adding
+      Conflict misses explain a strange graph: a loop down the columns that is much slower when each row is exactly 4,096 bytes. Adding
       64 bytes of padding per row fixes it.
     reveal:
       q: With 64 sets of 64-byte lines, why is a step of 4,096 bytes the worst one?
@@ -104,8 +105,8 @@ sections:
       price = np.array([...]);  quantity = np.array([...])
       ```
 
-      A scan of `price` in the second form uses all 64 bytes of each line. This is the idea behind column stores such as
-      Parquet and DuckDB. The first form wins when you load one whole record by id.
+      A scan of `price` in the second form uses all 64 bytes of each line. This is the idea behind the Parquet file
+      format and column databases such as DuckDB. The first form wins when you load one whole record by id.
 
       A Python list holds *pointers*, so each element is a separate object somewhere on the heap. NumPy arrays and
       JavaScript typed arrays hold the values themselves. When you must cross a big grid both ways, as in matrix
@@ -129,7 +130,8 @@ real:
     under even load the machines split into a fast group and a slow group. Hardware counters pointed at the cache. Two fields inside the JVM's class metadata,
     used for type checks, sat on one line: one was written often, the other read by every thread. Padding them apart fixed
     the false sharing. Removing the repeated writes to the shared field fixed the rest. They report 3.5 times the throughput that they first saw on
-    the big machine. No profiler of Java methods could have shown it.
+    the big machine. Flame graphs, which show time per method, had looked the same
+    on fast and slow machines.
 numbers:
   - { n: 64 bytes, what: "cache line on x86 and most Arm servers (128 on Apple M-series)" }
   - { n: "~1 / 4 / 20 / 100 ns", what: "L1, L2, L3 and main memory, typical" }
@@ -138,7 +140,7 @@ numbers:
 say: |
   "The CPU is about a hundred times faster at reading L1 than main memory, so for data-heavy code I count cache lines, not only operations.
   Data moves in 64-byte lines, so sequential access gets the next values for free and lets the prefetcher
-  run ahead. Pointer chasing gets neither, which is why an array usually beats a linked list even for some O(n) inserts. With several threads I also watch
+  run ahead. Pointer chasing gets neither, which is why an array of small items often beats a linked list even when I insert in the middle. With several threads I also watch
   for false sharing, where independent variables on one line make cores fight over it. I would confirm with perf before changing the
   layout. And I would pick the right algorithm first, because locality only changes the constant."
 traps:
@@ -261,7 +263,7 @@ games:
       - { q: "Core 0 writes `a`. What happens to core 1's copy, which it wanted only for `b`?", a: [It becomes Invalid], options: [It becomes Invalid, It is updated in place, Nothing because b did not change, It becomes Modified], why: "Coherence tracks whole lines. The hardware does not know that core 1 cares about a different variable." }
       - { q: "Core 1 reads `b` again. `b` has never changed. What happens?", a: [A miss that brings the line back from core 0], options: [A hit because b is unchanged, A miss that brings the line back from core 0, A page fault, An error because the line is locked], why: "This is a coherence miss. Core 0 supplies its modified line, and in plain MESI memory is updated too." }
       - { q: "Both copies are Shared again. Core 0 writes `a` once more. What must it do first?", a: [Invalidate core 1's copy], options: [Nothing because it wrote the line before, Invalidate core 1's copy, Read the line from the SSD, Take a mutex], why: "Its ownership was lost when core 1 read the line. The cycle starts again, and each turn costs a trip between cores." }
-      - { q: "You pad so that `a` and `b` are on separate lines. Core 0 writes `a` a million times while core 1 reads `b` a million times. About how many misses does core 1 have on `b`?", a: ["1"], options: ["0", "1", "About 500,000", "1,000,000"], why: "One compulsory miss, then only hits. 64 bytes of wasted memory bought back almost all the traffic." }
+      - { q: "You pad so that `a` and `b` are on separate lines, and start again with empty caches. Core 0 writes `a` a million times while core 1 reads `b` a million times. About how many misses does core 1 have on `b`?", a: ["1"], options: ["0", "1", "About 500,000", "1,000,000"], why: "One compulsory miss, then only hits. 64 bytes of wasted memory bought back almost all the traffic." }
     why: "Nothing in the source code is shared, so code review and lock profilers miss it. The sign is a program that gets slower when you add cores, with no lock contention."
   - id: slower-on-48-cores
     type: design

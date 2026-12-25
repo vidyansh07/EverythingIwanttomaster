@@ -117,16 +117,16 @@ sections:
       window of text and check it before you release it, or show progress instead of the answer in high-risk cases.
   - h: Batch, budgets and overload
     md: |
-      If nobody is waiting, use the batch service. Anthropic and OpenAI both list it at 50 percent off (December 2026), with results promised within a day, not within seconds.
+      If nobody is waiting, use the batch service. Anthropic and OpenAI both list it at 50 percent off (December 2026), with a window of 24 hours, although many batches finish much sooner. Requests that are not finished by then can expire, so check for missing results and send them again.
 
       Give each task a **budget** of tokens, steps and time. When the budget ends, stop and hand over the partial work with a clear message. Retry a `429` (too many requests) after the delay that the server gives, with random variation, and never
       retry at three layers at once: three layers with three attempts each can send 27 calls for one request.
 real:
-  name: "RouteLLM: the same router, three different savings"
+  name: "RouteLLM: the same two models, three different savings"
   md: |
     In 2024 a group from UC Berkeley and partners published RouteLLM, a set of routers trained on human preferences between models. They routed between GPT-4 Turbo and the much cheaper Mixtral 8x7B, and asked how much could be saved while keeping
     95 percent of GPT-4's score. On MT Bench, a set of chat questions, cost fell by **over 85 percent** compared with using only GPT-4. On MMLU, exam questions, it fell by **45 percent**. On GSM8K, school mathematics, by **35 percent**.
-    The method was the same. The *share of requests that the small model could handle* was different. Before you promise a client a saving, measure that share on their traffic.
+    The pair of models and the quality target were the same, and the saving still ranged from 35 to over 85 percent. How much the small model can handle, and how well a router can tell, depends on the kind of request. Before you promise a client a saving, measure it on their traffic.
 numbers:
   - { n: "580K", what: "input tokens for 20 agent steps that start at 10K and grow by 2K each" }
   - { n: "1.25× / 2×", what: "Anthropic's price for a 5-minute and a 1-hour cache write (December 2026)" }
@@ -192,7 +192,7 @@ games:
       - { q: "09:08. The third request. The entry was written 8 minutes ago. What happens?", a: [It reads 8000 tokens], options: [It reads 8000 tokens, It writes 8000 tokens, It reads 3000 and writes 5000], why: "The read at 09:04 renewed the entry, so it lives until 09:09." }
       - { q: "09:10. A developer changes one word in a tool description, and the lengths stay the same. What does the next request do?", a: [It writes 8000 tokens], options: [It reads 8000 tokens, It writes 8000 tokens, It reads 5000 and writes 3000], why: "Tools come first. A change there makes the system prompt after it a new prefix too, even though its own text did not change." }
       - { q: "10:00. After a quiet period, a job sends 30 requests at the same instant. About how many tokens are written in total?", a: ["240,000"], options: ["8000", "240,000", "0"], why: "No entry exists yet and none can be used until a first response starts. So all 30 write: `30 × 8,000`." }
-      - { q: "What is the smallest change to the job that prevents this?", a: [Send one request first and the other 29 when its response starts], options: [Send one request first and the other 29 when its response starts, Move the user message above the system prompt, Give each request its own cache marker], why: "One write and 29 reads. Moving the user message to the front would make every prefix different." }
+      - { q: "What is the smallest change to the job that prevents this?", a: [Send one request first and the other 29 when its response starts], options: [Send one request first and the other 29 when its response starts, Move the user message above the system prompt so that it is cached too, Give each of the 30 requests its own cache marker so that they do not compete], why: "One write and 29 reads. Moving the user message to the front would make every prefix different." }
     why: "Most caching failures are about time and order, not about the feature being off. Learn to read three counters: tokens written, tokens read and the uncached rest."
   - id: forty-cold-workers
     type: bug
@@ -204,8 +204,7 @@ games:
       Which line causes this?
     code: |
       def build_request(enabled, history, message, now):
-          names = set(enabled) | {"search", "handoff"}
-          tools = [TOOL_SCHEMAS[name] for name in names]
+          tools = [TOOL_SCHEMAS[n] for n in set(enabled) | {"search", "handoff"}]
           system = [{
               "type": "text",
               "text": INSTRUCTIONS,
@@ -215,11 +214,11 @@ games:
           messages = history + [{"role": "user", "content": tail}]
           return {"model": MODEL, "max_tokens": 800,
                   "tools": tools, "system": system, "messages": messages}
-    bug: "    tools = [TOOL_SCHEMAS[name] for name in names]"
+    bug: "    tools = [TOOL_SCHEMAS[n] for n in set(enabled) | {\"search\", \"handoff\"}]"
     fix: |
       Give the tools one fixed order:
       ```python
-      tools = [TOOL_SCHEMAS[name] for name in sorted(names)]
+      tools = [TOOL_SCHEMAS[n] for n in sorted(set(enabled) | {"search", "handoff"})]
       ```
       Add a test that builds the request in two separate processes and compares the bytes.
     why: |
@@ -235,7 +234,7 @@ games:
 
       A **cascade** with threshold `t` always runs the small model and also runs the large one when `confidence < t`. The large answer then replaces the small one. Rows with equal confidence must be treated in the same way.
 
-      Find the lowest **total** cost over the rows that gives at least `minCorrect` correct answers. You may also use the large model alone for all rows. Return `{ plan, escalated, cost }`:
+      Assume `0 < smallCost < largeCost`. Find the lowest **total** cost over the rows that gives at least `minCorrect` correct answers. You may also use the large model alone for all rows. Return `{ plan, escalated, cost }`:
       - `plan` is `"small"` (nothing escalated), `"cascade"`, `"large"` or `"none"` (no plan is good enough)
       - `escalated` is the number of rows sent to the large model by the cascade, and 0 for the other plans
       - `cost` is an integer, and 0 for `"none"`
@@ -336,13 +335,13 @@ games:
       s1:
         text: "Martin asks for your plan now. You have usage logs with token counts for each call, but you have not studied them."
         choices:
-          - { t: "\"We will switch everything to the small model tonight. That is ten times cheaper.\"", to: s1b, fx: { cost: 45, quality: -40, trust: 5 }, say: "The bill falls. By Wednesday only 38 percent of tickets are solved without a person, and Lea's queue has doubled." }
+          - { t: "\"We will switch everything to the small model tonight. That is ten times cheaper.\"", to: s1b, fx: { cost: 45, quality: -40, trust: 5 }, say: "The bill falls. By the next evening only 38 percent of tickets are solved without a person, and Lea's queue has grown by more than half." }
           - { t: "\"Give me until tomorrow at noon. I will show you where the money goes, and which cuts do not touch quality.\"", to: s2, fx: { trust: 10 }, say: "Martin agrees, because you gave a time and a deliverable." }
           - { t: "\"The model prices are set by the vendor, so our options are limited.\"", to: s1c, fx: { trust: -25 }, say: "Martin asks what he is paying you for." }
       s1b:
-        text: "Lea says that each ticket handled by a person costs $6. She has 9,000 more of them a month than before."
+        text: "Lea says that each ticket handled by a person costs $9. At this rate she will have 9,000 more of them a month."
         choices:
-          - { t: "Restore the large model, admit the mistake, and analyse the logs", to: s2, fx: { cost: -35, quality: 35, trust: -5 }, say: "9,000 × $6 is $54,000 a month. The \"saving\" cost more than it saved. Martin remembers the lesson." }
+          - { t: "Restore the large model, admit the mistake, and analyse the logs", to: s2, fx: { cost: -35, quality: 35, trust: -5 }, say: "9,000 × $9 is $81,000 a month. Even a model ten times cheaper saves only about $76,000, so the \"saving\" loses money. Martin remembers the lesson." }
           - { t: "Keep the small model and promise a better prompt", to: fail, fx: { trust: -30, quality: -5 }, say: "The prompt helps a little. Lea's team is already working overtime." }
       s1c:
         text: "Silence on the call. Lea says: \"There must be something in our own usage.\""
@@ -354,7 +353,7 @@ games:
         choices:
           - { t: "Move the request id to the end and turn on caching. Replay 200 old tickets to compare answers", to: s3, fx: { cost: 45, trust: 10 }, say: "The model reads almost the same text, and the replay shows no change in the solve rate. The projected bill falls to about $33,000." }
           - { t: "Add a semantic cache for similar tickets", to: s2b, fx: { cost: 5, quality: -20, trust: -10 }, say: "A customer asking about a refund *after* 30 days gets the answer for *within* 30 days." }
-          - { t: "Build a router with a small model for easy tickets", to: s2b, fx: { cost: 10 }, say: "It is a good idea, but it needs labelled data and a week. Friday is in three days." }
+          - { t: "Build a router with a small model for easy tickets", to: s2b, fx: { cost: 10 }, say: "It is a good idea, but it needs labelled data and more than a week. Friday is much closer than that." }
       s2b:
         text: "It is Wednesday evening. The largest cost, repeated input, is still untouched."
         choices:

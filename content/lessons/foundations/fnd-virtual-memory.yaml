@@ -84,7 +84,9 @@ sections:
       So a fork has two costs. The page table is copied now, while the process stands still. A 24 GB process has 6 million pages at 8 bytes per entry, about 48 MB of table.
       The data is copied later, page by page, as either side writes.
 
-      The page size decides the second cost. With 2 MB pages, a write of one byte copies 2 MB, up to 512 times more than needed.
+      The size of the copy decides the second cost. If the kernel copies a whole 2 MB page for a write of one byte, that is 512 times more than a 4 KB copy.
+      Linux did this for **transparent huge pages** (THP, which the kernel creates on its own) until version 5.8 in 2020. Since then it splits the huge page and copies only 4 KB. Huge
+      pages that a program reserves explicitly are still copied whole.
   - h: "A container is a process with a smaller view"
     md: |
       There is no container object in the Linux kernel. There are ordinary processes with:
@@ -97,7 +99,7 @@ sections:
 
       `memory.max` counts much more than your heap: thread stacks, memory-mapped files, page cache, some kernel memory, and files in **tmpfs** such as
       `/dev/shm`. At the limit, the kernel first drops clean page cache. It cannot drop heap or tmpfs pages, because without swap there is nowhere to put them.
-      Then the OOM killer sends SIGKILL. A program cannot catch that signal, so there is no log line. `137 = 128 + 9`, and 9 is SIGKILL.
+      Then the OOM killer sends SIGKILL. A program cannot catch that signal, so its own log just stops. The kernel log on the host does record the kill. `137 = 128 + 9`, and 9 is SIGKILL.
   - h: Which number should you believe?
     md: |
       | Number | Meaning | Use it for |
@@ -115,8 +117,8 @@ real:
   md: |
     Redis saves a snapshot by calling `fork`. The child writes a frozen view of memory to disk while the parent continues to serve. Redis's own documentation works
     through an example: a 24 GB instance has a page table of about 48 MB, which must be allocated and copied at each background save, while clients wait. It also tells users
-    to disable **transparent huge pages**. With them, a busy parent touches thousands of 2 MB pages soon after the fork, and each write copies a whole one. Latency jumps, and memory use can grow
-    towards double. Huge pages help many databases. Here they meet copy-on-write, and the same feature does harm.
+    to disable **transparent huge pages**. The reason it gives: a busy parent touches thousands of pages soon after the fork, and each write copies a whole huge page. Latency jumps, and memory use can grow
+    towards double. Since Linux 5.8 the kernel copies only 4 KB in this case, so the damage is smaller on new kernels, but the advice is still in the documentation. Say which kernel you mean when you repeat it.
 numbers:
   - { n: 4 KB / 2 MB, what: normal and huge page on x86-64 }
   - { n: "9+9+9+9+12", what: bits of a 48-bit address used by the four table levels and the offset }
@@ -137,7 +139,7 @@ cards:
   - { q: "Why are page tables trees and not flat arrays?", a: "Address spaces are huge and mostly empty. A tree needs no branches for unused regions." }
   - { q: "What does fork copy at once, and what later?", a: "At once: the page table. Later: each data page, when one side first writes to it." }
   - { q: "What do namespaces and cgroups each limit?", a: "Namespaces limit what a process can see. Cgroups limit what it can use." }
-  - { q: "Why is there no log line after an OOM kill?", a: "The kernel sends SIGKILL, which a program cannot catch or handle." }
+  - { q: "Why does the application log show nothing after an OOM kill?", a: "The kernel sends SIGKILL, which a program cannot catch. The record is in the host's kernel log and in the container's status, not in the application log." }
   - { q: "What is TLB reach?", a: "TLB entries × page size: the memory you can touch without page walks." }
   - { q: "Why does tmpfs matter for a container's memory limit?", a: "Its files live in RAM, are charged to the container, and cannot be dropped like normal page cache." }
 links:
@@ -157,7 +159,7 @@ games:
       | Page | Entry |
       |---|---|
       | 1 | frame 7, read-only, copy-on-write, shared with the child |
-      | 2 | frame 3, readable and writable |
+      | 2 | frame 3, readable and writable (a shared-memory region, so `fork` left it alone) |
       | 5 | not present; belongs to a file that is only on disk |
       | anything else | no region |
 
@@ -197,7 +199,8 @@ games:
     level: 5
     prompt: |
       An in-memory database holds 40 GB and forks to write a snapshot that takes 60 seconds. During that time the parent makes 20,000 small writes per second to random places.
-      Each write touches one page. Use 1 GB = 1,024 MB.
+      Each write touches one page. Use 1 GB = 1,024 MB. Assume that the first write to a page copies the **whole** page. That is true for 4 KB pages, for explicitly
+      reserved 2 MB pages, and for transparent huge pages before Linux 5.8.
 
       Compare 4 KB pages with 2 MB pages. How many **more GB** are copied by copy-on-write when 2 MB pages are used?
     calc: "40*(1-Math.exp(-1.2e6/20480)) - 40*(1-Math.exp(-1.2e6/10485760))"
@@ -312,7 +315,7 @@ games:
       - "Keep one page table per process, and one owner count per frame."
       - "A write copies only when the owner count is above 1. After the copy, the old frame loses one owner."
       - "Frame 0 is a valid frame, so test for a missing entry, not for a falsy value."
-    complexity: "O(1) for a write, O(pages of the process) for fork and exit; O(total mapped pages) space"
+    complexity: "O(1) for a write, O(pages of the process) for fork and exit; space is the total of all page-table entries plus one count per frame ever allocated"
     say: |
       "I model what the kernel does: a page table per process and a reference count per frame. Fork copies the table and raises counts. A write to a frame with
       several owners splits it. The last owner writes in place, so the second writer pays nothing. Exit lowers counts and frees frames that reach zero."

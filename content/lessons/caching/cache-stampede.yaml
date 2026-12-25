@@ -1,0 +1,307 @@
+id: cache-stampede
+track: caching
+title: Stampedes, hot keys, penetration and avalanches
+minutes: 35
+hook: |
+  At 00:00 a retailer's sale page expires from Redis. In the next 80 milliseconds, 4,000 requests all miss,
+  all decide to rebuild it, and all send the same 600 ms query to PostgreSQL. The database has 100 connections.
+  By 00:01 the site is down. **The cache did not fail. It worked exactly as written.**
+predict:
+  q: |
+    The page is read 5,000 times a second and takes 0.6 seconds to rebuild. With plain cache-aside and one expiry,
+    roughly how many identical rebuild queries start before the first one finishes?
+  a: |
+    About **3,000**: every request that arrives during the 0.6 second rebuild also misses. `5,000 × 0.6 = 3,000`.
+    The cost of a miss is not one query. It is *arrival rate × rebuild time*.
+layers:
+  child: |
+    A shop has one price list on the wall. When it falls down, every customer runs to the manager to ask the price.
+    The manager is buried. The fix: one person goes to ask, and everyone else waits or reads yesterday's list.
+  client: |
+    Your site is quick because we keep ready-made answers. When a popular answer expires, thousands of visitors can
+    ask for a fresh one at the same moment and overload the database. We make sure only one request does the work
+    while everyone else sees an answer a few seconds old.
+  engineer: |
+    A stampede is a correlated miss: concurrent requests for one key each trigger an origin load. Bound origin work
+    per key with request coalescing or a lease, serve stale while one worker refreshes, and spread expiry with jitter.
+diagram:
+  caption: One lease, one rebuild, everyone else gets the stale copy
+  nodes:
+    - { id: users, label: 5000 req/s, x: 0, y: 1, kind: actor }
+    - { id: api, label: API servers, x: 1, y: 1, kind: service }
+    - { id: redis, label: Redis, sub: value + soft expiry, x: 2, y: 0, kind: store }
+    - { id: lease, label: Lease key, sub: SET NX PX 5000, x: 2, y: 2, kind: store }
+    - { id: worker, label: One rebuilder, x: 3, y: 1, kind: compute }
+    - { id: db, label: PostgreSQL, x: 4, y: 1, kind: store }
+  edges:
+    - { from: users, to: api }
+    - { from: api, to: redis, label: GET }
+    - { from: api, to: lease, label: try lease }
+    - { from: lease, to: worker, label: winner only }
+    - { from: worker, to: db, label: 1 query }
+    - { from: worker, to: redis, label: SET fresh, dashed: true }
+  steps:
+    - { focus: [users, api, redis], say: "Every request reads Redis first. The value carries its own **soft expiry**, earlier than the real Redis TTL." }
+    - { focus: [api, lease], say: "The soft expiry has passed. Each request tries to take a lease with `SET lease NX PX 5000`. Exactly one wins." }
+    - { focus: [api, users], say: "The 2,999 losers do not wait. They return the slightly stale value that is still in Redis." }
+    - { focus: [worker, db], say: "The winner runs **one** query against PostgreSQL." }
+    - { focus: [worker, redis], say: "It writes the fresh value with a jittered TTL. If the winner dies, the lease expires in 5 seconds and someone else tries." }
+sections:
+  - h: Four failures that look the same on a graph
+    md: |
+      All four show up as "the database is on fire and the cache hit rate dropped". The causes and fixes differ, and
+      interviewers check whether you can tell them apart.
+
+      | Failure | What happened | First fix |
+      |---|---|---|
+      | **Stampede** | One popular key expired; many requests rebuild it together | Lease or coalescing, serve stale |
+      | **Avalanche** | Many keys expired together, or the cache node died | TTL jitter, replicas, load shedding |
+      | **Penetration** | Requests for keys that exist nowhere, so nothing is ever cached | Cache the "not found", Bloom filter, validate ids |
+      | **Hot key** | One key gets more traffic than one shard can serve, even on hits | Local cache, key replicas |
+
+      The diagnostic question is: *are these misses for one key, many keys, or keys that do not exist?* A hot key is the
+      odd one out, because its hit rate can be 100 percent while the shard melts.
+  - h: Bounding the work for one key
+    md: |
+      **Coalescing** inside a process means concurrent callers share one in-flight promise. It cuts 3,000 queries to
+      one *per server*. With 40 servers you still send 40, which is often good enough and needs no extra infrastructure.
+
+      A **lease** in Redis cuts it to one across the fleet:
+
+      ```python
+      def get(key):
+          entry = cache.get(key)                     # {value, soft_expiry}
+          if entry and entry.soft_expiry > now():
+              return entry.value
+          if redis.set(f"lease:{key}", me, nx=True, px=5000):
+              value = load_from_db(key)
+              cache.set(key, value, soft=60, hard=600 + random.randint(0, 60))
+              return value
+          if entry:
+              return entry.value                     # stale, but fast
+          return wait_briefly_then_retry(key)        # cold start only
+      ```
+
+      Choose the lease time to be longer than a slow rebuild. If it is too short, a second worker starts while the first
+      is still running. That is only wasted work here, because rebuilding is idempotent. For a payment it would be a bug.
+    reveal:
+      q: Why keep a hard TTL that is much longer than the soft one?
+      a: |
+        The gap is your safety window. If the database is down for five minutes, requests keep getting stale values
+        instead of errors. When the two are equal, there is nothing stale left to serve.
+  - h: Refreshing before anyone notices
+    md: |
+      **Probabilistic early expiration** needs no lock at all. Each reader rolls a die that becomes more likely to say
+      "refresh now" as expiry approaches, and as the rebuild gets slower:
+
+      `refresh if now − delta × beta × ln(rand()) ≥ expiry`
+
+      Here `delta` is how long the last rebuild took and `beta` is usually 1. Because `ln(rand())` is negative, the
+      term pushes "now" forward by a random amount. On a busy key one reader almost always refreshes early. On a quiet
+      key nobody does, and that is fine, because a quiet key cannot stampede.
+  - h: When one shard is simply too popular
+    md: |
+      Redis Cluster places each key on one shard. A celebrity profile read 400,000 times a second overwhelms that shard
+      while the others idle, and adding shards changes nothing, because one key cannot be split across them.
+
+      1. **Cache in the process for one second.** With 100 servers, Redis sees about 100 reads a second instead of 400,000.
+      2. **Replicate the key** as `profile:42#0` to `profile:42#9` and read a random copy. Writes now cost ten times more.
+      3. **Read from replicas**, accepting replication lag.
+
+      Start with the first. State the cost out loud: a user may see a value up to one second old, and different servers
+      may briefly disagree.
+real:
+  name: Facebook's memcache leases
+  md: |
+    Facebook's 2013 paper *Scaling Memcache at Facebook* describes leases that solve both stampedes and stale writes.
+    On a miss, memcached gives one client a token and tells the others to wait briefly or use a stale value. For one set
+    of keys that was prone to stampedes, the paper reports peak database queries falling from about 17,000 a second to
+    1,300. The token does a second job: if the key is invalidated during the rebuild, the late write is rejected.
+numbers:
+  - { n: 17K → 1.3K, what: "peak DB queries per second before and after leases, in Facebook's paper" }
+  - { n: rate × rebuild time, what: identical queries caused by one unprotected miss }
+  - { n: "±10%", what: a sensible starting jitter on a TTL }
+say: |
+  "A cache miss costs arrival rate times rebuild time, so one hot key at 5,000 requests a second with a 600 ms rebuild
+  means 3,000 identical queries. I would bound that with a short lease so one worker rebuilds, and serve the stale value
+  to everyone else. I would jitter TTLs so keys do not expire together, and cache negative results so missing ids cannot
+  reach the database. If a single key is too hot even on hits, sharding will not help, so I would add a one-second
+  in-process cache and accept that much staleness."
+traps:
+  - "Saying \"add more Redis shards\" for a hot key. One key lives on one shard."
+  - "Making every loser block on the lock. You have turned a database outage into a thread-pool outage."
+  - "Warming the cache after a deploy with identical TTLs, which schedules an avalanche for exactly one TTL later."
+cards:
+  - { q: "How many duplicate rebuilds does an unprotected miss cause?", a: "About arrival rate × rebuild time." }
+  - { q: "Stampede or avalanche: what is the difference?", a: "A stampede is many requests for one expired key. An avalanche is many keys expiring together, or a lost cache node." }
+  - { q: "What is cache penetration, and what are two fixes?", a: "Requests for keys that do not exist always miss. Cache the negative result briefly, or check a Bloom filter first." }
+  - { q: "Why do more shards not fix a hot key?", a: "A key maps to one shard. Use in-process caching or replicated key copies." }
+  - { q: "What does the gap between soft and hard TTL buy you?", a: "A window in which stale data can be served while one worker refreshes, or while the origin is down." }
+links:
+  - { t: "Scaling Memcache at Facebook (NSDI 2013)", u: "https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf" }
+  - { t: "Redis SET command options", u: "https://redis.io/docs/latest/commands/set/" }
+games:
+  - id: name-the-failure
+    type: sort
+    title: Name the failure from the symptom
+    level: 4
+    prompt: "Each line is from a real-looking incident channel. Which failure is it?"
+    buckets: [Stampede, Avalanche, Penetration, Hot key]
+    items:
+      - { t: "3,000 copies of one identical SELECT are running, all started within 600 ms", b: 0, why: "One query, many copies: one key was rebuilt by everyone." }
+      - { t: "Hit rate is 99.9%, but one Redis shard is at 100% CPU and the rest are at 8%", b: 3, why: "Hits are fine. One shard is serving one very popular key." }
+      - { t: "A deploy warmed 2 million keys at 09:00 with TTL 3600. At 10:00 the database fell over", b: 1, why: "Identical TTLs set together expire together." }
+      - { t: "A scraper requests /product/-1, /product/-2, /product/-3 and so on. Every one reaches the database", b: 2, why: "The ids do not exist, so there is never a value to cache." }
+      - { t: "The Redis primary was lost and its replica had no data", b: 1, why: "Losing the whole keyspace is an avalanche without waiting for a TTL." }
+      - { t: "Database load spikes for one second every 5 minutes, always the same query", b: 0, why: "Regular spikes at the TTL interval for one query point to one expiring key." }
+      - { t: "Doubling the number of shards during a celebrity's live stream changed nothing", b: 3, why: "The key still maps to exactly one shard." }
+    why: "Ask: one key, many keys, or keys that do not exist? If the hit rate is healthy and a single shard is not, it is a hot key."
+  - id: rebuild-count
+    type: estimate
+    title: Count the duplicate queries
+    level: 4
+    prompt: |
+      A dashboard key gets 12,000 reads a second across 40 servers and takes 1.5 seconds to rebuild.
+      You add in-process coalescing only, with no distributed lease. How many **fewer** queries hit the database per expiry?
+    calc: "12000*1.5 - 40"
+    answer: 17960
+    unit: queries
+    within: 1.1
+    steps:
+      - "Unprotected: `12,000 × 1.5 = 18,000` requests miss during the rebuild."
+      - "With coalescing, each server sends one query: `40`."
+      - "Saved: `18,000 − 40 = 17,960`. The last 39 duplicates are rarely worth a distributed lock."
+    why: "The cheap fix removes 99.8 percent of the problem. Saying so in an interview shows judgement: the lease matters only if 40 concurrent rebuilds still hurt."
+  - id: broken-lease
+    type: bug
+    title: The lease that releases someone else's lease
+    level: 5
+    lang: python
+    prompt: "Under load, two workers sometimes rebuild the same key at once, although the lease uses `NX`. Which line allows it?"
+    code: |
+      def rebuild(key):
+          token = str(uuid4())
+          got = redis.set(f"lease:{key}", token, nx=True, px=5000)
+          if not got:
+              return stale_or_wait(key)
+          try:
+              value = load_from_db(key)
+              redis.set(key, value, ex=300 + randint(0, 30))
+              return value
+          finally:
+              redis.delete(f"lease:{key}")
+    bug: "        redis.delete(f\"lease:{key}\")"
+    fix: |
+      Delete the lease only if it still holds your token, atomically:
+      ```lua
+      if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+      return 0
+      ```
+    why: |
+      Worker A takes the lease and its query runs for 6 seconds. The lease expires at 5 and worker B takes a new one.
+      A finishes and deletes **B's** lease, so C can start while B is still running. The token was created but never checked.
+    hint: What happens when `load_from_db` takes longer than 5 seconds?
+  - id: early-refresh
+    type: fill
+    title: Complete the early-refresh rule
+    level: 4
+    prompt: "Fill in probabilistic early expiration so that slow rebuilds start earlier."
+    lang: python
+    text: |
+      def should_refresh(expiry, delta, beta=1.0):
+          # delta: seconds the last rebuild ___1___
+          jump = delta * beta * -math.___2___(random.random())
+          return time.time() ___3___ jump >= ___4___
+    blanks: [[took], [log], ["+"], [expiry]]
+    bank: [waited, exp, "-", delta, sqrt]
+    why: "`log` of a number between 0 and 1 is negative, so negating it gives a positive jump. A bigger `delta` makes bigger jumps, so expensive keys refresh earlier."
+  - id: sale-night
+    type: sim
+    title: "Incident: sale night, 00:01"
+    level: 5
+    role: On-call engineer
+    prompt: "The sale just started. The database is at 100 percent and checkout is failing. Every action costs time."
+    meters:
+      - { id: db, label: Database headroom, start: 5 }
+      - { id: trust, label: Customer trust, start: 70 }
+    start: s1
+    nodes:
+      s1:
+        text: "Dashboards: cache hit rate fell from 99% to 41% at 00:00:00. PostgreSQL has 100 of 100 connections busy. What do you look at first?"
+        choices:
+          - { t: "Group the active queries by query text", to: s2, fx: { db: 0, trust: -5 }, say: "97 of 100 connections run the same sale-page query. One key, many rebuilds." }
+          - { t: "Restart PostgreSQL to clear the connections", to: s1b, fx: { db: -5, trust: -30 }, say: "It comes back with a cold buffer cache and refills with the same query in two seconds." }
+          - { t: "Double the Redis cluster", to: s1b, fx: { trust: -25 }, say: "Resharding takes twenty minutes. Redis was never short of capacity." }
+      s1b:
+        text: "Three minutes lost. Support reports 900 failed checkouts. The same query fills every connection."
+        choices:
+          - { t: "Admit it did not help, and group the active queries", to: s2, fx: { trust: 5 }, say: "Saying so early stops the team repeating it. Now you can see it: one query, 97 copies." }
+          - { t: "Raise the connection limit to 1,000", to: dead, fx: { db: -5, trust: -40 }, say: "Now 1,000 copies of the query compete for the same CPUs." }
+      s2:
+        text: "One key, `page:sale`, is being rebuilt by everyone. Each rebuild now takes 9 seconds because of the load. You need to stop the bleeding."
+        choices:
+          - { t: "Run the query once yourself, and write the result to Redis with a one-hour TTL", to: s3, fx: { db: 80, trust: 10 }, say: "Within a second every new request hits. Connections drain. This is mitigation, not a fix." }
+          - { t: "Ship the lease code now", to: s3b, fx: { trust: -25 }, say: "It is the right fix at the wrong time. The build takes 11 minutes while checkout fails." }
+      s3b:
+        text: "The build is still running and checkout is still down. The incident lead asks whether anything is faster."
+        choices:
+          - { t: "Set the key by hand with a one-hour TTL", to: s3, fx: { db: 80 }, say: "Recovery in seconds. The deploy can now go out calmly." }
+          - { t: "Wait for the build", to: slow, fx: { trust: -30 }, say: "It works, eleven minutes late." }
+      s3:
+        text: "Stable. The hand-set key expires in one hour, at peak traffic. What must happen before then?"
+        choices:
+          - { t: "Deploy the lease with stale serving, and test it by expiring the key while you watch", to: win, fx: { db: 10, trust: 15 }, say: "You expire it on purpose at 00:40. One query runs. Nobody notices." }
+          - { t: "Close the incident, since the graphs are green", to: again, fx: { trust: -40 }, say: "At 01:01 the key expires and everything happens again." }
+      win: { text: "Mitigate, then fix, then **prove** the fix under the original condition. That order is the whole answer.", end: win }
+      slow: { text: "You fixed the cause, but customers paid for the wait. Mitigate first.", end: partial }
+      again: { text: "Green graphs were a one-hour loan. The cause was still there.", end: fail }
+      dead: { text: "More connections gave the overload more room. The database stopped responding.", end: fail }
+    why: "Find the pattern (one query, many copies), mitigate in seconds, then remove the cause and test it."
+  - id: hot-key-design
+    type: design
+    title: Survive the celebrity live stream
+    level: 5
+    prompt: "One profile key will be read 400,000 times a second for an hour. Data up to 2 seconds old is acceptable. Build the read path."
+    budget: 10
+    unit: complexity points
+    needs:
+      - Serve 400,000 reads a second for a single key
+      - Staleness of at most 2 seconds
+      - Survive the loss of one Redis node
+      - At most one rebuild at a time when the key expires
+    parts:
+      - { id: local, name: 1-second in-process cache, cost: 2, note: Each server keeps its own copy }
+      - { id: replica, name: Redis replica with failover, cost: 3, note: Promoted if the primary dies }
+      - { id: shards, name: 20 more Redis shards, cost: 5, note: Spreads keys over more nodes }
+      - { id: lease, name: Rebuild lease with stale serving, cost: 3, note: One rebuilder for the fleet }
+      - { id: longttl, name: 10-minute in-process cache, cost: 1, note: Fewer Redis reads }
+      - { id: copies, name: Ten replicated key copies, cost: 5, note: Random copy per read }
+      - { id: bloom, name: Bloom filter, cost: 2, note: Rejects ids that do not exist }
+    checks:
+      - { label: One key can be read 400K times a second, any: [local, copies, longttl], why: "More shards do nothing for one key. Reads must be absorbed in the process or spread over copies of the key." }
+      - { label: Data stays under 2 seconds old, none: [longttl], why: "A 10-minute local cache breaks the staleness limit." }
+      - { label: A Redis node can die, all: [replica], why: "Without a replica, losing the node sends every read to the database." }
+      - { label: One rebuild at a time, all: [lease], why: "At this rate even a 100 ms rebuild attracts a crowd." }
+    model: [local, replica, lease]
+    why: "In-process cache, replica and lease cost 8. The tempting extra shards cost 5 and solve a different problem."
+    hint: "Which part actually reduces the reads arriving at the one shard that owns this key?"
+  - id: explain-stampede
+    type: explain
+    title: Explain it to the client's operations director
+    level: 4
+    audience: A non-technical director whose site went down during a sale
+    seconds: 90
+    prompt: "They ask: \"Why did a system designed to make us faster take us down?\" Answer out loud."
+    rubric:
+      - Says what customers experienced before any technical cause
+      - Explains the cause with one everyday comparison
+      - Does not blame a person or a vendor
+      - States what is already in place and what comes next, with a date
+      - Stays under 90 seconds
+    model: |
+      "For eleven minutes, customers could not check out, and I am sorry about that. We keep a ready-made copy of the sale
+      page so we do not ask the database each time. At midnight that copy expired, and thousands of visitors asked for a new
+      one at the same second, like a whole queue walking up to one cashier. From tonight, one request fetches the new copy
+      while everyone else sees one that is a few seconds old. We tested that by expiring the page on purpose. By Friday, the
+      same protection will cover your ten busiest pages."
+    why: "Impact, cause, action, date. Directors remember the comparison and the date."
